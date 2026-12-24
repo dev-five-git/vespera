@@ -120,23 +120,34 @@ fn binary_crate_root_prefers_main_rs() {
 }
 
 #[test]
-fn struct_lookups_in_items() {
-    let file: syn::File = syn::parse_str(
-        "pub struct A { x: i32 } mod one { pub struct B; } mod two { pub struct B; mod three { pub struct C; } } mod ext;",
-    )
-    .unwrap();
-    assert!(
-        struct_in_items(&file.items, "A")
-            .unwrap()
-            .contains("struct A")
-    );
-    assert!(struct_in_items(&file.items, "C").is_none());
-    let (def, chain) = unique_nested_struct(&file.items, "C").unwrap();
+fn struct_lookups_in_a_file() {
+    let text = "pub struct A { x: i32 } mod one { pub struct B; pub struct T; } \
+                mod two { pub struct B; mod three { pub struct C; } } mod ext; \
+                #[cfg(any())] mod gone { pub struct C; pub struct G; } \
+                mod twins { #[cfg(unix)] pub struct W; #[cfg(windows)] pub struct W; \
+                    #[cfg(any())] pub struct T; }";
+    let (dir, _guard) = temp_crate(&[("a.rs", text), ("bad.rs", "mod {")]);
+    let file = dir.path().join("src/a.rs");
+    assert!(file_struct(&file, "A").unwrap().contains("struct A"));
+    assert!(file_struct(&file, "C").is_none());
+    let (def, chain) = unique_nested_struct(&file, "C").unwrap();
     assert!(def.contains("struct C"));
     assert_eq!(chain, ["two", "three"]);
-    // Two candidates are ambiguous, none is a miss.
-    assert!(unique_nested_struct(&file.items, "B").is_none());
-    assert!(unique_nested_struct(&file.items, "Z").is_none());
+    assert_eq!(unique_nested_struct(&file, "T").unwrap().1, ["one"]);
+    assert_eq!(
+        unique_nested_struct(&file, "A").unwrap().1,
+        Vec::<String>::new()
+    );
+    // Two candidates are ambiguous, in two modules or twins in one; none is a
+    // miss, and what the build drops is none.
+    for missing in ["B", "W", "G", "Z"] {
+        assert!(unique_nested_struct(&file, missing).is_none(), "{missing}");
+    }
+    for unread in ["bad.rs", "missing.rs"] {
+        let unread = dir.path().join("src").join(unread);
+        assert!(file_struct(&unread, "A").is_none());
+        assert!(unique_nested_struct(&unread, "A").is_none());
+    }
 }
 
 const SCOPE_FILE: &str = r"
@@ -207,7 +218,8 @@ fn module_scope_collects_imports_locals_and_globs() {
         "LOCAL_STATIC",
         "Value",
     ] {
-        assert!(scope.locals.contains(local), "{local}");
+        let defined = [Namespace::Type, Namespace::Value].map(|ns| scope.defines(local, ns));
+        assert!(defined.contains(&true), "{local}");
     }
     assert!(scope.has_sea_orm_glob());
     assert_eq!(scope.globs.len(), 3);

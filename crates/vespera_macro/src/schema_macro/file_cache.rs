@@ -4,8 +4,9 @@
 //! for structs in the same files. This module caches:
 //! - The list of `.rs` files per source directory
 //! - File contents with mtime-based invalidation
-//! - Struct definitions per file (struct name → definition string), struct
-//!   / FK-column lookups by schema path, and circular-reference
+//! - What a file's one line-accurate parse says of it (`facets`), and plain
+//!   data read off its content (`derived`)
+//! - Struct / FK-column lookups by schema path, and circular-reference
 //!   analyses
 //!
 //! Uses `thread_local!` because `syn::File` (and proc-macro types within it)
@@ -47,8 +48,9 @@
 //!   is always seen, nothing accumulates, and the cross-epoch reuse, the
 //!   per-epoch revalidation and the sweep (`sweep`) neither help nor cost
 //!   anything. What does persist in that
-//!   process is `static` state only: the `Shared` tables (bounded,
-//!   revalidated per use), the process-wide profile counters and
+//!   process is `static` state only: the table of file facets (bounded, compared
+//!   with the text read, `facets`), the `Shared` tables (bounded, revalidated
+//!   per use), the process-wide profile counters and
 //!   `macro_storage`'s storages (which is why those are filtered against the
 //!   source on every use).
 //! * A host that did reuse one thread across expansions (none known today)
@@ -117,6 +119,8 @@ mod facets;
 /// The metadata fingerprint the caches compare.
 mod fingerprint;
 pub use fingerprint::{FileFingerprint, Parts, content_hash, is_file, read_floor};
+/// Tracked values kept beside the crate layout they were read in.
+mod per_layout;
 /// Process-global profiling counters (`VESPERA_PROFILE=1`).
 pub mod profile;
 /// A file parse that skips the bodies of top-level functions.
@@ -129,13 +133,18 @@ mod shared;
 mod sweep;
 /// Results read off several files, reused while none of them changed.
 mod tracked;
-pub use facets::{SharedLines, facet, install_shared, line_index};
+/// The struct lookup by file: a struct's place is one of the file's facets.
+pub use super::module_scope::file_struct as get_struct_definition;
+pub use facets::facet;
+#[cfg(test)]
+pub use facets::facet_parses;
 pub use lookups::{
     get_circular_analysis, get_fk_column, get_module_path_from_schema_path,
     get_struct_from_schema_path,
 };
+pub use per_layout::PerLayout;
 pub use shared::Shared;
-pub use tracked::{Deps, PlainDep, Tracked, TrackedMemo, plain_still_valid, tracked};
+pub use tracked::{PlainDep, Tracked, TrackedMemo, plain_still_valid, tracked};
 
 /// Cached directory walk for a single `src_dir`.
 ///
@@ -156,11 +165,14 @@ struct DirEntry {
     files: Arc<[PathBuf]>,
 }
 
+/// The crate layout something was looked up in (`None`: no manifest dir).
+type Layout = Option<super::crate_layout::CrateLayout>;
+
 #[derive(Clone)]
 struct PathLookupEntry<T> {
     value: T,
-    /// The crate layout the value was resolved for (`None`: no manifest dir).
-    layout: Option<crate::schema_macro::crate_layout::CrateLayout>,
+    /// The crate layout the value was resolved for.
+    layout: Layout,
     last_epoch_validated: u64,
     /// Every input the value was computed from (the shared crate group, the
     /// files the probe and the resolution read); it is served again while they
@@ -184,12 +196,12 @@ struct FileCache {
     /// copying the entire file body on every lookup.
     file_contents: HashMap<PathBuf, ContentEntry>,
 
-    /// Epoch-scoped negative cache for paths whose content read fails: a
-    /// missing file, a directory, a non-UTF-8 file. Missing `{module}.rs` /
-    /// `{module}/mod.rs` candidates are probed repeatedly during path
-    /// resolution; a path refused in the current epoch under the same
-    /// fingerprint is not read again (the epoch it was refused in, and the
-    /// fingerprint it was refused under).
+    /// Epoch-scoped negative cache for paths without a content: a missing file
+    /// (known by its failed `fs::metadata`, never read), a directory, a
+    /// non-UTF-8 file. Missing `{module}.rs` / `{module}/mod.rs` candidates
+    /// are probed repeatedly during path resolution; a path refused in the
+    /// current epoch under the same fingerprint is not read again (the epoch
+    /// it was refused in, and the fingerprint it was refused under).
     missing_file_content_epoch: HashMap<PathBuf, (u64, Option<FileFingerprint>)>,
 
     // NOTE: We CANNOT cache `syn::File` or `syn::ItemStruct` across proc-macro
@@ -198,10 +210,11 @@ struct FileCache {
     // invocation's bridge context. Cloning them in a later invocation panics with
     // "use-after-free in `proc_macro` handle".
     //
-    // Instead, `struct_definitions` caches extracted definition *strings* which have
-    // no bridge handles and are safe to reuse. For callers needing `syn::File`,
-    // `get_parsed_file()` caches the file *content* (safe string) and re-parses
-    // per invocation, avoiding redundant disk I/O while staying safe.
+    // Instead, what lookups read of a file is kept as plain data (`facets`), and
+    // a struct's definition as a *string*, which has no bridge handles. For
+    // callers needing `syn::File`, `get_parsed_file()` caches the file *content*
+    // (safe string) and re-parses per invocation, avoiding redundant disk I/O
+    // while staying safe.
 
     // --- Profiling counters (zero-cost when VESPERA_PROFILE is not set) ---
     /// Number of file content reads from disk (cache miss).
@@ -214,8 +227,9 @@ struct FileCache {
     ast_parses: usize,
 
     // --- Phase 4 caches ---
-    /// Circular reference analyses of this epoch: modules → (definition, analysis).
-    circular_analysis: HashMap<String, Vec<(String, CircularAnalysis)>>,
+    /// Circular reference analyses of this epoch (of the process when the
+    /// sources are stable): modules → (crate layout, definition, analysis).
+    circular_analysis: HashMap<String, Vec<(Layout, String, CircularAnalysis)>>,
     /// Cached struct lookups by schema path plus dependency fingerprint.
     /// `None` values are cached (negative cache) to avoid repeated failed lookups.
     /// `Arc` because `StructMetadata.definition` holds the full struct
@@ -223,9 +237,6 @@ struct FileCache {
     struct_lookup: HashMap<String, PathLookupEntry<Option<Arc<StructMetadata>>>>,
     /// Cached FK column lookups plus dependency fingerprint.
     fk_column_lookup: HashMap<String, HashMap<String, PathLookupEntry<Option<FkColumns>>>>,
-    /// Cached struct definitions from files: file_path → (fingerprint, struct_name → definition_string).
-    /// Unlike `syn::File`, strings have no `proc_macro::Span` handles, safe to cache.
-    struct_definitions: HashMap<PathBuf, (FileFingerprint, HashMap<String, String>)>,
     /// Cached `CARGO_MANIFEST_DIR` value to avoid repeated `std::env::var`
     /// reads.  Constant within one compilation, but revalidated once per
     /// epoch (see [`get_manifest_dir`]) so a long-lived rust-analyzer
@@ -235,12 +246,14 @@ struct FileCache {
     /// Epoch [`FileCache::manifest_dir`] was last read in (for the per-epoch
     /// revalidation above).
     manifest_dir_epoch: u64,
+    /// The process's current directory and the epoch it was read in (see
+    /// [`current_dir`]).
+    current_dir: Option<(u64, Arc<Path>)>,
 
     // --- Phase 4 profiling counters ---
     circular_cache_hits: usize,
     struct_lookup_cache_hits: usize,
     fk_column_cache_hits: usize,
-    struct_def_cache_hits: usize,
 
     // --- Epoch caching ---
     /// Monotonically increasing counter. Bumped once at the start of each
@@ -279,11 +292,10 @@ thread_local! {
         fk_column_lookup: HashMap::with_capacity(16),
         manifest_dir: None,
         manifest_dir_epoch: 0,
+        current_dir: None,
         circular_cache_hits: 0,
         struct_lookup_cache_hits: 0,
         fk_column_cache_hits: 0,
-        struct_definitions: HashMap::with_capacity(32),
-        struct_def_cache_hits: 0,
         epoch: 0,
         mtime_epoch_cache: HashMap::with_capacity(32),
         sources_stable: false,
@@ -311,9 +323,11 @@ pub fn bump_epoch() {
         if !stable {
             cache.read_floor = SystemTime::now();
         }
-        // Readable only within their epoch (a cycle check reads other
+        // Readable only while the sources are (a cycle check reads other
         // models from disk): dropped here, not kept forever.
-        cache.circular_analysis.clear();
+        if !stable {
+            cache.circular_analysis.clear();
+        }
         cache.epoch
     });
     sweep::sweep_if_due(epoch, stable);
@@ -370,24 +384,43 @@ pub fn epoch_and_stability() -> (u64, bool) {
 /// The process's current directory (empty when unreadable), read once per
 /// epoch: a host may change it between macro invocations (rust-analyzer's
 /// proc-macro server sets it per expansion), never during one, so path keys
-/// of one invocation share one `current_dir` call instead of one each.
-pub fn current_dir() -> std::rc::Rc<Path> {
-    thread_local! {
-        static MEMO: RefCell<Option<(u64, std::rc::Rc<Path>)>> = const { RefCell::new(None) };
-    }
-    let epoch = current_epoch();
-    MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        match memo.as_ref() {
-            Some((at, cwd)) if *at == epoch => std::rc::Rc::clone(cwd),
-            _ => {
-                profile::bump(profile::Counter::CurrentDir);
-                let cwd: std::rc::Rc<Path> = std::env::current_dir().unwrap_or_default().into();
-                *memo = Some((epoch, std::rc::Rc::clone(&cwd)));
-                cwd
-            }
+/// of one invocation share one `current_dir` call instead of one each. The
+/// compiler never changes it: one call per process there.
+pub fn current_dir() -> Arc<Path> {
+    FILE_CACHE.with(|cache| current_dir_inner(&mut cache.borrow_mut()))
+}
+
+/// [`current_dir`] against an already-borrowed [`FileCache`].
+fn current_dir_inner(cache: &mut FileCache) -> Arc<Path> {
+    match &cache.current_dir {
+        Some((at, dir)) if *at == cache.epoch || cache.sources_stable => Arc::clone(dir),
+        _ => {
+            profile::bump(profile::Counter::CurrentDir);
+            let dir: Arc<Path> = std::env::current_dir().unwrap_or_default().into();
+            cache.current_dir = Some((cache.epoch, Arc::clone(&dir)));
+            dir
         }
-    })
+    }
+}
+
+/// `path` from the root of the file system: the name the module tree has for
+/// the call-site file, which the compiler spells relative to its current
+/// directory.
+pub fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    current_dir().join(path)
+}
+
+/// The absolute name of a relative `path` (see [`absolute`]), under which the
+/// file is read once for both names; `None` for a path that is absolute or
+/// cannot be made so (`C:a.rs`, an unreadable current directory).
+fn absolute_name(cache: &mut FileCache, path: &Path) -> Option<PathBuf> {
+    let absolute = path
+        .is_relative()
+        .then(|| current_dir_inner(cache).join(path));
+    absolute.filter(|path| path.is_absolute())
 }
 
 /// Fetch the [`FileFingerprint`] (mtime + byte length) for `path`, using the
@@ -411,12 +444,21 @@ fn lookup_fingerprint(cache: &mut FileCache, path: &Path) -> Option<FileFingerpr
     {
         return fingerprint;
     }
-    #[cfg(test)]
-    METADATA_CALL_COUNT.with(|c| c.set(c.get() + 1));
-    profile::bump(profile::Counter::Stat);
-    let fingerprint = std::fs::metadata(path)
-        .ok()
-        .and_then(|meta| FileFingerprint::of(&meta));
+    let fingerprint = if let Some(absolute) = absolute_name(cache, path) {
+        lookup_fingerprint(cache, &absolute)
+    } else {
+        #[cfg(test)]
+        METADATA_CALL_COUNT.with(|c| c.set(c.get() + 1));
+        profile::bump(profile::Counter::Stat);
+        let metadata = std::fs::metadata(path);
+        if metadata.is_err() {
+            // Nothing there to read either (see `contents`).
+            cache
+                .missing_file_content_epoch
+                .insert(path.to_path_buf(), (current_epoch, None));
+        }
+        metadata.ok().and_then(|meta| FileFingerprint::of(&meta))
+    };
     cache
         .mtime_epoch_cache
         .insert(path.to_path_buf(), (current_epoch, fingerprint));
@@ -627,79 +669,6 @@ fn ensure_file_list_untracked(cache: &mut FileCache, src_dir: &Path) -> Arc<[Pat
     files
 }
 
-/// Where [`ensure_struct_definitions`] left a file's struct definitions.
-#[derive(Debug, PartialEq, Eq)]
-enum StructDefs {
-    /// In `cache.struct_definitions`, current.
-    Cached,
-    /// Freshly parsed but not cacheable (the file has no fingerprint); any
-    /// stale cache entry was evicted.
-    Uncached(HashMap<String, String>),
-}
-
-/// Ensure struct definitions are extracted and cached for the given file.
-/// On first call, parses the file and caches all struct definitions as strings.
-/// On subsequent calls, checks the mtime+len fingerprint to validate cache.
-/// `None` when the file cannot be read or parsed.
-fn ensure_struct_definitions(cache: &mut FileCache, path: &Path) -> Option<StructDefs> {
-    let current_fp = get_fingerprint_cached(cache, path);
-
-    if let Some(fp) = current_fp
-        && let Some((cached_fp, _)) = cache.struct_definitions.get(path)
-        && *cached_fp == fp
-    {
-        cache.struct_def_cache_hits += 1;
-        return Some(StructDefs::Cached);
-    }
-
-    let file_ast = parse_file_cached(cache, path)?;
-
-    // A struct the compiler drops (`#[cfg(any())]`, the inactive one of
-    // cfg twins) is no definition; of the rest, the first of a name wins.
-    let mut defs = HashMap::new();
-    for item in &file_ast.items {
-        if let syn::Item::Struct(struct_item) = item
-            && !super::cfg_eval::compiled_out(&struct_item.attrs)
-        {
-            let name = struct_item.ident.to_string();
-            defs.entry(name)
-                .or_insert_with(|| quote::quote!(#struct_item).to_string());
-        }
-    }
-
-    let Some(fp) = current_fp else {
-        cache.struct_definitions.remove(path);
-        return Some(StructDefs::Uncached(defs));
-    };
-    cache
-        .struct_definitions
-        .insert(path.to_path_buf(), (fp, defs));
-    Some(StructDefs::Cached)
-}
-
-/// Get a struct definition string by name from a file, using cached extraction.
-///
-/// On first call for a file, parses via `syn::parse_file` and caches ALL struct
-/// definitions as strings. Subsequent calls for the same file return from cache
-/// without re-parsing.
-///
-/// The cached data contains no `proc_macro::Span` handles,
-/// so it's safe to reuse across macro invocations.
-pub fn get_struct_definition(path: &Path, struct_name: &str) -> Option<String> {
-    FILE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        match ensure_struct_definitions(&mut cache, path)? {
-            StructDefs::Cached => cache
-                .struct_definitions
-                .get(path)?
-                .1
-                .get(struct_name)
-                .cloned(),
-            StructDefs::Uncached(mut defs) => defs.remove(struct_name),
-        }
-    })
-}
-
 /// Parse a struct definition string via `syn::parse_str`.
 ///
 /// NOTE: Results are NOT cached across calls. `syn::ItemStruct` contains
@@ -734,6 +703,7 @@ fn profile_summary_report() -> Option<String> {
         return None;
     }
 
+    let definitions = super::module_scope::definition_counts();
     let lines = FILE_CACHE.with(|cache| {
         let cache = cache.borrow();
         [
@@ -770,23 +740,17 @@ fn profile_summary_report() -> Option<String> {
                     .sum::<usize>()
             ),
             format!(
-                "  struct definitions: {} cache hits, {} entries",
-                cache.struct_def_cache_hits,
-                cache.struct_definitions.len()
+                "  struct definitions: {} cache hits, {} read ({} bytes)",
+                definitions.hits, definitions.read, definitions.bytes
             ),
             retained_line(&cache),
         ]
     });
     let (derived_entries, derived_deps) = derived::retained();
-    let (index_modules, index_bytes) = super::module_scope::retained_struct_indexes();
+    let derived = format!("  retained derived: {derived_entries} entries, {derived_deps} deps");
     let lines = lines
         .into_iter()
-        .chain([
-            format!("  retained derived: {derived_entries} entries, {derived_deps} deps"),
-            format!(
-                "  retained struct indexes: {index_modules} modules, {index_bytes} definition bytes"
-            ),
-        ])
+        .chain([derived])
         .chain(profile::report_lines());
     Some(lines.fold(String::new(), |mut report, line| {
         report.push_str(&line);
@@ -798,13 +762,12 @@ fn profile_summary_report() -> Option<String> {
 /// What this thread's caches keep alive: content bytes, entry counts and the
 /// tracked dependencies stored with the path lookups.
 fn retained_line(cache: &FileCache) -> String {
-    let content_bytes: usize = cache.file_contents.values().map(|e| e.content.len()).sum();
-    let definition_bytes: usize = cache
-        .struct_definitions
-        .values()
-        .flat_map(|(_, defs)| defs.values())
-        .map(String::len)
-        .sum();
+    // A file known by two names (see `absolute_name`) is one text.
+    let texts = cache.file_contents.values();
+    let texts: HashMap<_, _> = texts
+        .map(|entry| (Arc::as_ptr(&entry.content), entry.content.len()))
+        .collect();
+    let content_bytes: usize = texts.values().sum();
     let struct_deps: usize = cache.struct_lookup.values().map(|e| e.deps.count()).sum();
     let fk_deps: usize = cache
         .fk_column_lookup
@@ -813,34 +776,12 @@ fn retained_line(cache: &FileCache) -> String {
         .map(|e| e.deps.count())
         .sum();
     format!(
-        "  retained: {content_bytes} content bytes, {definition_bytes} definition bytes, \
+        "  retained: {content_bytes} content bytes, \
          {struct_deps} struct-lookup deps, {fk_deps} FK-lookup deps, {} fingerprints, \
          {} missing-file entries",
         cache.mtime_epoch_cache.len(),
         cache.missing_file_content_epoch.len()
     )
-}
-
-/// Inject a fake struct definition into the cache for testing.
-/// Uses the file's real mtime+len fingerprint so `ensure_struct_definitions`
-/// won't invalidate the cache.
-/// Enables tests to simulate scenarios where `get_struct_definition` succeeds
-/// but `parse_struct_cached` fails (defensive code path).
-#[cfg(test)]
-pub fn inject_struct_definition_for_test(path: &std::path::Path, name: &str, definition: &str) {
-    FILE_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let fingerprint = std::fs::metadata(path)
-            .ok()
-            .and_then(|meta| FileFingerprint::of(&meta))
-            .unwrap_or(FileFingerprint::stale_for_test(0));
-        let entry = cache
-            .struct_definitions
-            .entry(path.to_path_buf())
-            .or_insert_with(|| (fingerprint, HashMap::new()));
-        entry.0 = fingerprint;
-        entry.1.insert(name.to_string(), definition.to_string());
-    });
 }
 
 /// Test-only: whether the FK-column lookup cache currently holds an entry

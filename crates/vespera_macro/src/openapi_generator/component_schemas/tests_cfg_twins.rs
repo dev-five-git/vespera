@@ -54,9 +54,8 @@ fn ambiguous_alias_skips_a_statically_inactive_twin_of_a_parsed_route() {
 }
 
 /// Two cfg-undecided twins of a parsed route fn, `cfg(not(test))` (`Foo`) and
-/// `cfg(test)` (`Bar`): which one the compiler keeps is not known, so no
-/// operation is built from either and `Foo` is never documented as one of the
-/// renames (R58-MR2-1), in either order.
+/// `cfg(test)` (`Bar`): the document describes the production one, so its `Foo`
+/// is refused in either order (R58-MR2-1).
 #[rstest]
 #[case::production_twin_first(
     "#[cfg(not(test))] pub async fn list(Json(b): Json<Foo>) {}\n\
@@ -66,12 +65,12 @@ fn ambiguous_alias_skips_a_statically_inactive_twin_of_a_parsed_route() {
     "#[cfg(test)] pub async fn list(Json(b): Json<Bar>) {}\n\
      #[cfg(not(test))] pub async fn list(Json(b): Json<Foo>) {}"
 )]
-fn undecided_cfg_twins_document_no_operation_in_either_order(#[case] source: &str) {
+fn ambiguous_alias_keeps_the_production_twin_in_either_order(#[case] source: &str) {
     let mut metadata = CollectedMetadata::new();
     metadata.structs = renamed_twins();
     metadata.routes.push(route_meta("/list", "list", "list.rs"));
-    let document = document(&metadata, &[("list.rs", source)], &[]).unwrap();
-    assert_eq!(document["paths"], json!({}));
+    let error = document(&metadata, &[("list.rs", source)], &[]).unwrap_err();
+    assert!(error.contains("ambiguous type `Foo`"), "{error}");
 }
 
 /// An ungated fn wins over an undecided `cfg(test)` stub that names `Foo`,

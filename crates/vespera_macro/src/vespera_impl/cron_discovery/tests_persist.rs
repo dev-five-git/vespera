@@ -144,8 +144,8 @@ fn bad_cache_files_and_missing_files() {
         .flatten()
         .map(|entry| entry.path())
         .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("cron-"))
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("cron-") && !name.starts_with("cron-marks-")
         })
         .expect("the summary cache is written");
     fs::write(&cache, "not json").unwrap();

@@ -7,7 +7,7 @@
 //! constants `all()` / `any()` always, `feature = ".."` against the
 //! compiler's `--cfg feature=".."` arguments when the macro runs inside
 //! rustc, everything else (`unix`, `test`, custom cfgs) is unknown and keeps
-//! the item.
+//! the item. Only [`without_and_with_test`] gives `test` a value: both.
 
 use proc_macro2::TokenStream;
 use quote::ToTokens;
@@ -54,7 +54,7 @@ pub fn statically_inactive(attrs: &[syn::Attribute]) -> bool {
         attr.path().is_ident("cfg")
             && attr.parse_args::<Predicate>().is_ok_and(|predicate| {
                 let features = features.get_or_insert_with(memoized_features);
-                eval(&predicate, features.as_ref().as_deref()) == Some(false)
+                eval(&predicate, features.as_ref().as_deref(), None) == Some(false)
             })
     })
 }
@@ -171,7 +171,7 @@ fn cfg_attr_args(
 /// Whether `predicate` is known to hold (`all()`, `true`, an enabled
 /// `feature = ".."` inside rustc); unknown counts as not active.
 pub fn statically_active(predicate: &Predicate) -> bool {
-    eval(predicate, memoized_features().as_ref().as_deref()) == Some(true)
+    eval(predicate, memoized_features().as_ref().as_deref(), None) == Some(true)
 }
 
 /// Whether `predicate` is known to be false (`any()`, `false`, a disabled
@@ -179,7 +179,20 @@ pub fn statically_active(predicate: &Predicate) -> bool {
 /// separate function from [`statically_active`] that wraps the same `eval`
 /// and differs only in the value it expects (`false`, not `true`).
 pub fn statically_false(predicate: &Predicate) -> bool {
-    eval(predicate, memoized_features().as_ref().as_deref()) == Some(false)
+    eval(predicate, memoized_features().as_ref().as_deref(), None) == Some(false)
+}
+
+/// The values the predicate `predicate` (token text) has under this build's
+/// features in a production build and in a test build (`None`: unknown, or
+/// not a predicate). `cargo build` and `cargo test` write the same document,
+/// so what a gate means for it takes both values of `test`, whichever build
+/// expands the macro.
+pub fn without_and_with_test(predicate: &str) -> [Option<bool>; 2] {
+    let Ok(predicate) = syn::parse_str::<Predicate>(predicate) else {
+        return [None; 2];
+    };
+    let features = memoized_features();
+    [false, true].map(|test| eval(&predicate, features.as_ref().as_deref(), Some(test)))
 }
 
 /// Whether `attrs` carry a `#[cfg]` predicate that is neither known true nor
@@ -221,7 +234,7 @@ fn enabled_features() -> Option<Vec<String>> {
     })
 }
 
-fn eval(predicate: &Predicate, features: Option<&[String]>) -> Option<bool> {
+fn eval(predicate: &Predicate, features: Option<&[String]>, test: Option<bool>) -> Option<bool> {
     let predicate = match predicate {
         Predicate::Bool(value) => return Some(value.value),
         Predicate::Meta(meta) => &**meta,
@@ -231,7 +244,7 @@ fn eval(predicate: &Predicate, features: Option<&[String]>) -> Option<bool> {
             let operands = list
                 .parse_args_with(Punctuated::<Predicate, syn::Token![,]>::parse_terminated)
                 .ok()?;
-            let mut values = operands.iter().map(|operand| eval(operand, features));
+            let mut values = operands.iter().map(|operand| eval(operand, features, test));
             if list.path.is_ident("all") {
                 values
                     .try_fold(Some(true), |all, value| match value {
@@ -262,6 +275,7 @@ fn eval(predicate: &Predicate, features: Option<&[String]>) -> Option<bool> {
             };
             features.map(|features| features.contains(&value.value()))
         }
+        syn::Meta::Path(path) if path.is_ident("test") => test,
         _ => None,
     }
 }
@@ -300,7 +314,32 @@ mod tests {
             quote::quote!(#parsed).to_string().replace(' ', ""),
             predicate.replace(' ', "")
         );
-        assert_eq!(eval(&parsed, Some(&["pg".to_string()])), expected);
+        assert_eq!(eval(&parsed, Some(&["pg".to_string()]), None), expected);
+    }
+
+    /// A gate is read with both values of `test`; a platform stays unknown
+    /// unless the rest decides, and so does a text that is no predicate.
+    #[rstest]
+    #[case::test("test", [Some(false), Some(true)])]
+    #[case::not_test("not(test)", [Some(true), Some(false)])]
+    #[case::outside_test_and_a_feature("all(not(test), feature = \"pg\")", [Some(true), Some(false)])]
+    #[case::test_or_a_disabled_feature("any(test, feature = \"off\")", [Some(false), Some(true)])]
+    #[case::test_or_an_enabled_feature("any(test, feature = \"pg\")", [Some(true); 2])]
+    #[case::test_and_a_disabled_feature("all(test, feature = \"off\")", [Some(false); 2])]
+    #[case::platform("unix", [None; 2])]
+    #[case::test_on_a_platform("all(test, unix)", [Some(false), None])]
+    #[case::outside_test_or_on_a_platform("any(not(test), unix)", [Some(true), None])]
+    #[case::literal("true", [Some(true); 2])]
+    #[case::no_predicate("all((", [None; 2])]
+    fn a_gate_is_read_without_and_with_test(
+        #[case] predicate: &str,
+        #[case] expected: [Option<bool>; 2],
+    ) {
+        let _rustc = crate::env_access::test_env::set_var(
+            crate::env_access::COMPILER_ARGS_KEY,
+            "rustc\n--crate-name\napp\n--cfg\nfeature=\"pg\"",
+        );
+        assert_eq!(without_and_with_test(predicate), expected);
     }
 
     /// R34-SM5-2: only a `#[cfg]` the macro cannot decide counts as undecided.
@@ -337,7 +376,7 @@ mod tests {
     #[test]
     fn unparseable_list_is_unknown() {
         let predicate: Predicate = syn::parse_str("any(= 1)").unwrap();
-        assert_eq!(eval(&predicate, None), None);
+        assert_eq!(eval(&predicate, None, None), None);
     }
 
     #[test]

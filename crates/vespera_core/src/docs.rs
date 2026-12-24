@@ -45,57 +45,44 @@ pub fn escape_json_for_script(json: &str) -> String {
     out
 }
 
-/// The `\uXXXX` escape replacing the special character starting at
-/// `bytes[i]`, and that character's UTF-8 length; `None` for any other byte.
-///
-/// U+2028 / U+2029 are the only characters starting with the bytes
-/// `E2 80 A8` / `E2 80 A9`, so a byte match is a character match.
-fn script_escape_at(bytes: &[u8], i: usize) -> Option<(&'static str, usize)> {
-    match bytes[i] {
-        b'<' => Some(("\\u003c", 1)),
-        b'>' => Some(("\\u003e", 1)),
-        b'&' => Some(("\\u0026", 1)),
-        0xE2 if bytes.get(i + 1) == Some(&0x80) => match bytes.get(i + 2) {
-            Some(0xA8) => Some(("\\u2028", 3)),
-            Some(0xA9) => Some(("\\u2029", 3)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+/// The characters [`escape_json_for_script`] replaces, each with its escape.
+const SCRIPT_ESCAPES: [(char, &str); 5] = [
+    ('<', "\\u003c"),
+    ('>', "\\u003e"),
+    ('&', "\\u0026"),
+    ('\u{2028}', "\\u2028"),
+    ('\u{2029}', "\\u2029"),
+];
 
 /// The length of `json` once escaped by [`escape_json_for_script`].
 fn escaped_len(json: &str) -> usize {
-    let bytes = json.as_bytes();
-    let mut len = bytes.len();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some((escape, width)) = script_escape_at(bytes, i) {
-            len += escape.len() - width;
-            i += width;
-        } else {
-            i += 1;
-        }
+    let mut len = json.len();
+    for (special, escape) in SCRIPT_ESCAPES {
+        len += json.matches(special).count() * (escape.len() - special.len_utf8());
     }
     len
 }
 
 /// Append `json` escaped for a `<script>` element to `out` (unchanged runs
 /// are copied as whole slices).
+///
+/// Every special character has a search of its own, run by the standard
+/// library's compiled byte search: macros are built unoptimised, where a loop
+/// of ours over the bytes of the document is ten times slower.
 fn push_escaped(out: &mut String, json: &str) {
-    let bytes = json.as_bytes();
+    let mut next = SCRIPT_ESCAPES.map(|(special, _)| json.find(special));
     let mut copied = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some((escape, width)) = script_escape_at(bytes, i) {
-            // `i` is a char boundary: an ASCII byte or a UTF-8 lead byte.
-            out.push_str(&json[copied..i]);
-            out.push_str(escape);
-            i += width;
-            copied = i;
-        } else {
-            i += 1;
-        }
+    while let Some((at, which)) = next
+        .iter()
+        .enumerate()
+        .filter_map(|(which, at)| at.map(|at| (at, which)))
+        .min()
+    {
+        let (special, escape) = SCRIPT_ESCAPES[which];
+        out.push_str(&json[copied..at]);
+        out.push_str(escape);
+        copied = at + special.len_utf8();
+        next[which] = json[copied..].find(special).map(|at| copied + at);
     }
     out.push_str(&json[copied..]);
 }

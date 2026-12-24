@@ -5,7 +5,7 @@
 use rstest::rstest;
 
 use super::*;
-use crate::parser::schema::struct_schema::tests_serde_fidelity::accepts;
+use crate::parser::schema::struct_schema::{parse_struct_to_schema, tests_serde_fidelity::accepts};
 
 const DEFINITIONS: &[(&str, &str)] = &[
     ("Audit", "struct Audit { by: String }"),

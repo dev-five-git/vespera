@@ -1,8 +1,8 @@
 use serde::Serialize;
-use tempfile::NamedTempFile;
 use vespera::axum::Json;
 use vespera::axum::http::StatusCode;
 use vespera::multipart::{FieldData, TypedMultipart};
+use vespera::tempfile::NamedTempFile;
 use vespera::{Multipart, Schema, route};
 
 // ============== Request/Response DTOs ==============

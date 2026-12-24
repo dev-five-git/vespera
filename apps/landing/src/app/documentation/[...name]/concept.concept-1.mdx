@@ -14,7 +14,7 @@ src/routes/
     └── stats.rs     → /admin/stats
 ```
 
-The final URL for a handler is: **file path prefix + `#[route]` path attribute**.
+`snake_case` file and folder names become `kebab-case` URL segments (`user_groups.rs` → `/user-groups`). The final URL for a handler is: **file path prefix + `#[route]` path attribute** (the attribute is appended as written).
 
 ```rust
 // In src/routes/users.rs
@@ -67,7 +67,7 @@ pub async fn update_user(...) -> ... { ... }
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| method | `get`, `post`, `put`, `patch`, `delete`, `head`, `options` | HTTP method (default: `get`) |
+| method | `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `trace` | HTTP method (default: `get`) |
 | `path` | string | Path suffix appended to the file-based prefix |
 | `tags` | string array | OpenAPI tags for grouping in Swagger UI |
 | `description` | string | OpenAPI operation description |

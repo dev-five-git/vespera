@@ -6,8 +6,8 @@
 // directive itself an error: "Unused '@ts-expect-error' directive").
 // Nothing here runs — `devup-api.test.ts` only compiles this file.
 //
-// Known @devup-api/generator 0.1.29 gaps (valid OpenAPI 3.1 it under-types,
-// so they are deliberately not asserted here):
+// Known gaps of the pinned @devup-api/generator (valid OpenAPI 3.1 it
+// under-types, so they are deliberately not asserted here):
 // - inline single-value `enum` discriminators across `oneOf` variants share
 //   one alias that keeps only the first variant's value (`ShapeEvent`,
 //   `InternallyTaggedMessage`, `AdjacentlyTaggedResponse`);

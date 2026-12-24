@@ -207,7 +207,7 @@ fn process_default_functions_omits_a_cfg_twin_default() {
 fn extract_default_value_from_function_direct_expr() {
     let func = parse_fn("fn default_value() -> i32 { 42 }");
     assert_eq!(
-        extract_default_value_from_function(&func),
+        extract_default_value_from_function(&func.block),
         Some(Value::Number(42.into()))
     );
 }
@@ -216,7 +216,7 @@ fn extract_default_value_from_function_direct_expr() {
 fn extract_default_value_from_function_explicit_return() {
     let func = parse_fn(r#"fn default_value() -> String { return "hello".to_string() }"#);
     assert_eq!(
-        extract_default_value_from_function(&func),
+        extract_default_value_from_function(&func.block),
         Some(Value::String("hello".to_string()))
     );
 }
@@ -290,7 +290,7 @@ fn process_default_functions_preserves_lexical_string_default() {
 #[test]
 fn extract_default_value_from_function_no_value() {
     let func = parse_fn("fn default_value() { let x = 1; }");
-    assert!(extract_default_value_from_function(&func).is_none());
+    assert!(extract_default_value_from_function(&func.block).is_none());
 }
 
 /// Only the last statement is the function's value. A literal statement
@@ -306,7 +306,11 @@ fn extract_default_value_from_function_no_value() {
 #[case::macro_expression_may_return("fn d() -> u32 { let _x = early!(flag); 3 }")]
 fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str) {
     let func = parse_fn(src);
-    assert_eq!(extract_default_value_from_function(&func), None, "{src}");
+    assert_eq!(
+        extract_default_value_from_function(&func.block),
+        None,
+        "{src}"
+    );
 }
 
 #[rstest]
@@ -320,7 +324,10 @@ fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str
 )]
 fn extract_default_value_from_function_reads_the_tail(#[case] src: &str, #[case] expected: Value) {
     let func = parse_fn(src);
-    assert_eq!(extract_default_value_from_function(&func), Some(expected));
+    assert_eq!(
+        extract_default_value_from_function(&func.block),
+        Some(expected)
+    );
 }
 
 // ---------- extract_schema_default_attr ----------

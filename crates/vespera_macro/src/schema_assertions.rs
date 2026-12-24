@@ -21,80 +21,72 @@
 //!    generic type parameter of the current struct, NOT `PhantomData` (std's;
 //!    see the exemptions of `emit_field_assertions`), and NOT marked
 //!    with `#[schema(any)]` and no `value_type` (a `value_type` on an `any`
-//!    field is still asserted), this module emits one block in the type's
+//!    field is still asserted), this module emits one bound in the type's
 //!    single `const _` item:
 //!
 //!    ```ignore
 //!    const _: () = {
+//!        const fn __vespera_assert_schema<T0>()
+//!        where
+//!            T0: ::vespera::Schema, // one bound per leaf of the field
 //!        {
-//!            const fn __vespera_assert_schema<T: ::vespera::Schema>() {}
-//!            let _ = __vespera_assert_schema::<#leaf_ty>;
 //!        }
-//!        // ... one block per asserted leaf
+//!        let _ = __vespera_assert_schema::<#leaf_ty>;
+//!        // ... one block with such a function per further field
 //!    };
 //!    ```
 //!
-//!    Each block is `quote_spanned!`-ed at the field's span so the
-//!    compile error points at the offending field — a forgotten
+//!    The function's name and bounds carry the field's span and each leaf its
+//!    own, so the compile error points at the offending field — a forgotten
 //!    `#[derive(Schema)]` on a custom type becomes a loud build break
 //!    instead of a silent `{type:"object"}` in `openapi.json`.
 //!
 //! Both supplements are additive: they do not change the generated
 //! OpenAPI byte for any non-opaque field.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
 
 use crate::parser::schema::{
-    SerdeSide, attribute_types, declared_projection_error, extract_field_codec, extract_skip,
-    is_builtin_openapi_type, is_chrono_time_delta_path, parameter_bounds,
-    schema_attrs::{SchemaConstraints, extract_schema_constraints},
-    wire_override::container_override_type,
+    SerdeSide, attribute_types, declared_projection_error, extract_skip, is_builtin_openapi_type,
+    is_chrono_time_delta_path, parameter_bounds, schema_attrs::extract_schema_constraints,
 };
+use crate::schema_impl::checked::{Checked, SerdeKeys, documented_type};
 use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
 #[cfg(test)]
 pub use map_leaf::with_test_call_site_aliases;
 use map_leaf::{
-    BareImports, CrateAliasImport, DeriveSite, FieldResolver, InheritedNames, bare_imports,
-    crate_alias_import, expand_std_aliases, inherited_errors, inherited_names,
-    is_serde_json_map_leaf, through_crate_alias,
+    BareNames, InheritedName, ScopeFacts, inherited_errors, is_serde_json_map_leaf,
+    named_by_the_file, std_aliases, through_crate_alias, unshadowed,
 };
-pub use map_leaf::{call_site_path, file_declarations, resolve_file_aliases, with_declaring_item};
+pub use map_leaf::{ItemSite, call_site_path, with_declaring_item};
 
 /// Emit BOTH the marker-trait impl AND the per-field leaf-type
 /// assertions for `input` — the single entry point called from
-/// `process_derive_schema`.  Returns an empty `TokenStream` only when
-/// the input shape would otherwise miscompile (e.g. parse-failed
-/// `#[schema(...)]` attrs on a field — surfaced upstream as a
-/// `compile_error!`).
+/// `schema_impl::derive_schema`.
 ///
-/// `field_constraints` is the slice of already-parsed `#[schema(...)]`
-/// values produced by `process_derive_schema` in a single walk; it is
-/// indexed pairwise with `fields_named.named` inside
-/// `emit_field_assertions`. Passing the slice avoids re-running
-/// `try_extract_schema_constraints` here (the parser had already been
-/// invoked once per field for validation).
+/// `checked` is what the checks of the derive read off its attributes (the
+/// constraints and serde keys of each field), `site` what its source file says
+/// about it.
 #[must_use]
 pub fn emit_schema_supplements(
     input: &syn::DeriveInput,
-    field_constraints: &[SchemaConstraints],
+    checked: &Checked,
+    site: &ItemSite,
 ) -> TokenStream {
-    let marker = emit_marker_impl(input);
-    let assertions = emit_field_assertions(input, field_constraints);
-    let ambiguous =
-        ambiguous_projection(input).map_or_else(TokenStream::new, |error| error.to_compile_error());
-    quote! {
-        #marker
-        #assertions
-        #ambiguous
-    }
+    let mut supplements = emit_marker_impl(input);
+    // `extend` with one stream joins it in one step; with its tokens it takes them apart.
+    supplements.extend([emit_field_assertions(input, checked, &site.facts)]);
+    supplements.extend(ambiguous_projection(input).map(|error| error.to_compile_error()));
+    supplements
 }
 
 /// The error of the first projection of a generic parameter that the bounds
@@ -111,6 +103,19 @@ pub fn emit_schema_supplements(
 /// The ambiguity depends on the bounds alone, so the parameters stand for
 /// themselves here.
 fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
+    let bounds = parameter_bounds(&input.generics);
+    // Only several bounds can disagree, and only a bound's own arguments
+    // (`T: Iterator<Item = T::Item>`) can lead back to its parameter.
+    let refusable = |bounds: &Vec<syn::Path>| {
+        bounds.len() > 1
+            || bounds
+                .iter()
+                .flat_map(|bound| &bound.segments)
+                .any(|segment| !segment.arguments.is_none())
+    };
+    if !bounds.iter().any(refusable) {
+        return None;
+    }
     let names: Vec<String> = input
         .generics
         .type_params()
@@ -125,7 +130,6 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
         })
         .collect();
     let concrete: Vec<&Type> = params.iter().collect();
-    let bounds = parameter_bounds(&input.generics);
     // A union is not checked (it has no schema to document).
     let mut attrs: Vec<&[syn::Attribute]> = vec![&input.attrs];
     let mut field_types: Vec<&Type> = Vec::new();
@@ -168,7 +172,7 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
     }
 }
 
-/// Emit a `const _: () = { ... };` block per non-exempt leaf type of every
+/// Emit one `T: ::vespera::Schema` bound per non-exempt leaf type of every
 /// type the schema documents.  Exemptions:
 ///
 /// - Field is marked `#[schema(any)]` with no `value_type` (entire field is
@@ -204,21 +208,17 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 /// both directions the fields are never documented and are not asserted.
 ///
 /// Returns an empty stream for non-named-field structs and enums without a
-/// container override, and structs where every leaf is exempt — keeping the
-/// existing emitted bytes for those cases byte-identical.
-///
-/// `field_constraints` is the pre-parsed `#[schema(...)]` slice (one
-/// entry per named field, in declaration order). `process_derive_schema`
-/// already collected it during the per-field validation walk, so
-/// indexing pairwise with `fields_named.named` here removes a
-/// duplicate parse pass over every field's attrs.
+/// container override, and structs where every leaf is exempt.
 fn emit_field_assertions(
     input: &syn::DeriveInput,
-    field_constraints: &[SchemaConstraints],
+    checked: &Checked,
+    facts: &ScopeFacts,
 ) -> TokenStream {
     // Every generic parameter kind: a type `T`, a const `N`, a lifetime
-    // (`"'a"`) — none of them is in scope in a module-level assertion.
-    let generic_idents: HashSet<String> = input
+    // (`"'a"`) — none of them is in scope in a module-level assertion. One
+    // named like an alias of the file shadows it (`struct Holder<Text> { t: Text }`
+    // with `use std::ffi::OsString as Text;`), so that alias is left out (R96-M4-L1).
+    let generics: HashSet<String> = input
         .generics
         .params
         .iter()
@@ -228,97 +228,61 @@ fn emit_field_assertions(
             syn::GenericParam::Lifetime(l) => format!("'{}", l.lifetime.ident),
         })
         .collect();
+    let mut leaves = Leaves::new(&generics, facts);
 
-    // The inherited-name refusals, and the leaf assertions (gathered into one
-    // `const _` item below).
-    let mut blocks: Vec<TokenStream> = Vec::new();
-    let mut assertions: Vec<TokenStream> = Vec::new();
-    // Read at most once, and only when a bare `Map` leaf needs it.
-    let bare = bare_imports(DeriveSite::of(&input.ident));
-    // Likewise the call-site crate aliases (`use vespera::serde_json as sj;`).
-    let aliases = crate_alias_import(&generic_idents, DeriveSite::of(&input.ident));
-    // The names an ancestor's glob would bring in: a field that roots one is an error.
-    let inherited = inherited_names(DeriveSite::of(&input.ident));
-    // The field types as the stored derive text reads them: a renamed serde_json / SeaORM
-    // leaf (`use serde_json::Map as M;`) is its full path, so it is not asserted.
-    let site = DeriveSite::of(&input.ident);
-    // The bare-name rewrites are read once for the derive, not once per field.
-    let resolver = FieldResolver::for_derive(&generic_idents, &site);
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
-        .map(|side| container_override_type(&input.attrs, side));
+        .map(|side| checked.container_override(&input.attrs, side));
     for ty in overrides.iter().flatten() {
-        let ty = &resolver.resolve(ty);
-        // A field that roots an inherited name is refused by that error alone: its
-        // leaves are not asserted too (they would name the glob's item).
-        if !push_inherited_errors(ty, &generic_idents, &inherited, &mut blocks) {
-            push_leaf_assertions(
-                ty,
-                ty.span(),
-                &generic_idents,
-                &bare,
-                &aliases,
-                &mut assertions,
-            );
-        }
+        leaves.document(ty, || ty.span());
     }
     let fields_documented = overrides.iter().any(Option::is_none);
     if fields_documented
-        && let syn::Data::Struct(data_struct) = &input.data
-        && let syn::Fields::Named(fields_named) = &data_struct.fields
+        && let syn::Data::Struct(data) = &input.data
+        && let syn::Fields::Named(named) = &data.fields
     {
-        // `process_derive_schema` constructs `field_constraints` with exactly
-        // one entry per named field, in declaration order, so `zip` yields
-        // the full pairing.
-        for (field, constraints) in fields_named.named.iter().zip(field_constraints) {
-            // `#[schema(any)]` is the documented escape hatch — the field
-            // explicitly opted out of type-driven schema generation, so
-            // there's no leaf to assert. A `value_type` on the same field
-            // wins over it (`any_decides`), so that type is still asserted.
-            // Parse errors on `#[schema(...)]` are surfaced upstream by
-            // `process_derive_schema`.
-            // A fully `#[serde(skip)]`-ped field never reaches the schema
-            // (a `PgPool` handle, a cache), so its type is never consulted.
-            if constraints.any_decides() || extract_skip(&field.attrs) {
-                continue;
-            }
-            let codec = extract_field_codec(&field.attrs);
-            let documented = match &constraints.value_type {
-                Some(value_type) => &value_type.0,
-                None if codec.serialize && codec.deserialize => continue,
-                None => &field.ty,
-            };
-            let documented = &resolver.resolve(documented);
-            // Span the entire `const _ : () = { ... };` block to the
-            // field's span (the design pins the diagnostic to the field,
-            // not just its type, so `field.span()` covers the whole
-            // `name: Type` declaration).
-            if !push_inherited_errors(documented, &generic_idents, &inherited, &mut blocks) {
-                push_leaf_assertions(
-                    documented,
-                    field.span(),
-                    &generic_idents,
-                    &bare,
-                    &aliases,
-                    &mut assertions,
-                );
+        // `Checked::read` keeps exactly one entry per named field, in declaration
+        // order, so `zip` yields the full pairing.
+        let read = checked.fields.iter().zip(&checked.keys);
+        for (field, (constraints, keys)) in named.named.iter().zip(read) {
+            if let Some(documented) = documented_type(field, constraints, *keys) {
+                leaves.document(documented, || field_span(field));
             }
         }
     }
 
     // Tuple-struct fields and enum variant payloads are documented too. Their leaves
     // are not asserted, but the inherited-name refusal still applies (R101-SCOPE-1).
-    if fields_documented {
+    if fields_documented && !facts.inherited.is_empty() {
         for field in other_documented_fields(&input.data) {
-            push_undocumented_inherited_error(field, &generic_idents, &inherited, &mut blocks);
+            leaves.refuse_inherited(field);
         }
     }
+    let assertion = leaves.assertion();
+    leaves.refused.extend(assertion);
+    leaves.refused
+}
 
-    // One `const _` item holds every leaf assertion of the type: each keeps its
-    // own block, generic fn and field span (the "required by a bound" note
-    // points at that fn, so a shared fn would move it to another field).
-    let assertions =
-        (!assertions.is_empty()).then(|| quote! { const _: () = { #(#assertions)* }; });
-    quote! { #(#blocks)* #assertions }
+/// The span an assertion of `field` is reported at: the whole field where the compiler can
+/// join spans (nightly), its first token elsewhere, as `Spanned::span` gives it for the
+/// field's tokens.
+fn field_span(field: &syn::Field) -> Span {
+    let first = field.attrs.first().map_or_else(
+        || match &field.vis {
+            syn::Visibility::Public(token) => token.span,
+            syn::Visibility::Restricted(restricted) => restricted.pub_token.span,
+            // Only a named field is asserted.
+            syn::Visibility::Inherited => field
+                .ident
+                .as_ref()
+                .map_or_else(Span::call_site, syn::Ident::span),
+        },
+        |attr| attr.pound_token.span,
+    );
+    // The type is made tokens of only where its span can be used.
+    first
+        .join(first)
+        .and_then(|_| first.join(field.ty.span()))
+        .unwrap_or(first)
 }
 
 /// The fields `emit_field_assertions` does not walk as named struct fields: a
@@ -339,207 +303,224 @@ fn other_documented_fields(data: &syn::Data) -> Vec<&syn::Field> {
     }
 }
 
-/// The inherited-name refusal for one field of [`other_documented_fields`], with
-/// the same exemptions as a named struct field (`skip`, `#[schema(any)]`, a serde
-/// `with` pair, and the `value_type` that replaces the field type).
-fn push_undocumented_inherited_error(
-    field: &syn::Field,
-    generic_idents: &HashSet<String>,
-    inherited: &InheritedNames,
-    blocks: &mut Vec<TokenStream>,
-) {
-    let constraints = extract_schema_constraints(&field.attrs);
-    if extract_skip(&field.attrs) || constraints.any_decides() {
-        return;
+/// The leaf types of one derive that need a `Schema` impl, and the errors of the fields that
+/// name a type the derive cannot follow.
+struct Leaves<'s> {
+    generics: &'s HashSet<String>,
+    /// The bare names that are serde_json's / SeaORM's items.
+    bare: BareNames,
+    /// The file's crate aliases, without the ones a generic parameter shadows.
+    aliases: Cow<'s, [(String, String)]>,
+    /// Those of them that name a `std` / `core` item.
+    std_items: Vec<(String, String)>,
+    /// The bare names that stand for a full path, without the ones a generic parameter
+    /// shadows.
+    targets: Cow<'s, [(String, String)]>,
+    inherited: &'s [InheritedName],
+    /// The leaves found in the type being documented.
+    found: Vec<Type>,
+    /// The leaves to assert, by the type that names them, with the span their assertion is
+    /// reported at.
+    asserted: Vec<(Vec<Type>, Span)>,
+    /// The compile errors of the refused fields.
+    refused: TokenStream,
+}
+
+impl<'s> Leaves<'s> {
+    fn new(generics: &'s HashSet<String>, facts: &'s ScopeFacts) -> Self {
+        let shadowed = |name: &str| generics.contains(name);
+        let aliases = unshadowed(&facts.aliases, shadowed);
+        Self {
+            generics,
+            bare: facts.bare,
+            std_items: std_aliases(&aliases),
+            aliases,
+            targets: unshadowed(&facts.targets, shadowed),
+            inherited: &facts.inherited,
+            found: Vec::new(),
+            asserted: Vec::new(),
+            refused: TokenStream::new(),
+        }
     }
-    let codec = extract_field_codec(&field.attrs);
-    let documented = match &constraints.value_type {
-        Some(value_type) => &value_type.0,
-        None if codec.serialize && codec.deserialize => return,
-        None => &field.ty,
-    };
-    push_inherited_errors(documented, generic_idents, inherited, blocks);
-}
 
-/// Push a compile error for each type path of `ty` that roots a name an ancestor
-/// module's glob brings in (see `map_leaf::inherited_errors`); `true` when there
-/// is one.
-fn push_inherited_errors(
-    ty: &Type,
-    generic_idents: &HashSet<String>,
-    inherited: &InheritedNames,
-    blocks: &mut Vec<TokenStream>,
-) -> bool {
-    let errors = inherited_errors(ty, generic_idents, inherited);
-    let found = !errors.is_empty();
-    blocks.extend(errors.iter().map(syn::Error::to_compile_error));
-    found
-}
+    /// Asserts the leaves of a type the schema documents, at `span`. A type that roots an
+    /// inherited name is refused by that error alone: its leaves are not asserted too (they
+    /// would name the glob's item).
+    fn document(&mut self, ty: &Type, span: impl FnOnce() -> Span) {
+        if self.refuse(ty) {
+            return;
+        }
+        // The type as the stored derive text reads it: a renamed serde_json / SeaORM leaf
+        // (`use serde_json::Map as M;`) is its full path, so it is not asserted, and a
+        // `std` / `core` item alias (`Map` for `use std::collections::HashMap as Map;`) is
+        // the item, so its container unwrapping and builtin check see the std name.
+        self.walk(&named_by_the_file(ty, &self.std_items, &self.targets));
+        if !self.found.is_empty() {
+            self.asserted
+                .push((std::mem::take(&mut self.found), span()));
+        }
+    }
 
-/// Push one `T: ::vespera::Schema` assertion block per non-exempt leaf of `ty`
-/// (the caller wraps them in one `const _` item).
-fn push_leaf_assertions(
-    ty: &Type,
-    span: proc_macro2::Span,
-    generic_idents: &HashSet<String>,
-    bare: &BareImports,
-    aliases: &CrateAliasImport,
-    blocks: &mut Vec<TokenStream>,
-) {
-    // A `std` / `core` item alias (`Map` for `use std::collections::HashMap as
-    // Map;`) is walked as the item, so its container unwrapping and builtin
-    // check see the std name.
-    let expanded = expand_std_aliases(ty, aliases);
-    for (leaf, last_ident) in collect_leaf_custom_types(&expanded) {
+    /// Refuses each type path of `ty` that roots a name an ancestor module's glob brings in
+    /// (see `map_leaf::inherited_errors`); `true` when there is one.
+    fn refuse(&mut self, ty: &Type) -> bool {
+        // Hardly a module has one.
+        if self.inherited.is_empty() {
+            return false;
+        }
+        let errors = inherited_errors(ty, self.generics, self.inherited);
+        self.refused
+            .extend(errors.iter().map(syn::Error::to_compile_error));
+        !errors.is_empty()
+    }
+
+    /// The inherited-name refusal for one field of [`other_documented_fields`], by the type
+    /// that documents it.
+    fn refuse_inherited(&mut self, field: &syn::Field) {
+        let constraints = extract_schema_constraints(&field.attrs);
+        if let Some(documented) = documented_type(field, &constraints, SerdeKeys::of(&field.attrs))
+        {
+            self.refuse(documented);
+        }
+    }
+
+    /// Collects the leaves of `ty` to assert.
+    ///
+    /// Recursively unwraps the "transparent for schema" containers
+    /// (`Vec<_>`, `Option<_>`, `Box<_>`, `HashSet<_>`, `BTreeSet<_>`,
+    /// `HashMap<_, V>`, `BTreeMap<_, V>`) down to the LEAF types that
+    /// the assertion should fire on.  Maps are walked by the VALUE type (the key
+    /// is the JSON object key, a string by convention).
+    ///
+    /// References, slices, arrays, tuples, parentheses and `macro_rules!`
+    /// `$t:ty` groups are walked into like the generator does (a tuple is a
+    /// fixed-length array of its elements, `[T; N]` / `&[T]` an array of `T`,
+    /// `&T` is `T`), so an underived custom type there is still a compile error
+    /// instead of a silent `{}`.  Shapes with no JSON form of their own
+    /// (function pointers, `impl Trait`, `dyn Trait`, `!`) have no leaf.
+    fn walk(&mut self, ty: &Type) {
+        match ty {
+            // A qualified projection (`<IntoIter<u8> as Iterator>::Item`) is any
+            // value in the schema (`conversion`), and rustc resolves it only at the
+            // use site: its last ident is the projected name, not the resolved type,
+            // so it has no `Schema` impl to assert.
+            Type::Path(type_path) if type_path.qself.is_none() => {
+                if let Some(segment) = type_path.path.segments.last() {
+                    self.walk_path(ty, segment);
+                }
+            }
+            Type::Reference(inner) => self.walk(&inner.elem),
+            Type::Slice(inner) => self.walk(&inner.elem),
+            Type::Array(inner) => self.walk(&inner.elem),
+            Type::Paren(inner) => self.walk(&inner.elem),
+            Type::Group(inner) => self.walk(&inner.elem),
+            Type::Tuple(tuple) => {
+                for elem in &tuple.elems {
+                    self.walk(elem);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Self::walk`] for the path `leaf`, whose last segment is `segment`.
+    fn walk_path(&mut self, leaf: &Type, segment: &syn::PathSegment) {
+        // The name is spelled once: comparing a compiler ident with a string spells it
+        // again each time.
+        let name = segment.ident.to_string();
+        let name = name.as_str();
+        let inner = match name {
+            // `type_argument` skips lifetimes, so `Cow<'a, T>` yields `T`.
+            "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "Option" | "Box" | "Arc" | "Rc"
+            | "Cow" | "NonZero" | "HashSet" | "BTreeSet" => type_argument(segment, 0),
+            "HashMap" | "BTreeMap" => type_argument(segment, 1),
+            _ => return self.classify(leaf, segment, name),
+        };
+        if let Some(inner) = inner {
+            self.walk(inner);
+        }
+    }
+
+    /// Asserts `leaf` (its last segment `segment`, called `name`) unless it is exempt.
+    fn classify(&mut self, leaf: &Type, segment: &syn::PathSegment, name: &str) {
         // Every classifier below reads the leaf through the call-site crate
         // aliases (`sj::Value` with `use vespera::serde_json as sj;` is
         // serde_json's `Value`); the assertion names the leaf as written, except
-        // a std alias, which is already the std path (`expand_std_aliases`).
-        let resolved = through_crate_alias(&leaf, aliases);
-        // A `serde_json::Map<String, V>` is a JSON object whose members are
-        // `V` (the conversion documents that), so `V`'s leaves are asserted
-        // instead of the map itself.
-        if is_serde_json_map_leaf(&resolved, bare) {
-            if let Type::Path(type_path) = &leaf
-                && let Some(segment) = type_path.path.segments.last()
-                && let Some(value) = second_generic_type_arg(segment)
-            {
-                push_leaf_assertions(value, span, generic_idents, bare, aliases, blocks);
-            }
-            continue;
-        }
+        // a std alias, which is already the std path (see `document`).
+        let resolved = &*through_crate_alias(leaf, &self.aliases);
         // A builtin-named leaf is the builtin only when it is bare or an
         // external crate's path; a user module's `api::Header` is a type of
         // its own, so it is checked like any other custom leaf.
-        let builtin = is_builtin_openapi_type(&last_ident) && !is_user_module_path(&resolved);
         // `PhantomData<T>` has no `Schema` impl (std type), and serde writes it
         // as a unit (`null`): it is exempt here, not in the conversion builtin
         // list (`is_builtin_openapi_type`), whose leaf arms must stay in sync.
-        let phantom = last_ident == "PhantomData" && !is_user_module_path(&resolved);
+        if (is_builtin_openapi_type(name) || name == "PhantomData")
+            && !is_user_module_path(resolved)
+        {
+            return;
+        }
+        // A `serde_json::Map<String, V>` is a JSON object whose members are
+        // `V` (the conversion documents that), so `V`'s leaves are asserted
+        // instead of the map itself.
+        if is_serde_json_map_leaf(resolved, self.bare) {
+            if let Some(value) = type_argument(segment, 1) {
+                self.walk(value);
+            }
+            return;
+        }
         // `chrono::TimeDelta` is documented as its tuple by the conversion (a
         // path rooted at `chrono`, see `is_chrono_time_delta_path`), so it has
         // no `Schema` impl to assert; a bare `TimeDelta` is a user type.
-        let chrono_time_delta = matches!(&resolved, Type::Path(path) if is_chrono_time_delta_path(&path.path))
-            && !is_user_module_path(&resolved);
-        if type_contains_generic(&leaf, generic_idents)
-            || builtin
-            || phantom
-            || chrono_time_delta
-            || is_serde_json_value_leaf(&resolved)
-            || is_bare_json_value_leaf(&resolved, bare)
+        let chrono_time_delta = matches!(resolved, Type::Path(path)
+            if path.path.segments.len() > 1 && is_chrono_time_delta_path(&path.path))
+            && !is_user_module_path(resolved);
+        if !chrono_time_delta
+            && !is_serde_json_value_leaf(resolved)
+            && !is_bare_json_value_leaf(resolved, self.bare)
+            && !type_contains_generic(leaf, self.generics)
         {
-            continue;
+            self.found.push(leaf.clone());
         }
-        // Each leaf's fn sits in a block of its own, so the assertions of one
-        // type never collide.
-        blocks.push(quote_spanned! { span =>
-            {
-                const fn __vespera_assert_schema<T: ::vespera::Schema>() {}
-                let _ = __vespera_assert_schema::<#leaf>;
+    }
+
+    /// The `const _` item that asserts the leaves collected, none for no leaf.
+    ///
+    /// Each field has a function with a bound per leaf. The note "required by a bound in
+    /// `__vespera_assert_schema`" points at the bound and prints the line of the function's
+    /// name with it, so both have the field's span: one function for all the fields costs
+    /// rustc a third less, but its name is on one line, which every note would then show
+    /// beside its field's. Every other token is the derive's own, so no lint is reported
+    /// for one.
+    fn assertion(&self) -> Option<TokenStream> {
+        let mut checks = self.asserted.iter().map(|(leaves, span)| {
+            let params: Vec<syn::Ident> = (0..leaves.len())
+                .map(|index| syn::Ident::new(&format!("T{index}"), Span::call_site()))
+                .collect();
+            let bound = quote_spanned! { *span => ::vespera::Schema };
+            let assert = syn::Ident::new("__vespera_assert_schema", *span);
+            quote! {
+                const fn #assert<#(#params),*>() where #(#params: #bound),* {}
+                let _ = #assert::<#(#leaves),*>;
             }
         });
+        let first = checks.next()?;
+        // The functions share a name, so each further one has a block of its own.
+        Some(quote! { const _: () = { #first #({ #checks })* }; })
     }
 }
 
-/// Recursively unwrap the "transparent for schema" containers
-/// (`Vec<_>`, `Option<_>`, `Box<_>`, `HashSet<_>`, `BTreeSet<_>`,
-/// `HashMap<_, V>`, `BTreeMap<_, V>`) and return the LEAF type that
-/// the assertion should fire on.  Maps return the VALUE type (the key
-/// is the JSON object key, a string by convention).
-///
-/// References, slices, arrays, tuples, parentheses and `macro_rules!`
-/// `$t:ty` groups are walked into like the generator does (a tuple is a
-/// fixed-length array of its elements, `[T; N]` / `&[T]` an array of `T`,
-/// `&T` is `T`), so an underived custom type there is still a compile error
-/// instead of a silent `{}`.  Shapes with no JSON form of their own
-/// (function pointers, `impl Trait`, `dyn Trait`, `!`) yield nothing.
-/// Each leaf is paired with its final path ident.  The early returns below
-/// reject the only shapes that lack one, so the caller never has to handle a
-/// missing ident - the invariant lives here instead of as an unreachable
-/// `else` branch at the call site.
-fn collect_leaf_custom_types(ty: &Type) -> Vec<(Type, String)> {
-    let type_path = match ty {
-        // A qualified projection (`<IntoIter<u8> as Iterator>::Item`) is any
-        // value in the schema (`conversion`), and rustc resolves it only at the
-        // use site: its last ident is the projected name, not the resolved type,
-        // so it has no `Schema` impl to assert.
-        Type::Path(type_path) if type_path.qself.is_some() => return Vec::new(),
-        Type::Path(type_path) => type_path,
-        Type::Reference(inner) => return collect_leaf_custom_types(&inner.elem),
-        Type::Slice(inner) => return collect_leaf_custom_types(&inner.elem),
-        Type::Array(inner) => return collect_leaf_custom_types(&inner.elem),
-        Type::Paren(inner) => return collect_leaf_custom_types(&inner.elem),
-        Type::Group(inner) => return collect_leaf_custom_types(&inner.elem),
-        Type::Tuple(tuple) => {
-            return tuple
-                .elems
-                .iter()
-                .flat_map(collect_leaf_custom_types)
-                .collect();
-        }
-        _ => return Vec::new(),
-    };
-    let Some(segment) = type_path.path.segments.last() else {
-        return Vec::new();
-    };
-
-    // Compare on the `syn::Ident` directly (PartialEq<str>) so this
-    // hot per-field leaf walker doesn't allocate an owned `String` per
-    // call — same pattern `is_serde_json_value_leaf` below uses for the
-    // `Value` check.
-    // `first_generic_type_arg` skips lifetimes, so `Cow<'a, T>` yields `T`.
-    if segment.ident == "Vec"
-        || segment.ident == "VecDeque"
-        || segment.ident == "LinkedList"
-        || segment.ident == "BinaryHeap"
-        || segment.ident == "Option"
-        || segment.ident == "Box"
-        || segment.ident == "Arc"
-        || segment.ident == "Rc"
-        || segment.ident == "Cow"
-        || segment.ident == "NonZero"
-        || segment.ident == "HashSet"
-        || segment.ident == "BTreeSet"
-    {
-        return first_generic_type_arg(segment)
-            .map(collect_leaf_custom_types)
-            .unwrap_or_default();
-    }
-    if segment.ident == "HashMap" || segment.ident == "BTreeMap" {
-        return second_generic_type_arg(segment)
-            .map(collect_leaf_custom_types)
-            .unwrap_or_default();
-    }
-    vec![(ty.clone(), segment.ident.to_string())]
-}
-
-fn first_generic_type_arg(segment: &syn::PathSegment) -> Option<&Type> {
-    let PathArguments::AngleBracketed(args) = &segment.arguments else {
-        return None;
-    };
-    args.args.iter().find_map(|arg| {
-        if let GenericArgument::Type(inner) = arg {
-            Some(inner)
-        } else {
-            None
-        }
-    })
-}
-
-fn second_generic_type_arg(segment: &syn::PathSegment) -> Option<&Type> {
+/// The `nth` type argument of `segment` (lifetimes and constants do not count).
+fn type_argument(segment: &syn::PathSegment, nth: usize) -> Option<&Type> {
     let PathArguments::AngleBracketed(args) = &segment.arguments else {
         return None;
     };
     args.args
         .iter()
-        .filter_map(|arg| {
-            if let GenericArgument::Type(inner) = arg {
-                Some(inner)
-            } else {
-                None
-            }
+        .filter_map(|arg| match arg {
+            GenericArgument::Type(inner) => Some(inner),
+            _ => None,
         })
-        .nth(1)
+        .nth(nth)
 }
 
 /// `true` when `ty` (anywhere inside it: nested `<...>` arguments, array
@@ -560,8 +541,8 @@ fn type_contains_generic(ty: &Type, generic_idents: &HashSet<String>) -> bool {
         // (`models::User` is not the generic `User` of `struct Page<User>`).
         fn visit_path(&mut self, path: &'ast syn::Path) {
             if let Some(first) = path.segments.first() {
-                self.found |=
-                    first.ident == "Self" || self.names.contains(&first.ident.to_string());
+                let name = first.ident.to_string();
+                self.found |= name == "Self" || self.names.contains(&name);
             }
             syn::visit::visit_path(self, path);
         }
@@ -586,7 +567,7 @@ fn type_contains_generic(ty: &Type, generic_idents: &HashSet<String>) -> bool {
 /// never user paths, and neither is a path rooted at a dependency the compiler
 /// links (`url::Url`, `http::StatusCode`, `tempfile::NamedTempFile`).
 fn is_user_module_path(ty: &Type) -> bool {
-    // Leaves reaching here are always paths (`collect_leaf_custom_types`), but
+    // Leaves reaching here are always paths (`Leaves::walk`), but
     // a non-path shape is still answered rather than trusted.
     let Type::Path(type_path) = ty else {
         return false;
@@ -606,8 +587,8 @@ fn is_user_module_path(ty: &Type) -> bool {
 /// when the derive's own module binds it to that alias (`use sea_orm::JsonValue;`,
 /// or a glob, see `UseCollector::imports_json_value`). Without the import a
 /// user `JsonValue` type keeps its `Schema` assertion, like a bare `Map`.
-fn is_bare_json_value_leaf(ty: &Type, bare: &BareImports) -> bool {
-    matches!(ty, Type::Path(type_path) if type_path.path.is_ident("JsonValue")) && bare.json_value
+fn is_bare_json_value_leaf(ty: &Type, bare: BareNames) -> bool {
+    bare.json_value && matches!(ty, Type::Path(type_path) if type_path.path.is_ident("JsonValue"))
 }
 
 /// `serde_json::Value` allowlist — bare `Value`, or any qualified path
@@ -620,13 +601,14 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
         return false;
     };
     let segments = &type_path.path.segments;
-    // Reject early on the trivial last-segment check so non-`Value`
-    // leaves (the overwhelming common case) pay zero allocation.
-    // `syn::Ident: PartialEq<str>` is a direct byte compare — no
-    // intermediate `String`.
     let Some(last) = segments.last() else {
         return false;
     };
+    // Most leaves end here, before any other segment is spelled.
+    let last = last.ident.to_string();
+    if last != "JsonValue" && last != "Value" {
+        return false;
+    }
     // A path under a `crate` / `self` / `super` root names this crate's own
     // module, not the external crate: its `serde_json` segment does not count
     // (R62-MR4-L1), nor does its `sea_orm` one (R95-MR5-L3).
@@ -638,12 +620,9 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
     // (`sea_orm::JsonValue`); its `Json` alias is already a builtin ident. A
     // `JsonValue` under another path is a user type, not the alias. The bare
     // spelling is decided by `is_bare_json_value_leaf`.
-    if last.ident == "JsonValue" {
+    if last == "JsonValue" {
         let sea_orm = external && segments.iter().any(|segment| segment.ident == "sea_orm");
         return serde_json || sea_orm;
-    }
-    if last.ident != "Value" {
-        return false;
     }
     // Bare `Value` — allowlisted (matches design literal "match the
     // last segment `Value`").
@@ -661,6 +640,9 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_emission;
 
 #[cfg(test)]
 mod tests_unnamed;

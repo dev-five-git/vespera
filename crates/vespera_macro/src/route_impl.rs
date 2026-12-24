@@ -42,6 +42,7 @@ mod ambiguous_handlers;
 pub use ambiguous_handlers::AmbiguousHandlers;
 mod generic_scope;
 mod item_error;
+mod module_fns;
 mod path_check;
 mod signatures;
 pub use signatures::{EnvStamp, env_stamp, unstored_signatures};
@@ -350,8 +351,7 @@ pub fn stored_signature_at(
             Some(_) => None,
             None => file_cache::get_shallow_parsed_file(file),
         };
-        let src_dir =
-            file_cache::get_manifest_dir().map(|dir| std::path::PathBuf::from(dir).join("src"));
+        let src_dir = src_dir();
         // The resolution reads the same `src/` files repeatedly: one parse each.
         crate::parser::with_parse_memo(|| {
             crate::parser::expand_return_type_alias_in(
@@ -364,6 +364,12 @@ pub fn stored_signature_at(
         });
     }
     sig
+}
+
+/// The crate's `src/`, whose files a return-type alias is looked up in.
+fn src_dir() -> Option<std::path::PathBuf> {
+    let manifest_dir = crate::schema_macro::file_cache::get_manifest_dir()?;
+    Some(std::path::Path::new(&manifest_dir).join("src"))
 }
 
 /// A `#[route]` handler parsed only as far as route registration needs it:
@@ -471,14 +477,15 @@ pub fn process_route_attribute(
     // there, while the call site is the invocation. Equal for ordinary handlers.
     let ident_span = item_fn.sig.ident.span();
     let handler_file = ident_span.local_file().or_else(|| source_file.clone());
-    let inline_module = crate::cron_impl::inline_module_of(
-        handler_file.as_deref().and_then(std::path::Path::to_str),
-        &syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string(),
+    let inline_module = module_fns::inline_module_of(
+        handler_file.as_deref(),
+        &crate::parser::ident_text(&item_fn.sig.ident),
         ident_span.start(),
     );
+    let custom_path = route_args.path.as_ref().map(syn::LitStr::value);
     path_check::check_path_extractors(
         &item_fn.sig,
-        route_args.path.as_ref().map(syn::LitStr::value).as_deref(),
+        custom_path.as_deref(),
         source_file.as_deref(),
         inline_module.as_deref(),
     )?;
@@ -509,7 +516,7 @@ pub fn process_route_attribute(
     let stored = StoredRouteInfo {
         fn_name: item_fn.sig.ident.to_string(),
         method: route_args.method.as_ref().map(syn::Ident::to_string),
-        custom_path: route_args.path.as_ref().map(syn::LitStr::value),
+        custom_path,
         success_status: route_args.success_status,
         error_status: match route_args.error_status.as_ref() {
             Some(arr) => extract_error_status_codes(arr)?,

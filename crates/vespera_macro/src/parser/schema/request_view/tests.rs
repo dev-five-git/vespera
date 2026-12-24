@@ -3,6 +3,7 @@
 
 use rstest::rstest;
 
+use super::test_support::{flat_kinds, item_differs, item_idents, kinds_by_ident, sources_of};
 use super::*;
 
 fn names(sources: &[(&str, Option<&str>, &str)], taken: &[&str]) -> Vec<(String, String)> {
@@ -11,30 +12,6 @@ fn names(sources: &[(&str, Option<&str>, &str)], taken: &[&str]) -> Vec<(String,
         .map(|&(name, ident, src)| (name, ident, None, src))
         .collect();
     scoped_names(&sources, taken)
-}
-
-/// `ViewSource`s over `items`, without component names or scoped keys.
-pub(super) fn sources_of(items: &[syn::Item]) -> Vec<ViewSource<'_>> {
-    items
-        .iter()
-        .map(|item| ViewSource {
-            name: "",
-            rust_ident: None,
-            scoped_keys: Vec::new(),
-            item,
-        })
-        .collect()
-}
-
-/// The [`FlatKind`] of each of `items` that has one, by Rust ident (the test
-/// items declare distinct idents).
-pub(super) fn kinds_by_ident(items: &[syn::Item]) -> BTreeMap<String, FlatKind> {
-    let flat = FlatKinds::of(&sources_of(items));
-    items
-        .iter()
-        .zip(&flat.kinds)
-        .filter_map(|(item, kind)| Some((item_ident(item)?, (*kind)?)))
-        .collect()
 }
 
 /// `names` with a `module::Ident` key per source.
@@ -372,11 +349,8 @@ fn direct_differences(#[case] src: &str, #[case] expected: bool) {
     .iter()
     .map(|src| syn::parse_str(src).unwrap())
     .collect();
-    let flat = FlatKinds::of(&sources_of(&items));
-    assert_eq!(
-        directly_differs(&syn::parse_str(src).unwrap(), &flat),
-        expected
-    );
+    let flat = flat_kinds(&sources_of(&items));
+    assert_eq!(item_differs(&syn::parse_str(src).unwrap(), &flat), expected);
 }
 
 /// Structs flattening a map — directly, through an `Option`, or through
@@ -729,7 +703,7 @@ fn referenced_idents_cover_overrides(#[case] src: &str, #[case] expected: &[&str
     let item: syn::Item = syn::parse_str(src).unwrap();
     let mut expected: Vec<&str> = expected.to_vec();
     expected.sort_unstable();
-    let found = referenced_idents(&item, &BTreeSet::new());
+    let found = item_idents(&item, &BTreeSet::new());
     assert_eq!(
         found.iter().map(String::as_str).collect::<Vec<_>>(),
         expected
@@ -793,7 +767,7 @@ fn same_ident_types_keep_their_own_kinds() {
             item: &b,
         },
     ];
-    let flat = FlatKinds::of(&sources);
+    let flat = flat_kinds(&sources);
     assert_eq!(
         flat.kinds,
         vec![
@@ -836,19 +810,19 @@ fn qualified_flattened_type_reads_its_own_module() {
             item: &b,
         },
     ];
-    let flat = FlatKinds::of(&sources);
+    let flat = flat_kinds(&sources);
     let kind = |ty: &str| flat.type_kind(&syn::parse_str(ty).unwrap(), &syn::Generics::default());
     assert_eq!(kind("a::Meta"), Some(FlatKind::Map));
     assert_eq!(kind("b::Meta"), None);
-    assert!(!directly_differs(&outer, &flat));
+    assert!(!item_differs(&outer, &flat));
 }
 
 #[test]
 fn non_type_items_reference_nothing() {
     let item: syn::Item = syn::parse_str("fn f() {}").unwrap();
-    assert!(referenced_idents(&item, &BTreeSet::new()).is_empty());
-    let flat = FlatKinds::of(&[]);
-    assert!(!directly_differs(&item, &flat));
+    assert!(item_idents(&item, &BTreeSet::new()).is_empty());
+    let flat = flat_kinds(&[]);
+    assert!(!item_differs(&item, &flat));
 }
 
 /// M2: serde reads a flattened `Box<Option<T>>` like a flattened `Option<T>`

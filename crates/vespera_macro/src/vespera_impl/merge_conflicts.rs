@@ -6,11 +6,11 @@
 //! `Router::merge` runs), and the OpenAPI merge is first-wins, so the document
 //! would silently describe only one of the two handlers.  Overlap means the
 //! same `(method, path)` or one path shape spelled with different parameter
-//! names (see `openapi_generator::RouteClaims`).  The check runs on every
-//! `vespera!` expansion — cached or not, with or without a generated document
-//! — and reads only the children's exported spec sidecars (an absent /
-//! unreadable one is skipped here; the spec merge reports it when a document
-//! is generated).
+//! names (see `openapi_generator::RouteClaims`).  The check runs with or
+//! without a generated document, on every expansion the route cache does not
+//! serve: the key of that cache covers all it reads, the children's exported
+//! spec sidecars (an absent / unreadable one is skipped here; the spec merge
+//! reports it when a document is generated) included.
 //!
 //! Known limit: a merged child's `#[cfg]`-gated routes are not in its exported
 //! sidecar (only its ungated routes are), so they are not claimed here. A

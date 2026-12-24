@@ -12,6 +12,12 @@
 //!   and runs once in a fall-back overlap (at the first 01:30).  The first
 //!   valid time after a gap counts only if it still matches the job's day,
 //!   month and year fields (a gap ending at midnight can skip a whole day).
+//! - **Clock.** A job runs when the system clock reaches its time, at most a
+//!   minute late after the machine slept or the clock was set forward
+//!   (occurrences missed meanwhile are one run).  A clock set back by up to
+//!   three hours never repeats a run: the job goes on once the clock is past
+//!   its last one.  Set back by more (a clock that was wrong), or before the
+//!   job's first run, the job goes by the new time.
 //! - **Overlap.** By default ([`Overlap::Allow`]) every tick starts a run, so
 //!   a slow job may overlap itself.  `overlap = "skip"` ([`Overlap::Skip`])
 //!   skips — and logs — a tick while the previous run is still going.
@@ -62,9 +68,11 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use tokio::{sync::Notify, task::JoinHandle};
 use vespera_core::cron::{Cron, parse};
+
+use self::timer::{Timer, Wake};
 
 /// Scheduler diagnostic: a `tracing` event at `$level` on target
 /// `vespera::cron` with the `tracing` feature, else a `vespera: `-prefixed
@@ -794,13 +802,23 @@ fn run_job(job: CronJob, controller: &'static Controller) -> impl Future<Output 
         // `claim.finished = true` would capture only that field and drop the
         // guard here, before the future is ever polled.
         let mut claim = claim;
-        let end = run_job_body(job, controller).await;
+        let end = run_job_body(job, controller, timer::timer()).await;
         claim.finished = true;
         end
     }
 }
 
-async fn run_job_body(job: CronJob, controller: &'static Controller) -> JobEnd {
+/// How far back the clock must be set for the jobs to follow it.  Up to this
+/// much, the times it shows again are ones the jobs already ran at; more is
+/// taken for the correction of a clock that was wrong when they did (the rule
+/// of cron(8)).
+const CLOCK_CORRECTION: TimeDelta = TimeDelta::hours(3);
+
+async fn run_job_body(
+    job: CronJob,
+    controller: &'static Controller,
+    timer: &'static Timer,
+) -> JobEnd {
     let schedule = match Schedule::new(&job) {
         Ok(schedule) => schedule,
         Err(error) => {
@@ -808,7 +826,10 @@ async fn run_job_body(job: CronJob, controller: &'static Controller) -> JobEnd {
             return JobEnd::Unschedulable;
         }
     };
-    let mut after = Utc::now();
+    let mut after = timer.now();
+    // A clock set back to before this is followed.  Until the first tick that
+    // is any step back: there is no run yet that it could repeat.
+    let mut floor = after;
     // Supervisors of the runs this scheduler started: kept so the scheduler
     // outlives them (see the end of this function).
     let mut running: Vec<JoinHandle<()>> = Vec::new();
@@ -816,13 +837,20 @@ async fn run_job_body(job: CronJob, controller: &'static Controller) -> JobEnd {
     let active = Arc::new(AtomicUsize::new(0));
     let mut end = JobEnd::Exhausted;
     while let Some(next) = schedule.next_after(after) {
-        if controller
-            .unless_stopped(sleep_until_wall_clock(next))
+        match controller
+            .unless_stopped(timer.wait_until(next, floor))
             .await
-            .is_none()
         {
-            end = JobEnd::Stopped;
-            break;
+            Some(Wake::Due) => {}
+            Some(Wake::SetBack) => {
+                after = timer.now();
+                floor = after;
+                continue;
+            }
+            None => {
+                end = JobEnd::Stopped;
+                break;
+            }
         }
         running.retain(|run| !run.is_finished());
         if job.overlap == Overlap::Skip && active.load(Ordering::SeqCst) > 0 {
@@ -836,7 +864,8 @@ async fn run_job_body(job: CronJob, controller: &'static Controller) -> JobEnd {
         }
         // A shutdown that raced the wake-up made `launch` back out; the next
         // `unless_stopped` sees the flag and ends the loop.
-        after = next.max(Utc::now());
+        after = next.max(timer.now());
+        floor = after - CLOCK_CORRECTION;
     }
     if end == JobEnd::Exhausted {
         cron_diag!(
@@ -854,50 +883,10 @@ async fn run_job_body(job: CronJob, controller: &'static Controller) -> JobEnd {
     end
 }
 
-/// Longest single sleep while waiting for an occurrence.
-///
-/// The timer sleeps on the monotonic clock, which some OSes pause while the
-/// machine is suspended and which ignores wall-clock steps.  Sleeping in
-/// slices of at most this long and re-reading the wall clock after each one
-/// keeps a run at most one slice late after a suspend or a forward step.
-const MAX_SLEEP_SLICE: Duration = Duration::from_secs(60);
-
-/// Sleep until the wall clock reaches `next`, re-reading it at least every
-/// [`MAX_SLEEP_SLICE`]: a backwards step (NTP correction, manual change)
-/// does not fire the job early, and a forward step or a suspend does not
-/// leave it waiting out the remaining monotonic time.
-///
-/// Sleeps on vespera's own timer thread ([`timer::sleep`]), never on Tokio's
-/// time driver: the runtime the scheduler runs on may have been built
-/// without `enable_time`, which Tokio cannot report without panicking.
-async fn sleep_until_wall_clock(next: DateTime<Utc>) {
-    sleep_until_wall_clock_with(next, Utc::now, timer::sleep).await;
-}
-
-/// [`sleep_until_wall_clock`] reading the wall clock from `now` and sleeping
-/// with `sleep` (the seams tests use to fake a clock jump in paused time).
-async fn sleep_until_wall_clock_with<S: Future<Output = ()>>(
-    next: DateTime<Utc>,
-    mut now: impl FnMut() -> DateTime<Utc>,
-    mut sleep: impl FnMut(Duration) -> S,
-) {
-    while let Some(slice) = sleep_slice(next, now()) {
-        sleep(slice).await;
-    }
-}
-
-/// The next sleep: the time left until `next` capped at [`MAX_SLEEP_SLICE`],
-/// or `None` once `now` reached it.
-fn sleep_slice(next: DateTime<Utc>, now: DateTime<Utc>) -> Option<Duration> {
-    remaining_until(next, now).map(|remaining| remaining.min(MAX_SLEEP_SLICE))
-}
-
-/// Time left until `next`, or `None` once `now` reached it.
-fn remaining_until(next: DateTime<Utc>, now: DateTime<Utc>) -> Option<Duration> {
-    (now < next).then(|| (next - now).to_std().unwrap_or_default())
-}
-
 mod timer;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "cron-tz"))]
+mod tests_oracle;

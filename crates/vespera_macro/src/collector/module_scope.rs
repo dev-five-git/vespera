@@ -43,9 +43,9 @@ use syn::{Item, punctuated::Punctuated};
 
 use super::test_scope::is_test_only_predicate;
 use crate::{
-    route::extract_route_info,
+    route::{check_route_by_meta, extract_route_info},
     schema_macro::{
-        cfg_eval::{Predicate, statically_active, statically_false},
+        cfg_eval::{Predicate, statically_active, statically_false, without_and_with_test},
         file_cache,
     },
 };
@@ -61,13 +61,11 @@ pub(super) fn is_cfg_gated(attrs: &[syn::Attribute]) -> bool {
 /// see `cfg_eval`) gates nothing in this build and is dropped: the item is
 /// compiled in, so it is collected like an ungated one whether or not
 /// `#[route]` registered it before `vespera!` ran. A predicate that is known to
-/// be false or cannot be decided (`unix`, `test`, a custom cfg, any feature
-/// outside rustc) stays, and the compiler decides under the same `#[cfg(..)]`.
+/// be false, that only one of a production and a test build satisfies, or that
+/// cannot be decided (`unix`, a custom cfg, any feature outside rustc) stays,
+/// and the compiler decides under the same `#[cfg(..)]`.
 pub(super) fn undecided_cfgs(mut cfgs: Vec<String>) -> Vec<String> {
-    use crate::schema_macro::cfg_eval::{Predicate, statically_active};
-    cfgs.retain(|cfg| {
-        !syn::parse_str::<Predicate>(cfg).is_ok_and(|predicate| statically_active(&predicate))
-    });
+    cfgs.retain(|cfg| without_and_with_test(cfg) != [Some(true); 2]);
     cfgs
 }
 
@@ -75,7 +73,9 @@ pub(super) fn undecided_cfgs(mut cfgs: Vec<String>) -> Vec<String> {
 /// compiled: its `#[cfg(..)]`s, and the `cfg(q)`s of its `cfg_attr(p, ..)`s
 /// as `any(not(p), q)` (the compiler keeps the item under that; a statically
 /// true `p` leaves `q`, a statically false one contributes nothing). A
-/// `cfg_attr` without a `cfg` (`cfg_attr(p, derive(..))`) gates nothing.
+/// `cfg_attr(p, route(..))` gates the handler by `p`: without the attribute
+/// the fn is no handler. Any other `cfg_attr` (`cfg_attr(p, derive(..))`)
+/// gates nothing.
 pub(super) fn cfg_predicates(attrs: &[syn::Attribute]) -> Vec<String> {
     let mut predicates = Vec::new();
     for attr in attrs {
@@ -214,8 +214,8 @@ fn cfg_attr_paths(attrs: &[syn::Attribute], decided: bool) -> Vec<(Predicate, St
 }
 
 /// Pushes the `cfg(q)` predicates of `cfg_attr(predicate, metas..)` into
-/// `out`, nested `cfg_attr(inner, ..)`s included (under `all(predicate,
-/// inner)`).
+/// `out`, and `predicate` itself for a `route(..)` among `metas`; nested
+/// `cfg_attr(inner, ..)`s included (under `all(predicate, inner)`).
 fn cfg_attr_predicates(
     predicate: &Predicate,
     metas: &Punctuated<syn::Meta, syn::Token![,]>,
@@ -225,6 +225,10 @@ fn cfg_attr_predicates(
         return;
     }
     for meta in metas {
+        if check_route_by_meta(meta) {
+            out.push(predicate.to_token_stream().to_string());
+            continue;
+        }
         let syn::Meta::List(list) = meta else {
             continue;
         };
@@ -412,6 +416,7 @@ pub(super) fn stored_inline_mod_route(
 /// The `#[route]` handlers of one file, read off its `file_facts` (one parse,
 /// kept while the file is unchanged): every `vespera!` asks for each
 /// fast-path file.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct FileRoutes {
     /// Top-level handler names.
     top_level: std::collections::HashSet<String>,

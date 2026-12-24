@@ -75,7 +75,6 @@
 
 use std::{
     borrow::Borrow,
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     hash::Hash,
 };
@@ -83,21 +82,16 @@ use syn::ext::IdentExt;
 
 use vespera_core::schema::{AdditionalProperties, Schema, SchemaRef, SchemaType};
 
-use super::{
-    super::{
-        embedded::{open_embedded, unwrap_wrappers, without_unlisted_bounds},
-        enum_schema::{parse_enum_to_schema, without_other_map, without_single_key_bounds},
-        request_view::{self, FlatRead},
-        schema_attrs::{SchemaConstraints, extract_schema_constraints},
-        serde_attrs::{SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
-        type_schema::{
-            generic_instances, is_builtin_openapi_type, is_external_crate_path,
-            is_external_json_value, parse_type_to_schema_ref, recursion_limit_schema,
-            resolve_definition,
-        },
-        wire_override::codec_applies,
+use super::super::{
+    embedded::{open_embedded, unwrap_wrappers, without_unlisted_bounds},
+    enum_schema::{without_other_map, without_single_key_bounds},
+    request_view::{self, FlatRead},
+    schema_attrs::{SchemaValueType, extract_schema_constraints},
+    serde_attrs::{FieldCodec, SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
+    type_schema::{
+        generic_instances, is_builtin_openapi_type, is_external_crate_path, is_external_json_value,
+        parse_type_to_schema_ref,
     },
-    parse_struct_to_schema,
 };
 use crate::schema_macro::type_utils::option_inner;
 
@@ -108,13 +102,10 @@ use leaving::{drop_taken, earlier_keys, later_members, never_present, request_me
 mod keyed;
 mod opaque;
 use opaque::{OpaqueMember, opaque_member};
+mod resolve;
+pub(in crate::parser::schema) use resolve::forget_resolutions;
+use resolve::resolve_name;
 mod shadow;
-
-thread_local! {
-    /// Rust idents whose definitions are being resolved (cycle guard: a
-    /// struct flattening itself through `Option<Box<Self>>`).
-    static RESOLVING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
 
 /// Keys and constraints of an object, ready to be merged.
 #[derive(Default)]
@@ -123,6 +114,9 @@ pub(super) struct ObjectParts {
     pub required: Vec<String>,
     /// Value schema of the unlisted keys (a flattened map).
     pub additional: Option<SchemaRef>,
+    /// A flattened map of any values (`additionalProperties: true`, a
+    /// `serde_json::Map`): serde may write any key there.
+    pub any_values: bool,
     /// `allOf` members constraining listed keys only (alias groups).
     pub constraints: Vec<SchemaRef>,
     /// Members whose keys are unknown (flattened enums, unresolved types).
@@ -149,9 +143,10 @@ pub(super) enum FlatPart {
 /// Classify a `#[serde(flatten)]` field on `side`; an `omittable` member
 /// (`skip_serializing_if` in the response view; a plain `skip_serializing`
 /// member is dropped by the caller before it gets here) is optional like a
-/// flattened `Option`.
+/// flattened `Option`. `codec` is the field's own.
 pub(super) fn flatten_part(
     field: &syn::Field,
+    codec: FieldCodec,
     side: SerdeSide,
     omittable: bool,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
@@ -159,12 +154,12 @@ pub(super) fn flatten_part(
 ) -> FlatPart {
     let constraints = extract_schema_constraints(&field.attrs);
     // serde sees through `Box` / `Arc` / ... to a flattened `Option` too.
-    let (ty, optional) = flattened_member(field, &constraints);
+    let (ty, optional) = flattened_member(field, constraints.value_type.as_ref());
     let optional = optional || omittable;
     // `#[schema(value_type = T)]` documents a custom codec's wire shape,
     // exactly as on a field that is not flattened.
-    let custom = constraints.any_decides()
-        || (constraints.value_type.is_none() && codec_applies(&field.attrs, side));
+    let custom =
+        constraints.any_decides() || (constraints.value_type.is_none() && codec.custom_for(side));
     let leaves = !custom && leaves_keys(ty, struct_definitions, WRAPPER_DEPTH);
     let request = request_view::in_request_view();
     let takes = if custom || !request {
@@ -300,15 +295,15 @@ fn leaves_keys(
         })
 }
 
-/// The item `path` names among `struct_definitions`, by the key
+/// The definition `path` names among `struct_definitions`, by the key
 /// `definition_key` resolves. A path through an external crate
 /// (`serde_json::Value`) names no local item, so it never falls back to the
 /// bare ident: a local `struct Value` is not that type (as
 /// `request_view::FlatKinds::resolve` does).
-fn local_item(
+pub(super) fn local_definition<'d>(
     path: &syn::Path,
-    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-) -> Option<std::rc::Rc<syn::Item>> {
+    struct_definitions: &'d HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> Option<&'d str> {
     let scoped =
         super::super::lookup_key(path).filter(|key| struct_definitions.contains_key(key.as_str()));
     let key = match scoped {
@@ -316,9 +311,16 @@ fn local_item(
         None if is_external_crate_path(path) => return None,
         None => path.segments.last()?.ident.unraw().to_string(),
     };
-    struct_definitions
-        .get(key.as_str())
-        .and_then(|definition| crate::parser::schema::item_memo::parse_item(definition.as_ref()))
+    struct_definitions.get(key.as_str()).map(AsRef::as_ref)
+}
+
+/// The item [`local_definition`] names.
+fn local_item(
+    path: &syn::Path,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> Option<std::rc::Rc<syn::Item>> {
+    local_definition(path, struct_definitions)
+        .and_then(crate::parser::schema::item_memo::parse_item)
 }
 
 /// How serde takes the keys of a flattened enum (see [`flat_enum`]).
@@ -529,59 +531,16 @@ pub(in crate::parser::schema) fn resolve_type(
     resolve_name(&key, known_schemas, struct_definitions)
 }
 
-/// The schema of the definition stored under `name` in the current view. A
-/// definition already being resolved yields an empty object: its keys are
-/// already part of the object being built.
-fn resolve_name(
-    name: &str,
-    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
-    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-) -> Option<Schema> {
-    let definition = struct_definitions.get(name)?;
-    if RESOLVING.with(|stack| stack.borrow().iter().any(|open| open == name)) {
-        return Some(Schema::object_empty());
-    }
-    let item = crate::parser::schema::item_memo::parse_item(definition.as_ref())?;
-    // Each definition resolved inside another one is a level of the recursion
-    // (a chain of structs that each flatten the next), and the resolutions of
-    // one conversion are budgeted: a flatten graph is otherwise re-resolved
-    // once per path to each definition.
-    resolve_definition(
-        || {
-            RESOLVING.with(|stack| stack.borrow_mut().push(name.to_string()));
-            let schema = match &*item {
-                syn::Item::Struct(item) => Some(parse_struct_to_schema(
-                    item,
-                    known_schemas,
-                    struct_definitions,
-                )),
-                syn::Item::Enum(item) => Some(parse_enum_to_schema(
-                    item,
-                    known_schemas,
-                    struct_definitions,
-                )),
-                _ => None,
-            };
-            RESOLVING.with(|stack| stack.borrow_mut().pop());
-            schema
-        },
-        || Some(recursion_limit_schema(name)),
-    )
-}
-
 /// The type a `#[serde(flatten)]` `field` is documented through — its
-/// `#[schema(value_type)]` (from `constraints`), else its declared type —
-/// and whether it is an `Option` (seen through `&` / `Box` / `Arc` / `Rc` /
-/// `Cow`, then its inner type is returned). Shared with `request_view`, so
-/// the schema and the "needs a request view" check see the same member.
+/// `#[schema(value_type)]`, else its declared type — and whether it is an
+/// `Option` (seen through `&` / `Box` / `Arc` / `Rc` / `Cow`, then its inner
+/// type is returned). Shared with `request_view`, so the schema and the "needs
+/// a request view" check see the same member.
 pub(in crate::parser::schema) fn flattened_member<'a>(
     field: &'a syn::Field,
-    constraints: &'a SchemaConstraints,
+    value_type: Option<&'a SchemaValueType>,
 ) -> (&'a syn::Type, bool) {
-    let declared = constraints
-        .value_type
-        .as_ref()
-        .map_or(&field.ty, |ty| &ty.0);
+    let declared = value_type.map_or(&field.ty, |ty| &ty.0);
     option_inner(peel(declared)).map_or((declared, false), |inner| (inner, true))
 }
 
@@ -644,6 +603,10 @@ fn decompose(
                 Some(AdditionalProperties::Schema(value)) => Some(value.clone()),
                 _ => None,
             },
+            any_values: matches!(
+                schema.additional_properties,
+                Some(AdditionalProperties::Bool(true))
+            ),
             closed: matches!(
                 schema.additional_properties,
                 Some(AdditionalProperties::Bool(false))
@@ -783,6 +746,7 @@ fn merge(
         target.opaque.extend(parts.opaque);
     }
     target.closed |= parts.closed;
+    target.any_values |= parts.any_values;
     // Two flattened maps: serde READS every buffered entry into each map
     // (the value must fit both), but WRITES each map's own entries (the
     // value fits one of them).
@@ -909,7 +873,7 @@ pub(super) fn assemble(
             }
         }
     }
-    let additional_properties = if open {
+    let additional_properties = if open || (own.any_values && !request) {
         None
     } else if deny_unknown_fields && (request || own.additional.is_none()) {
         Some(AdditionalProperties::Bool(false))

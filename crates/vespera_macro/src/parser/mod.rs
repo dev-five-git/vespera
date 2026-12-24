@@ -19,19 +19,16 @@ pub use operation::{
     OperationRouteConfig, build_operation_from_function, check_declared_success_status,
 };
 pub use path::{extract_path_parameters, normalize_route_path, openapi_path_template};
-#[allow(
-    unused_imports,
-    reason = "the pre-check of the `#[route]` caller (route_impl)"
-)]
-pub use result_alias::return_type_may_name_alias;
 pub use result_alias::{
-    expand_return_type_alias, expand_return_type_alias_in, needs_alias_expansion, with_parse_memo,
+    expand_return_type_alias, expand_return_type_alias_in, needs_alias_expansion,
+    return_type_may_name_alias, with_parse_memo,
 };
 pub use schema::{
     SerdeSide, extract_default, extract_deny_unknown_fields, extract_field_rename_for,
     extract_rename_all, extract_rename_all_for, extract_skip, parse_enum_to_schema,
     parse_struct_to_schema, rename_field, strip_raw_prefix_owned, validate_enum_for_schema,
 };
+pub use type_groups::strip_type_groups;
 
 // One `to_string` per ident (raw prefix stripped), shared with the schema
 // converter; see `schema::ident_text`.

@@ -46,7 +46,7 @@ export function Performance() {
     >
       <VStack alignSelf="center" gap="40px" maxW="1280px" w="100%">
         <VStack gap="16px">
-          <Text color="$title" typography="h3">
+          <Text as="h2" color="$title" m="0" typography="h3">
             Microsecond dispatch, multi-GiB/s streaming
           </Text>
           <Text color="$text" typography="body">

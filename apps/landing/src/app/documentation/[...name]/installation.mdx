@@ -103,17 +103,22 @@ let app = vespera!(docs_url = "/docs")
 
 ## JNI / Java Integration
 
-To embed Vespera inside a Java/Spring application, enable the `jni` feature:
+To embed Vespera inside a Java/Spring application, enable the `jni` feature and build a `cdylib`:
 
 ```toml
+[lib]
+crate-type = ["cdylib"]
+
 [dependencies]
 vespera = { version = "0.10", features = ["jni"] }
 ```
 
-Then add two lines to your Rust lib:
+Then export the app from `src/lib.rs`:
 
 ```rust
-pub fn create_app() -> vespera::axum::Router {
+use vespera::{axum, vespera};
+
+pub fn create_app() -> axum::Router {
     vespera!(title = "My API")
 }
 

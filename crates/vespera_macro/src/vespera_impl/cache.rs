@@ -16,12 +16,14 @@ use crate::{
 };
 
 use super::path_utils::{current_crate_tag, find_target_dir};
+use super::route_hash::with_route_hash;
 use super::stable_hash::{feed_opt_str, feed_str, feed_strs};
+use super::stamps;
 
 /// Current cache format. Bump when the on-disk layout changes —
 /// old caches deserialize with `cache_format: 0` (serde default) and
 /// are treated as a miss.
-pub(super) const CACHE_FORMAT: u32 = 4;
+pub(super) const CACHE_FORMAT: u32 = 5;
 
 /// Cache for avoiding redundant route scanning and OpenAPI generation.
 /// Persisted to `target/vespera/routes-<tag>.cache` across builds (one
@@ -60,8 +62,9 @@ pub(super) struct VesperaCache {
     #[serde(default)]
     pub(super) macro_dev_content: u64,
     /// Route file path → its stamp: the metadata fingerprint
-    /// (`file_utils::file_fingerprint`) while that could be trusted, and the
-    /// content hash that decides otherwise (see `stamps`, `crate::trust`).
+    /// (`file_utils::file_fingerprint`) while that could be trusted, the
+    /// content hash that decides otherwise, and the hash of what the document
+    /// can show of an edited content (see `stamps`, `crate::trust`).
     #[serde(default)]
     pub(super) files: HashMap<String, super::stamps::FileStamp>,
     /// Hash of SCHEMA_STORAGE contents
@@ -113,10 +116,15 @@ pub(super) struct VesperaCache {
     /// when its fingerprint is unknown or no longer its own.
     #[serde(default)]
     pub(super) docs_gzip_hash: Option<u64>,
+    /// What `merge_conflicts` emits for the `#[cfg]`-gated routes that overlap
+    /// a merged app's, as token text. The key covers the merged specs, so a hit
+    /// emits it again and parses none of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) gated_conflicts: Vec<String>,
 }
 
 /// Borrowed invalidation inputs recomputed on every macro expansion, compared
-/// against a persisted [`VesperaCache`] by [`VesperaCache::is_fresh`].
+/// against a persisted [`VesperaCache`] by [`VesperaCache::freshness`].
 ///
 /// Exists so the freshness predicate has exactly ONE definition: `vespera!`
 /// and `export_app!` previously spelled out the same clause chain inline, so
@@ -132,21 +140,24 @@ pub(super) struct CacheKey<'a> {
 }
 
 impl VesperaCache {
-    /// Whether this persisted cache may be reused for `key`.
+    /// Whether this persisted cache may be reused for `key`: the files edited
+    /// since without a change of the document (see [`stamps::edited_files`]),
+    /// `None` for a stale one.
     ///
     /// Covers the invalidation inputs stored in the cache header;
     /// sidecar-file validation is deliberately left to the caller because the
     /// two macros validate different sidecars (`export_app!` adds
     /// `sidecar_matches(...)` at its call site, `vespera!` goes through
     /// `load_validated_sidecar_specs`).
-    pub(super) fn is_fresh(&self, key: &CacheKey<'_>) -> bool {
-        self.cache_format == CACHE_FORMAT
+    pub(super) fn freshness(&self, key: &CacheKey<'_>) -> Option<stamps::EditedFiles> {
+        let same = self.cache_format == CACHE_FORMAT
             && self.macro_version == key.macro_version
             && self.macro_dev_matches(key.macro_dev_fingerprint)
             && self.schema_hash == key.schema_hash
-            && self.config_hash == key.config_hash
-            // Last: a file whose metadata is not trusted is read and hashed.
-            && super::stamps::files_unchanged(key.file_fingerprints, &self.files)
+            && self.config_hash == key.config_hash;
+        // Last: a file whose metadata is not trusted is read and hashed.
+        same.then(|| stamps::edited_files(key.file_fingerprints, &self.files))
+            .flatten()
     }
 
     /// Whether the macro sources this header was written from are the current
@@ -165,16 +176,21 @@ impl VesperaCache {
     }
 
     /// This header as a hit that verified files by their content re-records
-    /// it: each route file with the fingerprint that can be trusted now
-    /// (its content hash is the recorded one, which the hit verified), and the
-    /// macro fingerprint of the running build (equal, or matched by content).
-    pub(super) fn restamped(&self, scanned: &HashMap<String, u64>) -> Self {
+    /// it: each route file with the fingerprint that can be trusted now and the
+    /// content hash the hit verified (the recorded one, or of an `edited` file
+    /// the one it read), and the macro fingerprint of the running build (equal,
+    /// or matched by content).
+    pub(super) fn restamped(
+        &self,
+        scanned: &HashMap<String, u64>,
+        edited: &stamps::EditedFiles,
+    ) -> Self {
         // Under `VESPERA_CACHE_VERIFY=content` no fingerprint stays recorded.
         let keep = !crate::trust::verify_content();
         let files = self
             .files
             .iter()
-            .map(|(file, (recorded, hash))| {
+            .map(|(file, (recorded, hash, document))| {
                 let fingerprint = scanned.get(file).and_then(|scanned| {
                     if keep && *recorded == Some(*scanned) {
                         *recorded
@@ -183,7 +199,8 @@ impl VesperaCache {
                             .filter(|current| current == scanned)
                     }
                 });
-                (file.clone(), (fingerprint, *hash))
+                let hash = *edited.get(file).unwrap_or(hash);
+                (file.clone(), (fingerprint, hash, *document))
             })
             .collect();
         Self {
@@ -406,7 +423,10 @@ impl MergeSpecCache {
     }
 }
 
-/// Compute a deterministic hash of SCHEMA_STORAGE contents.
+/// Compute a deterministic hash of SCHEMA_STORAGE contents. A type's source
+/// identity goes in without its position, which any edit above the type moves:
+/// what the document reads off it is part of the verdicts
+/// (`collector::test_scope::verdict_hash`).
 pub(super) fn compute_schema_hash(schema_storage: &HashMap<String, StructMetadata>) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut keys: Vec<&String> = schema_storage.keys().collect();
@@ -423,7 +443,10 @@ pub(super) fn compute_schema_hash(schema_storage: &HashMap<String, StructMetadat
         // must not hit a stale cache.
         meta.explicit_schema_name.hash(&mut hasher);
         meta.rust_ident.hash(&mut hasher);
-        meta.source_identity.hash(&mut hasher);
+        let identity = meta.source_identity.as_deref();
+        identity
+            .map(|identity| identity.rsplit_once('@').map_or(identity, |(base, _)| base))
+            .hash(&mut hasher);
         // Field defaults (`#[serde(default = "fn")]`) feed the generated
         // OpenAPI `default` values but are NOT part of `definition`, so a
         // changed default would otherwise hit a STALE route cache and reuse
@@ -437,49 +460,20 @@ pub(super) fn compute_schema_hash(schema_storage: &HashMap<String, StructMetadat
     hasher.finish()
 }
 
-/// Fold the `#[route]` signatures stored for this crate into `schema_hash`.
-///
-/// `#[route]` expands return-type aliases (`-> ApiResult<User>`) through
-/// definitions that may live OUTSIDE the route folder (e.g. `src/error.rs`),
-/// which the route-file fingerprints do not cover. Hashing the stored
-/// (already expanded) signatures keeps an alias edit from serving a stale
-/// spec.
-pub(super) fn with_route_signature_hash(
-    schema_hash: u64,
-    route_storage: &[crate::route_impl::StoredRouteInfo],
-) -> u64 {
-    let mut signatures: Vec<(&str, &str, &str)> = route_storage
-        .iter()
-        .map(|route| {
-            (
-                route.file_path.as_deref().unwrap_or_default(),
-                route.fn_name.as_str(),
-                route.fn_sig_str.as_str(),
-            )
-        })
-        .collect();
-    signatures.sort_unstable();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    schema_hash.hash(&mut hasher);
-    for signature in &signatures {
-        signature.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 /// The storage part of the route-cache key: schema contents, the stored
-/// `#[route]` signatures, and `verdicts` (`storage_verdicts`): every test-only
-/// verdict the document depends on (`collector::test_scope::verdict_hash`) and
-/// the route folder's resolved `mod` table (`collector::module_table_hash`),
-/// which a `#[path]` declarer outside the folder can change without touching a
-/// fingerprinted file.
+/// `#[route]` entries, and `verdicts` (`storage_verdicts`): what the document
+/// reads off the position of each stored type and every test-only verdict it
+/// depends on (`collector::test_scope::verdict_hash`), and the route folder's
+/// resolved `mod` table (`collector::module_table_hash`), which a `#[path]`
+/// declarer outside the folder can change without touching a fingerprinted
+/// file.
 pub(super) fn storage_hash(
     schema_storage: &HashMap<String, StructMetadata>,
     route_storage: &[crate::route_impl::StoredRouteInfo],
     verdicts: u64,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    with_route_signature_hash(compute_schema_hash(schema_storage), route_storage).hash(&mut hasher);
+    with_route_hash(compute_schema_hash(schema_storage), route_storage).hash(&mut hasher);
     verdicts.hash(&mut hasher);
     hasher.finish()
 }
@@ -839,6 +833,9 @@ fn hash_rs_fingerprints(files: Vec<(PathBuf, u64)>) -> u64 {
 /// A fresh cache: its header and its route metadata.
 pub(super) struct FreshCache {
     pub(super) header: VesperaCache,
+    /// The files edited since the header was written (see
+    /// [`VesperaCache::freshness`]).
+    pub(super) edited: stamps::EditedFiles,
     pub(super) metadata: CollectedMetadata,
     /// The file as read: a hit that re-records its header writes the
     /// metadata text back ([`CacheText::rewrite`]).
@@ -918,15 +915,16 @@ pub(super) fn read_cache_for(
     reader.read_line(&mut content).map_err(|_| None)?;
     let header_text = content.strip_suffix('\n').unwrap_or(&content);
     let header: VesperaCache = serde_json::from_str(header_text).map_err(|_| None)?;
-    if !header.is_fresh(key) {
+    let Some(edited) = header.freshness(key) else {
         return Err(Some(Box::new(header)));
-    }
+    };
     // Same text as `split_cache`: the metadata starts after the header's line.
     let metadata_at = content.len();
     reader.read_to_string(&mut content).map_err(|_| None)?;
     match serde_json::from_str(&content[metadata_at..]) {
         Ok(metadata) => Ok(FreshCache {
             header,
+            edited,
             metadata,
             text: CacheText {
                 raw: content,

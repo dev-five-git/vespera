@@ -145,11 +145,7 @@ impl<'a> RuleFnNaming<'a> {
     }
 
     /// How the functions of `field` are named. A DTO that forwards writes a
-    /// function per rule itself, which its derive can do for a path only
-    /// outside `inner(..)`: the rules of a field `partial` wraps move under
-    /// one, so they are written as closures instead (`Take::Forwarded`;
-    /// cycle 2 round 10: a DTO of a `partial` DTO of a source in a private
-    /// module was refused, where the closure used to be copied twice).
+    /// function per rule itself (`Take::Forwarded`).
     pub fn of(&self, field: &syn::Field) -> Take {
         if !names_rule_fn(field, self.source_module, self.call_site) {
             return Take::No;
@@ -171,10 +167,11 @@ impl<'a> RuleFnNaming<'a> {
         if wrapped && pins_rules(field) {
             return Take::No;
         }
-        if !self.forwards {
-            return Take::Named;
+        if self.forwards {
+            Take::Forwarded
+        } else {
+            Take::Named
         }
-        Take::Forwarded { wrapped }
     }
 }
 
@@ -237,35 +234,34 @@ mod tests {
 
     /// A DTO whose source every module can name names the source's
     /// functions; one whose source some module cannot name keeps functions of
-    /// its own (unless it derives nothing), and writes the rules `partial`
-    /// moves under `inner(..)` as closures.
+    /// its own (unless it derives nothing).
     #[rstest]
     #[case::nameable("crate::open", "", "pub n: u8", Take::Named)]
     #[case::nameable_partial("crate::open", ", partial", "pub n: u8", Take::Named)]
-    #[case::private_module("crate::open::hidden", "", "pub n: u8", Take::Forwarded { wrapped: false })]
+    #[case::private_module("crate::open::hidden", "", "pub n: u8", Take::Forwarded)]
     #[case::private_module_partial(
         "crate::open::hidden",
         ", partial",
         "pub n: u8",
-        Take::Forwarded { wrapped: true }
+        Take::Forwarded
     )]
     #[case::raw_name_listed(
         "crate::open::hidden",
         ", partial = [\"type\"]",
         "pub r#type: u8",
-        Take::Forwarded { wrapped: true }
+        Take::Forwarded
     )]
     #[case::not_listed(
         "crate::open::hidden",
         ", partial = [\"m\"]",
         "pub n: u8",
-        Take::Forwarded { wrapped: false }
+        Take::Forwarded
     )]
     #[case::already_optional(
         "crate::open::hidden",
         ", partial",
         "pub n: Option<u8>",
-        Take::Forwarded { wrapped: false }
+        Take::Forwarded
     )]
     // `dive` / `skip` keep the rules of a wrapped field where they are: garde
     // hands them the `Option`, which the source's function does not take.
@@ -291,7 +287,7 @@ mod tests {
         "crate::open::hidden",
         ", partial",
         "#[garde(dive, custom(check))] pub n: Option<u8>",
-        Take::Forwarded { wrapped: false }
+        Take::Forwarded
     )]
     #[case::a_rule_that_names_dive(
         "crate::open",
@@ -305,7 +301,7 @@ mod tests {
         "crate::open::hidden",
         ", partial, ignore, name = \"Stored\"",
         "pub n: u8",
-        Take::Forwarded { wrapped: true }
+        Take::Forwarded
     )]
     #[case::unreadable_field("crate::open::hidden", ", partial", "n: u8", Take::No)]
     #[case::relation("crate::open::hidden", "", "pub n: HasOne<Entity>", Take::No)]

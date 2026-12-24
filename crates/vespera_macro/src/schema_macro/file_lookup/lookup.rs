@@ -4,9 +4,13 @@ use std::path::{Path, PathBuf};
 
 use syn::Type;
 
+use super::call_site_module::{module_at, shared_call_site_module};
 use super::fk::names_other_crate;
 use crate::metadata::StructMetadata;
-use crate::schema_macro::crate_layout::{CrateLayout, crate_layout, layout_for};
+use crate::schema_macro::crate_layout::{CrateLayout, crate_layout, expansion_site, layout_for};
+use crate::schema_macro::module_scope::{
+    Resolved, relative_base, resolve_name, resolve_value_name,
+};
 
 /// Why a source struct lookup failed.
 #[derive(Debug, Clone)]
@@ -133,40 +137,9 @@ pub fn find_struct_from_path_detailed(
     ty: &Type,
     _schema_name_hint: Option<&str>,
 ) -> Result<(StructMetadata, Vec<String>), LookupError> {
-    let call_site = crate::schema_macro::file_cache::profile::local_file();
-    find_struct_with_call_site(ty, call_site.as_deref(), call_site_line())
-}
-
-/// The line the macro is invoked on (it picks the inline `mod` the call
-/// sits in, see [`call_site_module_of`]).
-fn call_site_line() -> usize {
-    proc_macro2::Span::call_site().start().line
-}
-
-/// The module a macro invoked on `line` of `file` resolves names in: the
-/// file's module plus the inline `mod`s enclosing that line.
-fn call_site_module_of(layout: &CrateLayout, file: &Path, line: usize) -> Vec<String> {
-    use crate::schema_macro::file_cache::{Tracked, TrackedMemo};
-    type Key = (CrateLayout, std::path::PathBuf);
-    thread_local! {
-        static FILE_MODULES: std::cell::RefCell<TrackedMemo<Key, Vec<String>>> =
-            std::cell::RefCell::new(TrackedMemo::new());
-    }
-    // Every derive of a file sits on its own line: the file's module is kept
-    // per file (`Tracked`: the files the lookup read, confirmed once per
-    // epoch), only the inline chain is read per line.
-    let key: Key = (layout.clone(), file.to_path_buf());
-    let cached = FILE_MODULES.with(|memo| memo.borrow_mut().get(&key));
-    let mut module = cached.unwrap_or_else(|| {
-        let entry = Tracked::compute(|| layout.module_path_of(file));
-        let module = entry.peek().clone();
-        FILE_MODULES.with(|memo| memo.borrow_mut().insert(key, entry));
-        module
-    });
-    module.extend(crate::schema_macro::module_scope::inline_chain_at(
-        file, line,
-    ));
-    module
+    let site = expansion_site();
+    let line = site.as_ref().map_or(0, |site| site.line());
+    find_struct_with_call_site(ty, site.as_ref().map(|site| site.file()), line)
 }
 
 /// [`find_struct_from_path_detailed`] with the macro call-site file and line
@@ -225,7 +198,7 @@ pub(super) fn find_struct_with_call_site(
         };
     }
 
-    let call_site_module = call_site.map(|file| call_site_module_of(&layout, file, line));
+    let call_site_module = call_site.map(|file| module_at(&layout, file, line));
     let module_path = absolute_module_path(module_part, call_site_module.as_deref())?;
     let module_segments: Vec<&str> = module_path[1..].iter().map(String::as_str).collect();
 
@@ -265,12 +238,21 @@ pub(super) fn find_struct_with_call_site(
 /// Whether `name` is a crate the compiler links (`--extern name=..`,
 /// options like `priv:` stripped); never outside rustc.
 pub fn is_extern_crate(name: &str) -> bool {
-    crate::env_access::compiler_args().windows(2).any(|pair| {
-        pair[0] == "--extern" && {
-            let spec = pair[1].split('=').next().unwrap_or_default();
-            spec.rsplit(':').next() == Some(name)
-        }
-    })
+    // The command line of a process does not change (a unit test's does).
+    type Names = std::collections::HashSet<String>;
+    static LINKED: std::sync::OnceLock<Names> = std::sync::OnceLock::new();
+    if crate::env_access::compiler_args_overridden() {
+        return linked_crates().contains(name);
+    }
+    LINKED.get_or_init(linked_crates).contains(name)
+}
+
+/// The names of the `--extern` arguments of the compiler.
+fn linked_crates() -> std::collections::HashSet<String> {
+    let args = crate::env_access::compiler_args();
+    let specs = args.windows(2).filter(|pair| pair[0] == "--extern");
+    let names = specs.filter_map(|pair| pair[1].split('=').next()?.rsplit(':').next());
+    names.map(str::to_string).collect()
 }
 
 /// Whether a path root names a module of the call-site crate (`crate`, `self`,
@@ -296,8 +278,7 @@ fn absolute_module_path(
     let first = module_part[0].as_str();
     if !matches!(first, "crate" | "self" | "super") {
         if let Some(module) = call_site_module
-            && let crate::schema_macro::module_scope::Resolved::Path(path) =
-                crate::schema_macro::module_scope::resolve_name(&module_part[..1], module)
+            && let Resolved::Path(path) = resolve_name(&module_part[..1], module)
         {
             let full: Vec<String> = path
                 .into_iter()
@@ -324,15 +305,9 @@ fn absolute_module_path(
     }
     Ok(match (first, call_site_module) {
         ("crate", _) => module_part.to_vec(),
-        ("self", Some(module)) => module.iter().chain(&module_part[1..]).cloned().collect(),
-        ("super", Some(module)) => {
-            let supers = module_part.iter().take_while(|s| *s == "super").count();
-            let keep = module.len().saturating_sub(supers).max(1);
-            module[..keep]
-                .iter()
-                .chain(&module_part[supers..])
-                .cloned()
-                .collect()
+        ("self" | "super", Some(module)) => {
+            let (base, rest) = relative_base(module_part, module);
+            base.iter().chain(rest).cloned().collect()
         }
         _ => std::iter::once("crate".to_string())
             .chain(
@@ -403,9 +378,7 @@ fn find_bare_struct_in_file(
     if let Some(found) = imported_struct(struct_name, &module_path)? {
         return Ok(found);
     }
-    let nested = crate::schema_macro::file_cache::get_parsed_file(file_path).and_then(|file| {
-        crate::schema_macro::module_scope::unique_nested_struct(&file.items, struct_name)
-    });
+    let nested = crate::schema_macro::module_scope::unique_nested_struct(file_path, struct_name);
     let Some((definition, chain)) = nested else {
         return Err(LookupError::BareNotFound {
             struct_name: struct_name.to_string(),
@@ -455,7 +428,7 @@ fn imported_struct(
     struct_name: &str,
     module: &[String],
 ) -> Result<Option<(StructMetadata, Vec<String>)>, LookupError> {
-    use crate::schema_macro::module_scope::{Resolved, module_struct, resolve_name};
+    use crate::schema_macro::module_scope::module_struct;
     let Resolved::Path(mut path) = resolve_name(&[struct_name.to_string()], module) else {
         return Ok(None);
     };
@@ -646,10 +619,7 @@ pub fn storage_module_path(metadata: &StructMetadata) -> Option<Vec<String>> {
     let (file, ident) = located.rsplit_once("::")?;
     let layout = crate::schema_macro::crate_layout::crate_layout()?;
     let file = Path::new(file);
-    if !layout.contains(file) {
-        return None;
-    }
-    let mut module = layout.module_path_of(file);
+    let mut module = layout.own_module_of(file)?.to_vec();
     // Only disambiguates a repeated name: an unreadable line is no line.
     let line = position
         .split(':')
@@ -683,12 +653,26 @@ pub fn reexported_module(module: &[String], name: &str) -> Option<Vec<String>> {
 /// re-exports are followed (a few hops); `None` when `module` does not
 /// import `name` from inside the crate.
 pub fn reexported_item(module: &[String], name: &str) -> Option<(Vec<String>, String)> {
+    follow_reexports(module, name, resolve_name)
+}
+
+/// [`reexported_item`] for a fn, const or static (`pub use defaults::*;` takes
+/// `page_size` from `crate::defaults`): a type of that name on the way is not
+/// it.
+pub fn reexported_value(module: &[String], name: &str) -> Option<(Vec<String>, String)> {
+    follow_reexports(module, name, resolve_value_name)
+}
+
+/// [`reexported_item`] in the namespace `resolve` reads the name in.
+fn follow_reexports(
+    module: &[String],
+    name: &str,
+    resolve: fn(&[String], &[String]) -> Resolved,
+) -> Option<(Vec<String>, String)> {
     let mut current = module.to_vec();
     let mut current_name = name.to_string();
     for _ in 0..8 {
-        let crate::schema_macro::module_scope::Resolved::Path(mut path) =
-            crate::schema_macro::module_scope::resolve_name(&[current_name.clone()], &current)
-        else {
+        let Resolved::Path(mut path) = resolve(&[current_name.clone()], &current) else {
             break;
         };
         let last = path.pop();
@@ -712,7 +696,7 @@ pub fn reexported_item(module: &[String], name: &str) -> Option<(Vec<String>, St
 /// another crate (`use other::types;` -> `types::User`). It used to read as
 /// a bare name, so a same-named local `#[derive(Schema)]` was used silently.
 pub fn requested_module_path(ty: &Type) -> Result<Option<Vec<String>>, LookupError> {
-    requested_module_path_in(ty, call_site_module().as_deref())
+    requested_module_path_in(ty, shared_call_site_module().as_deref())
 }
 
 /// [`requested_module_path`] with the call-site module passed explicitly.
@@ -743,92 +727,6 @@ fn requested_module_path_in(
     }
 }
 
-/// The module the macro call site resolves names in (the call-site file's
-/// module plus its enclosing inline `mod`s); `None` without a call-site
-/// file (unit tests).
-pub fn call_site_module() -> Option<Vec<String>> {
-    #[cfg(test)]
-    if let Some(module) = TEST_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
-        return Some(module);
-    }
-    if let Some(module) = INHERITED_CALL_SITE_MODULE.with(|module| module.borrow().clone()) {
-        return Some(module);
-    }
-    crate::schema_macro::file_cache::profile::local_file()
-        .and_then(|file| call_site_module_at(file, call_site_line()))
-}
-
-/// [`call_site_module`] of a macro invoked on `line` of `file`.
-fn call_site_module_at(file: std::path::PathBuf, line: usize) -> Option<Vec<String>> {
-    use crate::schema_macro::file_cache::{Tracked, TrackedMemo};
-    type Key = (Option<CrateLayout>, std::path::PathBuf, usize);
-    thread_local! {
-        static MEMO: std::cell::RefCell<TrackedMemo<Key, Option<Vec<String>>>> =
-            std::cell::RefCell::new(TrackedMemo::new());
-    }
-    // One macro invocation asks many times (every field type and serde path
-    // of a `schema_type!`), and every derive of a file asks again. The answer
-    // depends on the crate layout (part of the key) and on the files it read
-    // (`Tracked`, confirmed once per epoch). A hit reports those files to an
-    // enclosing tracked computation, as the computation itself did.
-    let key: Key = (
-        crate::schema_macro::crate_layout::crate_layout(),
-        file,
-        line,
-    );
-    if let Some(module) = MEMO.with(|memo| memo.borrow_mut().get(&key)) {
-        return module;
-    }
-    let module = Tracked::compute(|| {
-        key.0
-            .as_ref()
-            .map(|layout| call_site_module_of(layout, &key.1, line))
-    });
-    let found = module.peek().clone();
-    MEMO.with(|memo| memo.borrow_mut().insert(key, module));
-    found
-}
-
-thread_local! {
-    /// The caller's [`call_site_module`], handed to a parallel worker (its own
-    /// `Span::call_site()` is a fallback span with no file).
-    static INHERITED_CALL_SITE_MODULE: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// [`call_site_module`] as the calling thread sees it, for [`install_call_site_module`].
-pub fn call_site_module_snapshot() -> Option<Vec<String>> {
-    call_site_module()
-}
-
-/// Make `module` this worker thread's call-site module (a parallel worker
-/// reads the module its caller captured with [`call_site_module_snapshot`]).
-pub fn install_call_site_module(module: Option<Vec<String>>) {
-    INHERITED_CALL_SITE_MODULE.with(|current| *current.borrow_mut() = module);
-}
-
-#[cfg(test)]
-thread_local! {
-    /// [`call_site_module`]'s answer in unit tests (which have no call-site
-    /// file), set through [`set_test_call_site_module`].
-    static TEST_CALL_SITE_MODULE: std::cell::RefCell<Option<Vec<String>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Pretend the macro runs in `module` (unit tests) until the guard drops.
-#[cfg(test)]
-pub fn set_test_call_site_module(module: &str) -> impl Drop {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            TEST_CALL_SITE_MODULE.with(|module| module.borrow_mut().take());
-        }
-    }
-    let module = module.split("::").map(str::to_string).collect();
-    TEST_CALL_SITE_MODULE.with(|current| *current.borrow_mut() = Some(module));
-    Reset
-}
-
 /// The call-site file's own definition of the bare source name, when the
 /// storage entry `stored` was derived in another file: the struct in scope at
 /// a bare `schema_type!(Dto from User)` is the local one, not a same-named
@@ -840,8 +738,8 @@ pub fn call_site_definition(
     source: &Type,
     _schema_name_hint: Option<&str>,
 ) -> Option<(StructMetadata, Vec<String>)> {
-    crate::schema_macro::file_cache::profile::local_file()
-        .and_then(|call_site| call_site_definition_in(stored, source, &call_site, call_site_line()))
+    let site = expansion_site()?;
+    call_site_definition_in(stored, source, site.file(), site.line())
 }
 
 /// [`call_site_definition`] with the call-site file and line passed explicitly.

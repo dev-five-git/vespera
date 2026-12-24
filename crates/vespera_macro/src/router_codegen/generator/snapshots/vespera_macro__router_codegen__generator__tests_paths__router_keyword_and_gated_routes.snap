@@ -4,17 +4,14 @@ expression: pretty(&metadata)
 ---
 fn create_app() {
     {
-        let __vespera_router = vespera::axum::Router::new()
-            .route("/x", vespera::axum::routing::get(crate::routes::r#type::r#match));
+        let __vespera_router = vespera::__router::routes()
+            .get("/x", crate::routes::r#type::r#match);
         #[cfg(all(feature = "admin"))]
         let __vespera_router = __vespera_router
-            .route("/admin", vespera::axum::routing::post(crate::routes::admin::panel));
+            .post("/admin", crate::routes::admin::panel);
         #[cfg(all(feature = "admin", unix))]
         let __vespera_router = __vespera_router
-            .route(
-                "/admin/stats/{id}",
-                vespera::axum::routing::get(crate::routes::admin::stats::stats),
-            );
-        __vespera_router
+            .get("/admin/stats/{id}", crate::routes::admin::stats::stats);
+        __vespera_router.into_router()
     }
 }

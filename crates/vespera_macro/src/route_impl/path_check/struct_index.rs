@@ -23,11 +23,15 @@ use crate::schema_macro::file_cache;
 struct StructIndex(HashMap<Vec<String>, HashMap<String, Option<String>>>);
 
 /// [`super::struct_in_module`] of `file`'s items, from its cached index;
-/// `None` when the file cannot be read or parsed.
+/// `None` when the file cannot be read or parsed, or never spells
+/// `deny_unknown_fields`: no struct of it can fail the check then
+/// (`struct_mismatch`), and none is parsed.
 pub(super) fn struct_in_file(file: &Path, scope: &str, name: &str) -> Option<syn::ItemStruct> {
     let index = file_cache::derived(file, |content| {
         let mut index = StructIndex::default();
-        if let Some(ast) = file_cache::parse_content_shallow(content) {
+        if content.contains("deny_unknown_fields")
+            && let Some(ast) = file_cache::parse_content_shallow(content)
+        {
             collect(&ast.items, &mut Vec::new(), &mut index);
         }
         index

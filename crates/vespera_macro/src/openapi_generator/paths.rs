@@ -32,7 +32,7 @@ use crate::{
 };
 
 /// Per route file (normalized path): its top-level functions by name, where a
-/// name declared more than once is `None` (ambiguous, see `function_index_by_name`).
+/// name declared more than once is `None` (ambiguous, see `route_fn_index`).
 type FnIndex<'a> = HashMap<String, HashMap<String, Option<&'a syn::ItemFn>>>;
 type StorageFnSigs<'a> = HashMap<(Option<String>, &'a str), Option<&'a str>>;
 
@@ -70,29 +70,24 @@ fn expanded_signature<'a>(
     }
 }
 
-/// The per-file function index of the route fns (see `build_path_items`). In a
-/// file that declares a test-only route (`test_only_files`, normalized), a
-/// test-only fn of the same name is not the route's handler: the document
-/// describes the production twin, so the index resolves that one instead of
-/// calling the name ambiguous (R96-MR0-M2). Every other file keeps the
-/// ambiguity rule.
+/// The per-file function index of the route fns (see `build_path_items`),
+/// without the fns no document describes, so that the twin of one is not
+/// ambiguous: a test-only fn (the document describes its production twin,
+/// R96-MR0-M2) and one whose `cfg` is known to be false. Any other name
+/// declared twice is.
 fn route_fn_index<'a>(
     file_cache: &'a HashMap<String, syn::File>,
-    test_only_files: &HashSet<String>,
     cwd: &std::path::Path,
 ) -> FnIndex<'a> {
+    let described = |fn_item: &syn::ItemFn| {
+        !crate::collector::test_scope::fn_test_only(&fn_item.attrs)
+            && !crate::schema_macro::cfg_eval::compiled_out(&fn_item.attrs)
+    };
     file_cache
         .iter()
         .map(|(path, ast)| {
-            let key = normalize_path_key(path, cwd);
-            let index = if test_only_files.contains(&key) {
-                super::defaults::function_index_where(ast, |fn_item| {
-                    !crate::collector::test_scope::fn_test_only(&fn_item.attrs)
-                })
-            } else {
-                super::defaults::function_index_by_name(ast)
-            };
-            (key, index)
+            let index = super::defaults::function_index_where(ast, described);
+            (normalize_path_key(path, cwd), index)
         })
         .collect()
 }
@@ -135,7 +130,7 @@ pub(super) fn build_path_items(
         .iter()
         .map(|test_only| normalize_path_key(&test_only.file_path, &cwd))
         .collect();
-    let fn_index = route_fn_index(file_cache, &test_only_files, &cwd);
+    let fn_index = route_fn_index(file_cache, &cwd);
     let file_by_key: HashMap<String, &syn::File> = file_cache
         .iter()
         .map(|(path, ast)| (normalize_path_key(path, &cwd), ast))
@@ -820,11 +815,6 @@ fn run_parallel<T: Sync, R: Send>(
     let stored_defaults = super::snapshot_stored_defaults();
     // The caller's current-epoch file reads (contents, fingerprints, listings).
     let files = crate::schema_macro::file_cache::share::snapshot();
-    // The line index of each file: the ones the caller keeps, any other derived
-    // once for the whole fan-out (the workers share it; the table is dropped with
-    // this call).
-    let lines = crate::schema_macro::file_cache::SharedLines::from_this_thread();
-    let lines = std::sync::Arc::new(lines);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk in jobs.chunks(chunk_size) {
@@ -832,7 +822,6 @@ fn run_parallel<T: Sync, R: Send>(
             let test_env = std::sync::Arc::clone(&test_env);
             let stored_defaults = std::sync::Arc::clone(&stored_defaults);
             let files = std::sync::Arc::clone(&files);
-            let lines = std::sync::Arc::clone(&lines);
             let call_site = call_site.clone();
             let call_site_file = call_site_file.clone();
             handles.push(scope.spawn(move || {
@@ -842,7 +831,6 @@ fn run_parallel<T: Sync, R: Send>(
                 crate::schema_macro::install_call_site_module(call_site);
                 crate::schema_macro::crate_layout::install_call_site(call_site_file);
                 crate::schema_macro::file_cache::share::install(&files);
-                crate::schema_macro::file_cache::install_shared(Some(lines));
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let results: syn::Result<Vec<R>> =
                         chunk.iter().filter_map(|job| f(job).transpose()).collect();

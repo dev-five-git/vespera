@@ -15,109 +15,84 @@
 //! defaults are not seen: the stored schema then documents the variant names
 //! and a required part. Write such a declaration out in the source file.
 
-use std::path::Path;
+use proc_macro2::{LineColumn, Span, TokenTree};
+
+use super::checked::SerdeKeys;
+use crate::schema_assertions::ItemSite;
 
 const SERDE_REPR_DERIVES: [&str; 2] = ["Serialize_repr", "Deserialize_repr"];
 
-/// `input` with the `serde_repr` derives its source declaration carries
-/// (`#[derive(Serialize_repr)]` / `#[derive(Deserialize_repr)]`) appended
-/// to its attributes, or `None` when there is nothing to add.
-pub(super) fn with_serde_repr_derives(
-    input: &syn::DeriveInput,
-    call_site_file: Option<&Path>,
-) -> Option<syn::DeriveInput> {
-    if !matches!(input.data, syn::Data::Enum(_)) {
-        return None;
-    }
-    let path = call_site_file?;
-    let file = crate::schema_macro::file_cache::get_file_content(path)?;
-    if !file.contains("_repr") {
-        return None;
-    }
-    let source_derives = source_derives(path, &input.ident, &SERDE_REPR_DERIVES, false)?;
-    let missing: Vec<&str> = source_derives
-        .into_iter()
-        .filter(|name| !derives(&input.attrs, name))
-        .collect();
-    if missing.is_empty() {
-        return None;
-    }
-    let mut input = input.clone();
-    for name in missing {
-        let ident = syn::Ident::new(name, proc_macro2::Span::call_site());
-        input.attrs.push(syn::parse_quote!(#[derive(#ident)]));
-    }
-    Some(input)
-}
-
-/// `input` (a struct) with the `serde::Serialize` derive its source
-/// declaration carries appended to its attributes, or `None` when there is
-/// nothing to add. The response view of a struct reads its `Serialize` derive
-/// (`extract::derives_serialize`), which `Schema` cannot see either.
-pub(super) fn with_serialize_derive(
-    input: &syn::DeriveInput,
-    call_site_file: Option<&Path>,
-) -> Option<syn::DeriveInput> {
-    if !matches!(input.data, syn::Data::Struct(_)) || derives(&input.attrs, "Serialize") {
-        return None;
-    }
-    let path = call_site_file?;
-    let file = crate::schema_macro::file_cache::get_file_content(path)?;
-    if !file.contains("Serialize")
-        || source_derives(path, &input.ident, &["Serialize"], true)?.is_empty()
-    {
-        return None;
-    }
-    let mut input = input.clone();
-    input.attrs.push(syn::parse_quote!(#[derive(Serialize)]));
-    Some(input)
-}
-
-/// A `#[derive(Multipart)]` struct (that derive is as invisible to `Schema`
-/// as `serde_repr`'s): its `Vec<T>` fields without a default of their own
-/// get `#[form_data(default)]` in the stored definition. The Multipart
-/// derive reads "no parts" as `[]`, so the request schema must not list
-/// them as `required` (the schema parser reads that attribute). A container
-/// `#[serde(default)]` / `default = "fn"` fills a missing part with its own
-/// value instead (R62-SMB0-1), so no field twin is stored then: a
-/// `schema_type!` copy of one would default the part to `[]`, and the
-/// container default already keeps the parts optional.
-pub(super) fn with_multipart_vec_defaults(
-    input: &syn::DeriveInput,
-    call_site_file: Option<&Path>,
-) -> Option<syn::DeriveInput> {
-    let syn::Data::Struct(data) = &input.data else {
-        return None;
+/// Writes into `input` what the derives of its source declaration (at `site`, invisible to
+/// `Schema`) mean for its wire shape. `keys` are the serde keys of its container.
+///
+/// - An enum gets the `serde_repr` derives the declaration carries
+///   (`#[derive(Serialize_repr)]` / `#[derive(Deserialize_repr)]`).
+/// - A struct gets the `serde::Serialize` one: its response view reads it
+///   (`extract::derives_serialize`).
+/// - The `Vec<T>` fields of a `#[derive(Multipart)]` struct without a default of their own
+///   get `#[form_data(default)]`. The Multipart derive reads "no parts" as `[]`, so the
+///   request schema must not list them as `required` (the schema parser reads that
+///   attribute). A container `#[serde(default)]` / `default = "fn"` fills a missing part
+///   with its own value instead (R62-SMB0-1), so no field twin is stored then: a
+///   `schema_type!` copy of one would default the part to `[]`, and the container default
+///   already keeps the parts optional.
+pub(super) fn add_source_derives(input: &mut syn::DeriveInput, keys: SerdeKeys, site: &ItemSite) {
+    let Some(source) = source_declaration(input, site) else {
+        return;
     };
-    if crate::parser::extract_default(&input.attrs).is_some() {
-        return None;
+    let copied: &[&str] = match &mut input.data {
+        syn::Data::Struct(data) => {
+            let container_default = || {
+                keys.has(SerdeKeys::DEFAULT)
+                    && crate::parser::extract_default(&input.attrs).is_some()
+            };
+            if source.derives("Multipart") && !container_default() {
+                default_vec_parts(&mut data.fields);
+            }
+            &["Serialize"]
+        }
+        syn::Data::Enum(_) => &SERDE_REPR_DERIVES,
+        syn::Data::Union(_) => &[],
+    };
+    for name in copied {
+        if source.derives(name) && !derives(&input.attrs, name) {
+            input.attrs.push(derive_attribute(name));
+        }
     }
-    let path = call_site_file?;
-    let file = crate::schema_macro::file_cache::get_file_content(path)?;
-    if !file.contains("Multipart")
-        || source_derives(path, &input.ident, &["Multipart"], true)?.is_empty()
-    {
-        return None;
-    }
-    let mut data = data.clone();
-    let mut changed = false;
-    for field in data.fields.iter_mut().filter(|field| {
-        crate::multipart_impl::is_vec_type(&field.ty)
+}
+
+/// Gives the `Vec` parts of a Multipart struct their `#[form_data(default)]` (see
+/// [`add_source_derives`]).
+fn default_vec_parts(fields: &mut syn::Fields) {
+    for field in fields {
+        if crate::multipart_impl::is_vec_type(&field.ty)
             && crate::parser::extract_default(&field.attrs).is_none()
             && !crate::multipart_impl::has_form_data_default(&field.attrs)
-    }) {
-        // Inserted first: the first `default` key wins, so an explicit
-        // `#[form_data(default = false)]` (R35-SM-L1) cannot keep the field
-        // required while the derive never requires a `Vec` part.
-        field
-            .attrs
-            .insert(0, syn::parse_quote!(#[form_data(default)]));
-        changed = true;
+        {
+            // Inserted first: the first `default` key wins, so an explicit
+            // `#[form_data(default = false)]` (R35-SM-L1) cannot keep the field
+            // required while the derive never requires a `Vec` part.
+            field
+                .attrs
+                .insert(0, syn::parse_quote!(#[form_data(default)]));
+        }
     }
-    changed.then(|| syn::DeriveInput {
-        data: syn::Data::Struct(data),
-        ..input.clone()
-    })
+}
+
+/// `#[derive(name)]`, made of its nodes: nearly every struct gets one, and a quoted
+/// attribute is parsed back from the tokens of these.
+fn derive_attribute(name: &str) -> syn::Attribute {
+    let ident = |name: &str| syn::Ident::new(name, Span::call_site());
+    syn::Attribute {
+        pound_token: syn::token::Pound::default(),
+        style: syn::AttrStyle::Outer,
+        bracket_token: syn::token::Bracket::default(),
+        meta: syn::Meta::List(syn::MetaList {
+            path: ident("derive").into(),
+            delimiter: syn::MacroDelimiter::Paren(syn::token::Paren::default()),
+            tokens: TokenTree::Ident(ident(name)).into(),
+        }),
+    }
 }
 
 /// The error for an input whose source declaration cannot be picked out: its
@@ -128,22 +103,15 @@ pub(super) fn with_multipart_vec_defaults(
 /// with equal derives are not an error (one answer serves them all).
 pub(super) fn ambiguous_declaration(
     input: &syn::DeriveInput,
-    call_site_file: Option<&Path>,
+    site: &ItemSite,
 ) -> Option<syn::Error> {
-    let path = call_site_file?;
-    if super::ident_position(&input.ident).is_some() {
+    if site.position().is_some() {
         return None;
     }
-    let is_struct = matches!(input.data, syn::Data::Struct(_));
-    let declarations = declarations(path)?;
     let ident = input.ident.to_string();
-    let candidates: Vec<&Declaration> = declarations
-        .iter()
-        .filter(|declaration| declaration.is_struct == is_struct && declaration.ident == ident)
-        .collect();
-    let first = candidates.first()?;
+    let mut candidates = candidates(input, &ident, site);
+    let first = candidates.next()?;
     candidates
-        .iter()
         .any(|candidate| candidate.derives != first.derives)
         .then(|| {
             syn::Error::new(
@@ -155,57 +123,53 @@ pub(super) fn ambiguous_declaration(
         })
 }
 
-/// A declaration produced by a `macro_rules!` body is not in the index and
-/// yields `None` here (the known limit in the module docs, R48-SM0-L2).
-/// The derives among `names` of THE source declaration of the enum (or,
-/// with `is_struct`, the struct) `ident`.
-///
-/// Same-named enums may live in different inline `mod`s (or fn bodies) of one
-/// file, so the declaration is matched by the ident's `line:column`; when no
-/// declaration sits there (the item moved under a long-lived proc-macro
-/// server), a single same-named enum is still unambiguous.  Several candidates
-/// and no positional match → `None` (never borrow another enum's derives).
-///
-/// The declarations come from the file's [`Declarations`] index, read off a
-/// parse with proc-macro2's fallback forced so its spans carry real
-/// positions (compiler spans of re-parsed text all point at the call site)
-/// and kept while the file is unchanged: every enum / `Multipart` struct
-/// derive of a file otherwise re-parsed it.
-fn source_derives(
-    file: &Path,
-    ident: &syn::Ident,
-    names: &[&'static str],
-    is_struct: bool,
-) -> Option<Vec<&'static str>> {
-    let declarations = declarations(file)?;
-    let position = super::ident_position(ident);
-    let ident = ident.to_string();
-    let found: Vec<&Declaration> = declarations
+/// The declarations of the file of `site` that may be `input`'s: those of its kind and
+/// name (`ident`).
+fn candidates<'s>(
+    input: &syn::DeriveInput,
+    ident: &str,
+    site: &'s ItemSite,
+) -> impl Iterator<Item = &'s Declaration> {
+    let is_struct = is_struct(input);
+    site.declarations()
         .iter()
-        .filter(|declaration| declaration.is_struct == is_struct && declaration.ident == ident)
-        .collect();
-    // Without a reported position, several candidates still give one answer
-    // when they agree on the derives (see `ambiguous_declaration`).
-    let agree = found
-        .windows(2)
-        .all(|pair| pair[0].derives == pair[1].derives);
-    let index = found
-        .iter()
-        .position(|declaration| Some(declaration.position) == position)
-        .or_else(|| (found.len() == 1 || (position.is_none() && agree)).then_some(0))?;
-    // `agree` holds vacuously for no candidate at all: `get` keeps that case
-    // a `None` instead of an index panic (R24-SM0-L1).
-    let declaration = found.get(index)?;
-    Some(
-        names
-            .iter()
-            .copied()
-            .filter(|name| declaration.derives.contains(name))
-            .collect(),
-    )
+        .filter(move |declaration| declaration.is(is_struct, ident))
 }
 
-/// Every derive [`source_derives`] can be asked about.
+const fn is_struct(input: &syn::DeriveInput) -> bool {
+    matches!(input.data, syn::Data::Struct(_))
+}
+
+/// THE source declaration of `input`, `None` for one a `macro_rules!` body produced (it is
+/// not in the index, the known limit in the module docs, R48-SM0-L2).
+///
+/// Same-named enums may live in different inline `mod`s (or fn bodies) of one
+/// file, so the declaration is matched by the ident's position; when no
+/// declaration sits there (the item moved under a long-lived proc-macro
+/// server), a single same-named enum is still unambiguous.  Several candidates
+/// and no positional match → `None` (never borrow another enum's derives). Without
+/// a reported position, several still give one answer when they agree on the
+/// derives (see [`ambiguous_declaration`]).
+fn source_declaration<'s>(input: &syn::DeriveInput, site: &'s ItemSite) -> Option<&'s Declaration> {
+    let declarations = site.declarations();
+    let ident = input.ident.to_string();
+    let position = site.position();
+    // The usual case, found by position: the declarations are in source order.
+    if let Some(at) = position
+        && let Ok(index) = declarations.binary_search_by_key(&at, |found| found.position)
+        && declarations[index].is(is_struct(input), &ident)
+    {
+        return Some(&declarations[index]);
+    }
+    let mut found = candidates(input, &ident, site);
+    let first = found.next()?;
+    let mut others = found.peekable();
+    let unambiguous = others.peek().is_none()
+        || (position.is_none() && others.all(|other| other.derives == first.derives));
+    unambiguous.then_some(first)
+}
+
+/// Every derive a [`Declaration`] records.
 const KNOWN_DERIVES: [&str; 4] = [
     "Serialize_repr",
     "Deserialize_repr",
@@ -217,37 +181,47 @@ const KNOWN_DERIVES: [&str; 4] = [
 pub struct Declaration {
     is_struct: bool,
     ident: String,
-    /// The ident's `(line, column)`.
-    position: (usize, usize),
-    /// Its derives among [`KNOWN_DERIVES`].
+    /// The ident's position.
+    position: LineColumn,
+    /// Its derives among [`KNOWN_DERIVES`], in that order.
     derives: Vec<&'static str>,
 }
 
-/// The declarations of the file at `file` (`None`: it cannot be read or does not
-/// parse). They are read off the call-site file's binding index
-/// (`schema_assertions::call_site_declarations`): that one fallback parse per
-/// file version serves both, where each kept a parse of its own.
-fn declarations(file: &Path) -> Option<std::rc::Rc<Vec<Declaration>>> {
-    crate::schema_assertions::file_declarations(file)
+impl Declaration {
+    /// Whether it declares a struct (else an enum) called `ident`.
+    fn is(&self, is_struct: bool, ident: &str) -> bool {
+        self.is_struct == is_struct && self.ident == ident
+    }
+
+    /// Whether it derives `name`.
+    fn derives(&self, name: &str) -> bool {
+        self.derives.contains(&name)
+    }
 }
 
 /// Every enum / struct declaration of `file` (a parse with proc-macro2's fallback
 /// forced, so its spans carry real positions: compiler spans of re-parsed text all
-/// point at the call site), with its [`KNOWN_DERIVES`].
+/// point at the call site), with its [`KNOWN_DERIVES`], in source order.
+///
+/// They are read off the parse that indexes the file's bindings (`schema_assertions`,
+/// `collector_memo`) and kept with them while the file is unchanged: every enum /
+/// `Multipart` struct derive of a file otherwise re-parsed it.
 pub fn declarations_of(file: &syn::File) -> Vec<Declaration> {
     #[derive(Default)]
     struct Finder(Vec<Declaration>);
     impl Finder {
         fn record(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute], is_struct: bool) {
-            let start = ident.span().start();
+            let mut listed: Vec<&str> = Vec::new();
+            for_each_derive(attrs, &mut |derive| {
+                listed.extend(KNOWN_DERIVES.iter().filter(|known| derive == **known));
+            });
             self.0.push(Declaration {
                 is_struct,
                 ident: ident.to_string(),
-                position: (start.line, start.column),
+                position: ident.span().start(),
                 derives: KNOWN_DERIVES
-                    .iter()
-                    .copied()
-                    .filter(|name| derives(attrs, name))
+                    .into_iter()
+                    .filter(|known| listed.contains(known))
                     .collect(),
             });
         }
@@ -264,41 +238,47 @@ pub fn declarations_of(file: &syn::File) -> Vec<Declaration> {
     }
     let mut finder = Finder::default();
     syn::visit::Visit::visit_file(&mut finder, file);
+    // An item in a `where` clause is visited before what stands left of the clause.
+    finder.0.sort_by_key(|declaration| declaration.position);
     finder.0
 }
 
-/// Whether a `#[derive(..)]` among `attrs` names `name` (by any path), also
-/// inside a `#[cfg_attr(pred, derive(..))]` whose predicate is not known to
-/// be false (M2, round 18: such a derive used to be missed).
+/// Whether a `#[derive(..)]` among `attrs` names `name` (see [`for_each_derive`]).
 fn derives(attrs: &[syn::Attribute], name: &str) -> bool {
-    attrs.iter().any(|attr| meta_derives(&attr.meta, name))
+    let mut found = false;
+    for_each_derive(attrs, &mut |derive| found |= derive == name);
+    found
 }
 
-/// [`derives`] for one attribute body (`derive(..)` / `cfg_attr(..)`).
-fn meta_derives(meta: &syn::Meta, name: &str) -> bool {
-    let Ok(list) = meta.require_list() else {
-        return false;
-    };
-    if list.path.is_ident("cfg_attr") {
-        return list
-            .parse_args_with(parse_cfg_attr)
-            .is_ok_and(|(predicate, metas)| {
-                !crate::schema_macro::cfg_eval::statically_false(&predicate)
-                    && metas.iter().any(|meta| meta_derives(meta, name))
-            });
+/// Hands `visit` the name of every derive `attrs` list (the last segment of its path),
+/// also inside a `#[cfg_attr(pred, derive(..))]` whose predicate is not known to
+/// be false (M2, round 18: such a derive used to be missed).
+fn for_each_derive(attrs: &[syn::Attribute], visit: &mut dyn FnMut(&str)) {
+    for attr in attrs {
+        for_each_meta_derive(&attr.meta, visit);
     }
-    let mut found = false;
+}
+
+/// [`for_each_derive`] for one attribute body (`derive(..)` / `cfg_attr(..)`).
+fn for_each_meta_derive(meta: &syn::Meta, visit: &mut dyn FnMut(&str)) {
+    let syn::Meta::List(list) = meta else {
+        return;
+    };
     if list.path.is_ident("derive") {
         let _ = list.parse_nested_meta(|meta| {
-            found |= meta
-                .path
-                .segments
-                .last()
-                .is_some_and(|seg| seg.ident == name);
+            if let Some(last) = meta.path.segments.last() {
+                visit(&last.ident.to_string());
+            }
             Ok(())
         });
+    } else if list.path.is_ident("cfg_attr")
+        && let Ok((predicate, metas)) = list.parse_args_with(parse_cfg_attr)
+        && !crate::schema_macro::cfg_eval::statically_false(&predicate)
+    {
+        for meta in &metas {
+            for_each_meta_derive(meta, visit);
+        }
     }
-    found
 }
 
 /// The `pred, a, b` of a `cfg_attr(..)`.
@@ -316,9 +296,26 @@ fn parse_cfg_attr(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use rstest::rstest;
 
     use super::*;
+
+    /// The site of `input` in the file at `path`.
+    fn site(input: &syn::DeriveInput, path: Option<&Path>) -> ItemSite {
+        path.map_or_else(ItemSite::default, |path| {
+            let position = crate::schema_impl::ident_position(&input.ident);
+            ItemSite::of(&input.ident.to_string(), position, path)
+        })
+    }
+
+    /// `input` with what the file at `path` adds to it, `None` when that is nothing.
+    fn added(input: &syn::DeriveInput, path: Option<&Path>) -> Option<syn::DeriveInput> {
+        let mut copy = input.clone();
+        add_source_derives(&mut copy, SerdeKeys::of(&input.attrs), &site(input, path));
+        (copy != *input).then_some(copy)
+    }
 
     #[rstest]
     #[case::both(
@@ -356,7 +353,7 @@ mod tests {
         let path = dir.path().join("lib.rs");
         std::fs::write(&path, source).unwrap();
         let input: syn::DeriveInput = syn::parse_str("#[repr(u8)] enum E { A }").unwrap();
-        let found: Vec<&str> = with_serde_repr_derives(&input, Some(&path))
+        let found: Vec<&str> = added(&input, Some(&path))
             .map(|input| {
                 SERDE_REPR_DERIVES
                     .into_iter()
@@ -380,7 +377,7 @@ mod tests {
         .unwrap();
         let input: syn::DeriveInput =
             syn::parse_str("#[derive(Serialize_repr)] #[repr(u8)] enum E { A }").unwrap();
-        assert!(with_serde_repr_derives(&input, Some(&path)).is_none());
+        assert!(added(&input, Some(&path)).is_none());
     }
 
     /// A struct's `Serialize` derive (invisible to `Schema`) is copied from its
@@ -412,6 +409,11 @@ mod tests {
         false
     )]
     #[case::enum_input("#[derive(Serialize, Schema)] enum S { A }", "enum S { A }", false)]
+    #[case::union_input(
+        "#[derive(Serialize, Schema)] enum S { A }",
+        "union S { a: u8 }",
+        false
+    )]
     #[case::already_derived(
         "#[derive(Serialize, Schema)] struct S { a: u8 }",
         "#[derive(Serialize)] struct S { a: u8 }",
@@ -426,7 +428,7 @@ mod tests {
         let path = dir.path().join("lib.rs");
         std::fs::write(&path, source).unwrap();
         let input: syn::DeriveInput = syn::parse_str(input).unwrap();
-        let copied = with_serialize_derive(&input, Some(&path));
+        let copied = added(&input, Some(&path));
         assert_eq!(copied.is_some(), expected);
         if let Some(copied) = copied {
             assert!(derives(&copied.attrs, "Serialize"));
@@ -436,7 +438,7 @@ mod tests {
     #[test]
     fn serialize_derive_needs_a_call_site_file() {
         let input: syn::DeriveInput = syn::parse_str("struct S { a: u8 }").unwrap();
-        assert!(with_serialize_derive(&input, None).is_none());
+        assert!(added(&input, None).is_none());
     }
 
     /// The enum `nth` (0-based) named `E` in `source`, as a derive input whose
@@ -484,7 +486,7 @@ mod tests {
         let path = dir.path().join("lib.rs");
         std::fs::write(&path, source).unwrap();
         let input = enum_at(source, nth);
-        let found: Vec<&str> = with_serde_repr_derives(&input, Some(&path))
+        let found: Vec<&str> = added(&input, Some(&path))
             .map(|input| {
                 SERDE_REPR_DERIVES
                     .into_iter()
@@ -507,7 +509,7 @@ mod tests {
         let path = dir.path().join("lib.rs");
         std::fs::write(&path, source).unwrap();
         let input: syn::DeriveInput = syn::parse_str("#[repr(u8)] enum E { A }").unwrap();
-        assert!(with_serde_repr_derives(&input, Some(&path)).is_none());
+        assert!(added(&input, Some(&path)).is_none());
     }
 
     /// R62-SMB0-BOM (pin, not a fix): a leading BOM does not move the
@@ -524,7 +526,7 @@ mod tests {
         let path = dir.path().join("lib.rs");
         std::fs::write(&path, format!("\u{feff}{source}")).unwrap();
         let input = enum_at(source, 0);
-        let found = with_serde_repr_derives(&input, Some(&path))
+        let found = added(&input, Some(&path))
             .expect("the BOM-prefixed source still names the first enum's derives");
         assert!(derives(&found.attrs, "Serialize_repr"));
     }
@@ -540,8 +542,8 @@ mod tests {
         let path = dir.path().join("lib.rs");
         std::fs::write(&path, source).unwrap();
         let input: syn::DeriveInput = syn::parse_str("#[repr(u8)] enum E { A }").unwrap();
-        assert!(ambiguous_declaration(&input, Some(&path)).is_none());
-        let copied = with_serde_repr_derives(&input, Some(&path)).expect("copied");
+        assert!(ambiguous_declaration(&input, &site(&input, Some(&path))).is_none());
+        let copied = added(&input, Some(&path)).expect("copied");
         assert!(derives(&copied.attrs, "Serialize_repr"));
     }
 
@@ -555,7 +557,7 @@ mod tests {
         let path = dir.path().join("lib.rs");
         std::fs::write(&path, "#[derive(Serialize_repr)] enum Other { A }").unwrap();
         let input: syn::DeriveInput = syn::parse_str("#[repr(u8)] enum Missing { A }").unwrap();
-        assert!(with_serde_repr_derives(&input, Some(&path)).is_none());
+        assert!(added(&input, Some(&path)).is_none());
     }
 
     /// R23-SM1: the same ambiguity WITH derives that differ is a compile error
@@ -588,7 +590,7 @@ mod tests {
             syn::parse_str("#[repr(u8)] enum E { A }").unwrap()
         };
         assert_eq!(
-            ambiguous_declaration(&input, Some(&path)).is_some(),
+            ambiguous_declaration(&input, &site(&input, Some(&path))).is_some(),
             expected
         );
     }
@@ -659,7 +661,7 @@ mod tests {
             });
         let mut input: syn::DeriveInput = item.into();
         input.attrs.retain(|attr| !attr.path().is_ident("derive"));
-        let defaulted = with_multipart_vec_defaults(&input, Some(&path)).map(|input| {
+        let defaulted = added(&input, Some(&path)).map(|input| {
             let syn::Data::Struct(data) = input.data else {
                 unreachable!()
             };
@@ -695,7 +697,7 @@ mod tests {
         crate::schema_macro::file_cache::bump_epoch();
         let item: syn::ItemStruct = syn::parse_str(source).unwrap();
         let input: syn::DeriveInput = item.clone().into();
-        assert!(with_multipart_vec_defaults(&input, Some(&path)).is_none());
+        assert!(added(&input, Some(&path)).is_none());
         let schema = crate::parser::schema::request_view::with_request_view(|| {
             crate::parser::schema::parse_struct_to_schema(
                 &item,
@@ -711,17 +713,17 @@ mod tests {
     #[test]
     fn multipart_vec_defaults_need_a_struct_and_a_file() {
         let input: syn::DeriveInput = syn::parse_str("enum E { A }").unwrap();
-        assert!(with_multipart_vec_defaults(&input, Some(Path::new("missing.rs"))).is_none());
+        assert!(added(&input, Some(Path::new("missing.rs"))).is_none());
         let input: syn::DeriveInput = syn::parse_str("struct S { v: Vec<u8> }").unwrap();
-        assert!(with_multipart_vec_defaults(&input, None).is_none());
-        assert!(with_multipart_vec_defaults(&input, Some(Path::new("missing.rs"))).is_none());
+        assert!(added(&input, None).is_none());
+        assert!(added(&input, Some(Path::new("missing.rs"))).is_none());
     }
 
     #[test]
     fn structs_and_missing_files_are_untouched() {
         let input: syn::DeriveInput = syn::parse_str("struct S;").unwrap();
-        assert!(with_serde_repr_derives(&input, Some(Path::new("missing.rs"))).is_none());
+        assert!(added(&input, Some(Path::new("missing.rs"))).is_none());
         let input: syn::DeriveInput = syn::parse_str("enum E { A }").unwrap();
-        assert!(with_serde_repr_derives(&input, None).is_none());
+        assert!(added(&input, None).is_none());
     }
 }

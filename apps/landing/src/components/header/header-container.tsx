@@ -11,6 +11,7 @@ export function HeaderContainer(props: ComponentProps<typeof Center>) {
   const { dimmed } = useSearchContext()
   return (
     <Center
+      as="header"
       backdropFilter={transparent ? 'blur(20px)' : 'none'}
       bg={transparent && !dimmed ? '#FFFFFF03' : '$containerBackground'}
       flexDir="column"

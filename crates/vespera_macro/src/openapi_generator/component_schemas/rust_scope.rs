@@ -12,7 +12,7 @@ use std::{
 
 use crate::schema_macro::cfg_eval::compiled_out;
 use crate::schema_macro::file_cache::is_file;
-use crate::schema_macro::module_scope::{FileLines, file_lines};
+use crate::schema_macro::module_scope::InlineChains;
 
 /// The crate-relative module path and Rust ident of the type a derive source
 /// identity (`file::Ident@line:column`) names.
@@ -35,7 +35,7 @@ pub(super) fn crate_path(source_identity: &str) -> Option<(Vec<String>, &str)> {
 #[derive(Default)]
 pub(super) struct CratePaths<'a> {
     file: &'a str,
-    of_file: Option<(Vec<String>, std::sync::Arc<FileLines>)>,
+    of_file: Option<(Vec<String>, InlineChains)>,
 }
 
 impl<'a> CratePaths<'a> {
@@ -52,10 +52,10 @@ impl<'a> CratePaths<'a> {
             // in: they fall back to the bare ident (`None`), like any identity
             // this cannot place.
             self.of_file =
-                file_modules(file).and_then(|modules| Some((modules, file_lines(file)?)));
+                file_modules(file).and_then(|modules| Some((modules, InlineChains::of(file)?)));
         }
-        let (modules, lines) = self.of_file.as_ref()?;
-        let modules = modules.iter().cloned().chain(lines.chain_at(line));
+        let (modules, inline) = self.of_file.as_ref()?;
+        let modules = modules.iter().cloned().chain(inline.at(line));
         Some((modules.collect(), ident.trim_start_matches("r#")))
     }
 }

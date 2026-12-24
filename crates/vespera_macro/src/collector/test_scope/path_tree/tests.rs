@@ -68,7 +68,7 @@ fn path_declarations_lists_a_looped_file_once() {
         return;
     };
     let src = dir.path().join("src");
-    let decls = finishes(move || walk_path_declarations(&src));
+    let decls = finishes(move || walk_path_declarations(&src, None));
     let routes_mod = Path::new("routes").join("mod.rs");
     let looped: Vec<&PathDecl> = decls
         .iter()
@@ -123,10 +123,10 @@ fn path_declarations_are_kept_until_a_file_changes() {
         ("src/routes.rs", "pub fn plain() {}\n"),
     ]);
     let src = dir.path().join("src");
-    let first = path_declarations(&src);
+    let first = path_declarations(&src, None);
     assert!(first.is_empty());
     file_cache::bump_epoch();
-    let again = path_declarations(&src);
+    let again = path_declarations(&src, None);
     assert!(std::rc::Rc::ptr_eq(&first, &again), "unchanged files: kept");
     std::fs::write(
         src.join("routes.rs"),
@@ -134,7 +134,7 @@ fn path_declarations_are_kept_until_a_file_changes() {
     )
     .unwrap();
     file_cache::bump_epoch();
-    let edited = path_declarations(&src);
+    let edited = path_declarations(&src, None);
     assert_eq!(edited.len(), 1, "the new `#[path]` module is found");
     assert!(edited[0].declarer.ends_with("routes.rs"));
 }

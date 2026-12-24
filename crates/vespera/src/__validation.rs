@@ -3,7 +3,7 @@
 //! When the `validation` feature is enabled, `#[derive(vespera::Schema)]`
 //! emits an `impl ::vespera::__validation::garde::Validate` block.  The
 //! impl body calls `::vespera::__validation::garde::rules::*::apply` and
-//! constructs paths via `::vespera::__validation::garde::util::nested_path!`.
+//! hands each result to `field`, which reports it at the field's path.
 //!
 //! Going through this `__validation` facade keeps two guarantees:
 //!
@@ -80,29 +80,75 @@ pub trait RangeBound: Sized + PartialOrd {
     fn admits_max(bound: f64) -> bool;
 }
 
-/// Record `error` at the path `path` builds: the failure branch of every
-/// rule a `#[derive(Schema)]` `Validate` impl checks.
+/// Reports what a rule says about the field `name` of the value at `parent`: the
+/// call each rule of a `#[derive(Schema)]` `Validate` impl is.
 ///
-/// Out of line and cold, so each emitted rule keeps only its check plus a
-/// call here instead of an inlined path build + `Report::append`; the
-/// generated `validate_into` stays small and its passing path straight.
-/// Non-generic (a `dyn` path builder), so one copy serves every field.
+/// Passing is one test here; failing is out of line and cold (`append`), so the
+/// generated `validate_into` holds neither a path nor a report of its own.
+#[inline]
+pub fn field(
+    report: &mut garde::Report,
+    parent: &mut dyn FnMut() -> garde::Path,
+    name: &'static str,
+    checked: garde::Result,
+) {
+    if let Err(error) = checked {
+        append(report, parent, Some(name), error);
+    }
+}
+
+/// [`field`] for a flattened field and the field of a transparent struct, whose errors
+/// keep the parent's path.
+#[inline]
+pub fn flattened(
+    report: &mut garde::Report,
+    parent: &mut dyn FnMut() -> garde::Path,
+    checked: garde::Result,
+) {
+    if let Err(error) = checked {
+        append(report, parent, None, error);
+    }
+}
+
+/// The failure branch of every rule. Non-generic (a `dyn` path builder), so one copy
+/// serves every field.
 #[cold]
 #[inline(never)]
-pub fn report_error(
+fn append(
     report: &mut garde::Report,
-    path: &mut dyn FnMut() -> garde::Path,
+    parent: &mut dyn FnMut() -> garde::Path,
+    name: Option<&'static str>,
     error: garde::Error,
 ) {
-    report.append(path(), error);
+    let mut path = parent();
+    if let Some(name) = name {
+        path = path.join(name);
+    }
+    report.append(path, error);
+}
+
+/// The path of the field `name` of the value at `parent`, for a `dive` into it: built by
+/// the first error below it, then kept for the others.
+pub fn nested<'a>(
+    parent: &'a mut dyn FnMut() -> garde::Path,
+    name: &'static str,
+) -> impl FnMut() -> garde::Path + 'a {
+    let mut path = None;
+    move || path.get_or_insert_with(|| parent().join(name)).clone()
+}
+
+/// `refusal` when a check that comes before a rule has one, else what the rule says.
+#[inline]
+pub fn refused_first(refusal: Option<garde::Error>, checked: garde::Result) -> garde::Result {
+    refusal.map_or(checked, Err)
 }
 
 // The regex of a `#[schema(pattern = "...")]` rule: built by the builder the
 // macro checked it with (`vespera_core::pattern::build`: ECMA-262 classes,
-// shared limits), and a compile failure that neither panics nor poisons the
-// emitted `LazyLock`.
+// shared limits), on the first value it checks, once per distinct pattern; a
+// compile failure does not panic.
 mod pattern;
-pub use pattern::{PATTERN_DFA_SIZE_LIMIT, compile_pattern, ecma_pattern};
+pub use pattern::{PATTERN_DFA_SIZE_LIMIT, Pattern, compile_pattern, ecma_pattern};
 
 /// The error for a fractional `minimum` / `maximum` no value of the field's
 /// (aliased) type can satisfy, checked before `garde`'s `range` rule so the
@@ -342,6 +388,46 @@ impl RangeBound for f32 {
 #[cfg(test)]
 mod tests {
     use super::RangeBound;
+
+    /// Where a rule's error is reported: under the field, at the parent's own path for a
+    /// flattened one, and under the field once more for a value below it.
+    #[test]
+    fn a_failed_rule_is_reported_at_its_path() {
+        use garde::{Error, Path, Report};
+        let mut report = Report::new();
+        let mut asked = 0;
+        let parent = &mut || {
+            asked += 1;
+            Path::new("order")
+        };
+        super::field(&mut report, parent, "id", Ok(()));
+        super::flattened(&mut report, parent, Ok(()));
+        super::field(&mut report, parent, "id", Err(Error::new("one")));
+        super::flattened(&mut report, parent, Err(Error::new("two")));
+        // The path below a field is built once, by the first error that asks.
+        let mut below = super::nested(parent, "lines");
+        assert_eq!(below().to_string(), "order.lines");
+        report.append(below().join(3), Error::new("three"));
+        drop(below);
+        assert_eq!(asked, 3, "a passing rule builds no path");
+        assert_eq!(
+            report.to_string(),
+            "order.id: one\norder: two\norder.lines[3]: three\n"
+        );
+    }
+
+    #[test]
+    fn a_refusal_comes_before_what_the_rule_says() {
+        use garde::Error;
+        let (refusal, error) = (|| Some(Error::new("refused")), || Err(Error::new("rule")));
+        let says = |refusal, checked| {
+            super::refused_first(refusal, checked).map_err(|error| error.to_string())
+        };
+        assert_eq!(says(None, Ok(())), Ok(()));
+        assert_eq!(says(None, error()), Err("rule".to_owned()));
+        assert_eq!(says(refusal(), Ok(())), Err("refused".to_owned()));
+        assert_eq!(says(refusal(), error()), Err("refused".to_owned()));
+    }
 
     /// Integers round inward (saturating), floats keep the bound.
     #[test]

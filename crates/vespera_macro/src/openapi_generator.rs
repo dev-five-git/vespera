@@ -147,9 +147,9 @@ pub fn shared_ident_key(
     let mut key = shared.key_material(structs.iter().copied(), route_files.is_some());
     let layout = route_files.and_then(|_| crate::schema_macro::crate_layout::crate_layout());
     if let (Some((files, routes)), Some(layout)) = (route_files, layout) {
-        let modules: Vec<Vec<String>> = files
+        let modules: Vec<(&std::path::Path, Vec<String>)> = files
             .iter()
-            .map(|file| layout.module_path_of(file))
+            .map(|file| (*file, layout.module_path_of(file)))
             .collect();
         key.extend(resolutions_in(&shared, &modules));
         let module_of = |file: &std::path::Path| layout.module_path_of(file);

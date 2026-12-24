@@ -219,9 +219,7 @@ fn parse_range_arg(rules: &mut GardeRules, arg: &ParseNestedMeta<'_>) -> syn::Re
     // A bound that is not a finite literal (`1e999` overflows to infinity)
     // is never documented: a non-finite number cannot be serialized.
     let expr = strip_groups(arg.value()?.parse()?);
-    let value = expr_to_f64(expr.clone())
-        .ok()
-        .filter(|value| value.is_finite());
+    let value = expr_to_f64(&expr).ok().filter(|value| value.is_finite());
     // Garde applies every `range` rule (each is a separate check), so the
     // tightest literal bound wins: the larger minimum, the smaller maximum. A
     // non-literal or non-finite bound has no usable static value and leaves

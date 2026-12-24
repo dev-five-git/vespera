@@ -311,7 +311,7 @@ pub(super) fn process_default_functions_in<'m>(
             let resolved = function_index
                 .as_ref()
                 .and_then(|index| find_function_in_index(index, &default_info))
-                .and_then(extract_default_value_from_function);
+                .and_then(|function| extract_default_value_from_function(&function.block));
             if let Some(default_value) = resolved {
                 set_property_default(properties, &field_name, default_value);
             }
@@ -588,28 +588,18 @@ fn find_function_in_index<'a>(
 /// - 42 -> 42
 /// - true -> true
 /// - vec![] -> []
-pub fn extract_default_value_from_function(func: &syn::ItemFn) -> Option<serde_json::Value> {
+pub fn extract_default_value_from_function(body: &syn::Block) -> Option<serde_json::Value> {
     // Only the function's LAST statement can supply the value. An earlier
     // literal statement is not the result, and a `return` / branch before it
     // (`if flag { return 1; } 3`) means the literal is not the only outcome.
-    let (last, rest) = func.block.stmts.split_last()?;
-    if rest.iter().any(may_exit_early) {
-        return None;
-    }
-    let syn::Stmt::Expr(expr, _) = last else {
-        return None;
-    };
-    // Direct expression (like "value".to_string())
-    if let Some(value) = extract_value_from_expr(expr) {
-        return Some(value);
-    }
-    // Or a return statement
-    if let syn::Expr::Return(ret) = expr
-        && let Some(expr) = &ret.expr
-    {
-        return extract_value_from_expr(expr);
-    }
-    None
+    let (last, rest) = body.stmts.split_last()?;
+    let value = match last {
+        syn::Stmt::Expr(syn::Expr::Return(ret), _) => extract_value_from_expr(ret.expr.as_ref()?),
+        // Direct expression (like "value".to_string())
+        syn::Stmt::Expr(expr, _) => extract_value_from_expr(expr),
+        _ => None,
+    }?;
+    (!rest.iter().any(may_exit_early)).then_some(value)
 }
 
 /// Whether `stmt` contains anything that can leave the function body before

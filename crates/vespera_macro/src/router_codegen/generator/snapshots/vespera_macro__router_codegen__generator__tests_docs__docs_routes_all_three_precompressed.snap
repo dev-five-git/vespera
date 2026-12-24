@@ -8,12 +8,10 @@ fn create_app() {
         const __VESPERA_GZIP: vespera::__docs::Precompressed = vespera::__docs::Precompressed::parse(
             include_bytes!("target/vespera/vespera_gzip-app-0123456789abcdef.bin"),
         );
-        vespera::axum::Router::new()
-            .route(
+        vespera::__router::routes()
+            .get(
                 "/docs",
-                vespera::axum::routing::get(|
-                    __vespera_request: vespera::axum::extract::Request|
-                async move {
+                |__vespera_request: vespera::axum::extract::Request| async move {
                     static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
                     let __vespera_gzip = vespera::__docs::Gzip::Static(
                         __VESPERA_GZIP.swagger_ui,
@@ -32,13 +30,11 @@ fn create_app() {
                             || (vespera::docs::swagger_ui_html(__VESPERA_SPEC)).into(),
                             __vespera_gzip,
                         )
-                }),
+                },
             )
-            .route(
+            .get(
                 "/redoc",
-                vespera::axum::routing::get(|
-                    __vespera_request: vespera::axum::extract::Request|
-                async move {
+                |__vespera_request: vespera::axum::extract::Request| async move {
                     static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
                     let __vespera_gzip = vespera::__docs::Gzip::Static(
                         __VESPERA_GZIP.redoc,
@@ -57,13 +53,11 @@ fn create_app() {
                             || (vespera::docs::redoc_html(__VESPERA_SPEC)).into(),
                             __vespera_gzip,
                         )
-                }),
+                },
             )
-            .route(
+            .get(
                 "/openapi.json",
-                vespera::axum::routing::get(|
-                    __vespera_request: vespera::axum::extract::Request|
-                async move {
+                |__vespera_request: vespera::axum::extract::Request| async move {
                     static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
                     let __vespera_gzip = vespera::__docs::Gzip::Static(
                         __VESPERA_GZIP.spec,
@@ -82,7 +76,8 @@ fn create_app() {
                             || (__VESPERA_SPEC).into(),
                             __vespera_gzip,
                         )
-                }),
+                },
             )
+            .into_router()
     }
 }

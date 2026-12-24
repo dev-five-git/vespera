@@ -487,6 +487,7 @@ fn declared_cfg(chains: &[Vec<String>]) -> Vec<String> {
 /// `#![cfg(..)]` gates every `mod` it declares, as an outer `#[cfg(..)]` on
 /// each would, so `file_facts` adds those predicates to each.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct DeclaredMod {
     name: String,
     path: Option<String>,

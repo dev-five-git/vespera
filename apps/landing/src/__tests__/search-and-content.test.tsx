@@ -1,12 +1,14 @@
-import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterEach, describe, expect, it } from 'bun:test'
 import { act, fireEvent, render, waitFor } from 'bun-test-env-dom'
 import { useEffect } from 'react'
 
 import { sourceUrlForPath } from '@/app/documentation/_components/edit'
-import { MarkdownParser } from '@/components/markdown-parser'
-import * as markdownParse from '@/components/markdown-parser/parse'
 import { buildSearchHref } from '@/components/search/form'
-import { escapeRegExp, splitByQuery } from '@/components/search/highlight'
+import {
+  escapeRegExp,
+  excerpt,
+  splitByQuery,
+} from '@/components/search/highlight'
 import {
   Provider as SearchProvider,
   SearchContext,
@@ -60,6 +62,27 @@ describe('search highlighting', () => {
     )
 
     return waitFor(() => expect(getByText('Use (parens) and ?')).toBeTruthy())
+  })
+
+  it('shows the part of the page that matches, not the start of the page', async () => {
+    const page = Array.from({ length: 40 }, (_, i) => `line ${i}`)
+    page[30] = `${'some words '.repeat(60)}the timeout of a dispatch`
+    jsonFetch([{ title: 'Limits', text: page.join('\n'), url: '/limits' }])
+
+    const { getByText } = render(
+      <SearchContext.Provider value={searchValue('Timeout')}>
+        <SearchResult />
+      </SearchContext.Provider>,
+    )
+
+    const match = await waitFor(() => getByText('timeout'))
+    // The panel cuts the text off after six lines, so the match has to be near
+    // the start: here two lines into the long line that holds it.
+    const shown = match.parentElement!.textContent
+    expect(shown).toStartWith('… ')
+    expect(shown.indexOf('timeout')).toBeLessThan(150)
+    expect(shown).toContain('the timeout of a dispatch\nline 31')
+    expect(shown).not.toContain('line 29')
   })
 
   it('ignores a response for an older query', async () => {
@@ -145,60 +168,27 @@ describe('search loading state', () => {
   })
 })
 
-describe('MarkdownParser', () => {
-  it('drops a slow parse that finishes after a newer markdown', async () => {
-    const realParse = markdownParse.parseMarkdownToText
-    // The slow parse stays pending until the test releases it, so it finishes
-    // strictly after the newer markdown has been shown.
-    let releaseSlow!: (text: string) => void
-    const slowParse = new Promise<string>((resolve) => {
-      releaseSlow = resolve
-    })
-    const parseSpy = spyOn(
-      markdownParse,
-      'parseMarkdownToText',
-    ).mockImplementation((markdown) =>
-      markdown === 'slow body' ? slowParse : realParse(markdown),
+describe('excerpt', () => {
+  it('starts with the line of the first match', () => {
+    expect(excerpt('one\ntwo\nthree TWO\nfour', 'two')).toBe(
+      'two\nthree TWO\nfour',
     )
-
-    try {
-      const probe = (markdown: string) => (
-        <MarkdownParser
-          markdown={markdown}
-          render={(content) => <p data-testid="out">{content}</p>}
-        />
-      )
-
-      const { rerender, getByTestId } = render(probe('slow body'))
-      rerender(probe('fast body'))
-
-      await waitFor(() =>
-        expect(getByTestId('out').textContent).toBe('fast body'),
-      )
-      await act(async () => {
-        releaseSlow('slow body')
-      })
-
-      expect(getByTestId('out').textContent).toBe('fast body')
-    } finally {
-      parseSpy.mockRestore()
-    }
-  })
-})
-
-describe('search snippet text', () => {
-  it('separates adjacent blocks instead of fusing their words', async () => {
-    const text = await markdownParse.parseMarkdownToText(
-      '# Route Attribute & Extractors\n\nThe body text.',
-    )
-    expect(text).toBe('Route Attribute & Extractors\nThe body text.')
+    expect(excerpt('one\ntwo', 'ONE')).toBe('one\ntwo')
   })
 
-  it('puts each list item on its own line', async () => {
-    const text = await markdownParse.parseMarkdownToText(
-      '* alpha\n* beta\n\nGamma',
-    )
-    expect(text).toBe('alpha\nbeta\nGamma')
+  it('starts with the page when only the title matches', () => {
+    expect(excerpt('one\ntwo', 'title')).toBe('one\ntwo')
+  })
+
+  it('starts with a whole word when the match stands far into its line', () => {
+    const line = 'word '.repeat(100) + '(match) after'
+    const shown = excerpt(`before\n${line}\nnext`, '(match)')
+    expect(shown).toMatch(/^… (word )+\(match\) after\nnext$/)
+    expect(shown.indexOf('(match)')).toBeLessThan(110)
+  })
+
+  it('is short, however long the page is', () => {
+    expect(excerpt('word '.repeat(10_000), 'word')).toHaveLength(1000)
   })
 })
 

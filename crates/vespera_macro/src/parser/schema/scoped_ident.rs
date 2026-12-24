@@ -45,7 +45,8 @@ pub fn registry_keys(modules: &[impl AsRef<str>], ident: &str) -> Vec<String> {
 /// leading `::`, which names no type of this crate.
 #[must_use]
 pub fn lookup_key(path: &syn::Path) -> Option<String> {
-    if path.leading_colon.is_some() {
+    // Most paths are a bare ident: there is nothing to read.
+    if path.leading_colon.is_some() || path.segments.len() < 2 {
         return None;
     }
     let mut segments: Vec<String> = path

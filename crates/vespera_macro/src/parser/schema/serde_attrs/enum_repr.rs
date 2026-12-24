@@ -23,10 +23,16 @@ pub enum SerdeEnumRepr {
 /// - `#[serde(untagged)]` → Untagged
 /// - No relevant attributes → `ExternallyTagged` (default)
 pub fn extract_enum_repr(attrs: &[syn::Attribute]) -> SerdeEnumRepr {
-    let tag = extract_tag(attrs);
-    let content = extract_content(attrs);
-    let untagged = extract_untagged(attrs);
+    super::SerdeKeys::of(attrs).enum_repr()
+}
 
+/// The representation the container's `tag`, `content` and `untagged` keys
+/// choose.
+pub(super) fn enum_repr(
+    tag: Option<String>,
+    content: Option<String>,
+    untagged: bool,
+) -> SerdeEnumRepr {
     if untagged {
         SerdeEnumRepr::Untagged
     } else if let Some(tag_name) = tag {

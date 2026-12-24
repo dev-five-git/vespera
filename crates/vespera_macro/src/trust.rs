@@ -32,13 +32,13 @@
 use std::time::{Duration, SystemTime};
 
 /// FNV-1a 64 offset basis and prime (the published constants).
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 /// FNV-1a 64 of `bytes`, continuing from `state`. The algorithm is fixed by
 /// its specification, so a value stored in a record means the same on every
 /// toolchain (`DefaultHasher`'s algorithm is unspecified across Rust releases).
-fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
+pub fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(state, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
     })

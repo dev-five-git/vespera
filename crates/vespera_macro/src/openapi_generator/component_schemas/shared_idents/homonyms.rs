@@ -18,14 +18,14 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 
 use super::{declared_ident, is_foreign_root, source_file};
+use crate::collector::{FileScope, Import};
 use crate::metadata::StructMetadata;
 use crate::openapi_generator::component_schemas::request_types::is_word;
 use crate::openapi_generator::component_schemas::rust_scope::CratePaths;
 use crate::route_impl::StoredRouteInfo;
-use crate::schema_macro::module_scope::{FileLines, Import, file_lines, file_module, module_scope};
+use crate::schema_macro::module_scope::{file_module, inline_chain_in, module_scope};
 
 /// The names of `structs` undocumented types go by too, sorted, each with the
 /// documented type of that name. `idents` holds each Rust ident with the index of
@@ -83,7 +83,7 @@ pub(super) fn homonyms<'a>(
         if next_path(&meta.definition, 0).is_some()
             && let Some(scope) = source_file(meta).and_then(|file| scopes.get(Path::new(file)))
         {
-            let chain = line_of(meta).map(|line| scope.lines.chain_at(line));
+            let chain = line_of(meta).and_then(|line| inline_chain_in(scope.file, line));
             finder.check_written(&meta.definition, scope, &chain.unwrap_or_default());
         }
     }
@@ -100,23 +100,23 @@ fn line_of(meta: &StructMetadata) -> Option<usize> {
 /// What the paths written in one file start at.
 pub(super) struct Scope<'a> {
     file: &'a Path,
-    lines: Arc<FileLines>,
+    names: FileScope,
     module: OnceCell<Option<Vec<String>>>,
 }
 
 impl<'a> Scope<'a> {
-    /// `None` for a file that cannot be read or parsed.
+    /// `None` for a file that cannot be read.
     pub(super) fn of(file: &'a Path) -> Option<Self> {
         Some(Self {
             file,
-            lines: file_lines(file)?,
+            names: FileScope::of(file)?,
             module: OnceCell::new(),
         })
     }
 
     /// What the `use` items and `type` aliases of the file bind.
     pub(super) fn imports(&self) -> &[Import] {
-        &self.lines.imports
+        self.names.imports()
     }
 
     /// `path`, written in the inline module `chain` of the file, from the crate
@@ -203,18 +203,20 @@ impl Finder<'_, '_> {
     }
 
     /// [`Self::check`] of the types the file of `scope` declares outside its
-    /// inline modules. Most are the documented type of their name: the file and
-    /// line of that one tell.
+    /// inline modules. Most are the documented type of their name, which its own
+    /// place in the file tells.
     fn check_declared(&mut self, scope: &Scope<'_>) {
-        for (name, line, chain) in &scope.lines.items {
+        for name in scope.names.types() {
             let Some(&index) = self.names.get(name.as_str()) else {
                 continue;
             };
             let meta = self.structs[index];
-            let itself = line_of(meta) == Some(*line)
-                && source_file(meta).is_some_and(|file| Path::new(file) == scope.file);
-            if !itself && chain.is_empty() {
-                self.check(name, &["self".to_string(), name.clone()], scope, chain);
+            let itself = source_file(meta).is_some_and(|file| Path::new(file) == scope.file)
+                && line_of(meta)
+                    .and_then(|line| inline_chain_in(scope.file, line))
+                    .is_some_and(|chain| chain.is_empty());
+            if !itself {
+                self.check(name, &["self".to_string(), name.clone()], scope, &[]);
             }
         }
     }
@@ -247,13 +249,14 @@ fn leads_elsewhere(path: &[String], documented: &[&str]) -> bool {
         let Some((name, owner)) = path.split_last() else {
             return false;
         };
-        let Some(scope) = module_scope(owner) else {
+        let Some(named) = module_scope(owner).and_then(|scope| scope.type_path(name)) else {
             return false;
         };
-        let Some(import) = scope.imports.get(name).and_then(|paths| paths.last()) else {
-            return scope.locals.contains(name);
-        };
-        if !seen.insert(std::mem::replace(&mut path, import.clone())) {
+        // The module declares it itself.
+        if named == path {
+            return true;
+        }
+        if !seen.insert(std::mem::replace(&mut path, named)) {
             return false;
         }
     }

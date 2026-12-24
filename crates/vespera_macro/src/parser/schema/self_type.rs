@@ -95,31 +95,35 @@ fn type_names_self(ty: &syn::Type) -> bool {
 /// Whether a type `attrs` name (see [`attribute_types`]) mentions `Self`.
 /// Such a type is spelled by a `Self` ident of the attribute's tokens
 /// (`value_type = Self`) or inside one of its string literals (`into =
-/// "Self"`), so an attribute whose tokens hold neither is never parsed.
+/// "Self"`), so an attribute whose text holds neither is never parsed.
 fn attributes_name_self(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let syn::Meta::List(list) = &attr.meta else {
             return false;
         };
-        tokens_mention_self(list.tokens.clone())
+        (list.path.is_ident("schema") || list.path.is_ident("serde"))
+            && may_spell_self(&list.tokens)
             && attribute_types(std::slice::from_ref(attr))
                 .iter()
                 .any(type_names_self)
     })
 }
 
-/// Whether `tokens` hold a `Self` ident or a literal that may spell `Self`
-/// (it contains `Self`, or an escape that could produce it).
-fn tokens_mention_self(tokens: proc_macro2::TokenStream) -> bool {
-    tokens.into_iter().any(|tree| match tree {
-        proc_macro2::TokenTree::Ident(ident) => ident == "Self",
-        proc_macro2::TokenTree::Literal(literal) => {
-            let text = literal.to_string();
-            text.contains("Self") || text.contains('\\')
+/// Whether the text of `tokens` contains `Self`, or an escape that could
+/// produce it. The text is searched as it is written, never collected: every
+/// attribute of every conversion is asked, and walking the tokens copies them.
+fn may_spell_self(tokens: &proc_macro2::TokenStream) -> bool {
+    struct Search(bool);
+    impl std::fmt::Write for Search {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 |= text.contains("Self") || text.contains('\\');
+            Ok(())
         }
-        proc_macro2::TokenTree::Group(group) => tokens_mention_self(group.stream()),
-        proc_macro2::TokenTree::Punct(_) => false,
-    })
+    }
+    let mut search = Search(false);
+    // (Writing into `Search` cannot fail.)
+    let _ = std::fmt::Write::write_fmt(&mut search, format_args!("{tokens}"));
+    search.0
 }
 
 /// Records whether any visited type path is a `Self` path.

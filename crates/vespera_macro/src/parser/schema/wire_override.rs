@@ -38,7 +38,7 @@ use vespera_core::schema::{Schema, SchemaRef};
 use super::{
     schema_attrs::{SchemaConstraints, extract_schema_constraints},
     serde_attrs::{
-        SerdeSide, SerdeSkipFlags, extract_codec_module, extract_container_conversion,
+        FieldCodec, SerdeKeys, SerdeSide, extract_codec_module, extract_container_conversion,
         extract_field_codec, extract_serde_skip_flags,
     },
     type_schema::parse_type_to_schema_ref,
@@ -129,6 +129,31 @@ pub fn field_schema_ref(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> SchemaRef {
+    // Read only when neither override decides.
+    let codec = if constraints.value_type.is_some() || constraints.is_any() {
+        FieldCodec::default()
+    } else {
+        extract_field_codec(&field.attrs)
+    };
+    codec_field_schema_ref(
+        field,
+        codec,
+        constraints,
+        side,
+        known_schemas,
+        struct_definitions,
+    )
+}
+
+/// [`field_schema_ref`] of a field whose `codec` the caller has read.
+pub(super) fn codec_field_schema_ref(
+    field: &syn::Field,
+    codec: FieldCodec,
+    constraints: &SchemaConstraints,
+    side: SerdeSide,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> SchemaRef {
     // `value_type` always wins; then `#[schema(any)]` is the "any JSON value"
     // (`{}`) escape hatch.
     if let Some(value_type) = &constraints.value_type {
@@ -137,7 +162,7 @@ pub fn field_schema_ref(
     if constraints.is_any() {
         return SchemaRef::Inline(Box::default());
     }
-    match codec_wire(field, side) {
+    match codec_wire(field, codec, side) {
         CodecWire::RustType => {
             parse_type_to_schema_ref(&field.ty, known_schemas, struct_definitions)
         }
@@ -168,16 +193,16 @@ pub fn field_documented_type(
     if constraints.is_any() {
         return None;
     }
-    match codec_wire(field, side) {
+    match codec_wire(field, extract_field_codec(&field.attrs), side) {
         CodecWire::RustType => Some(field.ty.clone()),
         CodecWire::Documented(ty) => Some(*ty),
         CodecWire::Unknown => None,
     }
 }
 
-/// What the custom serde codec of `field` documents on `side`.
-pub fn codec_wire(field: &syn::Field, side: SerdeSide) -> CodecWire {
-    if !extract_field_codec(&field.attrs).custom_for(side) {
+/// What the custom serde `codec` of `field` documents on `side`.
+pub fn codec_wire(field: &syn::Field, codec: FieldCodec, side: SerdeSide) -> CodecWire {
+    if !codec.custom_for(side) {
         return CodecWire::RustType;
     }
     if let Some(wire) = table_wire(&extract_codec_module(&field.attrs, side)) {
@@ -194,47 +219,40 @@ pub fn codec_wire(field: &syn::Field, side: SerdeSide) -> CodecWire {
     CodecWire::Unknown
 }
 
-/// Whether the field's custom serde function on `side` changes its shape: a
-/// `with` / `serialize_with` / `deserialize_with` on that side. `value_type` /
-/// `#[schema(any)]` are the caller's to check.
-pub fn codec_applies(attrs: &[syn::Attribute], side: SerdeSide) -> bool {
-    extract_field_codec(attrs).custom_for(side)
-}
-
-/// The documented type of `field` on `side` as tokens, `None` when it is
-/// [`CodecWire::Unknown`]. Two views whose tokens differ document different
-/// schemas for the field.
-pub fn documented_tokens(field: &syn::Field, side: SerdeSide) -> Option<String> {
-    match codec_wire(field, side) {
+/// The documented type of `field` (with `codec`) on `side` as tokens, `None`
+/// when it is [`CodecWire::Unknown`]. Two views whose tokens differ document
+/// different schemas for the field.
+pub fn documented_tokens(field: &syn::Field, codec: FieldCodec, side: SerdeSide) -> Option<String> {
+    match codec_wire(field, codec, side) {
         CodecWire::RustType => Some(field.ty.to_token_stream().to_string()),
         CodecWire::Documented(ty) => Some(ty.to_token_stream().to_string()),
         CodecWire::Unknown => None,
     }
 }
 
-/// The compile error for `field` (named `name` in the message) whose codec on
-/// either side has an unknown wire shape and no `value_type` / `any` override.
-/// Spanned on the `#[serde(..)]` attribute holding the codec.
-pub fn unknown_codec_error(
+/// The compile error for `field` (named `name` in the message) whose `codec` on
+/// one of `sides` has an unknown wire shape and no `value_type` / `any`
+/// override. Spanned on the `#[serde(..)]` attribute holding the codec.
+fn unknown_codec_error(
     field: &syn::Field,
-    name: &str,
+    codec: FieldCodec,
+    name: impl Fn() -> String,
     sides: &[SerdeSide],
 ) -> Option<syn::Error> {
+    let side = sides
+        .iter()
+        .copied()
+        .find(|side| matches!(codec_wire(field, codec, *side), CodecWire::Unknown))?;
     let constraints = extract_schema_constraints(&field.attrs);
     if constraints.is_any() || constraints.value_type.is_some() {
         return None;
     }
-    sides
+    field
+        .attrs
         .iter()
-        .copied()
-        .find(|side| matches!(codec_wire(field, *side), CodecWire::Unknown))
-        .and_then(|side| {
-            field
-                .attrs
-                .iter()
-                .find(|attr| codec_applies(std::slice::from_ref(attr), side))
-        })
+        .find(|attr| extract_field_codec(std::slice::from_ref(attr)).custom_for(side))
         .map(|attr| {
+            let name = name();
             syn::Error::new_spanned(
                 attr,
                 format!(
@@ -251,68 +269,59 @@ or `serde_json::Value` for any JSON)"
 /// container `#[schema(value_type = T)]` documents the whole type, so its
 /// fields are never documented and never an error.
 pub fn derive_codec_error(input: &syn::DeriveInput) -> Option<syn::Error> {
-    if extract_schema_constraints(&input.attrs)
-        .value_type
-        .is_some()
-    {
-        return None;
-    }
-    // A container `into` / `from` (or `try_from`) replaces that side: serde
-    // never runs the field codecs there, so only the other side can need one.
-    let sides: Vec<SerdeSide> = [SerdeSide::Serialize, SerdeSide::Deserialize]
-        .into_iter()
-        .filter(|side| container_override_type(&input.attrs, *side).is_none())
-        .collect();
-    if sides.is_empty() {
-        return None;
-    }
-    // `flags` are the skips of the variant holding `fields` (none for a struct).
-    let first_error = |fields: &syn::Fields, prefix: &dyn Fn() -> String, flags: SerdeSkipFlags| {
-        let variant_sides = sides_serde_runs(&sides, flags);
-        // A field without attributes has no codec (and no override): never an
-        // error, so its name is not even spelled.
-        let attributed = fields.iter().enumerate();
-        attributed
-            .filter(|(_, field)| !field.attrs.is_empty())
-            .find_map(|(index, field)| {
-                // A side that skips the field never runs its codec, so only the
-                // sides that do can need a wire shape (none: no error).
-                let field_sides =
-                    sides_serde_runs(&variant_sides, extract_serde_skip_flags(&field.attrs));
+    let first_error = |fields: &syn::Fields, variant: Option<&syn::Variant>| {
+        fields.iter().enumerate().find_map(|(index, field)| {
+            // Most fields have no codec: one read of their serde attributes is
+            // all they cost, and the container is not read for them.
+            let codec = extract_field_codec(&field.attrs);
+            if codec == FieldCodec::default() {
+                return None;
+            }
+            // A side that skips the variant or the field never runs the codec,
+            // so only the sides that do can need a wire shape (none: no error).
+            let mut sides = codec_sides(&input.attrs);
+            for attrs in variant
+                .map(|variant| &variant.attrs)
+                .into_iter()
+                .chain([&field.attrs])
+            {
+                let flags = extract_serde_skip_flags(attrs);
+                sides.retain(|side| !flags.skipped_on(*side));
+            }
+            let name = || {
                 let name = field
                     .ident
                     .as_ref()
                     .map_or_else(|| index.to_string(), ToString::to_string);
-                unknown_codec_error(field, &format!("{}{name}", prefix()), &field_sides)
-            })
+                variant.map_or_else(
+                    || name.clone(),
+                    |variant| format!("{}::{name}", variant.ident),
+                )
+            };
+            unknown_codec_error(field, codec, name, &sides)
+        })
     };
     match &input.data {
-        syn::Data::Struct(data) => {
-            first_error(&data.fields, &String::new, SerdeSkipFlags::default())
-        }
-        syn::Data::Enum(data) => data.variants.iter().find_map(|variant| {
-            first_error(
-                &variant.fields,
-                &|| format!("{}::", variant.ident),
-                extract_serde_skip_flags(&variant.attrs),
-            )
-        }),
+        syn::Data::Struct(data) => first_error(&data.fields, None),
+        syn::Data::Enum(data) => data
+            .variants
+            .iter()
+            .find_map(|variant| first_error(&variant.fields, Some(variant))),
         syn::Data::Union(_) => None,
     }
 }
 
-/// The sides of `sides` on which serde runs the codec of a field or variant
-/// with `flags`: a side that skips it (`skip`, or `skip_serializing` /
-/// `skip_deserializing`) never writes or reads it, so its codec never runs.
-fn sides_serde_runs(sides: &[SerdeSide], flags: SerdeSkipFlags) -> Vec<SerdeSide> {
-    let skipped = |side: &SerdeSide| match side {
-        SerdeSide::Serialize => flags.skip || flags.skip_serializing,
-        SerdeSide::Deserialize => flags.skip || flags.skip_deserializing,
-    };
-    sides
-        .iter()
-        .copied()
-        .filter(|side| !skipped(side))
+/// The sides on which serde runs the field codecs of a container with `attrs`:
+/// none under `#[schema(value_type = T)]` (it documents the whole type), and not
+/// a side `into` / `from` (or `try_from`) replaces.
+fn codec_sides(attrs: &[syn::Attribute]) -> Vec<SerdeSide> {
+    if extract_schema_constraints(attrs).value_type.is_some() {
+        return Vec::new();
+    }
+    let keys = SerdeKeys::of(attrs);
+    [SerdeSide::Serialize, SerdeSide::Deserialize]
+        .into_iter()
+        .filter(|side| keys.conversion(*side).is_none())
         .collect()
 }
 
@@ -326,9 +335,16 @@ pub fn container_override_type(attrs: &[syn::Attribute], side: SerdeSide) -> Opt
         .or_else(|| extract_container_conversion(attrs, side))
 }
 
-/// [`container_override_type`] for the view currently being built.
-pub fn current_container_override(attrs: &[syn::Attribute]) -> Option<syn::Type> {
-    container_override_type(attrs, super::request_view::current_side())
+/// [`container_override_type`] for the view currently being built, from the
+/// container's serde `keys` and its `#[schema(..)]` `constraints`.
+pub(super) fn current_container_override<'a>(
+    keys: &'a SerdeKeys,
+    constraints: &'a SchemaConstraints,
+) -> Option<&'a syn::Type> {
+    constraints.value_type.as_ref().map_or_else(
+        || keys.conversion(super::request_view::current_side()),
+        |value_type| Some(&value_type.0),
+    )
 }
 
 /// A type text from [`CODEC_TABLE`] or a constant string type.
@@ -497,13 +513,13 @@ mod tests {
             |side| container_override_type(&attrs, side).map(|ty| ty.to_token_stream().to_string());
         assert_eq!(render(SerdeSide::Serialize).as_deref(), serialize);
         assert_eq!(render(SerdeSide::Deserialize).as_deref(), deserialize);
-        assert_eq!(
-            current_container_override(&attrs).map(|ty| ty.to_token_stream().to_string()),
-            serialize.map(str::to_string)
-        );
-        let in_request = super::super::request_view::with_request_view(|| {
-            current_container_override(&attrs).map(|ty| ty.to_token_stream().to_string())
-        });
+        let (keys, constraints) = (SerdeKeys::of(&attrs), extract_schema_constraints(&attrs));
+        let current = || {
+            current_container_override(&keys, &constraints)
+                .map(|ty| ty.to_token_stream().to_string())
+        };
+        assert_eq!(current().as_deref(), serialize);
+        let in_request = super::super::request_view::with_request_view(current);
         assert_eq!(in_request.as_deref(), deserialize);
     }
 
@@ -581,7 +597,8 @@ mod tests {
     }
 
     fn wire_tokens(src: &str, side: SerdeSide) -> Option<String> {
-        documented_tokens(&field(src), side)
+        let field = field(src);
+        documented_tokens(&field, extract_field_codec(&field.attrs), side)
     }
 
     #[rstest]
@@ -726,8 +743,9 @@ mod tests {
             group_token: syn::token::Group::default(),
             elem: Box::new(inner),
         });
+        let codec = extract_field_codec(&grouped.attrs);
         assert_eq!(
-            documented_tokens(&grouped, SerdeSide::Serialize).as_deref(),
+            documented_tokens(&grouped, codec, SerdeSide::Serialize).as_deref(),
             Some(expected)
         );
     }
@@ -744,8 +762,13 @@ mod tests {
     #[case::reference_vec("#[serde(with = \"m\")] x: &Vec<u8>")]
     #[case::tuple("#[serde(with = \"m\")] x: (u8, u8)")]
     fn unknown_shapes(#[case] src: &str) {
+        let field = field(src);
         assert!(matches!(
-            codec_wire(&field(src), SerdeSide::Serialize),
+            codec_wire(
+                &field,
+                extract_field_codec(&field.attrs),
+                SerdeSide::Serialize
+            ),
             CodecWire::Unknown
         ));
         assert_eq!(wire_tokens(src, SerdeSide::Serialize), None);
@@ -768,7 +791,9 @@ mod tests {
     #[case::no_codec("checksum: Vec<u8>", false)]
     fn unknown_codec_errors(#[case] src: &str, #[case] expected: bool) {
         let sides = [SerdeSide::Serialize, SerdeSide::Deserialize];
-        let error = unknown_codec_error(&field(src), "checksum", &sides);
+        let field = field(src);
+        let codec = extract_field_codec(&field.attrs);
+        let error = unknown_codec_error(&field, codec, || "checksum".to_string(), &sides);
         assert_eq!(error.is_some(), expected, "{src}");
         if let Some(error) = error {
             assert!(
@@ -806,8 +831,9 @@ mod tests {
     #[test]
     fn codec_applies_per_side() {
         let f = field("#[serde(serialize_with = \"f\")] x: u8");
-        assert!(codec_applies(&f.attrs, SerdeSide::Serialize));
-        assert!(!codec_applies(&f.attrs, SerdeSide::Deserialize));
+        let codec = extract_field_codec(&f.attrs);
+        assert!(codec.custom_for(SerdeSide::Serialize));
+        assert!(!codec.custom_for(SerdeSide::Deserialize));
     }
 
     #[rstest]

@@ -8,25 +8,26 @@
 //! the test-only twin match and its `not(test)` routes. They all read plain
 //! data off [`FileFacts`] now.
 //!
-//! The parse skips the bodies of top-level fns (`file_cache::parse_content_shallow`).
-//! Every reader takes only the file's inner attributes, its items' attributes,
-//! idents and fn signatures, and the contents of inline `mod { .. }` blocks
-//! (which the shallow parse keeps in full) — never a top-level fn body: a
-//! `mod` / `#[route]` fn written inside a fn body was never one of them
-//! either. The one observable difference is a file whose only syntax error
-//! sits inside a top-level fn body: it now yields its facts instead of none
-//! (rustc rejects such a file anyway).
+//! The parse sees little of the file ([`item_scan::scan`]): its inner
+//! attributes, the attributes and idents of its `mod`s and fns (in the inline
+//! `mod { .. }` blocks as well). Where its types sit and what its `use`s bind is
+//! read off the walk itself. No reader takes anything of a fn
+//! body (a `mod` / `#[route]` fn written inside one was never one of them
+//! either). The one observable difference is a file whose only syntax error sits
+//! in what is left out: it yields its facts instead of none (rustc rejects such a
+//! file anyway).
 
 use std::{path::Path, rc::Rc};
 
 use syn::{Item, punctuated::Punctuated};
 
-use super::{module_scope, module_tree, test_scope};
+use super::{item_scan, module_scope, module_tree, test_scope};
 use crate::{metadata::RouteMetadata, schema_macro::file_cache};
 
 /// The plain data the collector reads off one file (see the module docs).
 /// Everything is empty (and `routes` `None`) for a file that does not parse.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct FileFacts {
     /// The file's own inner `#![cfg(..)]` predicates.
     pub(super) inner_cfgs: Vec<String>,
@@ -44,17 +45,30 @@ pub(super) struct FileFacts {
     pub(super) fns: Vec<FnDefinition>,
     /// Its top-level `#[route]` fns that are no test harness.
     pub(super) route_fns: Vec<RouteFn>,
+    /// The names it binds.
+    pub(super) names: item_scan::Names,
+    /// Where its types sit; `None` when only the parser could read the file.
+    pub(super) places: Option<item_scan::Places>,
 }
 
 /// The [`FileFacts`] of `file`; `None` when it cannot be read.
 pub(super) fn of(file: &Path) -> Option<Rc<FileFacts>> {
     file_cache::derived(file, |content| {
-        file_cache::parse_content_shallow(content)
-            .map_or_else(FileFacts::default, |ast| facts_of(&ast))
+        item_scan::scan(content).map_or_else(FileFacts::default, FileFacts::of_scan)
     })
 }
 
-/// The facts of a file's parsed `ast`.
+impl FileFacts {
+    pub(super) fn of_scan(scan: item_scan::Scan) -> Self {
+        Self {
+            names: scan.names,
+            places: scan.places,
+            ..facts_of(&scan.items)
+        }
+    }
+}
+
+/// The facts of a file's `ast` ([`item_scan::Scan::items`]).
 fn facts_of(ast: &syn::File) -> FileFacts {
     let inner_cfgs = module_scope::cfg_predicates(&ast.attrs);
     let inner_test_only = test_scope::attrs_test_only(&ast.attrs);
@@ -81,12 +95,58 @@ fn facts_of(ast: &syn::File) -> FileFacts {
                 _ => None,
             })
             .collect(),
+        ..FileFacts::default()
     }
+}
+
+/// What the names written in one file may refer to: the names it binds, and the
+/// inline modules around its lines.
+pub struct FileScope(Rc<FileFacts>);
+
+impl FileScope {
+    /// `None` when `file` cannot be read; nothing is bound in one that does not
+    /// parse.
+    pub fn of(file: &Path) -> Option<Self> {
+        of(file).map(Self)
+    }
+
+    /// What the `use` items and `type` aliases of the file bind, those of its
+    /// inline modules included.
+    pub fn imports(&self) -> &[item_scan::Import] {
+        &self.0.names.imports
+    }
+
+    /// The structs and enums at the top of the file.
+    pub fn types(&self) -> &[String] {
+        &self.0.names.types
+    }
+
+    /// The inline modules whose braces hold `line`, outermost first; `None` when
+    /// only a parse of the file could tell.
+    pub fn modules_at(&self, line: usize) -> Option<Vec<String>> {
+        Some(self.0.places.as_ref()?.modules_at(line))
+    }
+}
+
+/// Whether `ident` can mean a type in the module `file` itself is: the text has
+/// it, or a glob import may bring it in. (rustc normalises an ident that is not
+/// ASCII, so the text need not have it as it is spelled here.)
+pub fn may_name(file: &Path, ident: &str) -> bool {
+    !ident.is_ascii()
+        || file_cache::get_file_content(file).is_some_and(|content| content.contains(ident))
+        || of(file).is_some_and(|facts| facts.names.globs)
+}
+
+/// The route file `file` as the readers of its handlers see it
+/// ([`item_scan::route_file`]); `None` when it cannot be read or parsed.
+pub fn route_file(file: &Path) -> Option<syn::File> {
+    item_scan::route_file(&file_cache::get_file_content(file)?)
 }
 
 /// A top-level fn of a route file, with what tells the `#[route]` storage
 /// entry of one apart from a same-named fn behind another `cfg`.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct FnDefinition {
     pub(super) name: String,
     /// The `#[route(<method>)]` method, `get` for a bare `#[route]`.
@@ -125,7 +185,7 @@ impl SignedFns {
     fn of(file: &Path, facts: &FileFacts, content: &str) -> Self {
         Self {
             stamp: crate::route_impl::env_stamp(),
-            fns: file_cache::parse_content_shallow(content).map_or_else(
+            fns: item_scan::route_file(content).map_or_else(
                 || facts.fns.clone(),
                 |ast| signed_fns(file, &ast, facts.fns.clone()),
             ),
@@ -262,6 +322,7 @@ fn method_of_meta(meta: &syn::Meta) -> Option<String> {
 
 /// A top-level `#[route]` fn that is no test harness, as the `not(test)`
 /// route reader (`collector::not_test_twin_routes`) needs it.
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct RouteFn {
     /// The fn ident as written (`r#match` keeps its `r#`).
     pub(super) name: String,
@@ -283,7 +344,7 @@ impl RouteFn {
         if test_scope::attrs_test_harness(&function.attrs) {
             return None;
         }
-        let mut route_info = crate::route::extract_route_info(&function.attrs)?;
+        let mut route_info = crate::route::conditional_route_info(&function.attrs)?;
         let custom_path = route_info.path.take();
         Some(Self {
             name: function.sig.ident.to_string(),
@@ -298,5 +359,76 @@ impl RouteFn {
                 String::new(),
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// By what it shows: a [`RouteMetadata`] has no equality of its own.
+    impl PartialEq for RouteFn {
+        fn eq(&self, other: &Self) -> bool {
+            format!("{self:?}") == format!("{other:?}")
+        }
+    }
+
+    fn file_with(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, content).unwrap();
+        file_cache::bump_epoch();
+        (dir, file)
+    }
+
+    /// An ident a file neither spells nor may import by a glob means nothing in
+    /// it. The globs of its inline modules are theirs.
+    #[rstest::rstest]
+    #[case::spelled("fn a() -> Page {}", "Page", true)]
+    #[case::not_spelled("use a::Other; mod tests { use super::*; }", "Page", false)]
+    #[case::glob("use a::Other; use crate::models::*;", "Page", true)]
+    #[case::glob_in_a_group("use {a::Other, crate::{b, models::*}};", "Page", true)]
+    #[case::not_ascii("fn a() {}", "Seité", true)]
+    fn what_a_file_may_name(#[case] source: &str, #[case] ident: &str, #[case] expected: bool) {
+        let (dir, file) = file_with(source);
+        assert_eq!(may_name(&file, ident), expected);
+        assert!(!may_name(&dir.path().join("missing.rs"), "Page"));
+    }
+
+    /// What a file binds, and the modules around a line, are read off the walk; a
+    /// file only the parser can read, or none, leaves the second open.
+    #[test]
+    fn the_scope_of_a_file() {
+        let (dir, file) = file_with(
+            "use m::A as B;\nmod a {\n    use super::B;\n    mod r#type {\n        struct C;\n    }\n}\nstruct D;\n",
+        );
+        let scope = FileScope::of(&file).unwrap();
+        let bound = scope.imports().iter().map(|import| import.name.as_str());
+        assert_eq!(bound.collect::<Vec<_>>(), ["B", "B"]);
+        assert_eq!(scope.types(), ["D"]);
+        let modules = |line| scope.modules_at(line).unwrap();
+        assert_eq!(modules(1), Vec::<String>::new());
+        assert_eq!(modules(2), ["a"]);
+        assert_eq!(modules(5), ["a", "type"]);
+        assert_eq!(modules(7), ["a"]);
+        assert_eq!(modules(8), Vec::<String>::new());
+        assert!(FileScope::of(&dir.path().join("missing.rs")).is_none());
+        let (_dir, file) = file_with("auto trait A {}\nuse b::C;\nmod a { struct B; }\n");
+        let scope = FileScope::of(&file).unwrap();
+        assert_eq!(scope.imports().len(), 1);
+        assert_eq!(scope.modules_at(3), None);
+    }
+
+    /// A file whose only syntax error is in what no reader asks for has its
+    /// facts, one that does not even lex has none.
+    #[test]
+    fn a_broken_file_has_the_facts_that_can_be_read() {
+        let (_dir, file) = file_with("struct A { a: }\nuse m::B as C;\nfn f() { let = ; }\n");
+        let facts = of(&file).unwrap();
+        assert_eq!(facts.names.imports.len(), 1);
+        assert_eq!(facts.fns.len(), 1);
+        assert!(facts.routes.is_some());
+        let (_dir, file) = file_with("use m::B as C;\nfn f() { \"\n");
+        assert_eq!(*of(&file).unwrap(), FileFacts::default());
     }
 }

@@ -84,16 +84,8 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        # Gradle User Home cache (dependencies, plugins, wrapper distributions)
-        # with the open-source `basic` provider: restored on every run, saved
-        # only outside pull requests, so a run needs the network only for what
-        # changed since main. Wrappers are validated by the step above.
-        with:
-          cache-provider: basic
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
-          validate-wrappers: false
-          add-job-summary: never
+      - uses: ./.github/actions/gradle-home
+        id: gradle
 
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
 
@@ -106,11 +98,8 @@ jobs:
         # a Maven Central / Plugin Portal rate limit (429) is retried here
         # (scripts/gradle-retry.sh retries network errors only), not turned
         # into a failed gate. The measurement itself is never retried.
-        run: |
-          mkdir -p "$HOME/.gradle"
-          printf '%s\n' 'systemProp.org.gradle.internal.repository.max.retries=6' \
-            'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> "$HOME/.gradle/gradle.properties"
-          scripts/gradle-retry.sh libs/vespera-bridge jar
+        if: steps.gradle.outputs.cache-hit != 'true'
+        run: scripts/gradle-retry.sh libs/vespera-bridge jar
       - name: Interleaved merge-base vs PR head JNI gate
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

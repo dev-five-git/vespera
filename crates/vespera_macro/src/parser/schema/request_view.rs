@@ -74,23 +74,17 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use syn::ext::IdentExt;
 
 use quote::ToTokens;
 
 use super::{
-    enum_schema::{derives_serde_repr, is_skipped_newtype},
+    enum_schema::derives_serde_repr,
+    ident_text::ident_text,
     schema_attrs::extract_schema_constraints,
     scoped_ident::lookup_key,
-    serde_attrs::{
-        FieldCodec, SerdeEnumRepr, SerdeSide, SerdeSkipFlags, derives_serialize, extract_aliases,
-        extract_default, extract_deny_unknown_fields, extract_enum_repr, extract_field_codec,
-        extract_field_rename_for, extract_field_rename_owned, extract_flatten,
-        extract_rename_all_fields_for, extract_rename_all_for, extract_serde_rename_all,
-        extract_serde_skip_flags, extract_tag, extract_untagged, skips_none_on_output,
-    },
-    struct_schema::{flattened_member, peel},
-    wire_override::{container_override_type, documented_tokens},
+    serde_attrs::{SerdeEnumRepr, SerdeSide, derives_serialize},
+    struct_schema::{peel, reads_missing_as_none},
+    wire_override::documented_tokens,
 };
 use crate::parser::type_groups::strip_type_groups;
 use crate::schema_macro::type_utils::{is_option_type, option_inner};
@@ -230,15 +224,22 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
             .get(ident)
             .or_else(|| bare_fallback(ident).and_then(|bare| component_of.get(bare)))
     };
-    let flat = FlatKinds::of(sources);
-    let mut differs: BTreeSet<&str> = sources
+    let facts: Vec<Option<ItemFacts<'_>>> = sources
         .iter()
-        .filter(|source| directly_differs(source.item, &flat))
-        .map(|source| source.name)
+        .map(|source| ItemFacts::of(source.item))
         .collect();
-    let referenced: Vec<(&str, BTreeSet<String>)> = sources
-        .iter()
-        .map(|source| (source.name, referenced_idents(source.item, taken)))
+    let flat = FlatKinds::of(sources, &facts);
+    // (Only a struct or enum has anything to read.)
+    let types = || {
+        let named = sources.iter().zip(&facts);
+        named.filter_map(|(source, facts)| Some((source.name, facts.as_ref()?)))
+    };
+    let mut differs: BTreeSet<&str> = types()
+        .filter(|(_, facts)| directly_differs(facts, &flat))
+        .map(|(name, _)| name)
+        .collect();
+    let referenced: Vec<(&str, BTreeSet<String>)> = types()
+        .map(|(name, facts)| (name, referenced_idents(facts, taken)))
         .collect();
     loop {
         let before = differs.len();
@@ -305,10 +306,17 @@ fn free_input_name(name: &str, used: &BTreeSet<String>) -> String {
 
 /// The container is documented through a different type per direction
 /// (`#[serde(into = "A")]` without a matching `from` / `try_from`, …).
-fn container_override_differs(attrs: &[syn::Attribute]) -> bool {
-    let tokens =
-        |side| container_override_type(attrs, side).map(|ty| ty.to_token_stream().to_string());
-    tokens(SerdeSide::Serialize) != tokens(SerdeSide::Deserialize)
+fn container_override_differs(item: &ItemFacts<'_>) -> bool {
+    match (
+        item.container_override(SerdeSide::Serialize),
+        item.container_override(SerdeSide::Deserialize),
+    ) {
+        (None, None) => false,
+        (Some(output), Some(input)) => {
+            output.to_token_stream().to_string() != input.to_token_stream().to_string()
+        }
+        _ => true,
+    }
 }
 
 /// The field's documented schema or `required`-ness differs per direction
@@ -317,43 +325,36 @@ fn container_override_differs(attrs: &[syn::Attribute]) -> bool {
 /// through a custom function is required on input (serde no longer defaults
 /// it to `None` when absent) while the response may omit it. Without a skip
 /// the response always writes the `Option`, so both views require it.
-/// (`codec` and `skip` are the field's own, read once by the caller.)
-fn field_codec_differs(field: &syn::Field, codec: FieldCodec, skip: SerdeSkipFlags) -> bool {
-    codec_differs(field, codec)
-        || (codec.deserialize
-            && skip.skip_serializing_if
-            && is_option_type(strip_type_groups(&field.ty)))
+fn field_codec_differs(field: &FieldFacts<'_>, absent_is_none: bool) -> bool {
+    codec_differs(field)
+        || (field.keys.codec.deserialize && field.keys.skip.skip_serializing_if && absent_is_none)
 }
 
-/// A field's custom serde codec (`codec`, its own) documents a different type
-/// per side: no `value_type` overrides it and the response and request views
-/// document different types (see `wire_override::codec_wire`).
-fn codec_differs(field: &syn::Field, codec: FieldCodec) -> bool {
+/// A field's custom serde codec documents a different type per side: no
+/// `value_type` overrides it and the response and request views document
+/// different types (see `wire_override::codec_wire`).
+fn codec_differs(field: &FieldFacts<'_>) -> bool {
+    let codec = field.keys.codec;
     // Without a custom function on either side both views document the Rust
     // type itself (`codec_wire` is `RustType` on both): the same tokens.
     if !(codec.serialize || codec.deserialize) {
         return false;
     }
     // `#[schema(any)]` documents `{}` on both sides, whatever the codec.
-    let constraints = extract_schema_constraints(&field.attrs);
-    constraints.value_type.is_none()
-        && !constraints.is_any()
-        && documented_tokens(field, SerdeSide::Serialize)
-            != documented_tokens(field, SerdeSide::Deserialize)
+    field.value_type.is_none()
+        && !field.any
+        && documented_tokens(field.field, codec, SerdeSide::Serialize)
+            != documented_tokens(field.field, codec, SerdeSide::Deserialize)
 }
 
 /// The type's own attributes make its request view differ. `flat` classifies
 /// the types a flattened member may name (see [`FlatKinds`]).
-fn directly_differs(item: &syn::Item, flat: &FlatKinds) -> bool {
-    match item {
-        syn::Item::Struct(item) => {
-            container_override_differs(&item.attrs) || struct_differs(item, flat)
+fn directly_differs(item: &ItemFacts<'_>, flat: &FlatKinds) -> bool {
+    container_override_differs(item)
+        || match &item.members {
+            Members::Struct { fields, facts } => struct_differs(item, fields, facts, flat),
+            Members::Enum(variants) => enum_differs(item, variants, flat),
         }
-        syn::Item::Enum(item) => {
-            container_override_differs(&item.attrs) || enum_differs(item, flat)
-        }
-        _ => false,
-    }
 }
 
 /// What a flattened member does with the keys serde buffered for it.
@@ -399,6 +400,9 @@ struct FlatKinds {
     /// Generic items over one of their own type parameters (by source index),
     /// see [`ParamUse`].
     param_of: BTreeMap<usize, ParamUse>,
+    /// Items serde reads as another type (by source index), see
+    /// [`read_in_place`](super::struct_schema::read_in_place).
+    read_as: BTreeMap<usize, syn::Type>,
     /// Item index claimed by each scoped key (`b::Foo`, `crate::b::Foo`);
     /// `None` when several items claim it.
     scoped: BTreeMap<String, Option<usize>>,
@@ -423,36 +427,36 @@ fn claim(claims: &mut BTreeMap<String, Option<usize>>, key: &str, index: usize) 
 /// The Rust ident of a struct or enum (the only items that read keys).
 fn item_ident(item: &syn::Item) -> Option<String> {
     match item {
-        syn::Item::Struct(item) => Some(item.ident.unraw().to_string()),
-        syn::Item::Enum(item) => Some(item.ident.unraw().to_string()),
+        syn::Item::Struct(item) => Some(ident_text(&item.ident)),
+        syn::Item::Enum(item) => Some(ident_text(&item.ident)),
         _ => None,
     }
 }
 
 impl FlatKinds {
-    fn of(sources: &[ViewSource<'_>]) -> Self {
+    /// The kinds of `sources`, whose `facts` were read once.
+    fn of(sources: &[ViewSource<'_>], facts: &[Option<ItemFacts<'_>>]) -> Self {
         let mut flat = Self {
             kinds: vec![None; sources.len()],
             param_of: BTreeMap::new(),
+            read_as: BTreeMap::new(),
             scoped: BTreeMap::new(),
             bare: BTreeMap::new(),
         };
-        for (index, source) in sources.iter().enumerate() {
+        for (index, (source, facts)) in sources.iter().zip(facts).enumerate() {
             for key in &source.scoped_keys {
                 claim(&mut flat.scoped, key, index);
             }
             if let Some(ident) = item_ident(source.item) {
                 claim(&mut flat.bare, &ident, index);
             }
-            if let Some(param) = own_param(source.item) {
+            if let Some(param) = facts.as_ref().and_then(own_param) {
                 flat.param_of.insert(index, param);
             }
+            if let Some(ty) = facts.as_ref().and_then(ItemFacts::read_in_place) {
+                flat.read_as.insert(index, ty.clone());
+            }
         }
-        // Each item's attributes are read once, not once per round.
-        let facts: Vec<Option<ItemFacts<'_>>> = sources
-            .iter()
-            .map(|source| item_facts(source.item))
-            .collect();
         loop {
             let mut changed = false;
             for (index, facts) in facts.iter().enumerate() {
@@ -481,7 +485,7 @@ impl FlatKinds {
             if is_external_crate_path(path) {
                 return None;
             }
-            let ident = path.segments.last()?.ident.unraw().to_string();
+            let ident = ident_text(&path.segments.last()?.ident);
             self.bare.get(&ident).copied().flatten()
         })
     }
@@ -491,38 +495,39 @@ impl FlatKinds {
     fn claims(&self, path: &syn::Path) -> bool {
         lookup_key(path).is_some_and(|key| self.scoped.contains_key(&key))
             || (!is_external_crate_path(path)
-                && path.segments.last().is_some_and(|segment| {
-                    self.bare.contains_key(&segment.ident.unraw().to_string())
-                }))
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| self.bare.contains_key(&ident_text(&segment.ident))))
+    }
+
+    /// Whether serde reads a missing `ty` as `None`.
+    fn absent_is_none(&self, ty: &syn::Type) -> bool {
+        reads_missing_as_none(ty, &|path| self.claims(path), &|path| {
+            // (The path is resolved only when there is an item to find.)
+            let items = (!self.read_as.is_empty()).then_some(&self.read_as)?;
+            items.get(&self.resolve(path)?).cloned()
+        })
     }
 
     /// An item's kind: a struct is a map when any flattened member reads
     /// every key.
-    /// (Only a struct or enum reads keys, see [`item_facts`]; its own type
+    /// (Only a struct or enum reads keys, see [`ItemFacts::of`]; its own type
     /// parameters are opaque.)
     fn item_kind(&self, facts: &ItemFacts<'_>) -> Option<FlatKind> {
         if facts
-            .flattened
-            .iter()
-            .any(|ty| self.type_kind(ty, facts.generics) == Some(FlatKind::Map))
+            .flattened()
+            .any(|field| self.type_kind(field.member().0, facts.generics) == Some(FlatKind::Map))
         {
             return Some(FlatKind::Map);
         }
-        match &facts.read {
-            FlatRead::Takes => facts.is_enum.then_some(FlatKind::Variant),
-            FlatRead::Leaves { known_keys } => Some(FlatKind::Leaves {
-                known_keys: *known_keys,
-            }),
+        match facts.read() {
+            FlatRead::Takes => {
+                matches!(facts.members, Members::Enum(_)).then_some(FlatKind::Variant)
+            }
+            FlatRead::Leaves { known_keys } => Some(FlatKind::Leaves { known_keys }),
             FlatRead::Through(ty) => self.type_kind(ty, facts.generics),
         }
-    }
-
-    /// The kind of a flattened `field` (its `value_type`, seen through
-    /// `Box` / `Arc` / ... and an `Option`, exactly as
-    /// `struct_schema::flatten` sees it), written in the scope of `generics`.
-    fn field_kind(&self, field: &syn::Field, generics: &syn::Generics) -> Option<FlatKind> {
-        let constraints = extract_schema_constraints(&field.attrs);
-        self.type_kind(flattened_member(field, &constraints).0, generics)
     }
 
     /// The kind of `ty`, written in the scope of `generics`: a bare name that is
@@ -596,30 +601,19 @@ impl FlatKinds {
 /// of a newtype / transparent wrapper, or the one flattened member typed by a
 /// parameter of a named struct (`struct Holds<T> { id: u8, #[serde(flatten)] x:
 /// T }`, also with another flattened member beside it).
-fn own_param(item: &syn::Item) -> Option<ParamUse> {
-    let syn::Item::Struct(definition) = item else {
-        return None;
-    };
-    match flat_read(item) {
-        FlatRead::Through(ty) => {
-            type_param_index(ty, &definition.generics).map(|position| ParamUse {
-                position,
-                named: false,
-            })
-        }
+fn own_param(item: &ItemFacts<'_>) -> Option<ParamUse> {
+    match item.read() {
+        FlatRead::Through(ty) => type_param_index(ty, item.generics).map(|position| ParamUse {
+            position,
+            named: false,
+        }),
         FlatRead::Leaves { known_keys: true } => {
             // The one flattened member typed by a parameter. Other read members
             // (`Base` beside `T`) take their own keys, and the parameter reads
             // the rest; two parameter members have no single argument.
-            let mut params = definition
-                .fields
-                .iter()
-                .filter(|field| reads_on_input(field) && extract_flatten(&field.attrs))
-                .filter_map(|field| {
-                    let constraints = extract_schema_constraints(&field.attrs);
-                    let ty = flattened_member(field, &constraints).0;
-                    type_param_index(ty, &definition.generics)
-                });
+            let mut params = item
+                .flattened()
+                .filter_map(|field| type_param_index(field.member().0, item.generics));
             let (Some(position), None) = (params.next(), params.next()) else {
                 return None;
             };
@@ -634,65 +628,61 @@ fn own_param(item: &syn::Item) -> Option<ParamUse> {
 
 /// A struct reads differently than it writes (container `default`, sided
 /// `rename_all`, or a field that differs).
-fn struct_differs(item: &syn::ItemStruct, flat: &FlatKinds) -> bool {
-    let fields = match &item.fields {
-        syn::Fields::Named(fields) => fields,
-        syn::Fields::Unnamed(fields) => {
-            return tuple_differs(fields, extract_default(&item.attrs).is_some(), flat);
-        }
+fn struct_differs(
+    item: &ItemFacts<'_>,
+    fields: &syn::Fields,
+    facts: &[FieldFacts<'_>],
+    flat: &FlatKinds,
+) -> bool {
+    match fields {
+        syn::Fields::Named(_) => {}
+        syn::Fields::Unnamed(_) => return tuple_differs(facts, item.keys.default.is_some(), flat),
         syn::Fields::Unit => return false,
-    };
+    }
     // serde writes a struct `tag` but never reads it (see `struct_schema`);
     // a serialize-side `value_type` / `into` hides it from the response view.
-    if extract_tag(&item.attrs).is_some()
-        && container_override_type(&item.attrs, SerdeSide::Serialize).is_none()
-    {
+    if item.keys.tag.is_some() && item.container_override(SerdeSide::Serialize).is_none() {
         return true;
     }
-    if fields.named.is_empty() {
+    if facts.is_empty() {
         return false;
     }
-    let owner_serializes = derives_serialize(&item.attrs);
+    let owner_serializes = derives_serialize(item.attrs);
     // The response view names fields as the struct's `Serialize` writes them
     // (see `struct_schema`): serde's own `rename_all` when it derives it.
     let response_rename_all = if owner_serializes {
-        extract_serde_rename_all(&item.attrs)
+        item.keys.serde_rename_all(SerdeSide::Serialize)
     } else {
-        extract_rename_all_for(&item.attrs, SerdeSide::Serialize)
+        item.keys.rename_all(SerdeSide::Serialize)
     };
-    if extract_default(&item.attrs).is_some()
-        || response_rename_all != extract_rename_all_for(&item.attrs, SerdeSide::Deserialize)
+    if item.keys.default.is_some()
+        || response_rename_all != item.keys.rename_all(SerdeSide::Deserialize)
     {
         return true;
     }
-    fields
-        .named
+    facts
         .iter()
         .any(|field| field_differs(field, owner_serializes, flat))
-        || flatten_differs(
-            &fields.named,
-            &item.generics,
-            extract_deny_unknown_fields(&item.attrs),
-            flat,
-        )
+        || flatten_differs(facts, item.generics, item.keys.deny_unknown_fields, flat)
 }
 
 /// A named field reads differently than it writes.
-fn field_differs(field: &syn::Field, owner_serializes: bool, flat: &FlatKinds) -> bool {
-    let skip = extract_serde_skip_flags(&field.attrs);
+fn field_differs(facts: &FieldFacts<'_>, owner_serializes: bool, flat: &FlatKinds) -> bool {
+    let (field, keys) = (facts.field, &facts.keys);
+    let skip = keys.skip;
     if skip.fully_skipped() {
         return false;
     }
     if skip.skip_deserializing || skip.skip_serializing {
         return true;
     }
-    // Read once for both checks below.
-    let codec = extract_field_codec(&field.attrs);
-    field_codec_differs(field, codec, skip)
-            || field_type_differs(field, flat)
-            || extract_default(&field.attrs).is_some()
+    // serde fills the missing key with `None` (unless a codec reads it).
+    let absent_is_none = flat.absent_is_none(&field.ty);
+    field_codec_differs(facts, absent_is_none)
+            || field_type_differs(facts, flat)
+            || keys.default.is_some()
             || crate::multipart_impl::has_form_data_default(&field.attrs)
-            || !extract_aliases(&field.attrs).is_empty()
+            || !keys.aliases.is_empty()
             // `required` differs: a `skip_serializing_if` field may be
             // omitted from output but is a required key on input (serde has
             // no default to fill it in), and an `Option` is always written
@@ -702,25 +692,24 @@ fn field_differs(field: &syn::Field, owner_serializes: bool, flat: &FlatKinds) -
             // optional on both sides — and with `Option::is_none` never `null`
             // on output, while input accepts `null`. A flattened `Option` has
             // no key of its own (see [`flatten_differs`]).
-            || (skip.skip_serializing_if && !is_option_type(strip_type_groups(&field.ty)))
-            || (is_option_type(strip_type_groups(&field.ty))
-                && (!skip.skip_serializing_if || skips_none_on_output(&field.attrs))
-                && !codec.deserialize
-                && !extract_flatten(&field.attrs))
-            || sided_differs(|side| {
-                extract_field_rename_owned(&field.attrs, side, owner_serializes)
-            })
+            || (skip.skip_serializing_if && (keys.flatten || !absent_is_none))
+            || (absent_is_none
+                && (!skip.skip_serializing_if
+                    || (keys.skips_none && is_option_type(strip_type_groups(&field.ty))))
+                && !keys.codec.deserialize
+                && !keys.flatten)
+            || sided_differs(|side| keys.field_rename(side, owner_serializes))
 }
 
 /// A tuple-struct / tuple-variant position reads differently than it
 /// writes: skipped on one side only (the array length differs), a
 /// serialize-side custom serde function, or a type whose schema differs
 /// per side.
-fn positional_differs(field: &syn::Field, flat: &FlatKinds) -> bool {
-    let skip = extract_serde_skip_flags(&field.attrs);
+fn positional_differs(field: &FieldFacts<'_>, flat: &FlatKinds) -> bool {
+    let skip = field.keys.skip;
     !skip.fully_skipped()
         && (skip.skip_serializing != skip.skip_deserializing
-            || codec_differs(field, extract_field_codec(&field.attrs))
+            || codec_differs(field)
             || field_type_differs(field, flat))
 }
 
@@ -731,37 +720,35 @@ fn positional_differs(field: &syn::Field, flat: &FlatKinds) -> bool {
 /// lets the trailing array items be omitted, or a `skip_serializing_if`
 /// (the response omits that item and shifts the rest left; serde still
 /// reads every position, see `struct_schema::tuple_fields_schema`).
-fn tuple_differs(fields: &syn::FieldsUnnamed, container_default: bool, flat: &FlatKinds) -> bool {
-    fields
-        .unnamed
-        .iter()
-        .any(|field| positional_differs(field, flat))
-        || (fields.unnamed.len() > 1
+fn tuple_differs(fields: &[FieldFacts<'_>], container_default: bool, flat: &FlatKinds) -> bool {
+    fields.iter().any(|field| positional_differs(field, flat))
+        || (fields.len() > 1
             && (container_default
-                || fields.unnamed.iter().any(|field| {
-                    let skip = extract_serde_skip_flags(&field.attrs);
-                    !skip.skip
-                        && !skip.skip_deserializing
-                        && (extract_default(&field.attrs).is_some()
+                || fields.iter().any(|field| {
+                    let skip = field.keys.skip;
+                    field.read_on_input()
+                        && (field.keys.default.is_some()
                             || (skip.skip_serializing_if && !skip.skip_serializing))
                 })))
 }
 
 /// A one-sided variant-level `serialize_with` / `deserialize_with`
 /// without `#[schema(value_type)]`.
-fn one_sided_codec(attrs: &[syn::Attribute]) -> bool {
-    let codec = extract_field_codec(attrs);
-    codec.serialize != codec.deserialize && extract_schema_constraints(attrs).value_type.is_none()
+fn one_sided_codec(variant: &VariantFacts<'_>) -> bool {
+    let codec = variant.keys.codec;
+    codec.serialize != codec.deserialize
+        && extract_schema_constraints(&variant.variant.attrs)
+            .value_type
+            .is_none()
 }
 
 /// The schema the field documents differs per side. A `value_type` decides it
 /// alone (the Rust type is not read at all); `#[schema(any)]` documents `{}` on
 /// both sides; otherwise the field's own type decides.
-fn field_type_differs(field: &syn::Field, flat: &FlatKinds) -> bool {
+fn field_type_differs(field: &FieldFacts<'_>, flat: &FlatKinds) -> bool {
     let local = |path: &syn::Path| flat.claims(path);
-    let constraints = extract_schema_constraints(&field.attrs);
-    constraints.value_type.as_ref().map_or_else(
-        || !constraints.any_decides() && type_view_differs(&field.ty, &local),
+    field.value_type.as_ref().map_or_else(
+        || !field.any && type_view_differs(&field.field.ty, &local),
         |value_type| type_view_differs(&value_type.0, &local),
     )
 }
@@ -781,9 +768,10 @@ pub fn type_view_differs(ty: &syn::Type, local: &dyn Fn(&syn::Path) -> bool) -> 
     impl<'ast> syn::visit::Visit<'ast> for Visitor<'_> {
         fn visit_path(&mut self, path: &'ast syn::Path) {
             let std_name = path.segments.last().is_some_and(|segment| {
-                ["HashSet", "BTreeSet", "Decimal"]
-                    .iter()
-                    .any(|name| segment.ident.unraw() == name)
+                matches!(
+                    ident_text(&segment.ident).as_str(),
+                    "HashSet" | "BTreeSet" | "Decimal"
+                )
             });
             self.differs |=
                 (std_name && !(self.local)(path)) || super::type_schema::is_std_duration_path(path);
@@ -811,63 +799,53 @@ fn sided_differs<T: PartialEq>(extract: impl Fn(SerdeSide) -> T) -> bool {
 /// struct's does, or an adjacently tagged `Option` newtype variant (its
 /// content key may be omitted on input, see
 /// `representations::parse_adjacently_tagged_enum`).
-fn enum_differs(item: &syn::ItemEnum, flat: &FlatKinds) -> bool {
-    let attrs = &item.attrs;
-    let deny_unknown_fields = extract_deny_unknown_fields(attrs);
-    let adjacently_tagged = matches!(
-        extract_enum_repr(attrs),
-        SerdeEnumRepr::AdjacentlyTagged { .. }
-    );
-    if sided_differs(|side| extract_rename_all_for(attrs, side))
-        || sided_differs(|side| extract_rename_all_fields_for(attrs, side))
-        || sided_differs(|side| derives_serde_repr(attrs, side))
+fn enum_differs(item: &ItemFacts<'_>, variants: &[VariantFacts<'_>], flat: &FlatKinds) -> bool {
+    if sided_differs(|side| item.keys.rename_all(side))
+        || item.keys.rename_all_fields.differs()
+        || sided_differs(|side| derives_serde_repr(item.attrs, side))
     {
         return true;
     }
-    if matches!(extract_enum_repr(attrs), SerdeEnumRepr::ExternallyTagged)
-        && mixes_unit_and_data(item)
-    {
+    let repr = item.keys.enum_repr();
+    let adjacently_tagged = matches!(repr, SerdeEnumRepr::AdjacentlyTagged { .. });
+    if matches!(repr, SerdeEnumRepr::ExternallyTagged) && mixes_unit_and_data(variants) {
         return true;
     }
-    item.variants.iter().any(|variant| {
-        let skip = extract_serde_skip_flags(&variant.attrs);
+    variants.iter().any(|variant| {
+        let VariantFacts { keys, fields, .. } = variant;
+        let skip = keys.skip;
         // A variant skipped in both directions is in neither view: its renames,
         // aliases and fields cannot make the enum differ.
         !skip.fully_skipped()
             && (skip.skip_serializing != skip.skip_deserializing
                 || skip.other
-                || !extract_aliases(&variant.attrs).is_empty()
-                || one_sided_codec(&variant.attrs)
-                || sided_differs(|side| extract_field_rename_for(&variant.attrs, side))
-                || sided_differs(|side| extract_rename_all_for(&variant.attrs, side))
-                || match &variant.fields {
-                    syn::Fields::Named(fields) => {
+                || !keys.aliases.is_empty()
+                || one_sided_codec(variant)
+                || sided_differs(|side| keys.field_rename(side, false))
+                || sided_differs(|side| keys.rename_all(side))
+                || match &variant.variant.fields {
+                    syn::Fields::Named(_) => {
                         // Enum variant fields: the enum's own `Serialize` derive
-                        // is not read here (see `variant::build_struct_variant_fields`).
-                        fields
-                            .named
-                            .iter()
-                            .any(|field| field_differs(field, false, flat))
+                        // is not read here (see `variant::WireVariant::struct_fields`).
+                        fields.iter().any(|field| field_differs(field, false, flat))
                             || flatten_differs(
-                                &fields.named,
-                                &item.generics,
-                                deny_unknown_fields,
+                                fields,
+                                item.generics,
+                                item.keys.deny_unknown_fields,
                                 flat,
                             )
                     }
-                    syn::Fields::Unnamed(fields) => {
+                    syn::Fields::Unnamed(_) => {
                         // A newtype skipped on input is a unit there: no content key.
                         tuple_differs(fields, false, flat)
                             || (adjacently_tagged
-                                && fields.unnamed.len() == 1
-                                && is_option_type(strip_type_groups(&fields.unnamed[0].ty))
-                                && !extract_field_codec(&variant.attrs).deserialize
-                                && !is_skipped_newtype(variant, SerdeSide::Deserialize))
+                                && fields.len() == 1
+                                && !keys.codec.deserialize
+                                && fields[0].read_on_input()
+                                && flat.absent_is_none(&fields[0].field.ty))
                     }
                     // A content key a unit variant with a `deserialize_with` may omit.
-                    syn::Fields::Unit => {
-                        adjacently_tagged && extract_field_codec(&variant.attrs).deserialize
-                    }
+                    syn::Fields::Unit => adjacently_tagged && keys.codec.deserialize,
                 })
     })
 }
@@ -878,19 +856,23 @@ fn enum_differs(item: &syn::ItemEnum, flat: &FlatKinds) -> bool {
 /// (`representations::parse_externally_tagged_enum`), which the response
 /// view never writes. An all-unit enum stays a plain string enum in both
 /// views (see `unit::parse_unit_enum_to_schema`).
-fn mixes_unit_and_data(item: &syn::ItemEnum) -> bool {
+fn mixes_unit_and_data(variants: &[VariantFacts<'_>]) -> bool {
     let (mut unit, mut data) = (false, false);
-    for variant in &item.variants {
-        let skip = extract_serde_skip_flags(&variant.attrs);
-        if skip.skip || skip.skip_deserializing || extract_untagged(&variant.attrs) {
+    for variant in variants {
+        let keys = &variant.keys;
+        if keys.skip.skipped_on(SerdeSide::Deserialize) || keys.untagged {
             continue;
         }
         // A unit variant with a `deserialize_with` is read as a newtype, and a
         // newtype skipped on input is read as a unit (serde's `effective_style`).
-        if (matches!(variant.fields, syn::Fields::Unit)
-            || is_skipped_newtype(variant, SerdeSide::Deserialize))
-            && !extract_field_codec(&variant.attrs).deserialize
-        {
+        let unit_style = match &variant.variant.fields {
+            syn::Fields::Unit => true,
+            syn::Fields::Unnamed(_) => {
+                variant.fields.len() == 1 && !variant.fields[0].read_on_input()
+            }
+            syn::Fields::Named(_) => false,
+        };
+        if unit_style && !keys.codec.deserialize {
             unit = true;
         } else {
             data = true;
@@ -899,17 +881,18 @@ fn mixes_unit_and_data(item: &syn::ItemEnum) -> bool {
     unit && data
 }
 
+mod facts;
+use facts::{FieldFacts, ItemFacts, Members, VariantFacts};
 mod flat_keys;
 pub(in crate::parser::schema) use flat_keys::{FlatRead, flat_read};
-use flat_keys::{
-    ItemFacts, flatten_differs, is_map_type, is_type_param, item_facts, reads_on_input,
-    type_param_index,
-};
+use flat_keys::{flatten_differs, is_map_type, is_type_param, type_param_index};
 mod idents;
 use idents::{collect_idents, referenced_idents};
 mod input_map;
 pub use input_map::InputMap;
 
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

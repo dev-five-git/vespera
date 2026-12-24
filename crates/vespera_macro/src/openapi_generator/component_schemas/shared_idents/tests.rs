@@ -403,12 +403,15 @@ fn key_material_follows_the_import() {
     assert_ne!(moved, resolved);
     assert!(moved.iter().any(|item| item.contains("crate :: b :: Item")));
 
-    // The route file's own import decides its part, a name it does not import
-    // resolves to nothing.
-    fs::write(&route, "use crate::a::Page;\n").unwrap();
+    // The route file's own import decides its part, a name it writes without an
+    // import resolves to nothing, and one it does not write has no part.
+    fs::write(&route, "use crate::a::Page;\nfn one(_: Item) {}\n").unwrap();
     let rerouted = material(true);
     assert!(rerouted.contains(&"crate::routes::two\u{0}Page\u{0}crate::a::Page".to_string()));
-    assert!(rerouted.contains(&"crate::routes::two\u{0}Item\u{0}".to_string()));
+    let of_item = "crate::routes::two\u{0}Item\u{0}".to_string();
+    assert!(rerouted.contains(&of_item));
+    fs::write(&route, "use crate::a::Page;\n").unwrap();
+    assert!(!material(true).contains(&of_item));
 
     let one = [&structs[0]];
     assert_eq!(

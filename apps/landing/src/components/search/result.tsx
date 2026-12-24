@@ -5,9 +5,8 @@ import Link from 'next/link'
 import { ComponentProps, useEffect, useLayoutEffect, useState } from 'react'
 
 import { composeRefs } from '../compose-refs'
-import { MarkdownParser } from '../markdown-parser'
 import { useOptionalSheetRouter } from '../sheet/router'
-import { splitByQuery } from './highlight'
+import { excerpt, splitByQuery } from './highlight'
 import { useSearchContext } from './provider'
 
 type Hit = {
@@ -139,24 +138,37 @@ export function Result({
         }}
         w={[null, null, null, '468px']}
       >
-        {failed ? (
-          <Center py="40px">
-            <Text color="$caption" textAlign="center" typography="caption">
-              Search is unavailable.
-            </Text>
-          </Center>
-        ) : hits === undefined ? (
-          <Center py="40px">
-            <Text color="$caption" textAlign="center" typography="caption">
-              Searching...
-            </Text>
-          </Center>
-        ) : hits.length ? (
+        {/* It stays in the page, so that a screen reader announces each change.
+            The number of results is for the screen reader only. */}
+        <Center
+          as="output"
+          className={
+            hits?.length
+              ? css({
+                  clipPath: 'inset(50%)',
+                  h: '1px',
+                  overflow: 'hidden',
+                  pos: 'absolute',
+                  w: '1px',
+                })
+              : css({ py: '40px' })
+          }
+        >
+          <Text color="$caption" textAlign="center" typography="caption">
+            {failed
+              ? 'Search is unavailable.'
+              : hits === undefined
+                ? 'Searching...'
+                : hits.length
+                  ? `${hits.length} result${hits.length === 1 ? '' : 's'}`
+                  : 'No search results found.'}
+          </Text>
+        </Center>
+        {hits?.length ? (
           <VStack gap="16px">
             {hits.map((item, i) => (
               <Link
                 key={item.url + i}
-                className={css({ display: 'contents' })}
                 href={item.url}
                 onClick={() => {
                   // Following a hit closes the overlay: the root layout
@@ -185,39 +197,29 @@ export function Result({
                       WebkitLineClamp="6"
                       whiteSpace="pre-wrap"
                     >
-                      <MarkdownParser
-                        markdown={item.text}
-                        render={(content) => (
-                          <Text>
-                            {splitByQuery(content, query).map((part, idx) =>
-                              part.toLowerCase() === query.toLowerCase() ? (
-                                <Text
-                                  key={idx}
-                                  color="$vesperaPrimary"
-                                  fontWeight="bold"
-                                >
-                                  {part}
-                                </Text>
-                              ) : (
-                                part
-                              ),
-                            )}
-                          </Text>
+                      <Text>
+                        {splitByQuery(excerpt(item.text, query), query).map(
+                          (part, idx) =>
+                            part.toLowerCase() === query.toLowerCase() ? (
+                              <Text
+                                key={idx}
+                                color="$vesperaPrimary"
+                                fontWeight="bold"
+                              >
+                                {part}
+                              </Text>
+                            ) : (
+                              part
+                            ),
                         )}
-                      />
+                      </Text>
                     </Text>
                   </VStack>
                 </VStack>
               </Link>
             ))}
           </VStack>
-        ) : (
-          <Center py="40px">
-            <Text color="$caption" textAlign="center" typography="caption">
-              No search results found.
-            </Text>
-          </Center>
-        )}
+        ) : null}
       </VStack>
     </Grid>
   )

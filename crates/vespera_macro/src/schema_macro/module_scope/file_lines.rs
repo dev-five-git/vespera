@@ -1,10 +1,11 @@
 //! Line-accurate plain data of one file (`FileLines`, one of its
 //! `file_cache::facet`s): where each struct / enum and inline `mod` sits, and
-//! the `mod` index the module-tree walks read.
+//! the index of its modules the lookups in the module tree read.
 
 use std::path::Path;
 
-use super::{declared, file_cache, ident_name};
+use super::declared::ModuleIndex;
+use super::{file_cache, ident_name};
 
 /// The inline `mod` chain of the struct / enum `name` in `items`: the one
 /// whose ident starts at `line`, or the only one of that name when
@@ -27,12 +28,8 @@ pub fn item_module_chain(items: &[syn::Item], name: &str, line: usize) -> Vec<St
 /// elsewhere. `None` when `file` cannot be read or parsed.
 pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<Vec<String>> {
     let lines = file_lines(file)?;
-    let found = lines
-        .items
-        .iter()
-        .filter(|(item, ..)| item == name)
-        .map(|(_, at, chain)| (*at, chain.clone()))
-        .collect();
+    let named = lines.named(name).iter();
+    let found = named.map(|(_, at, chain)| (*at, chain.clone())).collect();
     Some(pick_chain(found, line).unwrap_or_else(|| inline_chain_at(file, line)))
 }
 
@@ -42,14 +39,9 @@ pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<
 /// cannot be read or parsed.
 pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<Vec<usize>> {
     let lines = file_lines(file)?;
-    Some(
-        lines
-            .items
-            .iter()
-            .filter(|(item, _, item_chain)| item == name && item_chain == chain)
-            .map(|(_, at, _)| *at)
-            .collect(),
-    )
+    let named = lines.named(name).iter();
+    let in_chain = named.filter(|(.., item_chain)| item_chain == chain);
+    Some(in_chain.map(|(_, at, _)| *at).collect())
 }
 
 /// Line-accurate plain data of one file, read off a parse with
@@ -57,28 +49,16 @@ pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<
 /// re-parsed text carries the call site's span) and kept while the file is
 /// unchanged (one of the file's `file_cache::facet`s).
 pub struct FileLines {
-    /// Every struct / enum (inline modules included, in source order): its
-    /// name, ident line and inline `mod` chain (see [`chain_candidates`]).
-    pub items: Vec<(String, usize, Vec<String>)>,
+    /// Every struct / enum (inline modules included): its name, ident line and
+    /// inline `mod` chain (see [`chain_candidates`]), by name, those of one
+    /// name in source order. The document asks for one name at a time, once or
+    /// twice for each of the file's items ([`Self::named`]).
+    items: Vec<(String, usize, Vec<String>)>,
     /// The inline `mod { .. }` blocks: name, brace line range, children.
     pub(super) mods: Vec<InlineMod>,
-    /// Its `mod` items as the module tree walks read them (`declared.rs`).
-    pub(super) decls: std::sync::Arc<[declared::ModEntry]>,
-    /// What its `use` items bring in by name, and its `type` aliases.
-    pub imports: Vec<Import>,
-}
-
-/// One name a `use` item or a `type` alias of a file, or of an inline module of
-/// it, binds.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Import {
-    /// The inline `mod`s around the item.
-    pub chain: Vec<String>,
-    /// The path it names, as written (`shared::Row`); a leading `::` is an
-    /// empty first segment. Empty for an alias: its target may take arguments.
-    pub path: Vec<String>,
-    /// The name it binds: `Row`, or `Page` for `shared::Row as Page`.
-    pub name: String,
+    /// The module of the file as the module tree has it, its inline modules
+    /// inside (`declared.rs`).
+    pub(super) top: std::sync::Arc<ModuleIndex>,
 }
 
 pub(super) struct InlineMod {
@@ -88,8 +68,18 @@ pub(super) struct InlineMod {
 }
 
 impl FileLines {
-    /// The [`FileLines`] of a file parsed with the fallback forced.
-    pub fn of(parsed: &syn::File) -> Self {
+    /// The structs / enums `name` of the file.
+    fn named(&self, name: &str) -> &[(String, usize, Vec<String>)] {
+        let from = self
+            .items
+            .partition_point(|(item, ..)| item.as_str() < name);
+        let named = &self.items[from..];
+        let count = named.iter().take_while(|(item, ..)| item == name).count();
+        &named[..count]
+    }
+
+    /// The [`FileLines`] of `content` parsed with the fallback forced.
+    pub fn of(parsed: &syn::File, content: &str) -> Self {
         fn mods(items: &[syn::Item]) -> Vec<InlineMod> {
             items
                 .iter()
@@ -107,75 +97,29 @@ impl FileLines {
                 })
                 .collect()
         }
-        let mut imports = Vec::new();
-        collect_imports(&parsed.items, &mut Vec::new(), &mut imports);
+        let mut items = all_chain_candidates(&parsed.items);
+        items.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+        // syn parses what follows the byte order mark and the `#!` line: the
+        // bytes of its spans are counted from there.
+        let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+        let shebang = parsed.shebang.as_ref().map_or(0, String::len);
+        let base = content.len() - text.len() + shebang;
         Self {
-            items: all_chain_candidates(&parsed.items),
+            items,
             mods: mods(&parsed.items),
-            decls: declared::mod_entries(&parsed.items),
-            imports,
-        }
-    }
-}
-
-/// The [`Import`]s of `items`, inline modules (below `chain`) included. A glob
-/// binds no name of its own.
-fn collect_imports(items: &[syn::Item], chain: &mut Vec<String>, found: &mut Vec<Import>) {
-    fn of_tree(tree: &syn::UseTree, prefix: &[String], bind: &mut dyn FnMut(Vec<String>, String)) {
-        let below = |ident: &syn::Ident| {
-            let ident = ident_name(ident);
-            let named = (ident != "self").then_some(ident);
-            prefix.iter().cloned().chain(named).collect::<Vec<_>>()
-        };
-        match tree {
-            syn::UseTree::Path(path) => of_tree(&path.tree, &below(&path.ident), bind),
-            syn::UseTree::Group(group) => {
-                for tree in &group.items {
-                    of_tree(tree, prefix, bind);
-                }
-            }
-            syn::UseTree::Name(name) => {
-                let path = below(&name.ident);
-                let name = path.last().cloned().unwrap_or_default();
-                bind(path, name);
-            }
-            syn::UseTree::Rename(rename) => {
-                bind(below(&rename.ident), ident_name(&rename.rename));
-            }
-            syn::UseTree::Glob(_) => {}
-        }
-    }
-    for item in items {
-        match item {
-            syn::Item::Use(item) => {
-                let root = item.leading_colon.map(|_| String::new());
-                of_tree(&item.tree, root.as_slice(), &mut |path, name| {
-                    let chain = chain.clone();
-                    found.push(Import { chain, path, name });
-                });
-            }
-            syn::Item::Type(alias) => found.push(Import {
-                chain: chain.clone(),
-                path: Vec::new(),
-                name: ident_name(&alias.ident),
-            }),
-            syn::Item::Mod(syn::ItemMod {
-                ident,
-                content: Some((_, inner)),
-                ..
-            }) => {
-                chain.push(ident_name(ident));
-                collect_imports(inner, chain, found);
-                chain.pop();
-            }
-            _ => {}
+            top: ModuleIndex::of(&parsed.items, base).into(),
         }
     }
 }
 
 /// `file`'s [`FileLines`]; `None` when it cannot be read or parsed.
-pub fn file_lines(file: &Path) -> Option<std::sync::Arc<FileLines>> {
-    file_cache::line_index(file)
+pub(super) fn file_lines(file: &Path) -> Option<std::sync::Arc<FileLines>> {
+    file_cache::facet(file)
+}
+
+/// The index of the module `file` holds; `None` when it cannot be read or parsed.
+pub fn file_index(file: &Path) -> Option<std::sync::Arc<ModuleIndex>> {
+    Some(std::sync::Arc::clone(&file_lines(file)?.top))
 }
 
 /// The inline `mod` chain whose braces enclose `line` of `file` — where a
@@ -304,45 +248,5 @@ struct BodyItems(Vec<syn::Item>);
 impl<'ast> syn::visit::Visit<'ast> for BodyItems {
     fn visit_item(&mut self, item: &'ast syn::Item) {
         self.0.push(item.clone());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The imports of a file are the names its `use` items bind, in groups and
-    /// in inline modules, and those of its `type` aliases; a glob binds none.
-    #[test]
-    fn imports_are_read_off_the_use_items() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a.rs");
-        std::fs::write(
-            &file,
-            "use m::{User as UserModel, r#Z as r#W, self as me, n::{self, Plain}, glob::*};\n\
-             mod inner { mod deep { use super::super::User; } use ::k::A as _; }\n\
-             fn f(len: usize) -> u64 { len as u64 }\ntype Id = m::Raw<u8>;\n",
-        )
-        .unwrap();
-        file_cache::bump_epoch();
-        let lines = file_lines(&file).unwrap();
-        let imports = lines.imports.iter().map(|import| {
-            let chain = import.chain.join("::");
-            format!("{chain}: {} = {}", import.name, import.path.join("::"))
-        });
-        assert_eq!(
-            imports.collect::<Vec<_>>(),
-            [
-                ": UserModel = m::User",
-                ": W = m::Z",
-                ": me = m",
-                ": n = m::n",
-                ": Plain = m::n::Plain",
-                "inner::deep: User = super::super::User",
-                "inner: _ = ::k::A",
-                ": Id = ",
-            ]
-        );
-        assert!(file_lines(&dir.path().join("missing.rs")).is_none());
     }
 }

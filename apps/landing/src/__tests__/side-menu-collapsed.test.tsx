@@ -2,17 +2,14 @@ import { describe, expect, it } from 'bun:test'
 import { fireEvent, render } from 'bun-test-env-dom'
 
 import { SideMenu } from '@/components/side-menu'
-import { SideMenuProvider } from '@/components/side-menu/side-menu-provider'
 
 const CHILD_MENUS = [{ label: 'Child one', value: 'child-1' }]
 
 function renderParent() {
   return render(
-    <SideMenuProvider>
-      <SideMenu childMenus={CHILD_MENUS} value="parent">
-        Parent item
-      </SideMenu>
-    </SideMenuProvider>,
+    <SideMenu childMenus={CHILD_MENUS} value="parent">
+      Parent item
+    </SideMenu>,
   )
 }
 

@@ -17,7 +17,7 @@ pub enum SerdeSide {
 }
 
 impl SerdeSide {
-    const fn key(self) -> &'static str {
+    pub(super) const fn key(self) -> &'static str {
         match self {
             Self::Serialize => "serialize",
             Self::Deserialize => "deserialize",
@@ -52,7 +52,11 @@ fn sided_value(
 /// First value of the serde key whose last path segment is `key`, for
 /// `side`; the raw-token scan runs only when a `#[serde]` list failed to
 /// parse (see [`quoted_value_after_key`], which never reads a side list).
-fn extract_sided_key(attrs: &[syn::Attribute], key: &str, side: SerdeSide) -> Option<String> {
+pub(super) fn extract_sided_key(
+    attrs: &[syn::Attribute],
+    key: &str,
+    side: SerdeSide,
+) -> Option<String> {
     let mut found = None;
     let parsed = walk_serde_keys(attrs, |meta| {
         if meta
@@ -91,11 +95,11 @@ pub fn extract_rename_all(attrs: &[syn::Attribute]) -> Option<String> {
 /// names form fields, so an owner that derives `Serialize` must not use it on
 /// the serialize side (see [`extract_serde_rename_all`]).
 pub fn extract_rename_all_for(attrs: &[syn::Attribute], side: SerdeSide) -> Option<String> {
-    if let Some(rule) = extract_sided_key(attrs, "rename_all", side) {
-        return Some(rule);
-    }
+    extract_sided_key(attrs, "rename_all", side).or_else(|| multipart_rename_all(attrs))
+}
 
-    // Fallback: check for #[try_from_multipart(rename_all = "...")]
+/// `#[try_from_multipart(rename_all = "...")]`.
+pub(super) fn multipart_rename_all(attrs: &[syn::Attribute]) -> Option<String> {
     string_attr_value(attrs, "try_from_multipart", "rename_all")
 }
 
@@ -185,18 +189,17 @@ pub fn derives_serialize(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Whether a `#[derive(..)]` attribute lists `Serialize`.
+/// Whether a `#[derive(..)]` attribute lists `Serialize`: read off its text,
+/// a list of paths and nothing else (every view of a struct asks, and a parse
+/// of the list allocates some forty times).
 fn derive_lists_serialize(attr: &syn::Attribute) -> bool {
-    let mut found = false;
-    let _ = attr.parse_nested_meta(|meta| {
-        found |= meta
-            .path
-            .segments
-            .last()
-            .is_some_and(|seg| seg.ident.unraw() == "Serialize");
-        Ok(())
-    });
-    found
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    list.tokens.to_string().split(',').any(|path| {
+        let name = path.rsplit(':').next().unwrap_or(path).trim();
+        name.strip_prefix("r#").unwrap_or(name) == "Serialize"
+    })
 }
 
 /// Whether a `#[cfg_attr(predicate, derive(..), ..)]` lists `Serialize` while
@@ -235,7 +238,7 @@ fn cfg_attr_derives_serialize(attr: &syn::Attribute) -> bool {
 }
 
 /// `#[form_data(field_name = "...")]`.
-fn extract_form_data_field_name(attrs: &[syn::Attribute]) -> Option<String> {
+pub(super) fn extract_form_data_field_name(attrs: &[syn::Attribute]) -> Option<String> {
     string_attr_value(attrs, "form_data", "field_name")
 }
 
@@ -279,6 +282,16 @@ impl SerdeSkipFlags {
     pub const fn fully_skipped(self) -> bool {
         self.skip || (self.skip_serializing && self.skip_deserializing)
     }
+
+    /// The member is neither written nor read on `side`.
+    #[must_use]
+    pub const fn skipped_on(self, side: SerdeSide) -> bool {
+        self.skip
+            || match side {
+                SerdeSide::Serialize => self.skip_serializing,
+                SerdeSide::Deserialize => self.skip_deserializing,
+            }
+    }
 }
 
 /// Collect [`SerdeSkipFlags`] from `#[serde(...)]` attributes.
@@ -294,6 +307,8 @@ pub fn extract_serde_skip_flags(attrs: &[syn::Attribute]) -> SerdeSkipFlags {
             continue;
         }
         let mut local = SerdeSkipFlags::default();
+        #[cfg(test)]
+        LIST_WALKS.set(LIST_WALKS.get() + 1);
         let parsed = attr.parse_nested_meta(|meta| {
             if let Some(ident) = meta.path.segments.last().map(|seg| &seg.ident) {
                 if ident == "skip" {
@@ -346,6 +361,13 @@ pub(super) fn walk_serde_keys(
     walk_attr_keys(attrs, "serde", on_key)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test probe: the attribute lists this thread has parsed (every walk over
+    /// one builds a token buffer and parses each key's path and value again).
+    pub static LIST_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`walk_serde_keys`] over the `#[name(...)]` attributes.
 pub(super) fn walk_attr_keys(
     attrs: &[syn::Attribute],
@@ -354,13 +376,11 @@ pub(super) fn walk_attr_keys(
 ) -> bool {
     let mut all_parsed = true;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident(name)) {
+        #[cfg(test)]
+        LIST_WALKS.set(LIST_WALKS.get() + 1);
         let parsed = attr.parse_nested_meta(|meta| {
             if !on_key(&meta)? {
-                if meta.input.peek(syn::Token![=]) {
-                    meta.value()?.parse::<syn::Expr>()?;
-                } else if meta.input.peek(syn::token::Paren) {
-                    meta.input.parse::<proc_macro2::Group>()?;
-                }
+                skip_payload(&meta)?;
             }
             Ok(())
         });
@@ -369,11 +389,14 @@ pub(super) fn walk_attr_keys(
     all_parsed
 }
 
-/// `#[serde(rename_all_fields = "...")]` on an enum for `side`: the
-/// `rename_all` rule applied to the fields of every struct variant (the
-/// `rename_all_fields(serialize = "..", deserialize = "..")` form included).
-pub fn extract_rename_all_fields_for(attrs: &[syn::Attribute], side: SerdeSide) -> Option<String> {
-    extract_sided_key(attrs, "rename_all_fields", side)
+/// Consume the `= value` / `(...)` payload of a key, if it has one.
+pub(super) fn skip_payload(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
+    if meta.input.peek(syn::Token![=]) {
+        meta.value()?.parse::<syn::Expr>()?;
+    } else if meta.input.peek(syn::token::Paren) {
+        meta.input.parse::<proc_macro2::Group>()?;
+    }
+    Ok(())
 }
 
 /// `#[serde(deny_unknown_fields)]` is present on the container.
@@ -492,7 +515,7 @@ mod tests {
     fn rename_all_fields_cases(#[case] src: &str, #[case] expected: Option<&str>) {
         let item: syn::ItemEnum = syn::parse_str(src).unwrap();
         assert_eq!(
-            extract_rename_all_fields_for(&item.attrs, SerdeSide::Serialize).as_deref(),
+            extract_sided_key(&item.attrs, "rename_all_fields", SerdeSide::Serialize).as_deref(),
             expected
         );
     }
@@ -837,6 +860,9 @@ mod tests {
     #[case::plain("#[derive(Debug, Serialize)] struct S;", true)]
     #[case::qualified("#[derive(serde::Serialize)] struct S;", true)]
     #[case::absolute("#[derive(::serde::Serialize)] struct S;", true)]
+    #[case::raw("#[derive(Debug, r#Serialize,)] struct S;", true)]
+    #[case::own_module("#[derive(Serialize::Other)] struct S;", false)]
+    #[case::not_a_derive_list("#[derive] struct S;", false)]
     #[case::deserialize_only("#[derive(Deserialize)] struct S;", false)]
     #[case::serialize_repr("#[derive(Serialize_repr)] struct S;", false)]
     #[case::no_derive("struct S;", false)]

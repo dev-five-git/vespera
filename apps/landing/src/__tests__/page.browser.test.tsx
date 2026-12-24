@@ -49,7 +49,7 @@ describe('HomePage', () => {
     // inline style attribute, which is what the transform produces.
     const root = container.firstElementChild
     expect(root).toBeTruthy()
-    expect(root?.tagName).toBe('DIV')
+    expect(root?.tagName).toBe('MAIN')
     expect(root?.className.length).toBeGreaterThan(0)
     expect(root?.hasAttribute('style')).toBe(false)
   })

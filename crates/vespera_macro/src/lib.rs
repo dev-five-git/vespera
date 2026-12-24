@@ -71,6 +71,7 @@ mod schema_assertions;
 mod schema_impl;
 mod schema_macro;
 mod security;
+mod source_tokens;
 mod trust;
 mod vespera_impl;
 
@@ -154,7 +155,8 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
     schema_macro::file_cache::bump_epoch();
 
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    let (metadata, expanded) = schema_impl::process_derive_schema(&input);
+    let span = input.ident.span();
+    let (metadata, expanded) = schema_impl::derive_schema(input);
     let Some(metadata) = metadata else {
         return TokenStream::from(expanded);
     };
@@ -166,7 +168,6 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
     // silent last-write-wins overwrite that would hide a schema from the
     // generated `openapi.json`.
     if schema_impl::register_schema(name.clone(), metadata).is_err() {
-        let span = input.ident.span();
         // The derive's other output (the `garde::Validate` impl, the
         // `Schema` marker, the leaf assertions) stays: without it every
         // later `Validated<T>` / `T: Schema` use adds a cascade of

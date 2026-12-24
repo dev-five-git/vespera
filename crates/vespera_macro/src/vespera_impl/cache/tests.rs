@@ -266,13 +266,14 @@ fn fresh_cache() -> VesperaCache {
         macro_version: "9.9.9".to_string(),
         macro_dev_fingerprint: 11,
         macro_dev_content: 12,
-        files: HashMap::from([("routes/users.rs".to_string(), (Some(22u64), 99u64))]),
+        files: HashMap::from([("routes/users.rs".to_string(), (Some(22u64), 99u64, 99u64))]),
         schema_hash: 33,
         config_hash: 44,
         spec_json_hash: None,
         spec_pretty_hash: None,
         spec_json_fingerprint: None,
         spec_pretty_fingerprint: None,
+        gated_conflicts: Vec::new(),
         openapi_file_fingerprints: HashMap::new(),
         include_fingerprint: None,
         docs_gzip_key: None,
@@ -354,39 +355,42 @@ fn fresh_key(fingerprints: &HashMap<String, u64>) -> CacheKey<'_> {
 #[case::macro_dev_fingerprint(|c: &mut VesperaCache| c.macro_dev_fingerprint = 12)]
 #[case::file_fingerprints(|c: &mut VesperaCache| {
     c.files
-        .insert("routes/users.rs".to_string(), (Some(23), 99));
+        .insert("routes/users.rs".to_string(), (Some(23), 99, 99));
 })]
 #[case::schema_hash(|c: &mut VesperaCache| c.schema_hash = 34)]
 #[case::config_hash(|c: &mut VesperaCache| c.config_hash = 45)]
-fn is_fresh_flips_on_each_invalidation_input(#[case] mutate: fn(&mut VesperaCache)) {
+fn freshness_flips_on_each_invalidation_input(#[case] mutate: fn(&mut VesperaCache)) {
     let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
 
     let cache = fresh_cache();
-    assert!(cache.is_fresh(&key), "unmutated cache must be fresh");
+    assert!(
+        cache.freshness(&key).is_some(),
+        "unmutated cache must be fresh"
+    );
 
     let mut stale = fresh_cache();
     mutate(&mut stale);
     assert!(
-        !stale.is_fresh(&key),
+        stale.freshness(&key).is_none(),
         "mutating one invalidation input must miss the cache"
     );
 }
 
 #[test]
-fn is_fresh_detects_added_and_removed_route_files() {
+fn freshness_detects_added_and_removed_route_files() {
     let fingerprints = scanned();
     let key = fresh_key(&fingerprints);
 
     let mut extra_file = fresh_cache();
     extra_file
         .files
-        .insert("routes/posts.rs".to_string(), (Some(55), 99));
-    assert!(!extra_file.is_fresh(&key));
+        .insert("routes/posts.rs".to_string(), (Some(55), 99, 99));
+    assert!(extra_file.freshness(&key).is_none());
 
     let mut no_files = fresh_cache();
     no_files.files.clear();
-    assert!(!no_files.is_fresh(&key));
+    assert!(no_files.freshness(&key).is_none());
 }
 
 #[test]
@@ -420,42 +424,6 @@ fn sidecar_without_expected_hash_never_matches() {
     let path = dir.path().join("spec.json");
     std::fs::write(&path, "{}").unwrap();
     assert!(!sidecar_matches(&path, None, path_fingerprint(&path)));
-}
-
-#[test]
-fn stored_route_signatures_contribute_to_schema_hash() {
-    let route = |sig: &str| crate::route_impl::StoredRouteInfo {
-        own_test_only: false,
-        fn_name: "get_user".to_string(),
-        method: None,
-        custom_path: None,
-        success_status: None,
-        error_status: None,
-        typed_responses: None,
-        tags: None,
-        security: None,
-        headers: Vec::new(),
-        operation_id: None,
-        summary: None,
-        request_example: None,
-        response_example: None,
-        deprecated: false,
-        description: None,
-        file_path: Some("src/routes/users.rs".to_string()),
-        fn_sig_str: sig.to_string(),
-        inline_module: None,
-    };
-    let before = with_route_signature_hash(7, &[route("fn get_user () -> Result < A , B >")]);
-    let after = with_route_signature_hash(7, &[route("fn get_user () -> Result < A , C >")]);
-    assert_ne!(before, after);
-    assert_eq!(
-        before,
-        with_route_signature_hash(7, &[route("fn get_user () -> Result < A , B >")])
-    );
-    assert_ne!(
-        with_route_signature_hash(7, &[]),
-        with_route_signature_hash(8, &[])
-    );
 }
 
 #[test]
@@ -496,6 +464,9 @@ fn schema_scope_fields_contribute_to_schema_hash() {
         assert_ne!(hash(&base), hash(changed));
     }
     assert_ne!(hash(&v1), hash(&v2));
+    // Its position is no part of it: the verdicts say what that means.
+    let moved = base.with_source_identity("src/v1.rs::User@9:4".to_string());
+    assert_eq!(hash(&v1), hash(&moved));
 }
 
 #[test]
@@ -853,31 +824,43 @@ fn a_restamped_header_keeps_the_metadata() {
     let mut cache = fresh_cache();
     // Recorded while the file was racy: no fingerprint, the content hash.
     let hash = crate::trust::file_content_hash(&route).unwrap();
-    cache.files = HashMap::from([(name.clone(), (None, hash))]);
+    let document = crate::collector::document_hash("fn a() {}");
+    cache.files = HashMap::from([(name.clone(), (None, hash, document))]);
     write_cache(&path, &cache, "{\"routes\":[],\"structs\":[]}");
     let key = fresh_key(&scan);
     let read = read_fresh_cache(&path, &key).expect("verified by content");
 
-    let restamped = read.header.restamped(&scan);
+    assert_eq!(read.edited, HashMap::new());
+
+    let restamped = read.header.restamped(&scan, &read.edited);
     assert_eq!(
         restamped.files[&name],
-        (Some(fingerprint), hash),
+        (Some(fingerprint), hash, document),
         "aged: trusted"
     );
     assert_eq!(
-        restamped.restamped(&scan).files,
+        restamped.restamped(&scan, &read.edited).files,
         restamped.files,
         "kept as recorded"
     );
+    // An edited file is recorded by the content the hit read.
+    let edited = HashMap::from([(name.clone(), 7)]);
+    assert_eq!(
+        read.header.restamped(&scan, &edited).files[&name],
+        (Some(fingerprint), 7, document)
+    );
     // A file that left the scan keeps its hash and loses its fingerprint.
     assert_eq!(
-        restamped.restamped(&HashMap::new()).files[&name],
-        (None, hash)
+        restamped.restamped(&HashMap::new(), &read.edited).files[&name],
+        (None, hash, document)
     );
     // Content mode drops a fingerprint that was trusted.
     {
         let _mode = crate::env_access::test_env::set_var("VESPERA_CACHE_VERIFY", "content");
-        assert_eq!(restamped.restamped(&scan).files[&name], (None, hash));
+        assert_eq!(
+            restamped.restamped(&scan, &read.edited).files[&name],
+            (None, hash, document)
+        );
     }
 
     read.text.rewrite(&path, &read.header, &read.header);
@@ -904,15 +887,20 @@ fn a_macro_fingerprint_change_with_the_same_sources_stays_fresh() {
     let mut cache = fresh_cache();
     cache.macro_dev_fingerprint = key.macro_dev_fingerprint.wrapping_add(1);
     cache.macro_dev_content = 0;
-    assert!(!cache.is_fresh(&key), "no recorded content: a miss");
+    assert!(
+        cache.freshness(&key).is_none(),
+        "no recorded content: a miss"
+    );
     cache.macro_dev_content = macro_dev_content_hash();
-    assert!(cache.is_fresh(&key), "the same sources: a hit");
+    assert!(cache.freshness(&key).is_some(), "the same sources: a hit");
     assert_eq!(
-        cache.restamped(&fingerprints).macro_dev_fingerprint,
+        cache
+            .restamped(&fingerprints, &HashMap::new())
+            .macro_dev_fingerprint,
         key.macro_dev_fingerprint
     );
     cache.macro_dev_content = macro_dev_content_hash().wrapping_add(1);
-    assert!(!cache.is_fresh(&key), "other sources: a miss");
+    assert!(cache.freshness(&key).is_none(), "other sources: a miss");
 }
 
 /// The macro source content hash follows the bytes, not the mtime, and is

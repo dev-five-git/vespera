@@ -11,14 +11,18 @@ use std::sync::Arc;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::ext::IdentExt;
+use syn::visit_mut::VisitMut;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
 use super::super::file_cache::{Tracked, TrackedMemo};
+use super::super::file_lookup::is_extern_crate;
 use super::super::module_scope::{
     ModuleScope, Namespace, Resolved, ValueKind, module_scope, resolve_name, resolve_value_name,
     segment_ident,
 };
 use super::super::transformation::glob_supplied;
+use super::super::type_utils::{is_prelude_name, is_std_resolved};
+use super::walker::Walker;
 use crate::parser::strip_raw_prefix_owned;
 
 /// A re-rooted path the DTO's module must be able to read: `written` is the
@@ -241,6 +245,9 @@ pub(super) struct Resolver {
     locals: Vec<String>,
     /// The ones of `locals` the expression being walked reads.
     bound: Vec<String>,
+    /// A name of the type being walked stayed as written and may be an item
+    /// of the source module ([`Self::reroot_annotation`]).
+    unplaced: bool,
 }
 
 impl Resolver {
@@ -255,6 +262,7 @@ impl Resolver {
             needs_globs: false,
             locals: locals.to_vec(),
             bound: Vec::new(),
+            unplaced: false,
         }
     }
 
@@ -306,10 +314,21 @@ impl Resolver {
             self.check(&segments.join("::"), supplied, ns);
             Some(rerooted)
         });
+        self.unplaced |= rerooted.is_none() && unrooted && !named_everywhere(&segments[0]);
         rerooted.is_some_and(|rerooted| {
             *path = rerooted;
             true
         })
+    }
+
+    /// `ty`, what a rule's closure calls its parameter, re-rooted like any
+    /// type outside an expression. Whether every name of it is placed: one the
+    /// crate does not name (an item of a macro, or of one of several glob
+    /// imports that cannot be read) stays as written.
+    pub fn reroot_annotation(&mut self, ty: &mut syn::Type) -> bool {
+        self.unplaced = false;
+        Walker::of_type(self).visit_type_mut(ty);
+        !self.unplaced
     }
 
     /// `path` (no `crate` / `self` / `super` root) under a glob import of a
@@ -574,6 +593,12 @@ fn explicit(segments: &[String], ns: Namespace, module: &[String]) -> Option<Vec
         Resolved::Path(path) => Some(path),
         Resolved::Unknown => None,
     }
+}
+
+/// Whether `head` starts a path that names the same item in every module: a
+/// name of the std prelude, a crate, `Self`.
+fn named_everywhere(head: &str) -> bool {
+    is_prelude_name(head) || is_std_resolved(head) || is_extern_crate(head)
 }
 
 /// Whether a glob import's base is outside the crate.

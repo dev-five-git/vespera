@@ -3,23 +3,7 @@
 //! to its named module, and a named `mod` is a boundary that stops the walk. A
 //! same-named item or explicit import of a nearer scope shadows an outer binding.
 
-use syn::visit::Visit;
-
-use super::{DeriveSite, UseCollector, resolve_file_aliases};
-
-fn collect(src: &str) -> UseCollector {
-    let file = syn::parse_str::<syn::File>(src).expect("the source parses");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
-}
-
-/// The scope chain of the derive `Page` of `src`, outermost first.
-fn page_scopes(collector: &UseCollector) -> Vec<Vec<String>> {
-    collector
-        .scopes_of(&DeriveSite::named("Page"))
-        .expect("the derive is declared")
-}
+use super::test_support::{collect, name_the_files_items, page_scopes};
 
 /// Whether the bare `Map` of the derive `Page` of `src` is serde_json's.
 fn bare_map_of_page(src: &str) -> bool {
@@ -40,9 +24,7 @@ fn alias_names_of_page(src: &str) -> Vec<String> {
 /// The full path a bare `JsonValue` of the derive `Page` of `src` stands for.
 fn json_value_target_of_page(src: &str) -> Option<String> {
     let collector = collect(src);
-    collector
-        .bare_json_value_target(&page_scopes(&collector))
-        .map(|path| quote::quote!(#path).to_string().replace(' ', ""))
+    collector.bare_json_value_target(&page_scopes(&collector))
 }
 
 /// The names the derive `Page` of `src` inherits through its innermost module's globs.
@@ -169,7 +151,7 @@ fn a_stored_derive_text_is_pre_resolved_as_its_scope_binds_it(
     std::fs::write(&file, src).unwrap();
     let mut input: syn::DeriveInput =
         syn::parse_str("struct Page { pub m: Map }").expect("valid struct");
-    resolve_file_aliases(&mut input, Some(&file));
+    name_the_files_items(&mut input, &file);
     let stored = quote::quote!(#input).to_string().replace(' ', "");
     assert_eq!(
         stored.contains("vespera::serde_json::Map"),
