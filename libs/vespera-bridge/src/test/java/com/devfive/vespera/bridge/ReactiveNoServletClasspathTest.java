@@ -1,6 +1,5 @@
 package com.devfive.vespera.bridge;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -10,7 +9,6 @@ import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.Callable;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -57,17 +55,7 @@ class ReactiveNoServletClasspathTest {
                     () -> Class.forName("jakarta.servlet.http.HttpServletRequest", false, isolated));
             assertThrows(ClassNotFoundException.class,
                     () -> Class.forName("org.springframework.web.servlet.DispatcherServlet", false, isolated));
-            Thread thread = Thread.currentThread();
-            ClassLoader previous = thread.getContextClassLoader();
-            thread.setContextClassLoader(isolated);
-            try {
-                Callable<?> driver = (Callable<?>) Class.forName(
-                        ReactiveIsolationDriver.class.getName(), true, isolated)
-                        .getDeclaredConstructor().newInstance();
-                assertEquals("ok", driver.call());
-            } finally {
-                thread.setContextClassLoader(previous);
-            }
+            ReactiveIsolationDriver.runIn(isolated);
         }
     }
 }

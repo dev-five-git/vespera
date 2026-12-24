@@ -81,6 +81,27 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     private static final AtomicReferenceFieldUpdater<ReactiveProxyCall, Subscription> WRITE =
             AtomicReferenceFieldUpdater.newUpdater(ReactiveProxyCall.class, Subscription.class, "write");
 
+    /** Whether {@link Hooks} tells what {@link #propagates} asks: not before reactor-core 3.7.12 (Spring Boot 3.5.7). */
+    private static final boolean TELLS = tells();
+
+    private static boolean tells() {
+        try {
+            Hooks.isAutomaticContextPropagationEnabled();
+            return true;
+        } catch (NoSuchMethodError older) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether Reactor restores the thread-locals of this subscription around the
+     * signal of a foreign thread, so that its operators have to carry the answer.
+     * A Reactor that does not tell may: they carry it as well when it does not.
+     */
+    private static boolean propagates() {
+        return !TELLS || Hooks.isAutomaticContextPropagationEnabled();
+    }
+
     final VesperaReactiveProxyHandler handler;
     final ServerWebExchange exchange;
     final ReactiveProxyResponse out;
@@ -417,9 +438,7 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
             result.cancel(false);
             return null;
         }
-        if (Hooks.isAutomaticContextPropagationEnabled()) {
-            // Only Reactor restores the thread-locals of this subscription around the
-            // signal of a foreign thread: let its operators carry the answer.
+        if (propagates()) {
             Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
             Mono<byte[]> completion = loop != null
                     ? Mono.fromFuture(result.thenApplyAsync(Function.identity(), loop))
@@ -528,7 +547,7 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     void writeFromStreamingThread(Supplier<Mono<Void>> response) {
         Mono<Void> built;
         try {
-            built = Hooks.isAutomaticContextPropagationEnabled()
+            built = propagates()
                     ? Mono.fromFuture(CompletableFuture.completedFuture(response)).flatMap(Supplier::get)
                     : response.get();
         } catch (RuntimeException | Error thrown) {
