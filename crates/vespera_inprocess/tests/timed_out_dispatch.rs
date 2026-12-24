@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::{Router, routing::get};
+use tokio::sync::{Mutex, MutexGuard};
 use vespera_inprocess::{
     RequestChunk, dispatch_bidirectional_streaming_with_header,
     dispatch_streaming_with_header_async, register_app, set_dispatch_timeout,
@@ -31,8 +32,13 @@ impl Drop for Held {
     }
 }
 
-fn setup() {
+/// Every test of this binary holds the lock it returns for its whole body: one
+/// that first reaches the callsite of the dispatch span while no subscriber of
+/// its own thread listens turns it off for the subscriber of another.
+async fn setup() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::const_new(());
     static ONCE: Once = Once::new();
+    let guard = SERIAL.lock().await;
     ONCE.call_once(|| {
         assert!(set_dispatch_timeout(Duration::from_millis(20)));
         register_app(|| {
@@ -54,6 +60,7 @@ fn setup() {
                 )
         });
     });
+    guard
 }
 
 fn get_wire(path: &str) -> Vec<u8> {
@@ -67,7 +74,7 @@ fn get_wire(path: &str) -> Vec<u8> {
 /// that may be slow takes the `504`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_timed_out_handler_is_gone_when_its_504_is_delivered() {
-    setup();
+    let _serial = setup().await;
     let mut seen = Vec::new();
     let mut on_header = |mode: &'static str, header: &[u8]| {
         assert!(String::from_utf8_lossy(header).contains(r#""status":504"#));
@@ -95,7 +102,7 @@ async fn a_timed_out_handler_is_gone_when_its_504_is_delivered() {
 #[tokio::test]
 async fn the_504_of_a_continued_write_is_recorded_on_its_dispatch_span() {
     use std::fmt::Debug;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use tracing::field::{Field, Visit};
     use tracing::span::{Id, Record};
@@ -104,7 +111,7 @@ async fn the_504_of_a_continued_write_is_recorded_on_its_dispatch_span() {
 
     /// Every `status` recorded onto a span.
     #[derive(Clone, Default)]
-    struct Statuses(Arc<Mutex<Vec<String>>>);
+    struct Statuses(Arc<std::sync::Mutex<Vec<String>>>);
 
     impl Visit for Statuses {
         fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
@@ -120,7 +127,7 @@ async fn the_504_of_a_continued_write_is_recorded_on_its_dispatch_span() {
         }
     }
 
-    setup();
+    let _serial = setup().await;
     let statuses = Statuses::default();
     let subscriber = tracing_subscriber::registry().with(statuses.clone());
     let _subscriber = tracing::subscriber::set_default(subscriber);

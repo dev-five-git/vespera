@@ -334,7 +334,13 @@ fn request_header_cap_is_shared_by_both_parsers() {
     };
     let hand: Parse = |json| parse_wire_header(json).map(drop);
     let serde: Parse = |json| parse_wire_header_serde(json).map(drop);
-    for parse in [hand, serde] {
+    // The twin is no shipped code, and Miri takes minutes for it.
+    let parsers = if cfg!(miri) {
+        vec![hand]
+    } else {
+        vec![hand, serde]
+    };
+    for parse in parsers {
         assert!(parse(header(super::MAX_REQUEST_HEADERS).as_bytes()).is_ok());
         let error = parse(header(super::MAX_REQUEST_HEADERS + 1).as_bytes()).unwrap_err();
         assert!(error.contains(super::TOO_MANY_HEADERS_MSG), "{error}");
