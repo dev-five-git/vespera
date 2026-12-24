@@ -1,190 +1,389 @@
 package com.devfive.vespera.bridge;
 
-import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
+import org.slf4j.MDC;
+import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.web.server.ServerWebExchange;
+import reactor.core.CoreSubscriber;
+import reactor.core.Exceptions;
+import reactor.core.Fuseable;
+import reactor.core.publisher.Hooks;
 import reactor.core.publisher.Mono;
-import reactor.util.function.Tuple2;
+import reactor.core.publisher.Operators;
+import reactor.util.context.Context;
 
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Consumer;
-import java.util.function.Function;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 /**
- * The per-request state of one {@link VesperaReactiveProxyHandler} exchange,
- * and the callbacks of its buffered path: one object instead of a capturing
- * lambda (and an {@code AtomicReference}) per Reactor stage.
+ * One {@link VesperaReactiveProxyHandler} exchange: the {@code Mono<Void>} the
+ * handler returns and everything that happens for it once it is subscribed —
+ * one object instead of an operator, a subscriber and a capturing lambda per
+ * step.
  *
- * <ul>
- *   <li>{@link Function} — {@code onErrorResume} ({@link Throwable}: the
- *       proxy error, see {@link VesperaReactiveProxyHandler#fail}) and the
- *       {@code flatMap} continuations: a body read
- *       ({@link ReactiveRequestBody}: consumed-body check, then encode), a
- *       resolved principal ({@link VesperaPrincipal}), or both
- *       ({@link Tuple2}). The roles are told apart by the value's type, which
- *       cannot overlap.</li>
- *   <li>{@link Consumer} — {@code doOnNext} of the joined body (kept until it
- *       is encoded or released), {@code doFinally} (releases it) and the
- *       buffered write's {@code doOnSuccess} ({@code null}: report the
- *       outcome).</li>
- *   <li>{@link Runnable} — {@code doOnCancel}: the client went away; the
- *       outcome is reported ({@value VesperaReactiveProxyHandler#CLIENT_CLOSED_REQUEST})
- *       and a pending native dispatch is cancelled (its Rust handler aborts),
- *       in that order, as before.</li>
- *   <li>{@link Supplier} — the buffered response write, run under the
- *       request-id MDC.</li>
- * </ul>
+ * <ol>
+ *   <li>{@link #subscribe}: the request is resolved and checked
+ *       ({@link VesperaReactiveProxyHandler#dispatch}) under the request-id
+ *       MDC;</li>
+ *   <li>the inputs still missing are awaited: the body
+ *       ({@link ReactiveRequestBody}, which collects itself), an asynchronous
+ *       principal, the consumed-body checks of a short body ({@link Input}) —
+ *       {@link #missing} counts them, they arrive in any order and from any
+ *       thread;</li>
+ *   <li>the wire request is encoded and dispatched ({@link #send}): buffered
+ *       ({@link #buffered}) or streamed ({@link ReactiveStreamBody});</li>
+ *   <li>the response write is subscribed ({@link #write}); this object is its
+ *       subscriber.</li>
+ * </ol>
+ *
+ * <p>Every failure, a {@link java.lang.Error} included, takes one way out:
+ * {@link #fail}, which answers the proxy error ({@link
+ * VesperaReactiveProxyHandler#fail}). The outcome is decided once
+ * ({@link #state}); what else arrives later is dropped. {@link #cancel} (the
+ * client went away) reports {@value
+ * VesperaReactiveProxyHandler#CLIENT_CLOSED_REQUEST}, then stops whatever runs:
+ * a native dispatch still pending in Rust is cancelled (its handler aborts).
+ *
+ * <p>The request is dispatched once. A second subscription gets the outcome of
+ * the first, or an {@link IllegalStateException} while that one still runs.
  *
  * <p>Package-private: an internal collaborator of the reactive proxy.
  */
-final class ReactiveProxyCall implements Function<Object, Mono<?>>, Consumer<Object>, Runnable, Supplier<Mono<Void>> {
+final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>, Subscription,
+        ReactiveRequestBody.Reader, BiConsumer<byte[], Throwable>, Runnable, Supplier<Mono<Void>> {
 
-    /** {@code defaultIfEmpty} marker of "no principal" (never forwarded; compared by identity). */
-    static final VesperaPrincipal NO_PRINCIPAL = new VesperaPrincipal("", java.util.List.of(), java.util.Map.of());
+    /** {@link #state}: not subscribed yet. */
+    private static final int NEW = 0;
+    private static final int RUNNING = 1;
+    /** The outcome is decided: the response is complete, or a failure is being answered. */
+    private static final int DECIDED = 2;
+    /** {@link #actual} got its terminal signal ({@link #failure}, or a completion). */
+    private static final int ENDED = 3;
+
+    private static final AtomicIntegerFieldUpdater<ReactiveProxyCall> STATE =
+            AtomicIntegerFieldUpdater.newUpdater(ReactiveProxyCall.class, "state");
+    private static final AtomicIntegerFieldUpdater<ReactiveProxyCall> MISSING =
+            AtomicIntegerFieldUpdater.newUpdater(ReactiveProxyCall.class, "missing");
+    private static final AtomicReferenceFieldUpdater<ReactiveProxyCall, Subscription> WRITE =
+            AtomicReferenceFieldUpdater.newUpdater(ReactiveProxyCall.class, Subscription.class, "write");
 
     final VesperaReactiveProxyHandler handler;
     final ServerWebExchange exchange;
-    final ServerHttpRequest request;
     final ReactiveProxyResponse out;
     final ProxyExchange px;
-    final String method;
-    String appName;
-    String query;
+
+    // Filled in by VesperaReactiveProxyHandler.dispatch.
+    ReactiveHeaderSource headers;
     long declared;
     boolean streaming;
     boolean implicitStreaming;
-    /** The joined body buffer until it is encoded or released (doOnNext / doFinally). */
-    private volatile ReactiveRequestBody joined;
-    /** Whether the consumed-body check already ran on the body being continued. */
-    private boolean bodyChecked;
-    /** The principal-free continuation: body read without a principal stage. */
-    private boolean bodyOnly;
-    /** The checked body, held while a principal resolves (bodyless requests). */
-    private ReactiveRequestBody knownBody;
-    /** A dispatch still pending in Rust (buffered path), cancelled when the client goes away. */
-    private volatile CompletableFuture<byte[]> nativeResult;
+
+    private CoreSubscriber<? super Void> actual;
+    private volatile int state;
+    /** Inputs that have not arrived yet; the last one to arrive sends the request. */
+    private volatile int missing;
+    /** The running response write; the cancelled subscription once the client went away. */
+    private volatile Subscription write;
+    private volatile ReactiveRequestBody body;
+    private VesperaPrincipal principal;
+    /** The principal that is not known at once, and the checks of a short body. */
+    private volatile Input resolving;
+    private volatile Input checking;
+    /** A dispatch still pending in Rust (buffered path). */
+    private volatile CompletableFuture<byte[]> pending;
+    private volatile ReactiveStreamBody stream;
     /** The completed buffered wire response, written by {@link #get()}. */
-    private byte[] bufferedWire;
-    private long responseCap;
+    private byte[] answer;
+    /** What ended the native dispatch, then the exchange, exceptionally. */
+    private Throwable failure;
 
     ReactiveProxyCall(VesperaReactiveProxyHandler handler, ServerWebExchange exchange, ReactiveProxyResponse out,
-            ProxyExchange px, String method) {
+            ProxyExchange px) {
         this.handler = handler;
         this.exchange = exchange;
-        this.request = exchange.getRequest();
         this.out = out;
         this.px = px;
-        this.method = method;
     }
 
-    /** This object as a typed callback (the roles are erased to one {@code apply}). */
-    @SuppressWarnings("unchecked")
-    <T, R> Function<T, Mono<R>> fn() {
-        return (Function<T, Mono<R>>) (Function<?, ?>) this;
-    }
-
-    /** This object as a typed consumer. */
-    @SuppressWarnings("unchecked")
-    <T> Consumer<T> consumer() {
-        return (Consumer<T>) (Consumer<?>) this;
-    }
-
-    /**
-     * Body read (and, with a principal resolver, principal resolution), then
-     * encode and dispatch. A provably bodyless request skips the body read.
-     */
-    Mono<Void> start(boolean bodyless, boolean resolvePrincipal) {
-        if (bodyless) {
-            if (!resolvePrincipal) {
-                return encodeAndSend(ReactiveRequestBody.EMPTY, null);
-            }
-            knownBody = ReactiveRequestBody.EMPTY;
-            return principal().flatMap(fn());
-        }
-        long cap = handler.maxBufferedRequestBytes;
-        Mono<ReactiveRequestBody> read = ReactiveRequestBody.readRequestBody(request, declared, cap)
-                .doOnNext(consumer())
-                .onErrorResume(IllegalStateException.class,
-                        failure -> ReactiveFormBodySupport.secondMultipartRead(exchange, failure)
-                                .map(ReactiveRequestBody::of));
-        Mono<Void> flow;
-        if (!resolvePrincipal) {
-            bodyOnly = true;
-            flow = read.flatMap(fn());
-        } else {
-            Mono<ReactiveRequestBody> checked = read.flatMap(fn());
-            flow = Mono.zip(checked, principal()).flatMap(fn());
-        }
-        return flow.doFinally(consumer());
-    }
-
-    /**
-     * The resolver's principal, {@link #NO_PRINCIPAL} when it has none. Resolved
-     * while the request is assembled (under the request-id MDC); a resolver that
-     * throws fails the request like an error signal would (proxy {@code 500}).
-     */
-    private Mono<VesperaPrincipal> principal() {
-        Mono<VesperaPrincipal> resolved = handler.principalResolver.resolvePrincipal(exchange);
-        return resolved == null ? Mono.just(NO_PRINCIPAL) : resolved.defaultIfEmpty(NO_PRINCIPAL);
+    /** This object with Reactor's assembly hooks applied, like any operator. */
+    Mono<Void> assembled() {
+        return onAssembly(this);
     }
 
     @Override
-    public Mono<?> apply(Object value) {
-        if (value instanceof Throwable failure) {
-            return handler.fail(out, px, failure);
+    public void subscribe(CoreSubscriber<? super Void> subscriber) {
+        if (!STATE.compareAndSet(this, NEW, RUNNING)) {
+            subscribedAgain(subscriber);
+            return;
         }
-        if (value instanceof ReactiveRequestBody read) {
-            return continueBody(read);
+        actual = subscriber;
+        subscriber.onSubscribe(this);
+        if (cancelled()) {
+            return;
         }
-        if (value instanceof Tuple2<?, ?> parts) {
-            return encodeAndSend((ReactiveRequestBody) parts.getT1(), principalOrNull(parts.getT2()));
+        String requestId = px.requestId;
+        String previousMdcId = null;
+        if (requestId != null) {
+            previousMdcId = MDC.get(VesperaProxyController.MDC_REQUEST_ID);
+            MDC.put(VesperaProxyController.MDC_REQUEST_ID, requestId);
         }
-        // A principal for a body that is already known (bodyless request).
-        return encodeAndSend(knownBody, principalOrNull(value));
+        Mono<Void> response = null;
+        Throwable thrown = null;
+        try {
+            response = handler.dispatch(this);
+        } catch (RuntimeException | Error rejected) {
+            thrown = rejected;
+        } finally {
+            if (requestId != null) {
+                ProxyExchange.restoreMdc(previousMdcId);
+            }
+        }
+        // Nothing below is ours alone (body, principal, response filters): outside the MDC scope.
+        if (thrown != null) {
+            fail(thrown);
+        } else if (response != null) {
+            write(response);
+        } else if (missing != 0) {
+            awaitInputs();
+        }
     }
 
-    private static VesperaPrincipal principalOrNull(Object principal) {
-        return principal == NO_PRINCIPAL ? null : (VesperaPrincipal) principal;
+    private void subscribedAgain(CoreSubscriber<? super Void> subscriber) {
+        if (state != ENDED) {
+            Operators.error(subscriber, new IllegalStateException(
+                    "this vespera proxy exchange is already being handled; it is dispatched once"));
+        } else if (failure != null) {
+            Operators.error(subscriber, failure);
+        } else {
+            Operators.complete(subscriber);
+        }
+    }
+
+    @Override
+    public Context currentContext() {
+        return actual.currentContext();
+    }
+
+    private boolean cancelled() {
+        return write == Operators.cancelledSubscription();
+    }
+
+    // ── Inputs ────────────────────────────────────────────────────────────
+
+    /**
+     * Send the request, or — when its body has to be read or its principal
+     * arrives asynchronously — note what is {@link #missing} and answer
+     * {@code null}. A provably bodyless request never touches the body: there
+     * is none to read, nothing to recover or guard.
+     */
+    Mono<Void> start(boolean bodyless, ReactivePrincipalResolver principals) {
+        int awaited = 0;
+        // Resolved while the request is assembled (under the request-id MDC); a
+        // resolver that throws fails the request like an error signal does.
+        Mono<VesperaPrincipal> resolved = principals == null ? null : principals.resolvePrincipal(exchange);
+        if (resolved instanceof Fuseable.ScalarCallable<?> known) {
+            try {
+                principal = (VesperaPrincipal) known.call();
+            } catch (Exception failed) {
+                return Mono.error(Exceptions.unwrap(failed));
+            }
+        } else if (resolved != null) {
+            resolving = new Input(this, resolved);
+            awaited++;
+        }
+        if (bodyless) {
+            body = ReactiveRequestBody.EMPTY;
+        } else {
+            body = new ReactiveRequestBody(
+                    this, declared, handler.maxBufferedRequestBytes, VesperaWireCodec.MAX_FRAME_BODY);
+            awaited++;
+        }
+        missing = awaited;
+        return awaited == 0 ? send() : null;
+    }
+
+    /** Subscribe what {@link #start} left missing. */
+    private void awaitInputs() {
+        Input principals = resolving;
+        ReactiveRequestBody reading = body;
+        try {
+            if (reading != ReactiveRequestBody.EMPTY) {
+                exchange.getRequest().getBody().subscribe((Subscriber<DataBuffer>) reading);
+            }
+            if (principals != null) {
+                principals.subscribe();
+            }
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+        }
+    }
+
+    /** One of the inputs is there; the last one sends the request. */
+    private void arrived() {
+        if (MISSING.decrementAndGet(this) != 0) {
+            return;
+        }
+        Mono<Void> response;
+        try {
+            response = send();
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+            return;
+        }
+        if (response != null) {
+            write(response);
+        }
     }
 
     /**
      * The consumed-body checks (form recovery, multipart rejection, the
      * short-body guard) once per body: a complete body, and an empty one
      * nothing could have consumed ({@link ReactiveRequestBody#consumedBodyCheckNeeded}),
-     * continues synchronously; a short one goes through
-     * {@link VesperaReactiveProxyHandler#checkConsumedBody}. Without a
-     * principal stage the checked body is then encoded; with one it is handed
-     * to the {@code zip}.
+     * passes at once; a short one goes through
+     * {@link ReactiveRequestBody#checkConsumedBody}.
      */
-    private Mono<?> continueBody(ReactiveRequestBody read) {
-        if (!bodyChecked) {
-            bodyChecked = true;
-            if (ReactiveRequestBody.consumedBodyCheckNeeded(exchange, read.length(), declared)) {
-                Mono<ReactiveRequestBody> checked =
-                        ReactiveRequestBody.checkConsumedBody(exchange, read, declared);
-                return bodyOnly ? checked.flatMap(fn()) : checked;
-            }
+    @Override
+    public void bodyRead(ReactiveRequestBody read) {
+        body = read;
+        if (!ReactiveRequestBody.consumedBodyCheckNeeded(exchange, read.length(), declared)) {
+            arrived();
+            return;
         }
-        return bodyOnly ? encodeAndSend(read, null) : Mono.just(read);
+        try {
+            Input checks = new Input(this, ReactiveRequestBody.checkConsumedBody(exchange, read, declared));
+            checking = checks;
+            checks.subscribe();
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+        }
     }
 
-    /** Encode the wire request (the body copied once, straight into it) and dispatch. */
-    private Mono<Void> encodeAndSend(ReactiveRequestBody body, VesperaPrincipal principal) {
-        int bodyLength = body.length();
+    @Override
+    public void bodyFailed(Throwable failed) {
+        if (ReactiveFormBodySupport.multipartConsumed(exchange, failed)) {
+            bodyRead(ReactiveRequestBody.EMPTY);
+        } else {
+            fail(failed);
+        }
+    }
+
+    /**
+     * An input that arrives as a {@code Mono}: a principal that is not known
+     * at once, or the checked body of a short one. Acts on the first value,
+     * like {@code flatMap} does.
+     */
+    private static final class Input implements CoreSubscriber<Object> {
+        private static final AtomicReferenceFieldUpdater<Input, Subscription> UPSTREAM =
+                AtomicReferenceFieldUpdater.newUpdater(Input.class, Subscription.class, "upstream");
+
+        private final ReactiveProxyCall call;
+        private final Mono<?> source;
+        private volatile Subscription upstream;
+        private boolean done;
+
+        Input(ReactiveProxyCall call, Mono<?> source) {
+            this.call = call;
+            this.source = source;
+        }
+
+        void subscribe() {
+            source.subscribe((Subscriber<Object>) this);
+        }
+
+        @Override
+        public Context currentContext() {
+            return call.currentContext();
+        }
+
+        @Override
+        public void onSubscribe(Subscription subscription) {
+            if (Operators.setOnce(UPSTREAM, this, subscription)) {
+                subscription.request(Long.MAX_VALUE);
+            }
+        }
+
+        @Override
+        public void onNext(Object value) {
+            if (done) {
+                return;
+            }
+            done = true;
+            if (value instanceof ReactiveRequestBody checked) {
+                call.body = checked;
+            } else {
+                call.principal = (VesperaPrincipal) value;
+            }
+            call.arrived();
+        }
+
+        @Override
+        public void onError(Throwable failed) {
+            if (done) {
+                Operators.onErrorDropped(failed, currentContext());
+                return;
+            }
+            done = true;
+            call.fail(failed);
+        }
+
+        @Override
+        public void onComplete() {
+            if (!done) {
+                // No principal: nothing is forwarded.
+                done = true;
+                call.arrived();
+            }
+        }
+
+        void cancel() {
+            Operators.terminate(UPSTREAM, this);
+        }
+    }
+
+    // ── Dispatch ──────────────────────────────────────────────────────────
+
+    /**
+     * Encode the wire request (the body copied once, straight into it) and
+     * dispatch. Answers the response write, or {@code null} when the response
+     * arrives later (a pending dispatch, a stream).
+     */
+    private Mono<Void> send() {
+        ReactiveRequestBody read = body;
+        if (cancelled()) {
+            // The client went away while the inputs arrived: never dispatched.
+            read.release();
+            return null;
+        }
+        int bodyLength = read.length();
         // A rebuilt form body can differ in length from the declared one.
         String contentLength = declared >= 0 && bodyLength != declared ? Integer.toString(bodyLength) : null;
-        VesperaBridge.HeaderSource headers = new ReactiveHeaderSource(request, handler.appSelectionHeader,
-                handler.requestIdHeaderLower, px.requestId, principal, contentLength);
         byte[] wire;
         try {
-            wire = VesperaWireCodec.encodeRequest(appName, method, px.path, query, headers, bodyLength, body);
+            wire = VesperaWireCodec.encodeRequest(px.app, px.method, px.path,
+                    exchange.getRequest().getURI().getRawQuery(),
+                    headers.with(principal, contentLength), bodyLength, read);
         } finally {
-            body.release();
+            read.release();
         }
-        if (streaming) {
-            return handler.stream(this, wire, false);
+        headers = null;
+        if (streaming || implicitStreaming) {
+            return handler.stream(this, wire, implicitStreaming);
         }
-        return implicitStreaming ? handler.stream(this, wire, true) : buffered(wire);
+        return buffered(wire);
+    }
+
+    /** The response is {@code streamed}: whatever ends this exchange ends it too. */
+    void streaming(ReactiveStreamBody streamed) {
+        stream = streamed;
+        if (cancelled()) {
+            streamed.ended();
+        }
     }
 
     /**
@@ -192,65 +391,267 @@ final class ReactiveProxyCall implements Function<Object, Mono<?>>, Consumer<Obj
      * complete when it returns (a handler that never waited) is written on
      * the current thread — the request thread that called
      * {@code dispatchAsync}, never a Tokio worker, since no completion has
-     * run yet — without a {@code publishOn} hop. A pending one is written on
-     * the completion scheduler (the future completes on a Rust Tokio worker:
-     * never run the response build there); cancelling it (client disconnect)
-     * cancels the native future, which aborts the Rust handler.
+     * run yet — without a thread hop. A pending one is written on the
+     * completion scheduler (the future completes on a Rust Tokio worker:
+     * never run the response build there); {@link #cancel} cancels the native
+     * future, which aborts the Rust handler.
      */
     Mono<Void> buffered(byte[] wire) {
         px.reachedRust = true;
-        responseCap = VesperaReactiveProxyHandler.javaResponseCap(handler.maxBufferedResponseBytes);
         CompletableFuture<byte[]> result = handler.transport.dispatchAsync(wire);
         if (result.isDone() && !result.isCompletedExceptionally()) {
-            bufferedWire = result.join();
+            answer = result.join();
             return ProxyExchange.withMdc(px.requestId, this);
         }
-        nativeResult = result;
-        return Mono.fromFuture(result)
-                .publishOn(handler.completionScheduler)
-                .flatMap(wireResponse -> {
-                    bufferedWire = wireResponse;
-                    return ProxyExchange.withMdc(px.requestId, this);
-                });
+        pending = result;
+        if (cancelled()) {
+            result.cancel(false);
+            return null;
+        }
+        if (Hooks.isAutomaticContextPropagationEnabled()) {
+            // Only Reactor restores the thread-locals of this subscription around the
+            // signal of a foreign thread: let its operators carry the answer.
+            return Mono.fromFuture(result).publishOn(handler.completionScheduler).flatMap(completed -> {
+                answer = completed;
+                return ProxyExchange.withMdc(px.requestId, this);
+            });
+        }
+        if (result instanceof AsyncDispatch.ListeningFuture listening) {
+            listening.onComplete(this);
+        } else {
+            result.whenComplete(this);
+        }
+        return null;
+    }
+
+    /** The pending dispatch ended (on a Tokio worker): go on with it on the completion scheduler. */
+    @Override
+    public void accept(byte[] completed, Throwable failed) {
+        if (cancelled()) {
+            return;
+        }
+        answer = completed;
+        failure = failed instanceof CompletionException && failed.getCause() != null ? failed.getCause() : failed;
+        try {
+            handler.completionScheduler.schedule(this);
+        } catch (RejectedExecutionException closed) {
+            fail(closed);
+        }
+    }
+
+    /** The completed dispatch, on the completion scheduler. */
+    @Override
+    public void run() {
+        Throwable failed = failure;
+        if (failed != null) {
+            fail(failed);
+            return;
+        }
+        Mono<Void> response;
+        try {
+            response = ProxyExchange.withMdc(px.requestId, this);
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+            return;
+        }
+        write(response);
     }
 
     /** The buffered response write (under the request-id MDC). */
     @Override
     public Mono<Void> get() {
-        byte[] wire = bufferedWire;
-        bufferedWire = null;
-        return VesperaReactiveProxyHandler.writeBuffered(wire, out, px, method, responseCap, consumer());
+        byte[] wire = answer;
+        answer = null;
+        return VesperaReactiveProxyHandler.writeBuffered(wire, out, px,
+                VesperaReactiveProxyHandler.javaResponseCap(handler.maxBufferedResponseBytes));
     }
 
-    @Override
-    public void accept(Object value) {
-        if (value instanceof ReactiveRequestBody read) {
-            joined = read; // doOnNext: owned until encoded (encodeAndSend) or released (doFinally)
-            return;
-        }
-        if (value == null) {
-            // doOnSuccess of the buffered write: the response is complete.
-            px.complete(out.status(), out.panicked());
-            return;
-        }
-        // doFinally: release a joined body no stage encoded (error, principal failure, cancel).
-        ReactiveRequestBody read = joined;
-        if (read != null) {
-            joined = null;
-            read.release();
+    // ── The response write, and the end ───────────────────────────────────
+
+    /** Subscribe the response write; its outcome is the exchange's. */
+    void write(Mono<Void> response) {
+        try {
+            response.subscribe((Subscriber<Void>) this);
+        } catch (RuntimeException | Error thrown) {
+            // Reactor turns what a subscription throws into an error signal, but lets
+            // JVM-fatal errors through: this exchange has to be answered all the same.
+            fail(thrown);
         }
     }
 
-    /** The client cancelled: report it, then cancel a native dispatch still pending in Rust. */
+    /**
+     * {@link #write} what {@code response} builds, from a streaming thread.
+     * With Reactor's automatic context propagation the thread-locals of this
+     * subscription are restored around it: a foreign future is what Reactor
+     * does that for (and only a subscribed one builds the write).
+     */
+    void writeFromStreamingThread(Supplier<Mono<Void>> response) {
+        Mono<Void> built;
+        try {
+            built = Hooks.isAutomaticContextPropagationEnabled()
+                    ? Mono.fromFuture(CompletableFuture.completedFuture(response)).flatMap(Supplier::get)
+                    : response.get();
+        } catch (RuntimeException | Error thrown) {
+            fail(thrown);
+            return;
+        }
+        write(built);
+    }
+
     @Override
-    public void run() {
-        // Only a Rust answer that already arrived can teach its app tag (an answered
-        // stream does); a request still queued, unread or pending in a buffered dispatch
-        // cannot, so a name that is not allowlisted is tagged UNKNOWN.
-        px.completeCancelled(VesperaReactiveProxyHandler.CLIENT_CLOSED_REQUEST, out.panicked());
-        CompletableFuture<byte[]> pending = nativeResult;
-        if (pending != null) {
-            pending.cancel(false);
+    public void onSubscribe(Subscription subscription) {
+        if (Operators.replace(WRITE, this, subscription)) {
+            subscription.request(Long.MAX_VALUE);
+        }
+    }
+
+    @Override
+    public void onNext(Void never) {}
+
+    /** The response is written. */
+    @Override
+    public void onComplete() {
+        if (!STATE.compareAndSet(this, RUNNING, DECIDED)) {
+            return;
+        }
+        ReactiveStreamBody streamed = stream;
+        // reactor-netty completes a running body write when its connection closes, and only
+        // then cancels the exchange: the client of this stream left before its end.
+        boolean left = streamed != null && streamed.abandoned()
+                && ReactorNettyRequest.connectionClosed(exchange.getRequest());
+        if (streamed != null) {
+            streamed.written();
+        }
+        try {
+            if (left) {
+                px.completeCancelled(VesperaReactiveProxyHandler.CLIENT_CLOSED_REQUEST, out.panicked());
+            } else {
+                px.complete(out.status(), out.panicked());
+            }
+        } finally {
+            end(null);
+        }
+    }
+
+    @Override
+    public void onError(Throwable failed) {
+        fail(failed);
+    }
+
+    /**
+     * The request failed with {@code failed}: stop what is still running for
+     * it and answer the proxy error (or abort a committed response).
+     */
+    void fail(Throwable failed) {
+        if (!STATE.compareAndSet(this, RUNNING, DECIDED)) {
+            if (!cancelled()) {
+                Operators.onErrorDropped(failed, currentContext());
+            }
+            return;
+        }
+        stopInputsAndStream();
+        if (cancelled()) {
+            // Nobody is there to answer, and the 499 is reported: a failure of what was stopped.
+            return;
+        }
+        try {
+            handler.fail(out, px, failed).subscribe((Subscriber<Void>) new ErrorWrite(this));
+        } catch (RuntimeException | Error unanswerable) {
+            end(unanswerable);
+        }
+    }
+
+    private void stopInputsAndStream() {
+        ReactiveRequestBody reading = body;
+        if (reading != null) {
+            reading.cancel();
+        }
+        Input principals = resolving;
+        if (principals != null) {
+            principals.cancel();
+        }
+        Input checks = checking;
+        if (checks != null) {
+            checks.cancel();
+        }
+        ReactiveStreamBody streamed = stream;
+        if (streamed != null) {
+            streamed.ended();
+        }
+    }
+
+    /** Tell the subscriber, once. */
+    private void end(Throwable failed) {
+        if (state == ENDED) {
+            return;
+        }
+        failure = failed;
+        state = ENDED;
+        if (failed != null) {
+            actual.onError(failed);
+        } else {
+            actual.onComplete();
+        }
+    }
+
+    /** Subscriber of the proxy error: apart from this call, whose own write may still signal. */
+    private static final class ErrorWrite implements CoreSubscriber<Void> {
+        private final ReactiveProxyCall call;
+
+        ErrorWrite(ReactiveProxyCall call) {
+            this.call = call;
+        }
+
+        @Override
+        public Context currentContext() {
+            return call.currentContext();
+        }
+
+        @Override
+        public void onSubscribe(Subscription subscription) {
+            if (Operators.replace(WRITE, call, subscription)) {
+                subscription.request(Long.MAX_VALUE);
+            }
+        }
+
+        @Override
+        public void onNext(Void never) {}
+
+        @Override
+        public void onError(Throwable failed) {
+            call.end(failed);
+        }
+
+        @Override
+        public void onComplete() {
+            call.end(null);
+        }
+    }
+
+    /** No demand to track: there is never an element. */
+    @Override
+    public void request(long n) {}
+
+    /**
+     * The client went away: report it, then cancel what still runs — a write,
+     * a native dispatch still pending in Rust, a body or principal still
+     * awaited, a stream.
+     */
+    @Override
+    public void cancel() {
+        try {
+            // Only a Rust answer that already arrived can teach its app tag (an answered
+            // stream does); a request still queued, unread or pending in a buffered dispatch
+            // cannot, so a name that is not allowlisted is tagged UNKNOWN.
+            px.completeCancelled(VesperaReactiveProxyHandler.CLIENT_CLOSED_REQUEST, out.panicked());
+        } finally {
+            // First: whoever starts something from here on finds the call cancelled.
+            Operators.terminate(WRITE, this);
+            CompletableFuture<byte[]> dispatched = pending;
+            if (dispatched != null) {
+                dispatched.cancel(false);
+            }
+            stopInputsAndStream();
         }
     }
 }

@@ -1,6 +1,5 @@
 package com.devfive.vespera.bridge;
 
-import static com.devfive.vespera.bridge.ReactiveTestSupport.responseWire;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -10,8 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.devfive.vespera.bridge.ReactiveTestSupport.FakeTransport;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Duration;
@@ -27,9 +24,10 @@ import reactor.core.publisher.Mono;
 
 /**
  * The per-request shortcuts of the WebFlux proxy: a buffered request never
- * touches the streaming pool, the implicit-GET hold buffer is sized from the
- * declared {@code Content-Length}, an empty body nothing could have consumed
- * skips the recovery chain, and the {@code remote_addr} text is remembered.
+ * touches the streaming pool, an empty body nothing could have consumed
+ * skips the recovery chain, and the {@code remote_addr} text and the response
+ * header names are remembered (the implicit-GET hold buffer:
+ * {@link ReactiveStreamBodyTest}).
  */
 class ReactiveProxyFastPathTest {
 
@@ -59,63 +57,6 @@ class ReactiveProxyFastPathTest {
             assertEquals(200, implicit.getResponse().getStatusCode().value());
             assertEquals(1, streaming.threadCount(), "the implicit GET ran on the streaming pool");
         }
-    }
-
-    private static VesperaReactiveProxyHandler.SpillingGate gate(
-            ByteArrayOutputStream sink, MockServerHttpResponse response, String headersJson, int limit) {
-        ReactiveProxyResponse out = new ReactiveProxyResponse(response, null, null, null);
-        VesperaReactiveProxyHandler.SpillingGate gate =
-                new VesperaReactiveProxyHandler.SpillingGate(sink, out, "GET", limit);
-        byte[] header = responseWire(200, headersJson, "");
-        gate.onHeader(out.applyWireHeader(header, 4, header.length - 4, true), "GET");
-        return gate;
-    }
-
-    @Test
-    void theImplicitHoldBufferIsSizedFromTheDeclaredContentLength() throws IOException {
-        ByteArrayOutputStream sink = new ByteArrayOutputStream();
-        MockServerHttpResponse response = new MockServerHttpResponse();
-        VesperaReactiveProxyHandler.SpillingGate gate = gate(sink, response,
-                "{\"content-type\":\"application/json\",\"content-length\":\"8192\"}", 1 << 20);
-        assertEquals(-1, gate.heldCapacity(), "nothing is allocated before the first body byte");
-        byte[] part = new byte[512];
-        gate.write(part, 0, part.length);
-        assertEquals(8192, gate.heldCapacity(), "allocated once, at the declared length");
-        for (int i = 1; i < 16; i++) {
-            gate.write(part, 0, part.length);
-            assertEquals(8192, gate.heldCapacity(), "never regrown");
-        }
-        assertTrue(gate.holding());
-        assertEquals(0, sink.size());
-        gate.finish();
-        assertEquals(8192, sink.size());
-        assertEquals(8192, response.getHeaders().getContentLength());
-    }
-
-    @Test
-    void aDeclaredLengthTheHoldCannotUseKeepsTheFirstWriteSizing() throws IOException {
-        // Above the hold limit: the body will spill, so nothing that large is allocated up front.
-        ByteArrayOutputStream sink = new ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.SpillingGate above = gate(sink, new MockServerHttpResponse(),
-                "{\"content-type\":\"application/json\",\"content-length\":\"5000\"}", 4096);
-        above.write(new byte[1000], 0, 1000);
-        assertEquals(1000, above.heldCapacity());
-        above.write(new byte[4000], 0, 4000);
-        assertFalse(above.holding(), "spilled past the limit");
-        assertEquals(5000, sink.size());
-
-        // No declared length: sized to the first write (at least the minimum).
-        VesperaReactiveProxyHandler.SpillingGate undeclared = gate(new ByteArrayOutputStream(),
-                new MockServerHttpResponse(), "{\"content-type\":\"application/json\"}", 1 << 20);
-        undeclared.write(new byte[10], 0, 10);
-        assertEquals(VesperaReactiveProxyHandler.BodyGate.MIN_HOLD_BYTES, undeclared.heldCapacity());
-
-        // A stream Content-Type never trusts a declared length: the explicit stream's hold.
-        VesperaReactiveProxyHandler.SpillingGate stream = gate(new ByteArrayOutputStream(),
-                new MockServerHttpResponse(),
-                "{\"content-type\":\"text/event-stream\",\"content-length\":\"8192\"}", 1 << 20);
-        stream.write(new byte[10], 0, 10);
-        assertEquals(VesperaReactiveProxyHandler.BodyGate.MIN_HOLD_BYTES, stream.heldCapacity());
     }
 
     @Test
@@ -158,6 +99,20 @@ class ReactiveProxyFastPathTest {
             assertEquals("DELETE", transport.lastHeader().path("method").asText());
             assertFalse(transport.lastHeader().path("headers").has("content-type"));
         }
+    }
+
+    @Test
+    void theApplicationsOwnResponseHeaderNamesAreRememberedPerThread() {
+        byte[] wire = ReactiveTestSupport.responseWire(200, "{\"x-rate-limit-remaining\":\"41\"}", "");
+        String[] names = new String[2];
+        for (int i = 0; i < 2; i++) {
+            MockServerHttpResponse response = new MockServerHttpResponse();
+            names[i] = new ReactiveProxyResponse(response, null, null, null)
+                    .applyWireHeader(wire, 4, wire.length - 4).name(0);
+            assertEquals("41", response.getHeaders().getFirst("x-rate-limit-remaining"));
+        }
+        assertEquals("x-rate-limit-remaining", names[0]);
+        assertSame(names[0], names[1], "read once, not once per response");
     }
 
     @Test

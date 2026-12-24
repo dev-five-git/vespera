@@ -4,9 +4,10 @@ import java.util.ArrayDeque;
 import java.util.concurrent.atomic.AtomicReference;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferUtils;
-import reactor.core.publisher.Mono;
+import reactor.core.publisher.Operators;
 
 /**
  * The flush groups of one streamed WebFlux response body
@@ -24,13 +25,15 @@ import reactor.core.publisher.Mono;
  * memory) is dropped without being released.
  *
  * <p>Here every group stays registered until it is subscribed.
- * {@link #close()} (called when the writer cancels the group stream or the
- * stream fails: the two cases in which it drops its queue) releases the
- * buffers of the groups nobody subscribed, and a group created after that
- * releases its buffer at once. A subscribed group hands its buffer
- * over once, with a discard hook for a subscription that is cancelled before
- * it is requested (as Spring's own {@code EncoderHttpMessageWriter} does), so
- * each buffer is released exactly once on every path.
+ * {@link #close()} (called when the exchange ended, whether it was written,
+ * failed or was cancelled) releases the buffers of the groups nobody
+ * subscribed, and a group created after that releases its buffer at once.
+ * Not when the writer cancels the group stream: a {@code take(n)} cancels as
+ * it passes the last group on, which is then still to be written.
+ *
+ * <p>A subscribed group is its own subscription: it hands its buffer over with
+ * the first request, or releases it when it is cancelled before that, so each
+ * buffer is released exactly once on every path.
  */
 final class ReactiveBodyGroups {
     /** Groups not subscribed yet, oldest first (the writer subscribes them in order). */
@@ -51,16 +54,18 @@ final class ReactiveBodyGroups {
         return group;
     }
 
-    /** The writer takes no more groups: release every buffer nobody took. Idempotent. */
+    /** Nobody subscribes a group any more: release every buffer nobody took. Idempotent. */
     void close() {
-        Group[] abandoned;
-        synchronized (this) {
-            closed = true;
-            abandoned = waiting.toArray(new Group[0]);
-            waiting.clear();
-        }
-        for (Group group : abandoned) {
-            group.discard();
+        while (true) {
+            Group abandoned;
+            synchronized (this) {
+                closed = true;
+                abandoned = waiting.pollFirst();
+            }
+            if (abandoned == null) {
+                return;
+            }
+            abandoned.discard();
         }
     }
 
@@ -82,8 +87,11 @@ final class ReactiveBodyGroups {
     }
 
     /** Holds its buffer until the single subscription (or {@link #discard()}) takes it. */
-    private final class Group extends AtomicReference<DataBuffer> implements Publisher<DataBuffer> {
+    private final class Group extends AtomicReference<DataBuffer> implements Publisher<DataBuffer>, Subscription {
         private static final long serialVersionUID = 1L;
+
+        /** Who subscribed, until the group completed or was cancelled. */
+        private transient Subscriber<? super DataBuffer> taker;
 
         Group(DataBuffer buffer) {
             super(buffer);
@@ -99,18 +107,33 @@ final class ReactiveBodyGroups {
         @Override
         public void subscribe(Subscriber<? super DataBuffer> subscriber) {
             taken(this);
-            DataBuffer buffer = getAndSet(null);
-            if (buffer == null) {
+            if (taker != null || get() == null) {
                 // Discarded, or a second subscription: nothing left to write.
-                Mono.<DataBuffer>empty().subscribe(subscriber);
+                Operators.complete(subscriber);
                 return;
             }
-            // A lambda, not `DataBufferUtils::release`: Spring Framework 7.1 declares
-            // release() on a new superclass (DataBuffers), which is what a method
-            // reference names in the class file, and that class does not exist in
-            // 6.2. A call through DataBufferUtils links on both.
-            Mono.just(buffer).doOnDiscard(DataBuffer.class, unused -> DataBufferUtils.release(unused))
-                    .subscribe(subscriber);
+            taker = subscriber;
+            subscriber.onSubscribe(this);
+        }
+
+        @Override
+        public void request(long n) {
+            Subscriber<? super DataBuffer> subscriber = taker;
+            if (subscriber == null || !Operators.validate(n)) {
+                return;
+            }
+            taker = null;
+            DataBuffer buffer = getAndSet(null);
+            if (buffer != null) {
+                subscriber.onNext(buffer);
+            }
+            subscriber.onComplete();
+        }
+
+        @Override
+        public void cancel() {
+            taker = null;
+            discard();
         }
     }
 }

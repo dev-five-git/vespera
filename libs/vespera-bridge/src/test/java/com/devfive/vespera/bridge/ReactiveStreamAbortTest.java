@@ -198,86 +198,6 @@ class ReactiveStreamAbortTest {
         assertEquals(500, awaitEvent().status());
     }
 
-    /**
-     * An implicit stream's gate with a stream {@code Content-Type} holds like
-     * the explicit {@link VesperaReactiveProxyHandler.BodyGate}: until the
-     * flush hint, past {@value VesperaReactiveProxyHandler#STREAM_CHUNK_BYTES}
-     * bytes (even with a larger implicit limit) or the end of the body, which
-     * writes no {@code Content-Length}.
-     */
-    @Test
-    void spillingGateWithAStreamContentTypeHoldsLikeTheBodyGate() throws IOException {
-        int chunk = VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES;
-        MockServerHttpResponse response = new MockServerHttpResponse();
-        ReactiveProxyResponse out = new ReactiveProxyResponse(response, null, null, null);
-        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.SpillingGate gate =
-                new VesperaReactiveProxyHandler.SpillingGate(sink, out, "GET", 4 * chunk);
-        gate.onHeader(out.applyWireHeader(RUST_HEADER, 4, RUST_HEADER.length - 4, true), "GET");
-        gate.write("data: 1\n\n".getBytes(), 0, 9);
-        assertTrue(gate.holding(), "held until the flush hint");
-        assertEquals(0, sink.size());
-        gate.flush();
-        assertFalse(gate.holding());
-        assertEquals("data: 1\n\n", sink.toString());
-
-        java.io.ByteArrayOutputStream big = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.SpillingGate limited =
-                new VesperaReactiveProxyHandler.SpillingGate(big, out, "GET", 4 * chunk);
-        limited.onHeader(out.applyWireHeader(RUST_HEADER, 4, RUST_HEADER.length - 4, true), "GET");
-        limited.write(new byte[chunk], 0, chunk);
-        assertEquals(0, big.size());
-        limited.write('x');
-        assertEquals(chunk + 1, big.size(), "released past the STREAM_CHUNK_BYTES threshold");
-
-        MockServerHttpResponse endedResponse = new MockServerHttpResponse();
-        ReactiveProxyResponse endedOut = new ReactiveProxyResponse(endedResponse, null, null, null);
-        java.io.ByteArrayOutputStream ended = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.SpillingGate finished =
-                new VesperaReactiveProxyHandler.SpillingGate(ended, endedOut, "GET", 4 * chunk);
-        finished.onHeader(endedOut.applyWireHeader(RUST_HEADER, 4, RUST_HEADER.length - 4, true), "GET");
-        finished.write('z');
-        finished.finish();
-        assertEquals("z", ended.toString(), "released at the end of the body");
-        assertNull(endedResponse.getHeaders().getFirst(HttpHeaders.CONTENT_LENGTH),
-                "a stream never gets a Content-Length");
-    }
-
-    @Test
-    void bodyGateHoldsUntilTheFlushHintTheChunkLimitOrTheEnd() throws IOException {
-        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.BodyGate gate = new VesperaReactiveProxyHandler.BodyGate(sink);
-        gate.write('a');
-        assertEquals(0, sink.size(), "held until the flush hint");
-        gate.flush();
-        assertEquals("a", sink.toString());
-        assertFalse(gate.pending());
-        gate.write('b');
-        assertEquals("ab", sink.toString(), "pass-through once released");
-
-        java.io.ByteArrayOutputStream big = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.BodyGate limited = new VesperaReactiveProxyHandler.BodyGate(big);
-        limited.write(new byte[VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES], 0,
-                VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES);
-        assertEquals(0, big.size());
-        limited.write('x');
-        assertEquals(VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES + 1, big.size(), "released past the limit");
-
-        java.io.ByteArrayOutputStream ended = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.BodyGate finished = new VesperaReactiveProxyHandler.BodyGate(ended);
-        finished.write(new byte[] {'z'}, 0, 1);
-        finished.write(new byte[0], 0, 0);
-        finished.finish();
-        assertEquals("z", ended.toString(), "released at the end of the body");
-
-        java.io.ByteArrayOutputStream none = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.BodyGate noBody = new VesperaReactiveProxyHandler.BodyGate(none);
-        noBody.permit(false);
-        noBody.write('n');
-        noBody.finish();
-        assertEquals(0, none.size(), "a no-body status drops the bytes");
-    }
-
     @Test
     void plainIOExceptionWithThePanicMessageCountsAsAPanic() throws Exception {
         // Fallback when the cdylib could not resolve the typed exception class.
@@ -368,7 +288,7 @@ class ReactiveStreamAbortTest {
         ReactiveProxyResponse out = new ReactiveProxyResponse(response, null, null, CorsHandling.RUST);
 
         // The snapshot copies every header: a null value must not throw.
-        out.applyWireHeader(RUST_HEADER, 4, RUST_HEADER.length - 4, true);
+        out.applyWireHeader(RUST_HEADER, 4, RUST_HEADER.length - 4);
         assertTrue(out.headerApplied());
 
         out.discardRustOutput();

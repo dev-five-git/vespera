@@ -2,7 +2,6 @@ package com.devfive.vespera.bridge;
 
 import static com.devfive.vespera.bridge.ReactiveTestSupport.responseWire;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import java.util.ArrayList;
@@ -24,8 +23,9 @@ import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.http.server.reactive.MockServerHttpResponse;
 
 /**
- * Request headers forwarded by {@link ReactiveHeaderSource} (Connection tokens
- * from the raw field lines, one {@code forEach}, de-duplication without a set)
+ * Request headers forwarded by {@link ReactiveHeaderSource} (one {@code forEach}
+ * that also collects the Connection tokens, de-duplication without a set; the
+ * walk over a real reactor-netty request is {@link ReactiveNettyHeadersTest})
  * and the response-side discard of {@link ReactiveProxyResponse} without a
  * per-stream snapshot: both compared with the previous algorithm.
  */
@@ -47,7 +47,7 @@ class ReactiveHeaderForwardingTest {
     }
 
     /** The previous writeTo: HashSet de-duplication, the old token set. */
-    private static List<String> oldForwarded(HttpHeaders headers, String excluded, String requestIdHeader,
+    static List<String> oldForwarded(HttpHeaders headers, String excluded, String requestIdHeader,
             String requestId) {
         Set<String> tokens = oldConnectionTokens(headers);
         Set<String> seen = new HashSet<>();
@@ -77,7 +77,7 @@ class ReactiveHeaderForwardingTest {
             }
         };
         List<String> out = new ArrayList<>();
-        new ReactiveHeaderSource(withHeaders, "x-vespera-app", "x-request-id", "rid-1", null)
+        new ReactiveHeaderSource(withHeaders, "x-vespera-app", "x-request-id", "rid-1")
                 .writeTo((name, value) -> out.add(name + "=" + value));
         return out;
     }
@@ -111,8 +111,6 @@ class ReactiveHeaderForwardingTest {
         lines.put("X-Vespera-App", List.of("admin"));
         lines.put("X-Request-Id", List.of("client-rid"));
         for (HttpHeaders headers : List.of(map(lines), netty(lines))) {
-            assertEquals(oldConnectionTokens(headers), ReactiveHeaderSource.connectionTokens(headers),
-                    connection);
             assertEquals(oldForwarded(headers, "x-vespera-app", "x-request-id", "rid-1"), forwarded(headers),
                     connection);
         }
@@ -128,7 +126,6 @@ class ReactiveHeaderForwardingTest {
         for (HttpHeaders headers : List.of(map(lines), netty(lines))) {
             assertEquals(oldForwarded(headers, "x-vespera-app", "x-request-id", "rid-1"), forwarded(headers));
         }
-        assertNull(ReactiveHeaderSource.connectionTokens(new HttpHeaders()));
     }
 
     private static final byte[] RUST = responseWire(200,
@@ -146,7 +143,7 @@ class ReactiveHeaderForwardingTest {
         ReactiveProxyResponse out = new ReactiveProxyResponse(response, "X-Request-Id", "rid-1", CorsHandling.RUST);
         out.applyDefaultRequestId();
         Map<String, List<String>> before = snapshot(response.getHeaders());
-        out.applyWireHeader(RUST, 4, RUST.length - 4, true);
+        out.applyWireHeader(RUST, 4, RUST.length - 4);
         assertEquals("rust-rid", response.getHeaders().getFirst("X-Request-Id"));
         out.discardRustOutput();
         assertEquals(before, snapshot(response.getHeaders()), "restored exactly");

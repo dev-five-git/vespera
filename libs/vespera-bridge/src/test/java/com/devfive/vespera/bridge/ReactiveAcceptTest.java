@@ -41,8 +41,13 @@ class ReactiveAcceptTest {
 
     private static void assertSame(List<String> lines) {
         for (HttpHeaders headers : List.of(map(lines), netty(lines))) {
-            assertEquals(ReactiveAccept.classifyJoined(headers), ReactiveAccept.classify(headers),
+            int expected = ReactiveAccept.classifyJoined(headers);
+            assertEquals(expected, ReactiveAccept.classify(headers),
                     () -> "Accept lines " + lines.stream().map(ReactiveAcceptTest::show).toList());
+            // What the proxy passes: the value its header walk met (all lines, if there are several).
+            Object received = lines.isEmpty() ? null : lines.size() == 1 ? lines.get(0) : lines;
+            assertEquals(expected, ReactiveAccept.classify(received, headers),
+                    () -> "received Accept lines " + lines.stream().map(ReactiveAcceptTest::show).toList());
         }
     }
 

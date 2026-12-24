@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.devfive.vespera.bridge.ReactiveTestSupport.FakeTransport;
@@ -736,10 +735,25 @@ class VesperaReactiveProxyHandlerTest {
             VesperaReactiveProxyHandler handler = ReactiveTestSupport.handler(transport,
                     new ReactiveHeaderAppNameResolver("X-Vespera-App", null), null, 1024, 1024,
                     "X-Request-Id", List.of(events::add), CorsHandling.RUST, streaming);
-            Result explicit = call(client(handler).get().uri("/events")
-                    .header(HttpHeaders.ACCEPT, "text/event-stream"));
+            ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
+                    org.slf4j.LoggerFactory.getLogger(VesperaReactiveProxyHandler.class);
+            ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> logged =
+                    new ch.qos.logback.core.read.ListAppender<>();
+            logged.start();
+            logger.addAppender(logged);
+            Result explicit;
+            try {
+                explicit = call(client(handler).get().uri("/events")
+                        .header(HttpHeaders.ACCEPT, "text/event-stream"));
+            } finally {
+                logger.detachAppender(logged);
+            }
             assertEquals(503, explicit.status());
             assertTrue(explicit.body().contains(ProxyErrors.STREAMING_SATURATED), explicit.body());
+            assertEquals(1, logged.list.size(), "one WARN");
+            assertEquals(OutOfMemoryError.class.getName(),
+                    logged.list.get(0).getThrowableProxy().getCause().getCause().getClassName(),
+                    "it says why no thread took the stream");
             assertTrue(transport.requests.isEmpty(), "a refused stream never reached Rust");
             assertEquals(0, streaming.inUse());
             assertEquals(503, awaitEvent().status());
@@ -751,100 +765,6 @@ class VesperaReactiveProxyHandlerTest {
             assertEquals(DispatchMode.ASYNC.name(), awaitEvent().mode().name());
             assertEquals(0, streaming.inUse());
         }
-    }
-
-    @Test
-    void spillingGateHoldsUntilTheFlushHintOrTheLimit() throws Exception {
-        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
-        MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/x"));
-        ReactiveProxyResponse out = new ReactiveProxyResponse(exchange.getResponse(), null, null, null);
-        byte[] header = responseWire(200, "{\"content-type\":\"text/plain\"}", "");
-        int headerLen = java.nio.ByteBuffer.wrap(header).getInt();
-
-        VesperaReactiveProxyHandler.SpillingGate gate =
-                new VesperaReactiveProxyHandler.SpillingGate(sink, out, "GET", 4);
-        gate.onHeader(out.applyWireHeader(header, 4, headerLen, true), "GET");
-        gate.write("abc".getBytes(), 0, 3);
-        assertEquals(0, sink.size(), "held back");
-        gate.flush(); // the native "body would wait" hint
-        assertFalse(gate.holding());
-        assertEquals("abc", sink.toString());
-        gate.write("de".getBytes(), 0, 2);
-        assertEquals("abcde", sink.toString(), "pass-through once spilled");
-        gate.finish();
-        assertNull(exchange.getResponse().getHeaders().getFirst(HttpHeaders.CONTENT_LENGTH));
-
-        java.io.ByteArrayOutputStream big = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.SpillingGate limited =
-                new VesperaReactiveProxyHandler.SpillingGate(big, out, "GET", 4);
-        limited.onHeader(out.applyWireHeader(header, 4, headerLen, true), "GET");
-        limited.write("12345".getBytes(), 0, 5);
-        assertEquals("12345", big.toString(), "past the limit: streamed");
-
-        MockServerWebExchange small = MockServerWebExchange.from(MockServerHttpRequest.get("/y"));
-        ReactiveProxyResponse smallOut = new ReactiveProxyResponse(small.getResponse(), null, null, null);
-        java.io.ByteArrayOutputStream whole = new java.io.ByteArrayOutputStream();
-        VesperaReactiveProxyHandler.SpillingGate held =
-                new VesperaReactiveProxyHandler.SpillingGate(whole, smallOut, "GET", 1024);
-        held.onHeader(smallOut.applyWireHeader(header, 4, headerLen, true), "GET");
-        held.write('h');
-        held.write("ey".getBytes(), 0, 2);
-        assertEquals(0, whole.size());
-        held.finish();
-        assertEquals("hey", whole.toString());
-        assertEquals(3, small.getResponse().getHeaders().getContentLength());
-    }
-
-    /** Records the arrays handed to {@code write}, to prove a write was not copied. */
-    private static final class RecordingSink extends java.io.OutputStream {
-        final List<byte[]> arrays = new ArrayList<>();
-        final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
-
-        @Override
-        public void write(int b) {
-            bytes.write(b);
-        }
-
-        @Override
-        public void write(byte[] b, int off, int len) {
-            arrays.add(b);
-            bytes.write(b, off, len);
-        }
-    }
-
-    /**
-     * A write past the hold limit goes straight to the delegate (the same
-     * array, no copy through the hold buffer), and a {@code SpillingGate}'s
-     * {@code pending()} reports its real state (it used to report the unused
-     * inherited buffer: always {@code true}).
-     */
-    @Test
-    void gatesPassALargeWriteThroughUncopiedAndReportTheirRealState() throws Exception {
-        MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/x"));
-        ReactiveProxyResponse out = new ReactiveProxyResponse(exchange.getResponse(), null, null, null);
-        byte[] header = responseWire(200, "{\"content-type\":\"text/plain\"}", "");
-        int headerLen = java.nio.ByteBuffer.wrap(header).getInt();
-
-        RecordingSink spilled = new RecordingSink();
-        VesperaReactiveProxyHandler.SpillingGate gate =
-                new VesperaReactiveProxyHandler.SpillingGate(spilled, out, "GET", 4);
-        gate.onHeader(out.applyWireHeader(header, 4, headerLen, true), "GET");
-        assertTrue(gate.pending());
-        gate.write("ab".getBytes(), 0, 2);
-        byte[] large = "cdefgh".getBytes();
-        gate.write(large, 1, 5);
-        assertEquals("abdefgh", spilled.bytes.toString());
-        assertSame(large, spilled.arrays.get(spilled.arrays.size() - 1), "passed through uncopied");
-        assertFalse(gate.holding());
-        assertFalse(gate.pending(), "pending() mirrors the spilling gate's state");
-
-        RecordingSink released = new RecordingSink();
-        VesperaReactiveProxyHandler.BodyGate body = new VesperaReactiveProxyHandler.BodyGate(released);
-        byte[] chunk = new byte[VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES + 1];
-        body.write(chunk, 0, chunk.length);
-        assertSame(chunk, released.arrays.get(0), "passed through uncopied");
-        assertFalse(body.pending());
-        assertEquals(chunk.length, released.bytes.size());
     }
 
     @Test

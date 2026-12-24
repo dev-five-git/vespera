@@ -189,13 +189,6 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             return rejection;
         }
 
-        /** Throws {@link #rejection()}, if there is one. */
-        void throwIfRejected() {
-            if (rejection != null) {
-                throw rejection;
-            }
-        }
-
         /**
          * Called by the running task (on its pool thread) for an {@link Error}
          * it had to catch so its stream could be terminated: the pool rethrows
