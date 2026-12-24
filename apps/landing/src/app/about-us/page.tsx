@@ -20,6 +20,7 @@ export const metadata: Metadata = {
 export default function Page() {
   return (
     <VStack
+      as="main"
       flex="1"
       gap="16px"
       maxW="1000px"
@@ -35,14 +36,13 @@ export default function Page() {
       </Text>
       <VStack gap="$spacingSpacing40">
         <VStack gap="8px">
-          <Text color="$title" typography="h2">
-            Title
+          <Text as="h1" color="$title" m="0" typography="h2">
+            The team behind Vespera
           </Text>
           <Text color="$text" typography="body">
-            Lorem ipsum dolor sit amet, consectetur adipiscing elit. Nullam
-            venenatis, elit in hendrerit porta, augue ante scelerisque diam, ac
-            egestas lacus est nec urna. Cras commodo risus hendrerit, suscipit
-            nibh at, porttitor dui.
+            Vespera is made by DEVFIVE and open source under the Apache License
+            2.0. Its code, issues and changelog are on GitHub. Questions and
+            ideas are welcome on Discord, or by mail to contact@devfive.kr.
           </Text>
         </VStack>
         <Grid
@@ -50,9 +50,15 @@ export default function Page() {
           gridTemplateColumns={['repeat(1,1fr)', null, null, 'repeat(3, 1fr)']}
           gridTemplateRows="repeat(2, 1fr)"
         >
-          <AboutUs />
-          <AboutUs />
-          <AboutUs />
+          <AboutUs href="https://devfive.kr" title="DEVFIVE" />
+          <AboutUs
+            href="https://github.com/dev-five-git/vespera"
+            title="GitHub"
+          />
+          <AboutUs
+            href="https://discord.com/invite/8zjcGc7cWh"
+            title="Discord"
+          />
         </Grid>
       </VStack>
     </VStack>

@@ -1,11 +1,10 @@
 'use client'
 import { Box, Flex, Grid, Text, VStack } from '@devup-ui/react'
 import Link from 'next/link'
+import { usePathname } from 'next/navigation'
 import { useId, useState } from 'react'
 
 import { SideMenuItem } from '@/constants'
-
-import { useSideMenu } from './side-menu-provider'
 
 export function SideMenuIcon({ expanded = false }: { expanded?: boolean }) {
   return (
@@ -35,11 +34,21 @@ export function SideMenu({
   childMenus?: SideMenuItem[]
   children?: React.ReactNode
 }) {
-  const [expanded, setExpanded] = useState(false)
   const childRegionId = useId()
-  const { selected, setSelected } = useSideMenu()
-  const isSelected = selected === value
+  const pathname = usePathname()
   const href = [hrefPrefix, value].join('/')
+  const isCurrent = pathname === href
+  // The page being shown is this item's own or that of an item below it.
+  const holdsCurrent = `${pathname}/`.startsWith(`${href}/`)
+  // A group opens when the reader arrives at a page in it, from wherever they
+  // come, and otherwise stays the way they left it.
+  const [expanded, setExpanded] = useState(holdsCurrent)
+  const [heldCurrent, setHeldCurrent] = useState(holdsCurrent)
+  if (holdsCurrent !== heldCurrent) {
+    setHeldCurrent(holdsCurrent)
+    if (holdsCurrent) setExpanded(true)
+  }
+  const isSelected = isCurrent || (holdsCurrent && !expanded)
   const label = (
     <Text
       _groupActive={{
@@ -75,10 +84,7 @@ export function SideMenu({
           cursor="pointer"
           data-group
           gap="$spacingSpacing08"
-          onClick={() => {
-            setSelected(value ?? null)
-            setExpanded((prev) => !prev)
-          }}
+          onClick={() => setExpanded((prev) => !prev)}
           pl="$spacingSpacing16"
           pr="$spacingSpacing12"
           py={['$spacingSpacing12', null, null, null, '$spacingSpacing08']}
@@ -90,7 +96,7 @@ export function SideMenu({
           <SideMenuIcon expanded={expanded} />
         </Flex>
       ) : (
-        <Link aria-label="side menu" href={href}>
+        <Link aria-current={isCurrent ? 'page' : undefined} href={href}>
           <Flex
             _active={{
               bg: '$vesperaActive',
@@ -103,9 +109,6 @@ export function SideMenu({
             borderRadius="$spacingSpacing08"
             data-group
             gap="$spacingSpacing08"
-            onClick={() => {
-              setSelected(value ?? null)
-            }}
             pl="$spacingSpacing16"
             pr="$spacingSpacing12"
             py={['$spacingSpacing12', null, null, null, '$spacingSpacing08']}

@@ -7,7 +7,7 @@ Both streaming knobs are fixed for the process lifetime once the first dispatch 
 1. **Programmatic setter** — `VesperaBridge.configureStreaming(chunkBytes, channelCapacity)` (call before or after `init`)
 2. **System properties** — `vespera.streaming.chunkBytes`, `vespera.streaming.channelCapacity`
 3. **Environment variables** — `VESPERA_STREAMING_CHUNK_BYTES`, `VESPERA_STREAMING_CHANNEL_CAPACITY`
-4. **Built-in defaults** — 256 KiB chunk size, 16 channel slots
+4. **Built-in defaults** — 256 KiB chunk size, 4 channel slots
 
 | Setting | System property | Env var | Default | Range |
 |---------|----------------|---------|---------|-------|
@@ -63,6 +63,8 @@ Multi-app routing is primarily a feature for external-dispatcher scenarios — J
 ### Rust Side
 
 ```rust
+use vespera::{axum, vespera};
+
 pub fn create_app()  -> axum::Router { vespera!(title = "Default") }
 pub fn admin_app()   -> axum::Router { vespera!(dir = "admin_routes",  title = "Admin") }
 pub fn public_app()  -> axum::Router { vespera!(dir = "public_routes", title = "Public") }
@@ -91,7 +93,7 @@ curl -H "X-Vespera-App: admin" http://localhost:8080/dashboard
 curl -H "X-Vespera-App: public" http://localhost:8080/info
 ```
 
-Each app's URLs are independent — the same `/users` path can mean different things in `admin` vs `public` apps. Unknown app names return `404`; invalid app names (special characters, > 64 bytes) return `400`.
+Each app's URLs are independent — the same `/users` path can mean different things in `admin` vs `public` apps. Unknown app names return `404`. Invalid app names (special characters, > 64 bytes) return `400` only while app selection is unrestricted; with `vespera.bridge.exposed-apps` set, the proxy answers `404` for any name outside the list before dispatch.
 
 > **Security:** the app-selection header is sent by the client. Any caller can ask for any registered app (for example `admin`) on a path your Spring Security rules treat as public. Restrict the reachable apps with `vespera.bridge.exposed-apps` (unlisted names get `404` without being dispatched), or replace `AppNameResolver` with one that derives the app from something the client cannot forge. The header itself is never forwarded to Rust.
 
@@ -100,9 +102,10 @@ Each app's URLs are independent — the same `/users` path can mean different th
 ```java
 @Bean
 public AppNameResolver myAppResolver() {
-    // App name from the first path segment:
-    //   /admin/dashboard  →  app "admin", path "/dashboard"
-    //   /public/info      →  app "public", path "/info"
+    // App name from the first path segment. The proxy forwards the full
+    // application path (no prefix stripping), so the Rust app routes it as is:
+    //   /admin/dashboard  →  app "admin", path "/admin/dashboard"
+    //   /public/info      →  app "public", path "/public/info"
     return request -> {
         String uri = request.getRequestURI();
         if (uri.startsWith("/admin/")) return "admin";
@@ -116,17 +119,13 @@ public AppNameResolver myAppResolver() {
 
 ## Virtual Thread (Project Loom) Limitation
 
-The pooled direct-buffer methods (`dispatchDirectPooled`) use `ThreadLocal<ByteBuffer[]>` to maintain per-thread reusable buffers. In Java 21+, `ThreadLocal` binds to the **virtual thread** (not the carrier thread) — so in a virtual-thread-per-request server, each virtual thread allocates a fresh direct buffer and loses all pooling benefit. Direct memory accumulates until the virtual thread is garbage-collected, potentially causing memory pressure under high concurrency.
+The pooled direct-buffer methods (`dispatchDirectPooled`) keep their reusable buffers in a `ThreadLocal`. In Java 21+ a `ThreadLocal` binds to the **virtual thread** (not the carrier thread), so pooling would allocate a fresh direct buffer per virtual thread. The bridge therefore never pools there: called on a virtual thread, `dispatchDirectPooled` takes the heap path, and `SmartDispatchModeResolver` answers safe (GET/HEAD/OPTIONS) requests with response-only streaming (`STREAMING`) and small unsafe requests with `SYNC`. No configuration is needed.
 
-The autoconfigured default already avoids this path. On a virtual thread, `SmartDispatchModeResolver` answers safe (GET/HEAD/OPTIONS) requests with response-only streaming (`STREAMING`) instead of pooled `DIRECT`, so the autoconfigured resolver creates no pooled buffers for them. Unsafe requests within the SYNC size gate use `SYNC`. The pooled-buffer concern therefore applies only to code that calls `dispatchDirectPooled` directly or forces `DIRECT`.
+**Carrier pinning.** A virtual thread blocked inside a native call is pinned to its carrier thread:
 
-**Recommendations for code that calls the pooled direct API on virtual threads:**
-
-- Use `dispatchBytes`, `dispatchStreaming`, or `dispatchFullStreaming` directly instead of the pooled direct variants.
-- Or run dispatch on a bounded platform-thread executor (e.g. a `ForkJoinPool` with a fixed parallelism cap).
-- Or lower `vespera.direct.maxBufferBytes` to reduce per-thread allocation size.
-
-`DispatchMode.BIDIRECTIONAL_STREAMING` is safe for virtual threads and handles all payload sizes without pooling.
+- `SYNC` (and `VesperaClient.send()`) does not block natively across a wait: the dispatch is polled once on the calling thread, and a handler that has to wait is handed to a Tokio worker while the virtual thread parks.
+- The streaming modes, `BIDIRECTIONAL_STREAMING` included, pin the carrier for the duration of the call. They work on virtual threads and handle all payload sizes, but many long streams at once can occupy every carrier.
+- Code that calls the native API directly can also run dispatches on a bounded platform-thread executor.
 
 ---
 
@@ -134,12 +133,12 @@ The autoconfigured default already avoids this path. On a virtual thread, `Smart
 
 ### 1. Default DispatchModeResolver Flipped to SmartDispatchModeResolver
 
-Pre-0.2.0 the autoconfigured default was `BidirectionalStreamingDispatchModeResolver` — requests that may carry a body streamed both ways (~24.1 µs per round-trip), while provably bodyless requests (`Content-Length: 0`, or a GET/HEAD/OPTIONS with neither `Content-Length` nor `Transfer-Encoding`, on HTTP/1.x or once an HTTP/2+ request stream has ended) took response-only `STREAMING` (~7.7 µs). Since 0.2.0 the default is `SmartDispatchModeResolver`.
+Pre-0.2.0 the autoconfigured default was `BidirectionalStreamingDispatchModeResolver` — requests that may carry a body streamed both ways (~24.1 μs per round-trip), while provably bodyless requests (`Content-Length: 0`, or a GET/HEAD/OPTIONS with neither `Content-Length` nor `Transfer-Encoding`, on HTTP/1.x or once an HTTP/2+ request stream has ended) took response-only `STREAMING` (~7.7 μs). Since 0.2.0 the default is `SmartDispatchModeResolver`.
 
 | Request shape | Pre-0.2.0 mode | 0.2.0+ mode |
 |---------------|----------------|-------------|
 | Safe (GET/HEAD/OPTIONS), bodyless or CL ≤ 1 MiB | `STREAMING` / `BIDIRECTIONAL_STREAMING` | `DIRECT` |
-| Unsafe (POST/PUT/PATCH/DELETE), CL ≤ 256 KiB | `BIDIRECTIONAL_STREAMING` | `SYNC` |
+| Unsafe (POST/PUT/PATCH/DELETE), CL ≤ 256 KiB | `BIDIRECTIONAL_STREAMING` | `SYNC` (`DIRECT` since 0.10.0) |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | `BIDIRECTIONAL_STREAMING` |
 
 Opt out (restore the pre-0.2.0 default):

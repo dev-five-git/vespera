@@ -183,7 +183,6 @@ export function ContainerAnimator({
         animationFillMode="forwards"
         animationName={animationName}
         animationTimingFunction="ease-in-out"
-        aria-label="side-bar"
         bg="$containerBackground"
         className={clsx(
           positions[position as keyof typeof positions],

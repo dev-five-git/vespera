@@ -42,7 +42,7 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
+      - uses: ./.github/actions/gradle-home
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: Build rust-jni-demo cdylib (release)
         # mimalloc is default-on for JNI cdylibs (vespera's default

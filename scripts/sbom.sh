@@ -133,7 +133,7 @@ for lib in vespera-bridge vespera-bridge-gradle-plugin; do
     continue
   fi
   src="$dir/build/reports/cyclonedx-direct/$lib-$version-cyclonedx.json"
-  if ! (cd "$dir" && sh ./gradlew cyclonedxDirectBom --console=plain --no-daemon -q) ||
+  if ! bash "$(dirname "$0")/gradle-retry.sh" "$dir" cyclonedxDirectBom -q ||
     ! cp "$src" "$out/"; then
     fail "could not generate the SBOM of $lib@$version"
     continue

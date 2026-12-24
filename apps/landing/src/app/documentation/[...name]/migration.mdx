@@ -117,7 +117,7 @@ Caveats:
 - The fallback accepts a trailing slash on any unmatched path, including paths that never had one before 0.9 (for example `/users/42/` for `/users/{id}`). It only adds the slash-less retry; it does not add routes.
 - Do not use `tower_http`'s `NormalizePathLayer::trim_trailing_slash()` around the whole service instead. It trims before routing, so a route that declares a slash on purpose (`path = "/{id}/"`) would stop matching, and an outer service is not applied to in-process or JNI dispatch. This recipe was not compared against it by running it; the reasons are the two points above.
 
-The recipe is covered by `examples/axum-example/tests/integration_trailing_slash.rs`, which fetches the old URLs through the wrapped router and checks that the explicit-slash routes and unknown paths are unchanged.
+The recipe is covered by `examples/axum-example/tests/integration/trailing_slash.rs`, which fetches the old URLs through the wrapped router and checks that the explicit-slash routes and unknown paths are unchanged.
 
 ### New compile errors
 

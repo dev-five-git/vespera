@@ -1,5 +1,5 @@
 ---
-source: examples/axum-example/tests/integration_codecs.rs
+source: examples/axum-example/tests/integration/codecs.rs
 expression: "serde_json::to_string_pretty(&spec[\"components\"][\"schemas\"][component]).unwrap()"
 ---
 {
