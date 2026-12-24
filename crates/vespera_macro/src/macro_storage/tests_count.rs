@@ -4,6 +4,42 @@
 
 use super::*;
 
+/// A registration asks each stored entry of another function for its name
+/// alone: the rivals of one scope less are the IDE's.
+#[test]
+fn a_registration_looks_at_each_entry_once() {
+    use std::cell::Cell;
+    thread_local! {
+        static ASKED: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    }
+    fn count(what: usize) {
+        let mut asked = ASKED.get();
+        asked[what] += 1;
+        ASKED.set(asked);
+    }
+    #[derive(Clone)]
+    struct Handler(&'static str);
+    impl SourceIdentified for Handler {
+        fn fn_name(&self) -> &str {
+            count(0);
+            self.0
+        }
+        fn file_path(&self) -> Option<&str> {
+            Some("src/routes.rs")
+        }
+        fn scope(&self) -> Option<&str> {
+            count(1);
+            Some("")
+        }
+    }
+    static STORAGE: CrateStorage<Handler> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    for name in ["a", "b", "c", "d"] {
+        register(&STORAGE, Handler(name));
+    }
+    assert_eq!(current_crate_items(&STORAGE).len(), 4);
+    assert_eq!(ASKED.get(), [2 * (1 + 2 + 3), 0]);
+}
+
 /// A doc comment, a block comment, a nested block comment or a string literal
 /// that spells `fn ide_list` is not a declaration of `ide_list`.
 #[rstest::rstest]

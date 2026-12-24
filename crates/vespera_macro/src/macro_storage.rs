@@ -70,14 +70,12 @@ fn same_source<T: SourceIdentified>(left: &T, right: &T) -> bool {
 
 /// Whether the saved on-disk text of `info`'s file (read through the
 /// fingerprint-validated `file_cache`) declares `info`'s function exactly
-/// once. Only the long-lived server keeps entries of edited-away text, so
-/// rustc never asks.
-fn single_declaration_in_ide<T: SourceIdentified>(info: &T) -> bool {
-    in_long_lived_server()
-        && info.file_path().is_some_and(|file| {
-            crate::schema_macro::file_cache::get_file_content(std::path::Path::new(file))
-                .is_some_and(|content| count_free_fn_declarations(&content, info.fn_name()) == 1)
-        })
+/// once.
+fn single_declaration<T: SourceIdentified>(info: &T) -> bool {
+    info.file_path().is_some_and(|file| {
+        crate::schema_macro::file_cache::get_file_content(std::path::Path::new(file))
+            .is_some_and(|content| count_free_fn_declarations(&content, info.fn_name()) == 1)
+    })
 }
 
 /// Replace-insert one metadata entry in the current crate's bucket.
@@ -115,7 +113,9 @@ pub fn register<T: Clone + SourceIdentified>(storage: &CrateStorage<T>, info: T)
     let rival = |existing: &T| {
         existing.scope().is_some() != info.scope().is_some() && same_fn_and_file(existing, &info)
     };
-    if bucket.iter().any(rival) && single_declaration_in_ide(&info) {
+    // Only the long-lived server keeps entries of edited-away text: rustc looks
+    // at no entry a second time.
+    if in_long_lived_server() && bucket.iter().any(rival) && single_declaration(&info) {
         if info.scope().is_none() {
             return;
         }
