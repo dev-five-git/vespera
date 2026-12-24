@@ -77,8 +77,8 @@ pub enum TypedMultipartError {
         /// The configured maximum number of fields.
         limit_fields: usize,
     },
-    /// A catch-all for other errors during multipart processing (temp-file
-    /// create / reopen / write / flush). Its response is the generic `500`
+    /// A catch-all for other errors during multipart processing (a temp file
+    /// that cannot be created or written). Its response is the generic `500`
     /// without the source; with the `tracing` feature the source is reported
     /// as an ERROR event on target `vespera::multipart` when the error becomes
     /// a response, without the feature it is not reported at all.
@@ -169,15 +169,20 @@ fn needs_escape(c: char) -> bool {
 /// (`\n`, `\u{1b}`, …) so a reflected value cannot forge log lines or
 /// terminal escapes, and appending `…` when it was cut.
 fn write_printable(f: &mut fmt::Formatter<'_>, text: &str, max_chars: usize) -> fmt::Result {
-    let mut chars = text.chars();
-    for c in chars.by_ref().take(max_chars) {
+    // Characters that need no escape are written in runs, a usual name in one:
+    // `run` is where the pending one starts.
+    let mut run = 0;
+    let mut chars = text.char_indices();
+    for (at, c) in chars.by_ref().take(max_chars) {
         if needs_escape(c) {
+            f.write_str(&text[run..at])?;
             write!(f, "{}", c.escape_default())?;
-        } else {
-            f.write_char(c)?;
+            run = at + c.len_utf8();
         }
     }
-    if chars.next().is_some() {
+    let cut = chars.next().map(|(at, _)| at);
+    f.write_str(&text[run..cut.unwrap_or(text.len())])?;
+    if cut.is_some() {
         f.write_char('…')?;
     }
     Ok(())
@@ -406,11 +411,11 @@ impl TypedMultipartError {
 /// (axum's `MultipartError` text never carries the body's contents).
 const MULTIPART_INTERNAL_ERROR_MSG: &str = "internal error while processing multipart request";
 
-/// Server-side report of an `Other` failure (temp-file create / reopen /
-/// write / flush, e.g. a full disk): with the `tracing` feature an ERROR event
-/// on target `vespera::multipart` carries the source text, which the generic
-/// 500 body never does. Without the feature this is silent; the source then
-/// only reaches the caller through `Display`.
+/// Server-side report of an `Other` failure (a temp file that cannot be
+/// created or written, e.g. a full disk): with the `tracing` feature an ERROR
+/// event on target `vespera::multipart` carries the source text, which the
+/// generic 500 body never does. Without the feature this is silent; the source
+/// then only reaches the caller through `Display`.
 #[cfg(feature = "tracing")]
 fn report_other(source: &str) {
     ::tracing::error!(target: "vespera::multipart", "multipart internal error: {source}");
