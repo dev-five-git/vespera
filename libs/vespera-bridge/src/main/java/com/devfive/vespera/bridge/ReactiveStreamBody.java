@@ -54,8 +54,10 @@ import java.util.function.Supplier;
  *
  * <p><strong>Threads.</strong> Everything but {@link #subscribe},
  * {@link #request}, {@link #cancel}, {@link #written} and {@link #ended} runs
- * on the streaming thread. A cancelled stream (the client went away, the write
- * failed) makes the next native write or flush throw, which ends the Rust body.
+ * on the streaming thread; {@link #get} may run on the event loop
+ * ({@link ReactiveProxyCall#writeFromStreamingThread}). A cancelled stream (the
+ * client went away, the write failed) makes the next native write or flush
+ * throw, which ends the Rust body.
  */
 final class ReactiveStreamBody extends OutputStream
         implements Runnable, Consumer<byte[]>, Supplier<Mono<Void>>, Publisher<Publisher<DataBuffer>>, Subscription {
@@ -68,6 +70,8 @@ final class ReactiveStreamBody extends OutputStream
     @SuppressWarnings("rawtypes")
     private static final AtomicReferenceFieldUpdater<ReactiveStreamBody, Subscriber> SUBSCRIBER =
             AtomicReferenceFieldUpdater.newUpdater(ReactiveStreamBody.class, Subscriber.class, "subscriber");
+    private static final AtomicReferenceFieldUpdater<ReactiveStreamBody, DataBuffer> WHOLE =
+            AtomicReferenceFieldUpdater.newUpdater(ReactiveStreamBody.class, DataBuffer.class, "whole");
 
     private final ReactiveProxyCall call;
     private final VesperaStreamingExecutor.Reservation slot;
@@ -109,6 +113,8 @@ final class ReactiveStreamBody extends OutputStream
     private volatile Thread waiting;
     /** The groups handed to the writer, created when the stream opens. */
     private volatile ReactiveBodyGroups groups;
+    /** A body that ended while it was held: whoever takes it writes it ({@link #get}) or releases it. */
+    private volatile DataBuffer whole;
 
     /**
      * @param holdLimit most bytes of an implicit stream held for its {@code Content-Length}
@@ -365,7 +371,14 @@ final class ReactiveStreamBody extends OutputStream
         }
         if (!open) {
             if (announcesLength && header != null) {
+                // Reactor may build the write later, on the event loop: from here on the
+                // buffer belongs to whoever takes it, not to this thread.
+                whole = held;
+                held = null;
                 call.writeFromStreamingThread(this);
+                if (cancelled) {
+                    dropWhole();
+                }
                 return;
             }
             open(false);
@@ -382,17 +395,17 @@ final class ReactiveStreamBody extends OutputStream
             return out.response.writeAndFlushWith(this);
         }
         // An ordinary response after all, written like a buffered one.
-        DataBuffer body = held;
-        int size = body == null ? 0 : body.readableByteCount();
-        out.setContentLength(WireResponseWriter.bufferedContentLength(
-                header.status, call.px.method, size, header.declaredContentLength()));
-        if (body == null) {
-            return out.response.setComplete();
+        DataBuffer body = WHOLE.getAndSet(this, null);
+        try {
+            int size = body == null ? 0 : body.readableByteCount();
+            out.setContentLength(WireResponseWriter.bufferedContentLength(
+                    header.status, call.px.method, size, header.declaredContentLength()));
+            // The writer releases it from here on.
+            return body == null ? out.response.setComplete() : out.response.writeWith(Mono.just(body));
+        } catch (RuntimeException | Error thrown) {
+            DataBufferUtils.release(body);
+            throw thrown;
         }
-        Mono<Void> write = out.response.writeWith(Mono.just(body));
-        // The writer releases it from here on.
-        held = null;
-        return write;
     }
 
     /** Wait until the writer takes another group; throws once it never will. */
@@ -459,6 +472,7 @@ final class ReactiveStreamBody extends OutputStream
         slot.cancel();
         wake();
         dropGroups();
+        dropWhole();
     }
 
     /** The exchange ended otherwise than by this body (a failure, a client that left). Idempotent. */
@@ -478,6 +492,11 @@ final class ReactiveStreamBody extends OutputStream
         if (over && handedOver != null) {
             handedOver.close();
         }
+    }
+
+    /** Release a held body whose write will not be built any more. */
+    private void dropWhole() {
+        DataBufferUtils.release(WHOLE.getAndSet(this, null));
     }
 
     /** Whether the writer stopped taking the body: its client left, or a decorator had enough of it. */
