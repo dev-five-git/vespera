@@ -17,8 +17,9 @@ type ParamShape = (String, Option<bool>, Option<ParameterStyle>, Option<bool>);
 
 fn query_shapes(ty: &str, defs: &[(&'static str, &'static str)]) -> Vec<ParamShape> {
     let struct_definitions: HashMap<&str, &str> = defs.iter().copied().collect();
+    let known_schemas: HashSet<&str> = struct_definitions.keys().copied().collect();
     let ty: Type = syn::parse_str(ty).unwrap();
-    parse_query_struct_to_parameters(&ty, &HashSet::new(), &struct_definitions)
+    parse_query_struct_to_parameters(&ty, &known_schemas, &struct_definitions)
         .unwrap_or_default()
         .into_iter()
         .map(|p| (p.name, p.required, p.style, p.explode))
@@ -94,6 +95,51 @@ fn array_shape(name: &str, required: bool) -> ParamShape {
         ("Page", r"pub struct Page { pub page: u32 }"),
     ],
     vec![shape("page", false)]
+)]
+// serde reads through the pointers, to the members of a flattened one too.
+#[case::flatten_reads_through_pointers(
+    "Box<Q>",
+    vec![
+        ("Q", r"pub struct Q { #[serde(flatten)] pub page: Box<Page>, #[serde(flatten)] pub sort: Box<Option<Sort>> }"),
+        ("Page", r"pub struct Page { pub page: u32 }"),
+        ("Sort", r"pub struct Sort { pub by: String }"),
+    ],
+    vec![shape("page", true), shape("by", false)]
+)]
+#[case::flatten_reads_as_its_value_type(
+    "Q",
+    vec![
+        ("Q", r"pub struct Q { #[serde(flatten)] #[schema(value_type = Option<Page>)] pub page: Any }"),
+        ("Page", r"pub struct Page { pub page: u32 }"),
+    ],
+    vec![shape("page", false)]
+)]
+// An absent key is `None` for whatever serde reads as an `Option`: behind a
+// pointer, as the field of a transparent struct, as the type another is read
+// from. A plain newtype asks for its value first, a custom function for the key.
+#[case::absent_is_none_for_what_reads_as_an_option(
+    "Q",
+    vec![
+        ("Q", r#"pub struct Q {
+            pub boxed: Box<Option<u32>>, pub shown: Shown, pub read: Read, pub plain: Plain,
+            #[serde(deserialize_with = "f")] pub custom: Box<Option<u32>>,
+        }"#),
+        ("Shown", r"#[serde(transparent)] pub struct Shown { pub text: Option<String> }"),
+        ("Read", r#"#[serde(from = "Option<u8>")] pub struct Read { pub value: u8 }"#),
+        ("Plain", r"pub struct Plain(Option<String>);"),
+    ],
+    vec![
+        shape("boxed", false), shape("shown", false), shape("read", false),
+        shape("plain", true), shape("custom", true),
+    ]
+)]
+#[case::transparent_reads_its_value_type(
+    "Q",
+    vec![
+        ("Q", r"#[serde(transparent)] pub struct Q { #[schema(value_type = Page)] pub page: Any }"),
+        ("Page", r"pub struct Page { pub page: u32 }"),
+    ],
+    vec![shape("page", true)]
 )]
 #[case::flatten_unknown_type_is_left_out(
     "Q",

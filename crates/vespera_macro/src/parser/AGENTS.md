@@ -23,7 +23,8 @@ parser/
 ├── path.rs                         # Path parameter extraction
 ├── extractors.rs                   # Validated<T> / Result / WithRejection / Cached unwrapping
 ├── extractor_validation.rs + extractor_validation/ # Compile-time Schema-backed extractor check
-│                                   #   (extractor_validation/{declaration,qualified,tests,tests_scope}.rs)
+│                                   #   (extractor_validation/{declaration,qualified,settled,tests,tests_scope}.rs; settled = the
+│                                   #   route files that need no check, told without a parse)
 ├── tests_raw_sweep.rs              # Raw-identifier spellings of extractor and keyword names (tests only)
 ├── known_names.rs                  # Every name the parser gives a meaning (extractors, wrappers, response and builtin types): what a renamed import of one is resolved to
 ├── is_keyword_type.rs              # Response keyword types (HeaderMap / StatusCode / CookieJar / Result; used by response.rs)
@@ -34,7 +35,7 @@ parser/
 ```
 parser/schema/
 ├── mod.rs                          # Re-exports the schema public API
-├── item_memo.rs                    # One parse per stored definition per conversion
+├── item_memo.rs                    # One parse per stored definition per conversion (and around both views of a documented type)
 ├── ident_text.rs                   # One `to_string` per ident (raw prefix stripped), shared with `parser`
 ├── type_schema.rs + type_schema/   # Type → SchemaRef
 │                                   #   type_schema/{conversion.rs + conversion/{json_paths,schema_def,tests,tests_arms,tests_const,
@@ -73,6 +74,7 @@ parser/schema/
 | Add schema type support | `schema/type_schema/conversion.rs` | `parse_type_to_schema_ref()` |
 | Add struct/enum schema shape | `schema/struct_schema.rs`, `schema/enum_schema.rs` | Re-exported via `schema/mod.rs` |
 | Change serde attribute handling | `schema/serde_attrs/` | `extract.rs`, `enum_repr.rs`, `rename_case.rs` |
+| Decide whether a key may be left out | `schema/struct_schema/missing_key.rs` | `absent_is_none()`: the fields of a struct and the query parameters (`parameters/query.rs`) both ask it; `flattened_member()` / `peel()` (`flatten.rs`) say what a flattened field or a boxed extractor type is read as |
 | Handle new extractor | `parameters.rs` | `parse_function_parameter()`, dispatching into `parameters/`; add its name to `known_names.rs` when no list there holds it, or `use .. as ..` of it is not documented |
 | Unwrap `Validated<T>` / `ValidatedWith<C, T>` (last generic argument) / `Result<T, Rejection>` / `WithRejection<T, R>` / `Cached<T>` | `extractors.rs` | `request_extractor()` |
 | Reject non-`Schema` extractor types | `extractor_validation.rs` | Compile-time diagnostic |

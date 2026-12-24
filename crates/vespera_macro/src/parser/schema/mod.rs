@@ -59,6 +59,7 @@ pub use serde_attrs::{
     extract_serde_skip_flags, extract_skip, extract_transparent, rename_field,
     strip_raw_prefix_owned,
 };
+pub(in crate::parser) use struct_schema::{absent_is_none, flattened_member, peel};
 pub use struct_schema::{apply_field_rules, parse_struct_to_schema, single_emitted_field};
 pub(in crate::parser) use type_schema::is_external_crate_root;
 // Re-export for internal use within the parser module. `parse_type_to_schema_ref`

@@ -31,11 +31,13 @@ mod flatten;
 mod missing_key;
 
 use flatten::{FlatPart, flatten_part};
+pub(in crate::parser) use flatten::{flattened_member, peel};
 pub(super) use flatten::{
-    flattened_member, flattened_unit_variants, forget_resolutions, peel, resolve_reference,
-    resolve_type, resolved_apart, written_into_parent,
+    flattened_unit_variants, forget_resolutions, resolve_reference, resolve_type, resolved_apart,
+    written_into_parent,
 };
-pub(super) use missing_key::{absent_is_none, read_in_place, reads_missing_as_none};
+pub(in crate::parser) use missing_key::absent_is_none;
+pub(super) use missing_key::{read_in_place, reads_missing_as_none};
 
 /// Parses a Rust struct into an `OpenAPI` Schema.
 ///

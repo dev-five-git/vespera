@@ -266,6 +266,36 @@ fn schemas_by_name(
         .collect()
 }
 
+/// serde reads through the pointers around the struct of an extractor and around
+/// its flattened members: the parameters are those of the types themselves.
+#[rstest]
+#[case::path("fn f(p: Path<Box<Boxed>>) {}", "fn f(p: Path<Plain>) {}", &["org", "repo"])]
+#[case::query("fn f(q: Query<Box<Boxed>>) {}", "fn f(q: Query<Plain>) {}", &[])]
+#[case::newtype("fn f(p: Path<Boxes>) {}", "fn f(p: Path<Plain>) {}", &["org", "repo"])]
+fn pointers_are_read_through(
+    #[case] boxed: &str,
+    #[case] plain: &str,
+    #[case] path_params: &[&str],
+) {
+    let definitions = HashMap::from([
+        (
+            "Boxed",
+            "pub struct Boxed { pub org: u64, #[serde(flatten)] pub repo: Box<Repo> }",
+        ),
+        ("Boxes", "pub struct Boxes(pub Box<Boxed>);"),
+        (
+            "Plain",
+            "pub struct Plain { pub org: u64, #[serde(flatten)] pub repo: Repo }",
+        ),
+        ("Repo", "pub struct Repo { pub repo: uuid::Uuid }"),
+    ]);
+    let plain = schemas_by_name(plain, path_params, &definitions);
+    assert_eq!(plain.len(), 2);
+    assert!(plain["org"].contains("uint64"), "{plain:?}");
+    assert!(plain["repo"].contains("uuid"), "{plain:?}");
+    assert_eq!(schemas_by_name(boxed, path_params, &definitions), plain);
+}
+
 #[test]
 fn generic_container_and_value_type_read_the_instance_arguments() {
     // `from` names the instance's own arguments: `Key<u64>` reads `(u64, String)`.
