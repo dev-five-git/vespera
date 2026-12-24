@@ -2,9 +2,11 @@ package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import jakarta.servlet.http.HttpServletMapping;
 import jakarta.servlet.http.MappingMatch;
+import java.util.Random;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -75,6 +77,31 @@ class RequestPathsTest {
     void prefixStripMatchesDecodedSegments(String uri, String servletPath, String expected) {
         assertEquals(expected, RequestPaths.pathWithinApplication(
                 request(uri, "", servletPath, MappingMatch.PATH)));
+    }
+
+    /**
+     * A literally spelled prefix is cut off without walking the segments; that
+     * must give what the walk gives for every spelling of every path.
+     */
+    @Test
+    void theLiteralPrefixShortcutGivesWhatTheSegmentWalkGives() {
+        String[] pieces = {"/v1", "/v1", "/a", "/b", "/", "/.", "/..", "/...", "/%2e", "/%2E%2e", "/%76%31", "/x%2Fv1",
+            "/%2f", "/a%20b", "/c%", "/d%2", "/.well-known", "/v1x", "/v1.", "/é", "/%C3%A9", "v1", "%2e", "+"};
+        Random random = new Random(20261224);
+        int shortened = 0;
+        for (int n = 0; n < 40_000; n++) {
+            String servletPath = new String[] {"/v1", "/a/b", "/é", "/v1/a", "/%", "/v1/"}[random.nextInt(6)];
+            StringBuilder path = new StringBuilder(random.nextInt(3) == 0 ? "" : servletPath);
+            for (int i = random.nextInt(5); i > 0; i--) {
+                path.append(pieces[random.nextInt(pieces.length)]);
+            }
+            String pathInfo = random.nextBoolean() ? null : "/info %";
+            String expected = RequestPaths.stripServletPathBySegments(path.toString(), servletPath, pathInfo);
+            assertEquals(expected, RequestPaths.stripServletPath(path.toString(), servletPath, pathInfo),
+                    path + " under " + servletPath);
+            shortened += expected.length() < path.length() ? 1 : 0;
+        }
+        assertTrue(shortened > 10_000, "the prefix was found in " + shortened + " paths");
     }
 
     @Test

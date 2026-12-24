@@ -127,14 +127,14 @@ final class ProxyExchange {
         if (!COMPLETED.compareAndSet(this, 0, 1)) {
             return;
         }
-        long durationNanos = System.nanoTime() - startNanos;
         // tag() may learn the app name: always called.
         String appName = appTags.tag(app, tagStatus, panicked, reachedRust);
         boolean warn = panicked || status >= 500;
         if (!warn && observers.isEmpty()) {
-            // Nothing to log or notify: skip the MDC swap.
+            // Nothing to log or notify: skip the clock and the MDC swap.
             return;
         }
+        long durationNanos = System.nanoTime() - startNanos;
         // The request id in the MDC (as withMdc does), inline: no capturing lambda.
         String previous = null;
         boolean swapped = false;
@@ -166,12 +166,14 @@ final class ProxyExchange {
                     method, path, appName, mode, status,
                     TimeUnit.NANOSECONDS.toMillis(durationNanos), requestId, cause);
         }
-        if (observers.isEmpty()) {
+        int count = observers.size();
+        if (count == 0) {
             return;
         }
         DispatchEvent event = new DispatchEvent(
                 appName, mode, method, path, status, durationNanos, panicked, requestId);
-        for (DispatchObserver observer : observers) {
+        for (int i = 0; i < count; i++) {
+            DispatchObserver observer = observers.get(i);
             try {
                 observer.onComplete(event);
             } catch (RuntimeException failure) {
