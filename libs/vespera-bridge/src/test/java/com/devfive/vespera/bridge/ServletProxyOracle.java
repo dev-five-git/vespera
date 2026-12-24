@@ -628,11 +628,12 @@ final class ServletProxyOracle implements AutoCloseable {
 
     private static List<String> fields(Case c, RawHttpConnection.Response response) {
         List<String> fields = new ArrayList<>();
-        boolean ownDate = c.answerHeaders.stream().anyMatch(h -> h[0].equals("date"));
         for (String[] header : response.headers()) {
             String name = header[0].toLowerCase(java.util.Locale.ROOT);
             String value = header[1];
-            if (name.equals("date") && !ownDate) {
+            // The container's clock may tick between the two answers; a date Rust gave is another one.
+            if (name.equals("date") && c.answerHeaders.stream()
+                    .noneMatch(h -> h[0].equals("date") && h[1].equals(header[1]))) {
                 value = "<now>";
             } else if (name.equals("x-request-id") && (value.equals("generated")
                     || value.matches("[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"))) {
