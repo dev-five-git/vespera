@@ -55,7 +55,7 @@ fn through_sea_orm(path: &syn::Path) -> bool {
 /// a derive whose own module binds serde_json's `Map` (an explicit import, or a
 /// serde_json glob that no item or explicit import of the module shadows, which
 /// rustc gives precedence over the glob) already stored that field as
-/// `vespera::serde_json::Map` (`map_leaf::resolve_file_aliases`), and `schema!`
+/// `vespera::serde_json::Map` (`ItemSite::name_the_files_items`), and `schema!`
 /// reads that stored text. This rule serves only text that carries no such
 /// pre-resolution: a `schema_type!` path, or a bare `Map` the derive's module
 /// does not import from serde_json.

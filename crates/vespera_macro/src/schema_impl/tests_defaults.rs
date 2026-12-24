@@ -436,17 +436,6 @@ fn skipped_field_default_is_not_validated(
     );
 }
 
-/// L2 (round 13): the per-file default-fn cache is keyed by the unrawed
-/// name, as every lookup asks (`default = "r#type"` missed it).
-#[test]
-fn default_function_cache_keys_are_unrawed() {
-    let file = syn::parse_file("fn r#type() -> i32 { 5 } fn plain() -> i32 { 6 }").unwrap();
-    let values = extract_default_functions_from_file(&file);
-    assert_eq!(values.get("type"), Some(&serde_json::json!(5)));
-    assert_eq!(values.get("plain"), Some(&serde_json::json!(6)));
-    assert!(!values.contains_key("r#type"));
-}
-
 /// M1 (round 14): a std default function (`Vec::new`, `String::new`,
 /// `Default::default`, `<T>::default`, ..) is the field type's default
 /// instead of a "cannot statically determine" compile error.
@@ -485,7 +474,12 @@ fn std_default_fn_is_the_type_default(
     #[case] expected: Option<serde_json::Value>,
 ) {
     let ty: syn::Type = syn::parse2(ty).unwrap();
-    assert_eq!(default_fns::std_type_default(fn_path, &ty), expected);
+    let site = ItemSite::default();
+    let types = TypeDefaults::of(&site);
+    assert_eq!(
+        default_fns::std_type_default(fn_path, &ty, &types),
+        expected
+    );
 }
 
 /// M1 (round 14): `#[derive(Schema)] struct S { #[serde(default = "Vec::new")] .. }`

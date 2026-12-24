@@ -3,23 +3,7 @@
 //! followed (a module in another file, an external crate) does not exempt the name, so
 //! its `Schema` assertion stays (loud, never a silent serde_json reading).
 
-use syn::visit::Visit;
-
-use super::{DeriveSite, UseCollector};
-
-fn collect(src: &str) -> UseCollector {
-    let file = syn::parse_str::<syn::File>(src).expect("the source parses");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
-}
-
-/// The scope chain of the derive `Page` of `src` (declared at the root in these cases).
-fn page_scopes(collector: &UseCollector) -> Vec<Vec<String>> {
-    collector
-        .scopes_of(&DeriveSite::named("Page"))
-        .expect("the derive is declared")
-}
+use super::test_support::{collect, page_scopes};
 
 #[rstest::rstest]
 #[case::own_map_of_the_followed_module(
@@ -96,9 +80,7 @@ fn a_followed_crate_glob_decides_the_bare_json_value(
         imports,
         "{src}"
     );
-    let resolved = collector
-        .bare_json_value_target(&scopes)
-        .map(|path| quote::quote!(#path).to_string().replace(' ', ""));
+    let resolved = collector.bare_json_value_target(&scopes);
     assert_eq!(resolved.as_deref(), target, "{src}");
 }
 

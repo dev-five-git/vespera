@@ -150,8 +150,8 @@ fn test_extract_schema_name_attr_non_name_meta_key() {
 }
 
 /// The field defaults `#[derive(Schema)]` resolves from the deriving file
-/// (the production path: `resolve_default_fn` -> the per-file default
-/// function cache): `defaults` is the file text, `fields` the struct body.
+/// (the production path: `DefaultFns` -> what the file's functions return):
+/// `defaults` is the file text, `fields` the struct body.
 fn defaults_from(defaults: &str, fields: &str) -> BTreeMap<String, serde_json::Value> {
     let temp_dir = tempfile::TempDir::new().unwrap();
     // R85-SM0-T1: the temp file is outside the crate; without its own manifest
@@ -854,32 +854,17 @@ fn serde_default_validation_accepts_schema_function_and_type_defaults() {
 
 #[test]
 fn serde_default_resolution_distinguishes_present_missing_and_type_defaults() {
-    let function_field: syn::Field = syn::parse_quote! {
-        #[serde(default = "default_name")]
-        name: String
+    let function: syn::DeriveInput = syn::parse_quote! {
+        struct S { #[serde(default = "default_name")] name: String }
     };
-    let type_field: syn::Field = syn::parse_quote! {
-        #[serde(default)]
-        count: i32
+    let bare: syn::DeriveInput = syn::parse_quote! {
+        struct S { #[serde(default)] count: i32 }
     };
     let values = BTreeMap::from([("name".to_string(), serde_json::json!("guest"))]);
-    let function_name = "default_name".to_string();
 
-    assert!(serde_default_is_resolvable(
-        &function_field,
-        Some(&function_name),
-        &values
-    ));
-    assert!(!serde_default_is_resolvable(
-        &function_field,
-        Some(&function_name),
-        &BTreeMap::new()
-    ));
-    assert!(serde_default_is_resolvable(
-        &type_field,
-        None,
-        &BTreeMap::new()
-    ));
+    assert!(validate_serde_default_values(&function, &values, true).is_ok());
+    assert!(validate_serde_default_values(&function, &BTreeMap::new(), true).is_err());
+    assert!(validate_serde_default_values(&bare, &BTreeMap::new(), true).is_ok());
 }
 
 #[test]
@@ -891,20 +876,6 @@ fn schema_default_detection_handles_matching_and_nonmatching_attributes() {
     assert!(has_schema_default(&matching));
     assert!(!has_schema_default(&other_schema_key));
     assert!(!has_schema_default(&unrelated));
-}
-
-#[test]
-fn cached_default_functions_reuses_the_cached_arc_for_unchanged_files() {
-    let temp_dir = tempfile::TempDir::new().expect("temporary directory");
-    let file_path = temp_dir.path().join("cached_defaults.rs");
-    std::fs::write(&file_path, "fn default_count() -> i32 { 42 }")
-        .expect("write default function fixture");
-
-    let first = cached_default_functions(&file_path).expect("first parse populates cache");
-    let second = cached_default_functions(&file_path).expect("second parse reads cache");
-
-    assert_eq!(first.get("default_count"), Some(&serde_json::json!(42)));
-    assert!(Arc::ptr_eq(&first, &second));
 }
 
 /// An identity without a `file::Ident` part (never produced by `derive`, e.g.
@@ -926,28 +897,4 @@ fn empty_schema_name_is_compile_error() {
         panic!("an empty `name` must be refused");
     };
     assert!(err.to_string().contains("must not be empty"), "{err}");
-}
-
-/// The per-module default cache keys literal defaults by their qualified name and
-/// leaves out cfg-twin functions and twin modules (those stay with the parse).
-#[test]
-fn default_cache_keys_module_defaults_and_skips_twins() {
-    let file: syn::File = syn::parse_str(
-        r"
-        fn top() -> u32 { 1 }
-        fn twin() -> u32 { 2 }
-        #[cfg(unix)] fn twin() -> u32 { 3 }
-        fn computed() -> u32 { compute() }
-        mod inner { fn nested() -> u32 { 4 } }
-        #[cfg(unix)] mod dup { fn a() -> u32 { 5 } }
-        #[cfg(windows)] mod dup { fn a() -> u32 { 6 } }
-        ",
-    )
-    .expect("fixture parses");
-    let values = extract_default_functions_from_file(&file);
-    assert_eq!(values.get("top"), Some(&serde_json::json!(1)));
-    assert_eq!(values.get("inner::nested"), Some(&serde_json::json!(4)));
-    assert!(!values.contains_key("twin"));
-    assert!(!values.contains_key("computed"));
-    assert!(!values.contains_key("dup::a"));
 }

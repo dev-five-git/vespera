@@ -5,16 +5,8 @@
 //! the derive refuses with a compile error. A same-named item without
 //! `#[derive(Schema)]` is not the derived item.
 
-use syn::visit::Visit;
-
-use super::{DeriveSite, UseCollector, derives_schema};
-
-fn collect(src: &str) -> UseCollector {
-    let file = syn::parse_str::<syn::File>(src).expect("the source parses");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
-}
+use super::test_support::collect;
+use super::{DeriveSite, derives_schema};
 
 /// The derive `ident` of `src` known by its name alone (no position).
 fn by_name(ident: &str) -> DeriveSite {
@@ -57,10 +49,7 @@ fn at_nth(src: &str, ident: &str, nth: usize) -> DeriveSite {
         .nth(nth)
         .expect("the item is declared")
         .at;
-    DeriveSite {
-        name: ident.to_owned(),
-        at: Some(at),
-    }
+    DeriveSite::at(ident, Some(at))
 }
 
 #[rstest::rstest]
@@ -449,20 +438,16 @@ fn a_self_rooted_ancestor_glob_does_not_import_serde_json_map() {
     assert!(!bare_map_import(src, "Page"), "{src}");
 }
 
-/// What `resolve_file_aliases` pre-resolves for the derive `Page` of `src`: whether
+/// What the stored text of the derive `Page` of `src` is rewritten with: whether
 /// its bare `Map` is serde_json's (`binds_bare_map`) and the full path its bare
 /// `JsonValue` stands for (`bare_json_value_target`), as `(map, json_value)`.
 fn pre_resolved_for_page(src: &str) -> (bool, Option<String>) {
     let collector = collect(src);
     let scopes = collector.scopes_of(&by_name("Page")).unwrap_or_default();
-    let json_value = collector.bare_json_value_target(&scopes).map(|path| {
-        path.segments
-            .iter()
-            .map(|segment| segment.ident.to_string())
-            .collect::<Vec<_>>()
-            .join("::")
-    });
-    (collector.binds_bare_map(&scopes), json_value)
+    (
+        collector.binds_bare_map(&scopes),
+        collector.bare_json_value_target(&scopes),
+    )
 }
 
 /// R101-SCOPE-3: a bare `Map` / `JsonValue` the derive's own module binds to

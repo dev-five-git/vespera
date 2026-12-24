@@ -3,17 +3,10 @@
 //! R102-SCOPE-2, R102-SCHEMA-1, R102-SCHEMA-2): rustc gives the explicit name
 //! precedence over the glob.
 
-use syn::visit::Visit;
+use std::collections::HashSet;
 
+use super::test_support::{collect as collected, name_the_files_items};
 use super::*;
-
-/// The bindings of `src` as one file, read from its root module.
-fn collected(src: &str) -> UseCollector {
-    let file: syn::File = syn::parse_str(src).expect("valid file");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
-}
 
 /// The root module's scope (the one a top-level derive sits in).
 fn root() -> Vec<Vec<String>> {
@@ -83,9 +76,7 @@ fn a_sea_orm_glob_json_value_yields_to_the_modules_own_name(
         imports,
         "{src}"
     );
-    let resolved = collector
-        .bare_json_value_target(&scopes)
-        .map(|path| quote::quote!(#path).to_string().replace(' ', ""));
+    let resolved = collector.bare_json_value_target(&scopes);
     assert_eq!(resolved.as_deref(), target, "{src}");
 }
 
@@ -134,7 +125,7 @@ fn a_shadowed_glob_leaf_is_stored_bare(
     std::fs::write(&file, src).unwrap();
     let mut input: syn::DeriveInput =
         syn::parse_str(&format!("struct Page {{ f: {leaf} }}")).expect("valid struct");
-    resolve_file_aliases(&mut input, Some(&file));
+    name_the_files_items(&mut input, &file);
     let stored = quote::quote!(#input).to_string().replace(' ', "");
     assert_eq!(stored.contains(full), stored_full, "{src}\n{stored}");
 }
@@ -191,7 +182,7 @@ fn block_scoped_items_stay_in_their_block(
     std::fs::write(&file, src).unwrap();
     let mut input: syn::DeriveInput =
         syn::parse_str(&format!("struct Page {{ f: {leaf} }}")).expect("valid struct");
-    resolve_file_aliases(&mut input, Some(&file));
+    name_the_files_items(&mut input, &file);
     let stored = quote::quote!(#input).to_string().replace(' ', "");
     assert_eq!(stored.contains(full), stored_full, "{src}\n{stored}");
 }

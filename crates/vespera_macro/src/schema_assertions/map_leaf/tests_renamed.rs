@@ -1,49 +1,35 @@
 //! Renamed serde_json / SeaORM leaves (`use serde_json::Map as M;`, `use serde_json::Value as
 //! V;`, `use sea_orm::JsonValue as J;`): the derive's scopes decide each renamed name by the
 //! same innermost-first rule as the bare `Map` / `JsonValue`, and a name a `#[cfg]` leaves
-//! undecided is left as written (it keeps its assertion, see `unrewritten_names`).
+//! undecided is left as written (it keeps its assertion, see `site::bare_targets`).
 
-use syn::visit::Visit;
+use std::rc::Rc;
 
-use super::{DeriveSite, UseCollector, unrewritten_names};
-
-fn collect(src: &str) -> UseCollector {
-    let file = syn::parse_str::<syn::File>(src).expect("the source parses");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
-}
-
-/// The scope chain of the derive `Page` of `src`, outermost first.
-fn page_scopes(collector: &UseCollector) -> Vec<Vec<String>> {
-    collector
-        .scopes_of(&DeriveSite::named("Page"))
-        .expect("the derive is declared")
-}
+use super::DeriveSite;
+use super::inherited::scopes_inherited;
+use super::site::bare_targets;
+use super::test_support::{collect, page_scopes};
 
 /// The renamed names the derive `Page` of `src` is decided to, with their full paths.
 fn renamed_of_page(src: &str) -> Vec<(String, String)> {
     let collector = collect(src);
-    collector
-        .renamed_exempt_leaves(&page_scopes(&collector))
+    collector.renamed_exempt_leaves(&page_scopes(&collector))
+}
+
+/// The names the derive `Page` of `src` leaves as written: refused (inherited or decided by
+/// a `#[cfg]`), or renamed and undecided.
+fn unrewritten_of_page(src: &str) -> Vec<String> {
+    let collector = collect(src);
+    let scopes = page_scopes(&collector);
+    let inherited = scopes_inherited(&collector, &scopes);
+    inherited
         .into_iter()
-        .map(|(name, path)| (name, quote::quote!(#path).to_string().replace(' ', "")))
+        .map(|found| found.name)
+        .chain(collector.undecided_renamed_names(&scopes))
         .collect()
 }
 
-/// The names the derive `Page` of `src` leaves as written (refused or undecided).
-fn unrewritten_of_page(src: &str) -> Vec<String> {
-    let collector = collect(src);
-    let mut names: Vec<String> = unrewritten_names(&collector, &page_scopes(&collector))
-        .iter()
-        .cloned()
-        .collect();
-    names.sort();
-    names
-}
-
-/// The bare names the derive `Page` of `src` inherits or leaves undecided through its
-/// `#[cfg]`s, as `inherited_names` reads them.
+/// The bare names the derive `Page` of `src` leaves undecided through its `#[cfg]`s.
 fn undecided_bare_of_page(src: &str) -> Vec<String> {
     let collector = collect(src);
     collector
@@ -125,13 +111,8 @@ fn renamed_leaves_are_decided_innermost_first(
     "use serde_json::Map as M; mod inner { #[cfg(test)] use serde_json::Map as M; #[derive(Schema)] pub struct Page { pub m: M<String, u8> } }"
 )]
 fn a_cfg_that_keeps_one_reading_is_decided(#[case] src: &str) {
-    let collector = collect(src);
-    let scopes = page_scopes(&collector);
-    assert!(
-        unrewritten_names(&collector, &scopes).is_empty(),
-        "{src}: {:?}",
-        unrewritten_of_page(src)
-    );
+    let unrewritten = unrewritten_of_page(src);
+    assert!(unrewritten.is_empty(), "{src}: {unrewritten:?}");
 }
 
 #[rstest::rstest]
@@ -172,7 +153,9 @@ fn an_ungated_serde_map_in_the_derive_module_is_not_undecided() {
 /// The bare names the derive `Page` of `src` is rewritten to (see `bare_targets`).
 fn rewritten_names_of_page(src: &str) -> Vec<String> {
     let collector = collect(src);
-    super::bare_targets(&collector, &page_scopes(&collector))
+    let scopes = page_scopes(&collector);
+    let inherited = scopes_inherited(&collector, &scopes);
+    bare_targets(&collector, &scopes, &inherited)
         .into_iter()
         .map(|(name, _)| name)
         .collect()
@@ -189,31 +172,32 @@ fn an_undecided_rename_is_not_rewritten_and_a_decided_one_is_rewritten() {
     assert_eq!(rewritten_names_of_page(decided), vec!["M".to_owned()]);
 }
 
-/// The per-scopes answers are worked out once per file version: asking again for the
-/// same scopes hands back the first answer (the same allocation), another set of scopes
-/// gets its own, and both equal what an uncached walk reads.
+/// What a file makes of a derive's names is worked out once per place an item can have in
+/// it: asking again hands back the first answer (the same allocation), a derive of another
+/// scope gets its own, and one the file does not declare the file-wide reading.
 #[test]
-fn scope_answers_are_worked_out_once_per_scopes() {
-    let src = "mod a { use std::collections::BTreeMap as Map; mod b { use super::*; #[derive(Schema)] pub struct Page { pub m: Map<String, u8> } } }";
+fn the_facts_of_a_place_are_worked_out_once() {
+    let src = "mod a { use std::collections::BTreeMap as Map; #[derive(Schema)] pub struct Outer; #[derive(Schema)] pub struct Other; mod b { use super::*; #[derive(Schema)] pub struct Page { pub m: Map<String, u8> } } }";
     let collector = collect(src);
-    let scopes = page_scopes(&collector);
-    let first = unrewritten_names(&collector, &scopes);
-    assert!(std::rc::Rc::ptr_eq(
-        &first,
-        &unrewritten_names(&collector, &scopes)
-    ));
-    assert!(first.contains("Map"));
-    let compute = || super::scopes_inherited(&collector, &scopes);
-    let inherited = collector.memo.inherited(&scopes, compute);
-    let again = collector
-        .memo
-        .inherited(&scopes, || unreachable!("served from the memo"));
-    assert!(std::rc::Rc::ptr_eq(&inherited, &again));
-    let names: Vec<&str> = inherited.iter().map(|found| found.name.as_str()).collect();
+    let facts = |name: &str| collector.facts_of(&DeriveSite::named(name));
+    let page = facts("Page");
+    assert!(Rc::ptr_eq(&page, &facts("Page")));
+    let names: Vec<&str> = page
+        .inherited
+        .iter()
+        .map(|found| found.name.as_str())
+        .collect();
     assert_eq!(names, ["Map"]);
-    // Other scopes are not served the first answer.
-    let other = collector
-        .memo
-        .inherited(&[], || super::scopes_inherited(&collector, &[]));
-    assert!(other.is_empty());
+    assert!(page.aliases.is_empty() && page.targets.is_empty());
+    // Two derives of one module share an answer, and it is not the inner module's.
+    let outer = facts("Outer");
+    assert!(Rc::ptr_eq(&outer, &facts("Other")));
+    assert!(outer.inherited.is_empty());
+    let alias = ("Map".to_owned(), "std::collections::BTreeMap".to_owned());
+    assert_eq!(outer.aliases, [alias.clone()]);
+    // A macro's derive: every binding of the file, no inherited name.
+    let elsewhere = facts("Missing");
+    assert!(Rc::ptr_eq(&elsewhere, &facts("AlsoMissing")));
+    assert_eq!(elsewhere.aliases, [alias]);
+    assert!(elsewhere.inherited.is_empty() && elsewhere.targets.is_empty());
 }

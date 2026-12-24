@@ -5,6 +5,23 @@
 use super::tests::remove_current_crate_schema;
 use super::*;
 
+/// The metadata of `input` stored as `schema_name` by a derive in `file`.
+fn build_struct_metadata(
+    input: &syn::DeriveInput,
+    schema_name: String,
+    file: Option<&Path>,
+) -> StructMetadata {
+    let site = file.map_or_else(ItemSite::default, |file| {
+        ItemSite::of(&input.ident.to_string(), ident_position(&input.ident), file)
+    });
+    super::build_struct_metadata(&mut input.clone(), schema_name, file, &site)
+}
+
+/// The identity of `input` derived in `file`.
+fn derive_source_identity(input: &syn::DeriveInput, file: &Path) -> String {
+    super::derive_source_identity(input, ident_position(&input.ident), file)
+}
+
 #[test]
 fn build_struct_metadata_omits_identity_without_call_site_file() {
     let input: syn::DeriveInput = syn::parse_quote! {
@@ -267,8 +284,8 @@ fn positionless_same_named_items_keep_distinct_identities() {
     let first: syn::DeriveInput = syn::parse_str("struct User { id: i32 }").unwrap();
     let second: syn::DeriveInput = syn::parse_str("struct User { name: String }").unwrap();
     let file = Path::new("lib.rs");
-    let first = derive_source_identity(&first, Some(file)).expect("identity");
-    let second = derive_source_identity(&second, Some(file)).expect("identity");
+    let first = derive_source_identity(&first, file);
+    let second = derive_source_identity(&second, file);
     assert!(first.starts_with("lib.rs::User@tokens:"), "{first}");
     assert_ne!(first, second);
 }
@@ -282,7 +299,7 @@ fn positionless_identity_is_stable_for_the_same_item() {
     let two: syn::DeriveInput = syn::parse_str("struct User { id: i32 }").unwrap();
     let file = Path::new("lib.rs");
     assert_eq!(
-        derive_source_identity(&one, Some(file)),
-        derive_source_identity(&two, Some(file))
+        derive_source_identity(&one, file),
+        derive_source_identity(&two, file)
     );
 }
