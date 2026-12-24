@@ -17,7 +17,7 @@
 //! `Class.forName`, ...: see `raw_jni`) fails every test here.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt::Write as _;
 use std::ptr;
@@ -71,7 +71,6 @@ impl Args {
 enum Object {
     Class(String),
     Bytes(Vec<u8>),
-    Throwable(String),
     Direct(usize, usize),
     Java(Arc<dyn JavaObject>),
     Collected,
@@ -129,11 +128,27 @@ impl World {
         self.objects.len() - 1
     }
 
-    fn handle(&mut self, object: usize, kind: Kind) -> usize {
+    /// A new reference to `object`, in the step that finds it still there:
+    /// `None` for null and for one the collector took.
+    fn refer(&mut self, object: usize, kind: Kind) -> Option<usize> {
+        if matches!(self.objects.get(object), Some(Object::Collected) | None) {
+            return None;
+        }
         self.next_ref += 16;
         let handle = 0x10_000 + self.next_ref;
         self.refs.insert(handle, Ref { object, kind });
-        handle
+        Some(handle)
+    }
+
+    /// Reclaims every object without a strong reference.
+    fn collect(&mut self) {
+        let strong = self.refs.values().filter(|r| r.kind != Kind::Weak);
+        let reachable: HashSet<usize> = strong.map(|r| r.object).collect();
+        for (object, slot) in self.objects.iter_mut().enumerate() {
+            if !reachable.contains(&object) {
+                *slot = Object::Collected;
+            }
+        }
     }
 }
 
@@ -150,7 +165,8 @@ fn world() -> MutexGuard<'static, World> {
 struct FakeEnv {
     table: JNIEnv,
     thread: ThreadId,
-    pending: Cell<Option<usize>>,
+    /// The class of the pending exception.
+    pending: RefCell<Option<String>>,
     frames: RefCell<Vec<Vec<usize>>>,
 }
 
@@ -160,25 +176,33 @@ thread_local! {
 }
 
 impl FakeEnv {
+    /// A local reference to `object` (null = null, or collected).
     fn local(&self, object: usize) -> jobject {
-        if object == 0 {
+        let Some(handle) = world().refer(object, Kind::Local(self.thread)) else {
             return ptr::null_mut();
-        }
-        let handle = world().handle(object, Kind::Local(self.thread));
+        };
         let mut frames = self.frames.borrow_mut();
         frames.last_mut().expect("a local frame").push(handle);
         drop(frames);
         ptr::without_provenance_mut(handle)
     }
 
-    fn new_local(&self, object: Object) -> jobject {
-        let object = world().add(object);
-        self.local(object)
+    /// A new object and its first local reference: one step, a collection on
+    /// another thread finds both or neither.
+    fn new_local(&self, object: Object) -> (jobject, usize) {
+        let mut world = world();
+        let object = world.add(object);
+        let handle = world.refer(object, Kind::Local(self.thread));
+        drop(world);
+        let handle = handle.expect("a live object");
+        let mut frames = self.frames.borrow_mut();
+        frames.last_mut().expect("a local frame").push(handle);
+        drop(frames);
+        (ptr::without_provenance_mut(handle), object)
     }
 
     fn throw(&self, class: &str) {
-        let object = world().add(Object::Throwable(class.to_owned()));
-        self.pending.set(Some(object));
+        self.pending.replace(Some(class.to_owned()));
     }
 
     fn pop_frame(&self) {
@@ -212,7 +236,7 @@ fn attach(owner: &str) -> *mut FakeEnv {
     let env = Box::into_raw(Box::new(FakeEnv {
         table: native_table(),
         thread: std::thread::current().id(),
-        pending: Cell::new(None),
+        pending: RefCell::default(),
         frames: RefCell::new(vec![Vec::new()]),
     }));
     let previous = CURRENT.replace(env);
@@ -231,7 +255,7 @@ fn enter(env: *mut JNIEnv, function: &'static str, exception_safe: bool) -> &'st
             .violations
             .push(format!("{function} on another thread's env"));
     }
-    if !exception_safe && env.pending.get().is_some() {
+    if !exception_safe && env.pending.borrow().is_some() {
         world
             .violations
             .push(format!("{function} with an exception pending"));
@@ -268,7 +292,7 @@ fn text(chars: *const c_char) -> String {
 
 fn class_name(object: usize) -> String {
     match world().objects.get(object) {
-        Some(Object::Class(name) | Object::Throwable(name)) => name.clone(),
+        Some(Object::Class(name)) => name.clone(),
         _ => "java/lang/Object".to_owned(),
     }
 }
@@ -287,7 +311,7 @@ unsafe extern "system" fn find_class(env: *mut JNIEnv, name: *const c_char) -> j
         env.throw("java/lang/NoClassDefFoundError");
         return ptr::null_mut();
     }
-    env.new_local(Object::Class(name))
+    env.new_local(Object::Class(name)).0
 }
 
 unsafe extern "system" fn throw_new(e: *mut JNIEnv, class: jclass, _: *const c_char) -> jint {
@@ -298,24 +322,28 @@ unsafe extern "system" fn throw_new(e: *mut JNIEnv, class: jclass, _: *const c_c
 }
 
 unsafe extern "system" fn exception_clear(env: *mut JNIEnv) {
-    enter(env, "ExceptionClear", true).pending.set(None);
+    enter(env, "ExceptionClear", true).pending.take();
 }
 
 unsafe extern "system" fn exception_check(env: *mut JNIEnv) -> jboolean {
-    enter(env, "ExceptionCheck", true).pending.get().is_some()
+    let env = enter(env, "ExceptionCheck", true);
+    env.pending.borrow().is_some()
 }
 
 fn new_ref(env: *mut JNIEnv, function: &'static str, obj: jobject, kind: Kind) -> jobject {
     let env = enter(env, function, false);
     let object = env.resolve(function, obj);
-    let gone = matches!(world().objects.get(object), Some(Object::Collected) | None);
-    if gone || fails(function, true) {
-        if kind == Kind::Weak && !gone {
+    let Some(handle) = world().refer(object, kind) else {
+        return ptr::null_mut();
+    };
+    if fails(function, true) {
+        world().refs.remove(&handle);
+        if kind == Kind::Weak {
             env.throw(OOM); // HotSpot: "C heap space"
         }
         return ptr::null_mut();
     }
-    ptr::without_provenance_mut(world().handle(object, kind))
+    ptr::without_provenance_mut(handle)
 }
 
 unsafe extern "system" fn new_global_ref(env: *mut JNIEnv, obj: jobject) -> jobject {
@@ -329,9 +357,6 @@ unsafe extern "system" fn new_weak_global_ref(env: *mut JNIEnv, obj: jobject) ->
 unsafe extern "system" fn new_local_ref(env: *mut JNIEnv, obj: jobject) -> jobject {
     let env = enter(env, "NewLocalRef", false);
     let object = env.resolve("NewLocalRef", obj);
-    if matches!(world().objects.get(object), Some(Object::Collected) | None) {
-        return ptr::null_mut();
-    }
     env.local(object)
 }
 
@@ -363,7 +388,7 @@ unsafe extern "system" fn delete_local_ref(env: *mut JNIEnv, obj: jobject) {
 unsafe extern "system" fn get_object_class(env: *mut JNIEnv, obj: jobject) -> jclass {
     let env = enter(env, "GetObjectClass", false);
     let class = class_name(env.resolve("GetObjectClass", obj));
-    env.new_local(Object::Class(class))
+    env.new_local(Object::Class(class)).0
 }
 
 unsafe extern "system" fn get_method_id(
@@ -447,7 +472,7 @@ unsafe extern "system" fn new_byte_array(env: *mut JNIEnv, len: jsize) -> jbyteA
         return ptr::null_mut();
     }
     let len = usize::try_from(len).expect("a non-negative length");
-    env.new_local(Object::Bytes(vec![0; len]))
+    env.new_local(Object::Bytes(vec![0; len])).0
 }
 
 /// The checked region of an array (`None` = out of bounds, thrown).
@@ -681,8 +706,7 @@ pub fn native_call<T>(body: impl FnOnce(*mut JNIEnv) -> T) -> (T, Option<String>
     env.frames.borrow_mut().push(Vec::new());
     let result = body(current.cast());
     env.pop_frame();
-    let thrown = env.pending.take().map(class_name);
-    (result, thrown)
+    (result, env.pending.take())
 }
 
 /// A local reference to a new object in the running native frame.
@@ -690,21 +714,22 @@ pub fn local<T: JavaObject + 'static>(env: *mut JNIEnv, object: &Arc<T>) -> (job
     // SAFETY: `native_call` hands out the current thread's `FakeEnv`.
     let env = unsafe { &*env.cast::<FakeEnv>() };
     let java: Arc<dyn JavaObject> = Arc::<T>::clone(object);
-    let object = world().add(Object::Java(java));
-    (env.local(object), object)
+    env.new_local(Object::Java(java))
 }
 
 /// A local `byte[]` holding `bytes`.
 pub fn local_bytes(env: *mut JNIEnv, bytes: &[u8]) -> jbyteArray {
     // SAFETY: as in `local`.
-    unsafe { &*env.cast::<FakeEnv>() }.new_local(Object::Bytes(bytes.to_vec()))
+    let env = unsafe { &*env.cast::<FakeEnv>() };
+    env.new_local(Object::Bytes(bytes.to_vec())).0
 }
 
 /// A local direct `ByteBuffer` over `region`.
 pub fn local_direct(env: *mut JNIEnv, region: &mut [u8]) -> jobject {
     let address = region.as_mut_ptr().expose_provenance();
     // SAFETY: as in `local`.
-    unsafe { &*env.cast::<FakeEnv>() }.new_local(Object::Direct(address, region.len()))
+    let env = unsafe { &*env.cast::<FakeEnv>() };
+    env.new_local(Object::Direct(address, region.len())).0
 }
 
 /// The contents of a returned `byte[]` (`None` = `null`).
@@ -786,15 +811,9 @@ pub fn foreign_locals() -> usize {
         .count()
 }
 
-/// A garbage collection: every object only weakly referenced is reclaimed.
+/// A garbage collection: every object without a strong reference is reclaimed.
 pub fn collect_garbage() {
-    let mut world = world();
-    for object in 1..world.objects.len() {
-        let mut refs = world.refs.values().filter(|r| r.object == object);
-        if refs.all(|r| r.kind == Kind::Weak) {
-            world.objects[object] = Object::Collected;
-        }
-    }
+    world().collect();
 }
 
 /// Threads attached through `AttachCurrentThreadAsDaemon` right now.
