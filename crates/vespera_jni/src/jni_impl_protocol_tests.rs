@@ -140,8 +140,12 @@ fn router() -> vespera_inprocess::Router {
 }
 
 fn wire(method: &str, path: &str, headers: &str) -> Vec<u8> {
+    wire_to(APP, method, path, headers)
+}
+
+fn wire_to(app: &str, method: &str, path: &str, headers: &str) -> Vec<u8> {
     let json = format!(
-        r#"{{"v":1,"method":"{method}","path":"{path}","headers":{{{headers}}},"app":"{APP}"}}"#
+        r#"{{"v":1,"method":"{method}","path":"{path}","headers":{{{headers}}},"app":"{app}"}}"#
     );
     let mut wire = u32::try_from(json.len()).unwrap().to_be_bytes().to_vec();
     wire.extend_from_slice(json.as_bytes());
@@ -309,8 +313,26 @@ fn streaming(request: &[u8], with_header: bool, sink: Sink) -> Outcome {
     }
 }
 
-/// `dispatchFullStreaming` / `dispatchFullStreamingWithHeader`.
-fn bidirectional(request: &[u8], with_header: bool, source: &Arc<Source>) -> Outcome {
+/// `dispatchFullStreaming` / `dispatchFullStreamingWithHeader`, waiting for
+/// the request producer.
+fn bidirectional<T: JavaObject + 'static>(
+    request: &[u8],
+    with_header: bool,
+    source: &Arc<T>,
+) -> Outcome {
+    let (outcome, source_id) = upload(request, with_header, source);
+    wait_until("the input stream is released", || {
+        jvm::pinned(source_id) == 0
+    });
+    outcome
+}
+
+/// [`bidirectional`] as Java sees it return, and the ID of its input stream.
+fn upload<T: JavaObject + 'static>(
+    request: &[u8],
+    with_header: bool,
+    source: &Arc<T>,
+) -> (Outcome, usize) {
     let sink = Arc::new(Sink::default());
     let header = Arc::new(Sink::default());
     let (mut consumer_id, mut source_id) = (0, 0);
@@ -331,17 +353,15 @@ fn bidirectional(request: &[u8], with_header: bool, source: &Arc<Source>) -> Out
             as (jbyteArray, jobject, jobject) -> jbyteArray);
         jvm::contents(native(env, ptr::null_mut(), array, input, out))
     });
-    wait_until("the input stream is released", || {
-        jvm::pinned(source_id) == 0
-    });
-    Outcome {
+    let outcome = Outcome {
         wire: wire.or_else(|| Some(header.bytes()).filter(|h| !h.is_empty())),
         thrown,
         body: sink.bytes(),
         notified: jvm::attempts(consumer_id, "accept(Ljava/lang/Object;)V"),
         closed: jvm::attempts(source_id, "close()V"),
         ..Outcome::default()
-    }
+    };
+    (outcome, source_id)
 }
 
 /// `AsyncDispatch.dispatch0` / `dispatchPollFirst0` (`None` = a `null`
@@ -905,3 +925,6 @@ fn a_collected_array_is_replaced() {
     }
     assert_eq!(jvm::take_violations(), Vec::<String>::new());
 }
+
+#[path = "jni_impl_callback_tests.rs"]
+mod callbacks;

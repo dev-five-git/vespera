@@ -96,6 +96,9 @@ struct Fault {
     hit: Option<&'static str>,
 }
 
+/// What [`on_call`] runs.
+type CallHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Default)]
 struct World {
     objects: Vec<Object>,
@@ -110,6 +113,10 @@ struct World {
     hidden_class: Option<&'static str>,
     attached: usize,
     on_detach: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_call: Option<CallHook>,
+    /// JNI calls between two collections (0 = none), and those since the last.
+    collect_every: usize,
+    since_collection: usize,
 }
 
 impl World {
@@ -250,6 +257,11 @@ fn enter(env: *mut JNIEnv, function: &'static str, exception_safe: bool) -> &'st
     let env = unsafe { &*env.cast::<FakeEnv>() };
     let mut world = world();
     *world.calls.entry(function).or_default() += 1;
+    world.since_collection += 1;
+    if world.since_collection == world.collect_every {
+        world.since_collection = 0;
+        world.collect();
+    }
     if env.thread != std::thread::current().id() {
         world
             .violations
@@ -433,6 +445,10 @@ fn call(
     let Some(Object::Java(java)) = world().objects.get(object).cloned() else {
         panic!("{function}: {method} on an object without methods");
     };
+    let hook = world().on_call.clone();
+    if let Some(hook) = hook {
+        hook(&method);
+    }
     java.call(&method, &Args(args)).unwrap_or_else(|class| {
         env.throw(class);
         0
@@ -816,6 +832,14 @@ pub fn collect_garbage() {
     world().collect();
 }
 
+/// A garbage collection before every `n`-th JNI call from now on, whatever
+/// thread makes it (0 = none).
+pub fn collect_every(n: usize) {
+    let mut world = world();
+    world.collect_every = n;
+    world.since_collection = 0;
+}
+
 /// Threads attached through `AttachCurrentThreadAsDaemon` right now.
 pub fn attached_daemons() -> usize {
     world().attached
@@ -824,4 +848,10 @@ pub fn attached_daemons() -> usize {
 /// Run `hook` inside every later `DetachCurrentThread`.
 pub fn on_detach(hook: impl Fn() + Send + Sync + 'static) {
     world().on_detach = Some(Arc::new(hook));
+}
+
+/// Run `hook` inside every later Java method call, on the thread that makes
+/// it, with the method's `name + signature`.
+pub fn on_call(hook: impl Fn(&str) + Send + Sync + 'static) {
+    world().on_call = Some(Arc::new(hook));
 }
