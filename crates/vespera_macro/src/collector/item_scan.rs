@@ -58,9 +58,9 @@ struct Found {
     head: usize,
     /// Its name; of an item without one, its first keyword.
     name: Token,
-    /// Whether a `(..)` with something in it follows the name (not known, so
-    /// `false`, of a generic fn).
-    takes_arguments: bool,
+    /// What the `(..)` after the name holds, when it holds something (not known,
+    /// so `None`, of a generic fn).
+    arguments: Option<Range<usize>>,
     /// What its `{ .. }` holds, when it has a body.
     body: Option<Range<usize>>,
     end: usize,
@@ -155,18 +155,19 @@ impl Walk<'_> {
         }
         let head = self.tokens.get(self.at)?.start;
         let (item, name, body) = self.past_attributes()?;
-        let takes_arguments = match self.tokens.get(name + 1) {
+        let arguments = match self.tokens.get(name + 1) {
             Some(token) if token.kind == Kind::Group(b'(') => {
-                Lexer::new(self.text, token.inside()).tree()?.is_some()
+                let first = Lexer::new(self.text, token.inside()).tree()?;
+                first.map(|_| token.inside())
             }
-            _ => false,
+            _ => None,
         };
         Some(Found {
             item,
             start,
             head,
             name: self.tokens[name],
-            takes_arguments,
+            arguments,
             body: body.map(|at| self.tokens[at].inside()),
             end: self.tokens[self.at - 1].end,
         })
@@ -425,6 +426,8 @@ enum Reader {
     Routes,
     /// The cron walk ([`job_file`]).
     Jobs,
+    /// The facets of a file ([`facet_text`]).
+    Facets,
 }
 
 /// The route file `content` as the readers of its handlers see it: parsed
@@ -457,6 +460,53 @@ fn parse_for(content: &str, reader: Reader) -> Option<syn::File> {
     }
     kept.push_str(content.get(at..)?);
     syn::parse_file(&kept).ok()
+}
+
+/// `content` for the one parse that gives a file its `file_cache::facets`: what none of
+/// them reads is a comment, which costs no token, and every other byte is where it was, so
+/// each token has the line, the column and the bytes it has in the file.
+///
+/// They read no field of a struct, and of a fn the items in it, whether it takes an argument
+/// and, where it may be the one a `#[serde(default = "..")]` names (see [`document_hash`]),
+/// what it returns.
+pub fn facet_text(content: &str) -> String {
+    let mut cuts = Vec::new();
+    left_out(content, whole(content), false, Reader::Facets, &mut cuts);
+    let mut text = String::with_capacity(content.len());
+    for cut in cuts {
+        // Only the arguments of a fn follow a `(`: it still takes one.
+        let arguments = content.as_bytes()[cut.start - 1] == b'(';
+        let opening = if arguments { "_:u8/* " } else { "/* " };
+        if let Some(kept) = commentable(content, cut, opening.len()) {
+            text.push_str(&content[text.len()..kept.start - opening.len()]);
+            text.push_str(opening);
+            text.push_str(&content[kept.start..kept.end]);
+            text.push_str(" */");
+        }
+    }
+    text.push_str(&content[text.len()..]);
+    text
+}
+
+/// What is left inside a comment that what `text` holds in `range`, without the space around
+/// it, is made by writing over its first `opening` and its last three bytes; `None` where that
+/// moves something or ends too early: those bytes must be ASCII, one column each, with no line
+/// end among them, and nothing between them may start or end a comment.
+fn commentable(text: &str, range: Range<usize>, opening: usize) -> Option<Range<usize>> {
+    let start = range.end - text.get(range.clone())?.trim_start().len();
+    let end = start + text.get(start..range.end)?.trim_end().len();
+    let inside = start + opening..end.checked_sub(3)?;
+    let plain = |part: Range<usize>| {
+        let part = text.get(part);
+        part.is_some_and(|part| part.bytes().all(|byte| matches!(byte, b' '..=b'~')))
+    };
+    let body = text.get(inside.clone())?;
+    let marks = |(at, _)| {
+        let bytes = body.as_bytes();
+        bytes.get(at + 1) == Some(&b'*') || (at > 0 && bytes[at - 1] == b'*')
+    };
+    let free = plain(start..inside.start) && plain(inside.end..end);
+    (free && !body.match_indices('/').any(marks)).then_some(inside)
 }
 
 /// The hash of everything the document and the router may read off the route
@@ -494,13 +544,25 @@ fn left_out(
     for item in &found.items {
         match (item.item, item.body.clone()) {
             (Item::Fn { is_async }, Some(body)) => {
-                let unread = tests
+                let facets = reader == Reader::Facets;
+                let unread = (tests && !facets)
                     || is_async
-                    || item.takes_arguments
+                    || item.arguments.is_some()
                     || reader == Reader::Jobs
                     || has_attribute(text, item, "test");
                 if unread && let Some(inner) = inner_attributes(text, body.clone()) {
-                    cuts.push(inner.end..body.end);
+                    let mut cut = |part: Range<usize>| {
+                        if !facets || !lexer::holds_item(text, part.clone()) {
+                            cuts.push(part);
+                        }
+                    };
+                    if facets && let Some(arguments) = item.arguments.clone() {
+                        // The rest of the head: `-> T where ..`.
+                        let rest = arguments.end + 1..body.start - 1;
+                        cut(arguments);
+                        cut(rest);
+                    }
+                    cut(inner.end..body.end);
                 }
             }
             (Item::Mod, Some(body)) => {
@@ -510,6 +572,14 @@ fn left_out(
             (Item::Fn { .. } | Item::Mod | Item::Use, _) => {}
             _ if reader == Reader::Jobs => cuts.push(item.start..item.end),
             (Item::Type | Item::Block, Some(body)) if reader == Reader::Routes => cuts.push(body),
+            // The variants of an enum have names a glob import brings in.
+            (Item::Type, Some(body))
+                if reader == Reader::Facets
+                    && text[..item.name.start].trim_end().ends_with("struct")
+                    && !lexer::holds_item(text, body.clone()) =>
+            {
+                cuts.push(body);
+            }
             (Item::Block, Some(body)) => {
                 let tests = tests || has_attribute(text, item, "cfg(test)");
                 left_out(text, body, tests, reader, cuts);

@@ -48,6 +48,7 @@ pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<
 /// proc-macro2's fallback forced (inside the compiler every token of
 /// re-parsed text carries the call site's span) and kept while the file is
 /// unchanged (one of the file's `file_cache::facet`s).
+#[cfg_attr(test, derive(Debug))]
 pub struct FileLines {
     /// Every struct / enum (inline modules included): its name, ident line and
     /// inline `mod` chain (see [`chain_candidates`]), by name, those of one
@@ -55,19 +56,31 @@ pub struct FileLines {
     /// twice for each of the file's items ([`Self::named`]).
     items: Vec<(String, usize, Vec<String>)>,
     /// The inline `mod { .. }` blocks: name, brace line range, children.
-    pub(super) mods: Vec<InlineMod>,
+    mods: Vec<InlineMod>,
     /// The module of the file as the module tree has it, its inline modules
     /// inside (`declared.rs`).
     pub(super) top: std::sync::Arc<ModuleIndex>,
 }
 
-pub(super) struct InlineMod {
-    pub(super) name: String,
-    pub(super) lines: std::ops::RangeInclusive<usize>,
-    pub(super) inner: Vec<Self>,
+#[cfg_attr(test, derive(Debug))]
+struct InlineMod {
+    name: String,
+    lines: std::ops::RangeInclusive<usize>,
+    inner: Vec<Self>,
 }
 
 impl FileLines {
+    /// The names of the inline `mod`s whose braces enclose `line`, outermost first.
+    pub(super) fn modules_at(&self, line: usize) -> Vec<String> {
+        let mut chain = Vec::new();
+        let mut mods = &self.mods;
+        while let Some(module) = mods.iter().find(|module| module.lines.contains(&line)) {
+            chain.push(module.name.clone());
+            mods = &module.inner;
+        }
+        chain
+    }
+
     /// The structs / enums `name` of the file.
     fn named(&self, name: &str) -> &[(String, usize, Vec<String>)] {
         let from = self
@@ -126,22 +139,11 @@ pub fn file_index(file: &Path) -> Option<std::sync::Arc<ModuleIndex>> {
 /// macro invoked on that line resolves its names (empty at the file's top
 /// level, for line `0` or an unreadable file).
 pub fn inline_chain_at(file: &Path, line: usize) -> Vec<String> {
-    fn enclosing(mods: &[InlineMod], line: usize, chain: &mut Vec<String>) {
-        if let Some(module) = mods.iter().find(|module| module.lines.contains(&line)) {
-            chain.push(module.name.clone());
-            enclosing(&module.inner, line, chain);
-        }
-    }
-    if line == 0
-        || !file_cache::get_file_content(file).is_some_and(|content| content.contains("mod"))
-    {
-        return Vec::new();
-    }
-    let mut chain = Vec::new();
-    if let Some(lines) = file_lines(file) {
-        enclosing(&lines.mods, line, &mut chain);
-    }
-    chain
+    let content = file_cache::get_file_content(file).filter(|_| line != 0);
+    let lines = content
+        .filter(|content| content.contains("mod"))
+        .and_then(|_| file_lines(file));
+    lines.map_or_else(Vec::new, |lines| lines.modules_at(line))
 }
 
 /// The chain of the candidate whose ident is at `line`; with `line` `0` (no

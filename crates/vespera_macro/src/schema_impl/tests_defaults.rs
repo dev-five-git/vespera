@@ -116,6 +116,21 @@ fn nested_struct(chain: &[&str], name: &str) -> syn::DeriveInput {
         .unwrap()
 }
 
+/// The derive reads the function off the file it stands in, from the module of its struct.
+#[test]
+fn a_derive_documents_what_its_default_function_returns() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    let file_path = temp_dir.path().join("nested.rs");
+    std::fs::write(&file_path, NESTED_DEFAULTS).unwrap();
+    let _site = crate::schema_macro::crate_layout::test_call_site::set(file_path);
+    crate::schema_macro::file_cache::bump_epoch();
+    for (chain, expected) in [("admin", "admin"), ("guest", "guest")] {
+        let (metadata, _) = process_derive_schema(&nested_struct(&[chain], "Account"));
+        assert_eq!(metadata.unwrap().field_defaults["role"], expected);
+    }
+}
+
 /// A default function is looked up from the module declaring the struct:
 /// two same-named structs in different inline modules each find their own,
 /// `self::` / `super::` / `child::f` walk the inline modules, and a leading

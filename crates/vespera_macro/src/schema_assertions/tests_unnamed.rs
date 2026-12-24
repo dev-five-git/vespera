@@ -32,6 +32,7 @@ fn refusals(src: &str) -> usize {
     0
 )]
 #[case::a_user_type_of_another_name("struct Wrap(pub Other<String, u8>);", 0)]
+#[case::a_named_field_is_refused_once("struct Named { m: Map<String, u8> }", 1)]
 fn an_inherited_alias_of_an_unnamed_or_variant_field_is_refused(
     #[case] src: &str,
     #[case] expected: usize,

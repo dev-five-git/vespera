@@ -25,9 +25,11 @@ use super::{file_cache, file_lines, ident_name};
 use crate::schema_macro::cfg_eval;
 
 /// The structs of one module the build keeps, by name (raw prefix stripped).
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct Structs(HashMap<String, Written>);
 
 /// Where the text of a struct is.
+#[cfg_attr(test, derive(Debug))]
 struct Written {
     /// Its bytes in the text of the file, attributes included.
     bytes: Range<usize>,

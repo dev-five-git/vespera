@@ -77,6 +77,7 @@ pub fn module_inputs(module_path: &[String]) -> Option<Vec<String>> {
 /// version) holds of one of its modules, the file's own or an inline `mod`'s:
 /// everything a lookup in the module reads. The walks below read only these, so
 /// neither they nor the scope of the module they find parse a file.
+#[cfg_attr(test, derive(Debug))]
 pub struct ModuleIndex {
     /// Its `mod` items.
     pub(super) mods: Vec<ModEntry>,
@@ -93,6 +94,7 @@ pub struct ModuleIndex {
 /// literal, or a statically true `cfg_attr` arm), whether a `cfg_attr` path
 /// is undecided, an inline block's own index, and whether one of its
 /// attributes may be an attribute macro (`attribute_macros.rs`).
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct ModEntry {
     pub(super) name: String,
     pub(super) compiled_out: bool,

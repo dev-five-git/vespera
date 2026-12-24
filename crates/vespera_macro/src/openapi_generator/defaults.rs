@@ -594,7 +594,7 @@ pub fn extract_default_value_from_function(body: &syn::Block) -> Option<serde_js
     // (`if flag { return 1; } 3`) means the literal is not the only outcome.
     let (last, rest) = body.stmts.split_last()?;
     let value = match last {
-        syn::Stmt::Expr(syn::Expr::Return(ret), _) => extract_value_from_expr(ret.expr.as_ref()?),
+        syn::Stmt::Expr(syn::Expr::Return(exit), _) => extract_value_from_expr(exit.expr.as_ref()?),
         // Direct expression (like "value".to_string())
         syn::Stmt::Expr(expr, _) => extract_value_from_expr(expr),
         _ => None,

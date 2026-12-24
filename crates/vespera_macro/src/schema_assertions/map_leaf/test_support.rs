@@ -2,23 +2,19 @@
 //! at a time for a source text or a scratch file (a unit test's call site declares none).
 
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use proc_macro2::LineColumn;
-use syn::visit::Visit;
 
 use super::collector_memo::collector_at;
 use super::inherited::InheritedName;
 use super::site::Place;
 use super::use_tree::chain;
-use super::{BareNames, DeriveSite, ItemSite, ScopeFacts, UseCollector, memoized_collector};
+use super::{BareNames, DeriveSite, ItemSite, ScopeFacts, UseCollector};
 
 /// The bindings of `src` as one file.
 pub(super) fn collect(src: &str) -> UseCollector {
-    let file = syn::parse_str::<syn::File>(src).expect("the source parses");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
+    UseCollector::of(&syn::parse_str::<syn::File>(src).expect("the source parses"))
 }
 
 impl DeriveSite {
@@ -56,8 +52,8 @@ pub(super) fn page_scopes(collector: &UseCollector) -> Vec<Vec<String>> {
 }
 
 /// The facts the derive `site` of the file at `path` reads.
-pub(super) fn facts_at(path: &Path, site: &DeriveSite) -> Rc<ScopeFacts> {
-    memoized_collector(Some(path)).facts_of(site)
+pub(super) fn facts_at(path: &Path, site: &DeriveSite) -> Arc<ScopeFacts> {
+    collector_at(Some(path)).facts_of(site)
 }
 
 /// Rewrites `input` as the derive of an item of the file at `path` stores it.
@@ -67,21 +63,14 @@ pub(super) fn name_the_files_items(input: &mut syn::DeriveInput, path: &Path) {
 }
 
 /// The file-wide crate aliases of the file at `path` (`None`: no file is known).
-pub(super) fn memoized_crate_aliases(path: Option<&Path>) -> Vec<(String, String)> {
-    memoized_collector(path).crate_aliases(None)
-}
-
-/// [`memoized_crate_aliases`] without the memo, for the file at `path`.
 pub(super) fn crate_aliases_at(path: Option<&Path>) -> Vec<(String, String)> {
-    path.map(collector_at)
-        .unwrap_or_default()
-        .crate_aliases(None)
+    collector_at(path).crate_aliases(None)
 }
 
 /// The bare names a derive of the file at `path` reads: in the module declaring `site`, or
 /// in all of the file when that is `None`.
 pub(super) fn bare_names_at(path: Option<&Path>, site: Option<&DeriveSite>) -> BareNames {
-    let collector = memoized_collector(path);
+    let collector = collector_at(path);
     let scopes = site.and_then(|site| collector.scopes_of(site));
     BareNames {
         map: collector.imports_serde_json_map(scopes.as_deref()),

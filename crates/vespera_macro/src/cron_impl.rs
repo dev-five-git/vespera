@@ -32,6 +32,7 @@ use proc_macro2::LineColumn;
 
 use crate::macro_storage::{CrateStorage, SourceIdentified};
 use crate::metadata::CronOptions;
+use crate::schema_macro::file_cache;
 
 /// Metadata stored by `#[cron]` for later consumption by `vespera!()`.
 ///
@@ -175,7 +176,7 @@ pub fn inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) -> Op
     // `match` the AST walk sees.
     let fn_name = fn_name.strip_prefix("r#").unwrap_or(fn_name);
     let path = std::path::Path::new(file?);
-    let content = crate::schema_macro::file_cache::get_file_content(path)?;
+    let content = file_cache::get_file_content(path)?;
     let content = without_bom(&content);
     // No `mod` anywhere: every item is top-level — skip the index, but only
     // when the file really names the function at `at` (an IDE buffer that
@@ -211,7 +212,7 @@ fn name_starts_at(content: &str, at: LineColumn, fn_name: &str) -> bool {
 /// numbers; tokens parsed from a string through the compiler bridge all
 /// carry the call-site span).  Only `String`s and lines are kept, so no
 /// fallback token is ever mixed with compiler tokens and the index is reused
-/// across invocations while the file is unchanged (`file_cache::facet`).
+/// across invocations while the file is unchanged (`file_cache::derived`).
 #[derive(Debug, Default)]
 pub struct FnIndex {
     /// Module-level functions (the file's items and its inline modules',
@@ -256,16 +257,19 @@ pub fn cron_inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) 
     })
 }
 
-/// `file`'s [`FnIndex`] (one of its `file_cache::facet`s; `syn::parse_file`
-/// drops a BOM before it counts columns); `None` when it cannot be read or
-/// parsed.
-fn fn_index(file: &std::path::Path) -> Option<std::sync::Arc<FnIndex>> {
-    crate::schema_macro::file_cache::facet::<FnIndex>(file)
+/// `file`'s [`FnIndex`] (`syn::parse_file` drops a BOM before it counts
+/// columns); `None` when it cannot be read. From a parse of its own, no
+/// `file_cache::facet`: it reads the fn bodies the parse of the facets leaves
+/// out, and hardly a file has a `#[cron]` function.
+fn fn_index(file: &std::path::Path) -> Option<std::rc::Rc<FnIndex>> {
+    file_cache::derived(file, |content| {
+        file_cache::with_fallback_parse(content, FnIndex::of).unwrap_or_default()
+    })
 }
 
 impl FnIndex {
     /// The [`FnIndex`] of a file parsed with the fallback forced.
-    pub fn of(ast: &syn::File) -> Self {
+    fn of(ast: &syn::File) -> Self {
         let mut module_fns = Vec::new();
         collect_module_fns(&ast.items, "", &mut module_fns);
         let mut macro_idents = Vec::new();

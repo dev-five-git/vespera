@@ -840,6 +840,10 @@ const LINKED_CRATES: [&str; 9] = [
 #[case::user_json_value_alias("struct S { a: models::JsonValue }", &["models::JsonValue"])]
 #[case::external_json_value_aliases("struct S { a: sea_orm::JsonValue, b: serde_json::Value }", &[])]
 #[case::wrapped_linked_url("struct S { a: Option<url::Url> }", &[])]
+#[case::chrono_durations(
+    "struct S { a: chrono::TimeDelta, b: vespera::chrono::TimeDelta, c: TimeDelta }",
+    &["TimeDelta"]
+)]
 fn builtin_named_leaves_follow_their_path(#[case] src: &str, #[case] expected: &[&str]) {
     let _externs = with_externs(&LINKED_CRATES);
     assert_eq!(asserted_leaves(src), expected);

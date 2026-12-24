@@ -609,6 +609,7 @@ pub(super) type Position = (usize, usize);
 /// `schema_type!` inside `mod tests`). Ranges are compared by position, so
 /// an item sharing a line with a gated one is not gated by it.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct GatedItems {
     items: HashSet<(String, Position)>,
     ranges: Vec<(Position, Position)>,
