@@ -659,7 +659,8 @@ fn an_incremental_build_is_the_build_from_scratch(#[case] seed: u64) {
 /// A handler `#[route]` has not stored yet (its module stands below the
 /// `vespera!`, the types above it) is read off its file: the document is the
 /// one of the stored handlers, and so is the router, but for the routes behind
-/// a gate the macro cannot decide, which it mounts under that gate.
+/// a gate the macro cannot decide, which it mounts under that gate (and does not
+/// check against each other: two that clash are refused when they are stored).
 #[rstest::rstest]
 #[case(1)]
 #[case(2)]
@@ -683,10 +684,12 @@ fn compare_unstored(seed: u64, steps: usize) {
         if refused {
             return;
         }
-        assert_eq!(stored.1, unstored.1, "{state}");
         let gated = |router: &String| router.contains("let __vespera_router");
         if !unstored.0.as_ref().is_ok_and(gated) {
             assert_eq!(stored.0, unstored.0, "{state}");
+        }
+        if stored.0.is_ok() {
+            assert_eq!(stored.1, unstored.1, "{state}");
         }
     });
 }
