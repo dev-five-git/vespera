@@ -44,9 +44,10 @@ use crate::metadata::{CollectedMetadata, StructMetadata};
 use crate::parser::schema::rewrite_attribute_types;
 use crate::parser::{ident_text, is_known_crate, is_known_type_name};
 use crate::route_impl::StoredRouteInfo;
+use crate::schema_macro::crate_layout::crate_layout;
 use crate::schema_macro::module_scope::{
-    Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, file_module, module_scope,
-    resolve_name, segment_ident, type_alias,
+    Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, module_scope, resolve_name,
+    segment_ident, type_alias,
 };
 
 mod aliases;
@@ -191,12 +192,14 @@ fn registered(meta: &StructMetadata) -> Option<(String, Declared)> {
 }
 
 /// The module the module tree gives the file of a source identity, its
-/// `#[path]` declarations included, and the inline `mod`s around its line.
+/// `#[path]` declarations included, and the inline `mod`s around its line. `None` for a
+/// file the crate does not load as a module.
 fn tree_module(identity: &str) -> Option<Vec<String>> {
     let (base, _) = identity.rsplit_once('@')?;
-    let mut module = file_module(Path::new(base.rsplit_once("::")?.0))?;
-    module.extend(rust_scope::inline_chain(identity)?);
-    Some(module)
+    let file = Path::new(base.rsplit_once("::")?.0);
+    let module = crate_layout()?.loaded_module_of(file)?;
+    let inline = rust_scope::inline_chain(identity)?;
+    Some(module.iter().cloned().chain(inline).collect())
 }
 
 impl SharedIdents {
@@ -629,7 +632,10 @@ impl SharedIdents {
             syn::Item::Enum(item) => item.generics.clone(),
             _ => return (None, None),
         };
-        let module = declaring_module(meta).unwrap_or_default();
+        // Its names are those of its module, which a `#[path]` may load from anywhere.
+        let module = meta.source_identity.as_deref().and_then(tree_module);
+        let module = module.or_else(|| declaring_module(meta));
+        let module = module.unwrap_or_default();
         let mut rewrite = Qualify::new(self, &module, &generics);
         // Its own ident is the type itself, wherever it is declared.
         rewrite.own = Some(declared_ident(meta));
