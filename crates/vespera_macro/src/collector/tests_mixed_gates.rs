@@ -299,6 +299,134 @@ fn the_document_is_what_a_production_build_serves() {
     }
 }
 
+/// A handler behind up to two gates: one of its module or of its file, and one of
+/// its own.
+struct Nested {
+    /// The `mod` declaration's (`true`) or the file's inner attribute.
+    outer: Option<(bool, Gate)>,
+    own: Option<Gate>,
+}
+
+impl Nested {
+    fn gates(&self) -> impl Iterator<Item = &Gate> {
+        let outer = self.outer.iter().map(|(_, gate)| gate);
+        outer.chain(&self.own)
+    }
+
+    /// Every pair of a gate `test` or a build decides, a platform or no gate.
+    fn all() -> Vec<Self> {
+        let atoms = [Gate::Test, Gate::On, Gate::Off, Gate::Unix];
+        let gates: Vec<Gate> = atoms
+            .iter()
+            .cloned()
+            .chain(atoms.iter().cloned().map(Gate::not))
+            .collect();
+        let own = || std::iter::once(None).chain(gates.iter().cloned().map(Some));
+        let outer = own().flat_map(|gate| {
+            [true, false].map(|declared| gate.clone().map(|gate| (declared, gate)))
+        });
+        outer
+            .flat_map(|outer| {
+                own().map(move |own| Self {
+                    outer: outer.clone(),
+                    own,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The document, the key of the route cache (which holds what the document reads
+/// off a file, `documented_off_file`) and the router go by one rule, whichever
+/// gates are around a handler, in every build and whether `#[route]` stored it or
+/// not.
+#[test]
+fn nested_gates_mean_the_same_to_every_reader() {
+    let cases = Nested::all();
+    let mut files = Vec::new();
+    let mut root = String::new();
+    for (index, Nested { outer, own }) in cases.iter().enumerate() {
+        let cfg = |inner: &str, gate: &Gate| format!("#{inner}[cfg({})]\n", gate.text());
+        let own = own.as_ref().map_or_else(String::new, |own| cfg("", own));
+        let mut file = String::new();
+        match outer {
+            Some((true, gate)) => root.push_str(&cfg("", gate)),
+            Some((false, gate)) => file = cfg("!", gate),
+            None => {}
+        }
+        let _ = writeln!(root, "pub mod n{index};");
+        file.push_str(&own);
+        file.push_str("#[route(get)] pub async fn list() {}\n");
+        files.push((format!("n{index}.rs"), file));
+    }
+    files.push(("mod.rs".to_owned(), root));
+    let app = Crate::new(files);
+    let scanned: Vec<PathBuf> = (0..cases.len())
+        .map(|index| app.routes().join(format!("n{index}.rs")))
+        .collect();
+    let scanned: Vec<&Path> = scanned.iter().map(PathBuf::as_path).collect();
+    let indices = |found: Vec<String>| -> Vec<usize> {
+        let index = |name: String| name.trim_start_matches("/n").parse().unwrap();
+        let mut found: Vec<usize> = found.into_iter().map(index).collect();
+        found.sort_unstable();
+        found
+    };
+    let of_production: Vec<usize> = (0..cases.len())
+        .filter(|index| cases[*index].gates().all(Gate::served_in_production))
+        .collect();
+
+    for build in [(false, false), (false, true), (true, false), (true, true)]
+        .map(|(test, unix)| Build { test, unix })
+    {
+        let compiled = |index: &usize| cases[*index].gates().all(|gate| gate.holds(build));
+        let entries = (0..cases.len())
+            .filter(compiled)
+            .map(|index| StoredRouteInfo {
+                fn_name: "list".to_owned(),
+                method: Some("get".to_owned()),
+                file_path: Some(scanned[index].display().to_string()),
+                own_test_only: cases[index].own == Some(Gate::Test),
+                ..Default::default()
+            });
+        for storage in [Vec::new(), entries.collect()] {
+            let metadata = app.collected(&storage);
+            let documented = test_scope::documented_view(&metadata);
+            let documented = documented.routes.iter().map(|route| route.path.clone());
+            let shown = format!("{build:?}, {} stored", storage.len());
+            assert_eq!(indices(documented.collect()), of_production, "{shown}");
+
+            let off_file = documented_off_file(&app.routes(), &scanned, &storage);
+            let stem = |file: &&Path| format!("/{}", file.file_stem().unwrap().to_string_lossy());
+            let unstored = of_production
+                .iter()
+                .filter(|index| storage.is_empty() || !compiled(index));
+            assert_eq!(
+                indices(off_file.iter().map(stem).collect()),
+                unstored.copied().collect::<Vec<_>>(),
+                "{shown}"
+            );
+
+            let called = metadata.routes.iter().map(|route| route.path.clone());
+            let gated = metadata.cfg_routes.iter().filter(|route| {
+                let mut cfg = route.cfg.iter();
+                cfg.all(|cfg| match cfg.replace(' ', "").as_str() {
+                    "test" => build.test,
+                    "not(test)" => !build.test,
+                    "unix" => build.unix,
+                    "not(unix)" => !build.unix,
+                    other => other == "not(feature=\"off\")",
+                })
+            });
+            let mounted = called.chain(gated.map(|route| route.path.clone()));
+            assert_eq!(
+                indices(mounted.collect()),
+                (0..cases.len()).filter(compiled).collect::<Vec<_>>(),
+                "{shown}"
+            );
+        }
+    }
+}
+
 /// Two handlers of one name and path, told apart by their gates: a stand-in for
 /// tests, one for tests and for a `mock` feature, two a feature chooses between,
 /// a stand-in for tests that are run with the feature that leaves the real one

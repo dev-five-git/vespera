@@ -115,13 +115,15 @@ fn a_shared_line_places_nothing(#[case] source: &str, #[case] name: &str, #[case
     assert_eq!(place.is_some(), placed);
 }
 
-/// Every type and macro call of a parsed file.
+/// Every type, macro call and module-level fn of a parsed file.
 #[derive(Default)]
 struct Spots {
     /// Name, position and, at module level, the inline modules around it.
     types: Vec<(String, Position, Option<Vec<String>>)>,
     /// The module-level macro calls, with the same.
     macros: Vec<(Range<Position>, Vec<String>)>,
+    /// The module-level fns as [`functions`] lists them.
+    functions: Vec<String>,
     chain: Vec<String>,
     /// How many items that are no modules are around.
     depth: usize,
@@ -142,6 +144,13 @@ impl<'ast> syn::visit::Visit<'ast> for Spots {
                 let chain = (self.depth == 0).then(|| self.chain.clone());
                 self.types
                     .push((ident.to_string(), start(ident.span()), chain));
+            }
+            syn::Item::Fn(function) if self.depth == 0 => {
+                let name = &function.sig.ident;
+                let (line, column) = start(name.span());
+                let (module, name) = (self.chain.join("::"), name.unraw());
+                self.functions
+                    .push(format!("{line}:{column} {module}/{name}"));
             }
             syn::Item::Macro(call) if self.depth == 0 => {
                 let end = call.span().end();
@@ -177,15 +186,27 @@ fn chain_of_line(items: &[syn::Item], line: usize) -> Vec<String> {
     Vec::new()
 }
 
+/// The fns `places` holds: `line:column module/name`.
+fn functions(places: &Places) -> Vec<String> {
+    let functions = places.functions.iter().map(|function| {
+        let (line, column) = function.at;
+        let name = &function.name;
+        let module = places.fn_module(name, function.at).unwrap();
+        format!("{line}:{column} {module}/{name}")
+    });
+    functions.collect()
+}
+
 /// The walk places every module-level type where the parse of the file does, in
 /// the module its line gives, and gates it as the parse does; a type anywhere
-/// else has no place.
+/// else has no place. The module-level fns are those of the parse.
 pub(in crate::collector::item_scan) fn assert_placed_like_the_parse(source: &str) {
     let ast = syn::parse_file(source).expect("the source parses");
     let places = places(source);
     let gated = GatedItems::of(&ast);
     let mut spots = Spots::default();
     syn::visit::Visit::visit_file(&mut spots, &ast);
+    assert_eq!(functions(&places), spots.functions, "{source}");
     for (name, position, exact) in &spots.types {
         let by_line = chain_of_line(&ast.items, position.0);
         assert_eq!(places.modules_at(position.0), by_line, "{name} in {source}");
@@ -205,6 +226,51 @@ pub(in crate::collector::item_scan) fn assert_placed_like_the_parse(source: &str
             assert_eq!(places.at(position), place, "{position:?} in {source}");
         }
     }
+}
+
+#[rstest]
+#[case::top_level("fn a() {}\npub async fn b() {}", &["1:3 /a", "2:13 /b"])]
+#[case::inline_modules(
+    "mod v1 { fn a() {} pub mod admin { fn b() {} } fn c() {} } fn d() {}",
+    &["1:12 v1/a", "1:38 v1::admin/b", "1:50 v1/c", "1:62 /d"]
+)]
+#[case::file_module("mod v1; fn a() {}", &["1:11 /a"])]
+#[case::raw_names("mod r#type { fn r#match() {} }", &["1:16 type/match"])]
+#[case::raw_keywords_declare_nothing("static r#fn: u8 = 1; use r#mod::a; fn b() {}", &["1:38 /b"])]
+#[case::nested_fns_are_no_module_fns(
+    "fn a() { fn b() {} mod m { fn c() {} } } impl S { fn d() {} } trait T { fn e(); }",
+    &["1:3 /a"]
+)]
+#[case::extern_block("extern \"C\" { fn a(); } extern \"C\" fn b() {}", &["1:37 /b"])]
+#[case::fn_pointers("type F = fn(u8) -> u8; const G: for<'a> fn(&'a u8) = g; fn g(_: &u8) {}", &["1:59 /g"])]
+#[case::macros("macro_rules! m { ($n:ident) => { fn $n() {} fn x() {} } } m!(fn y); m! { fn z() {} }", &[])]
+#[case::attributes("#[doc(fn a)] #[route(get, path = \"/fn b\")] pub async fn c() {}", &["1:56 /c"])]
+#[case::comments_and_strings("// fn a\n/* mod m { */ const S: &str = \"fn b\"; fn /* x */ c() {}", &["2:49 /c"])]
+#[case::byte_order_mark("\u{feff}fn a() {}", &["1:3 /a"])]
+#[case::windows_lines("//! docs\r\n\r\nmod m {\r\n    fn a() {}\r\n}\r\n", &["4:7 m/a"])]
+#[case::characters_not_bytes("/* 한글 */ fn a() {} fn 이름() {} fn b() {}", &["1:12 /a", "1:22 /이름", "1:33 /b"])]
+fn a_fn_is_placed(#[case] source: &str, #[case] expected: &[&str]) {
+    assert_placed_like_the_parse(source);
+    let places = places(source);
+    assert_eq!(functions(&places), expected);
+    assert_eq!(places.fn_module("a", (1, 0)), None);
+    let first = places.functions.first();
+    let other_name = first.map(|function| places.fn_module("other", function.at));
+    assert_eq!(other_name.flatten(), None);
+}
+
+/// The names more than one module declares; the same module written twice (its
+/// `#[cfg]` twins) is one.
+#[rstest]
+#[case::one_module("fn a() {} fn a() {}", &[])]
+#[case::two_modules("mod v1 { fn a() {} fn b() {} } mod v2 { fn a() {} }", &["a"])]
+#[case::file_and_module("fn a() {} mod v1 { fn a() {} fn b() {} }", &["a"])]
+#[case::twins("#[cfg(x)] mod v1 { fn a() {} } #[cfg(not(x))] mod v1 { fn a() {} }", &[])]
+fn a_fn_name_is_repeated(#[case] source: &str, #[case] expected: &[&str]) {
+    let places = places(source);
+    let mut repeated = vec!["a", "b", "c"];
+    repeated.retain(|name| places.repeats_fn(name));
+    assert_eq!(repeated, expected);
 }
 
 #[test]

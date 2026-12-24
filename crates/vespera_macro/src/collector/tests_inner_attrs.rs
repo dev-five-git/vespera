@@ -34,9 +34,18 @@ fn inner_cfg_and_docs_reach_the_documented_twin() {
     let file = temp.path().join("users.rs");
     fs::write(&file, SOURCE).unwrap();
     crate::schema_macro::file_cache::bump_epoch();
-    let place = ("src/routes/users.rs", "/users", "routes::users");
+    let place = Place {
+        file: &file,
+        file_path: "src/routes/users.rs",
+        base_path: "/users",
+        module_path: "routes::users",
+        gates: &[],
+        is_call_site: false,
+    };
 
-    let documented = unstored_not_test_routes(&file, place, &[], &[]);
+    let mut metadata = CollectedMetadata::new();
+    walked::push_unstored_routes(&mut metadata, place, &[]);
+    let documented = metadata.documented_twins;
     assert_eq!(documented.len(), 1, "the `not(test)` fn, not the test stub");
     assert_eq!(documented[0].function_name, "list");
     assert_eq!(documented[0].summary.as_deref(), Some("Lists the users."));
@@ -54,10 +63,11 @@ fn inner_cfg_and_docs_reach_the_documented_twin() {
             _ => None,
         })
         .collect();
-    let from_full = not_test_twin_routes(&route_fns, place, &[], &[]);
+    let mut from_full = CollectedMetadata::new();
+    walked::push_walked_routes(&mut from_full, place, &route_fns);
     assert_eq!(
         serde_json::to_string(&documented).unwrap(),
-        serde_json::to_string(&from_full).unwrap(),
+        serde_json::to_string(&from_full.documented_twins).unwrap(),
         "the shallow facts equal the full parse"
     );
 }

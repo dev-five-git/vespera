@@ -1,45 +1,50 @@
 //! ROUTE_STORAGE entries are matched to the walked route files by canonical
-//! path, so a stored `#[route]` file path spelled through a symlink still
-//! takes the storage fast path instead of silently re-parsing the file.
+//! path, so a stored `#[route]` file path spelled through a link still takes the
+//! storage fast path instead of silently re-parsing the file.
 
-#![cfg(unix)]
+use rstest::rstest;
 
-use std::fs;
-
-use tempfile::TempDir;
-
+use super::test_scope::path_tree::tests::link_dir;
+use super::tests_walked::{Folder, names};
 use super::*;
 
-/// The stored entry names the file through a symlink. Matching on the raw
-/// spelling would miss it and parse the file instead, which yields the route
-/// at `/users`; the storage fast path yields the stored `path = "/from-storage"`.
-#[cfg(unix)]
-#[test]
-fn stored_entry_matches_its_file_through_a_symlink() {
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let real = temp_dir.path().join("real");
-    let routes = real.join("routes");
-    fs::create_dir_all(&routes).expect("Failed to create route folder");
-    fs::write(
-        routes.join("users.rs"),
-        "#[route(get)] pub async fn list() {}\n",
-    )
-    .expect("Failed to write route file");
-    let link = temp_dir.path().join("link");
-    std::os::unix::fs::symlink(&real, &link).expect("Failed to create symlink");
-
-    crate::schema_macro::file_cache::bump_epoch();
+/// The stored entry names the file through a link to its folder (the project
+/// opened through one). Matching on the raw spelling would miss it and read the
+/// file instead, which yields the route at `/users`; the storage fast path
+/// yields the stored `path = "/from-storage"`.
+///
+/// The document looks the stored signature up by the path as it is spelled, so
+/// it takes the one of the file.
+#[rstest]
+#[case::as_it_is("routes", true)]
+#[case::through_a_link("link", false)]
+fn stored_entry_matches_its_file_through_a_link(#[case] spelled: &str, #[case] by_entry: bool) {
+    let folder = Folder::new(
+        "pub mod users;\n",
+        "#[route(get)] pub async fn list() -> String { String::new() }\n",
+    );
+    let routes = folder.users.parent().unwrap();
+    let link = routes.join("link");
+    if let Err(error) = link_dir(routes, &link) {
+        let in_ci = crate::env_access::var_os("CI").is_some();
+        assert!(!in_ci, "cannot create a link to a folder in CI: {error}");
+        eprintln!("skipped, no link to a folder can be created: {error}");
+        return;
+    }
+    let users = if spelled == "link" {
+        link.join("users.rs")
+    } else {
+        folder.users.clone()
+    };
     let storage = [StoredRouteInfo {
-        fn_name: "list".to_string(),
-        method: Some("get".to_string()),
-        custom_path: Some("/from-storage".to_string()),
-        fn_sig_str: "async fn list()".to_string(),
-        file_path: Some(link.join("routes").join("users.rs").display().to_string()),
-        ..StoredRouteInfo::default()
+        custom_path: Some("/from-storage".to_owned()),
+        file_path: Some(users.display().to_string()),
+        ..folder.stored("get", "async fn list() -> String")
     }];
 
-    let (metadata, _) =
-        collect_metadata(&routes, "routes", &storage).expect("route folder must collect");
-    assert_eq!(metadata.routes.len(), 1, "{:?}", metadata.routes);
+    let (metadata, asts) = folder.collected(&storage);
+    assert_eq!(names(&metadata.routes), ["list"]);
     assert_eq!(metadata.routes[0].path, "/users/from-storage");
+    assert_eq!(asts.is_empty(), by_entry);
+    assert_eq!(folder.documented(&storage), ["get /users/from-storage"]);
 }

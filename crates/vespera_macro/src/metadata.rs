@@ -249,9 +249,8 @@ pub struct CollectedMetadata {
     /// `#[cfg(not(test))]` beside `#[cfg(test)]`), documented in place of the
     /// test-only entry (see `collector::test_scope::documented_view`) and never
     /// mounted, because a test build compiled their fn out; and the
-    /// `#[cfg(not(test))]`-only routes of a slow-path file (see
-    /// `collector::not_test_twin_routes`), which a build that compiles them in
-    /// mounts through `cfg_routes`.
+    /// `#[cfg(not(test))]`-only routes read off a file's text (`collector::walked`),
+    /// which a build that compiles them in mounts through `cfg_routes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documented_twins: Vec<RouteMetadata>,
 }
@@ -269,6 +268,17 @@ pub struct TestOnlyRoute {
     /// entries recorded without it: those match by name alone.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub method: String,
+}
+
+impl TestOnlyRoute {
+    /// Whether it is `route`. A test-only twin of another method
+    /// (`#[cfg(test)] #[route(get)] fn list` beside a production
+    /// `#[route(post)] fn list`) is not.
+    pub fn is(&self, route: &RouteMetadata) -> bool {
+        self.file_path == route.file_path
+            && self.function_name == route.function_name
+            && (self.method.is_empty() || self.method.eq_ignore_ascii_case(&route.method))
+    }
 }
 
 impl CollectedMetadata {

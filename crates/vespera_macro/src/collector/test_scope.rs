@@ -554,7 +554,8 @@ fn module_segments(src_dir: &Path, file: &Path) -> Option<Vec<String>> {
 /// apart by method and signature: `#[cfg(test)] #[route(get)] fn list()`
 /// next to `#[route(post)] fn list()` leaves the production `POST` route
 /// documented. `own_test_only` is the entry's own `cfg` verdict
-/// (`StoredRouteInfo::own_test_only`).
+/// (`StoredRouteInfo::own_test_only`), and all there is to go by for a fn the
+/// file does not show (one a macro writes).
 pub fn route_test_only(
     defs: &[FnDefinition],
     name: &str,
@@ -564,7 +565,7 @@ pub fn route_test_only(
 ) -> bool {
     let same_name: Vec<&FnDefinition> = defs.iter().filter(|def| def.name == name).collect();
     if same_name.is_empty() {
-        return false;
+        return own_test_only;
     }
     if same_name.iter().all(|def| def.test_only) {
         return true;
@@ -835,15 +836,11 @@ pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadat
     }
     let mut view = metadata.clone();
     view.routes.retain(|route| {
-        !metadata.test_only_routes.iter().any(|test_only| {
-            test_only.file_path == route.file_path
-                && test_only.function_name == route.function_name
-                && (test_only.method.is_empty()
-                    || test_only.method.eq_ignore_ascii_case(&route.method))
-        })
+        let mut test_only = metadata.test_only_routes.iter();
+        !test_only.any(|test_only| test_only.is(route))
     });
     // The production twins of stored test-only routes are documented in their
-    // place (see `collector::production_twin_routes`).
+    // place (see `collector::twins`).
     view.routes.append(&mut view.documented_twins);
     let mut test_structs = test_structs.into_iter();
     view.structs
