@@ -16,7 +16,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -191,14 +190,11 @@ class CurrentUserTest {
             Files.delete(probe);
         }
         UserPrincipal process = CurrentUser.SYSTEM.processOwner();
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        if (os.startsWith("linux")) {
+        if (posix()) {
             assertEquals(fileOwner, process);
-        } else if (os.startsWith("windows")) {
+        } else {
             // The files of an elevated process belong to BUILTIN\\Administrators, not to its user.
             assertTrue(CurrentUser.owns(process, fileOwner), process.getName() + " / " + fileOwner.getName());
-        } else {
-            assertNull(process);
         }
         // The probe answers only on POSIX, and only when java.io.tmpdir passes the trust check
         // against the identity the production probe derives the same way.

@@ -27,7 +27,9 @@ import java.util.Optional;
  *   <li>Linux: the owner of {@code /proc/self} on a {@code proc} file system
  *       — the kernel's answer (the process's effective uid), no file
  *       created; Windows: the account of the process's access token
- *       ({@link WindowsAccount});</li>
+ *       ({@link WindowsAccount}); macOS and others: the account of the
+ *       effective uid the kernel lists the process with
+ *       ({@link ProcessHandle});</li>
  *   <li>POSIX: the owner of a probe file created in {@code java.io.tmpdir}
  *       (sticky {@code /tmp}, a per-user temp directory on macOS: see
  *       {@link #trustedTmpdir});</li>
@@ -84,12 +86,12 @@ final class CurrentUser {
         @Override
         public UserPrincipal processOwner() throws IOException {
             String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-            if (os.startsWith("windows")) {
-                Optional<String> account = ProcessHandle.current().info().user();
-                return account.isPresent() ? new WindowsAccount(account.get()) : null;
-            }
             if (!os.startsWith("linux")) {
-                return null;
+                Optional<String> account = ProcessHandle.current().info().user();
+                if (account.isEmpty()) {
+                    return null;
+                }
+                return os.startsWith("windows") ? new WindowsAccount(account.get()) : principal(account.get());
             }
             Path proc = Paths.get("/proc");
             if (!Files.isDirectory(proc, LinkOption.NOFOLLOW_LINKS)
@@ -124,11 +126,15 @@ final class CurrentUser {
             if (name == null || name.isBlank() || "?".equals(name)) {
                 return null;
             }
+            UserPrincipal found = principal(name);
+            return found == null || NativeExtractionDir.posixSupported(Paths.get("")) ? found
+                    : new WindowsAccount(found.getName());
+        }
+
+        /** The user called {@code name}, or {@code null}. */
+        private UserPrincipal principal(String name) throws IOException {
             try {
-                UserPrincipal found = FileSystems.getDefault().getUserPrincipalLookupService()
-                        .lookupPrincipalByName(name);
-                return NativeExtractionDir.posixSupported(Paths.get("")) ? found
-                        : new WindowsAccount(found.getName());
+                return FileSystems.getDefault().getUserPrincipalLookupService().lookupPrincipalByName(name);
             } catch (UserPrincipalNotFoundException unknown) {
                 return null;
             }
