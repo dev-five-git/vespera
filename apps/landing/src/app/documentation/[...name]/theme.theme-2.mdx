@@ -116,7 +116,7 @@ Trade-offs:
 - **SYNC** fully buffers the response on the JVM heap. The Spring proxy caps it at `vespera.bridge.max-buffered-response-bytes` (64 MiB default).
 - **BIDIRECTIONAL_STREAMING** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download runs chunk-bounded: the upload side holds about `chunkBytes` × (`channelCapacity` + 1) (256 KiB × 5 ≈ 1.25 MiB by default), and the download side streams chunk by chunk.
 
-Restore the pre-0.2.0 default (requests that may carry a body stream both ways, ~24 µs; provably bodyless requests (`Content-Length: 0`, or a GET/HEAD/OPTIONS with neither `Content-Length` nor `Transfer-Encoding`, on HTTP/1.x or once an HTTP/2+ request stream has ended) take response-only `STREAMING`):
+Restore the pre-0.2.0 default (requests that may carry a body stream both ways, ~24 μs; provably bodyless requests (`Content-Length: 0`, or a GET/HEAD/OPTIONS with neither `Content-Length` nor `Transfer-Encoding`, on HTTP/1.x or once an HTTP/2+ request stream has ended) take response-only `STREAMING`):
 
 ```yaml
 vespera:

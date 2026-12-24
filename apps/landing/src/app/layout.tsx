@@ -18,6 +18,7 @@ import {
   SheetRouteBoundary,
   SheetRouter,
 } from '@/components/sheet/router'
+import { PRELOADED_FONTS } from '@/lib/fonts'
 
 resetCss()
 
@@ -26,7 +27,7 @@ globalCss({
     scrollPaddingTop: '68px',
   },
   body: {
-    fontFamily: 'Pretendard',
+    fontFamily: 'Pretendard, system-ui, sans-serif',
   },
   figure: {
     margin: 0,
@@ -34,7 +35,7 @@ globalCss({
   code: {
     py: '8px',
     px: '16px',
-    fontFamily: 'D2Coding',
+    fontFamily: 'D2Coding, monospace',
     fontSize: ['13px', '15px'],
     fontStyle: 'normal',
     fontWeight: 700,
@@ -53,56 +54,6 @@ globalCss({
   a: {
     textDecoration: 'none',
   },
-  fontFaces: [
-    {
-      fontFamily: 'Pretendard',
-      src: 'url(https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-ExtraBold.woff2) format("woff2")',
-      fontWeight: 800,
-      fontStyle: 'normal',
-    },
-    {
-      fontFamily: 'Pretendard',
-      src: 'url(https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-Bold.woff2) format("woff2")',
-      fontWeight: 700,
-      fontStyle: 'normal',
-    },
-    {
-      fontFamily: 'Pretendard',
-      src: 'url(https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-SemiBold.woff2) format("woff2")',
-      fontWeight: 600,
-      fontStyle: 'normal',
-    },
-    {
-      fontFamily: 'Pretendard',
-      src: 'url(https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-Medium.woff2) format("woff2")',
-      fontWeight: 500,
-      fontStyle: 'normal',
-    },
-    {
-      fontFamily: 'Pretendard',
-      src: 'url(https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-Regular.woff2) format("woff2")',
-      fontWeight: 400,
-      fontStyle: 'normal',
-    },
-    {
-      fontFamily: 'Pretendard',
-      src: 'url(https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-Light.woff2) format("woff2")',
-      fontWeight: 300,
-      fontStyle: 'normal',
-    },
-    {
-      fontFamily: 'Pretendard',
-      src: 'url(https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-Thin.woff2) format("woff2")',
-      fontWeight: 100,
-      fontStyle: 'normal',
-    },
-    {
-      fontFamily: 'D2Coding',
-      src: 'url(https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_three@1.0/D2Coding.woff) format("woff")',
-      fontWeight: 400,
-      fontDisplay: 'swap',
-    },
-  ],
 })
 
 export const metadata: Metadata = {
@@ -130,27 +81,12 @@ export default function RootLayout({
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
-        <link
-          as="font"
-          crossOrigin="anonymous"
-          href="https://cdn.jsdelivr.net/gh/projectnoonnu/noonfonts_three@1.0/D2Coding.woff"
-          rel="preload"
-          type="font/woff"
-        />
-        {[
-          'ExtraBold',
-          'Bold',
-          'SemiBold',
-          'Medium',
-          'Regular',
-          'Light',
-          'Thin',
-        ].map((font) => (
+        {PRELOADED_FONTS.map((href) => (
           <link
-            key={font}
+            key={href}
             as="font"
             crossOrigin="anonymous"
-            href={`https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/web/static/woff2/Pretendard-${font}.woff2`}
+            href={href}
             rel="preload"
             type="font/woff2"
           />
