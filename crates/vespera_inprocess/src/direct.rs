@@ -339,35 +339,42 @@ impl PendingDirectResponse {
     /// answers the `500` naming the limit instead — whether its length is
     /// known up front from an exact size hint or counted by draining (so an
     /// unbounded body can no longer be drained forever either).
-    async fn into_exact_overflow(self, out: &mut [u8]) -> DirectWriteResult {
+    fn into_exact_overflow(self, out: &mut [u8]) -> impl Future<Output = DirectWriteResult> {
         let known = self.held_bytes();
         let prefix_len = self.prefix_len();
-        let Some(mut body) = self.body else {
-            return DirectWriteResult::Overflow(known);
-        };
-        let max = max_buffered_response_bytes();
-        if let Some(exact) = self.exact_remaining {
-            let exact = usize::try_from(exact).unwrap_or(usize::MAX);
-            if exceeds_cap(max, prefix_len, exact) {
-                return write_wire_into(out, &response_too_large_wire(max));
-            }
-            return DirectWriteResult::Overflow(known.saturating_add(exact));
-        }
         let header_len = self.header_len;
-        let mut body_len = prefix_len;
-        loop {
-            match body.frame().await {
-                Some(Ok(frame)) => {
-                    let len = frame.data_ref().map_or(0, Bytes::len);
-                    if exceeds_cap(max, body_len, len) {
-                        return write_wire_into(out, &response_too_large_wire(max));
+        let exact_remaining = self.exact_remaining;
+        // The bytes held so far are only counted: they are freed here.
+        let body = self.body;
+        async move {
+            let Some(mut body) = body else {
+                return DirectWriteResult::Overflow(known);
+            };
+            let max = max_buffered_response_bytes();
+            if let Some(exact) = exact_remaining {
+                let exact = usize::try_from(exact).unwrap_or(usize::MAX);
+                if exceeds_cap(max, prefix_len, exact) {
+                    return write_wire_into(out, &response_too_large_wire(max));
+                }
+                return DirectWriteResult::Overflow(known.saturating_add(exact));
+            }
+            let mut body_len = prefix_len;
+            loop {
+                match body.frame().await {
+                    Some(Ok(frame)) => {
+                        let len = frame.data_ref().map_or(0, Bytes::len);
+                        if exceeds_cap(max, body_len, len) {
+                            return write_wire_into(out, &response_too_large_wire(max));
+                        }
+                        body_len = body_len.saturating_add(len);
                     }
-                    body_len = body_len.saturating_add(len);
+                    Some(Err(_)) => {
+                        return write_wire_into(out, &error_wire(500, BODY_STREAM_ERROR_MSG));
+                    }
+                    None => {
+                        return DirectWriteResult::Overflow(header_len.saturating_add(body_len));
+                    }
                 }
-                Some(Err(_)) => {
-                    return write_wire_into(out, &error_wire(500, BODY_STREAM_ERROR_MSG));
-                }
-                None => return DirectWriteResult::Overflow(header_len.saturating_add(body_len)),
             }
         }
     }
@@ -383,39 +390,57 @@ const fn exceeds_cap(max: usize, body_len: usize, frame_len: usize) -> bool {
 /// (before any `;` parameters) is exactly that, so `text/event-streaming`
 /// is not SSE.
 fn is_event_stream(headers: &http::HeaderMap) -> bool {
+    const MEDIA_TYPE: &[u8] = b"text/event-stream";
+    // Every direct write asks, so only the bytes that decide are read.
+    let is_media_type = |(media, rest): (&[u8], &[u8])| {
+        media.eq_ignore_ascii_case(MEDIA_TYPE)
+            && matches!(rest.trim_ascii_start().first(), None | Some(b';'))
+    };
     headers
         .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| {
-            s.split_once(';')
-                .map_or(s, |(media, _)| media)
-                .trim()
-                .eq_ignore_ascii_case("text/event-stream")
+        .and_then(|value| {
+            let value = value.as_bytes().trim_ascii_start();
+            value.split_at_checked(MEDIA_TYPE.len())
         })
+        .is_some_and(is_media_type)
+}
+
+/// Whether the response is an event stream with events still to come.  One
+/// whose body has already ended (axum's answer to a `HEAD`) is complete: there
+/// is nothing to wait for, so it is delivered like any other response.
+fn is_open_event_stream(headers: &http::HeaderMap, body: &Body) -> bool {
+    is_event_stream(headers) && !body.is_end_stream()
 }
 
 /// Legacy direct-write tail ([`crate::dispatch_into_async`] and the borrowed
 /// sibling): exact-size overflow reporting, the response is discarded.
 ///
-/// A `text/event-stream` response is refused up front with a `500` wire
+/// An open `text/event-stream` response is refused up front with a `500` wire
 /// response ([`EVENT_STREAM_LEGACY_MSG`]) and its body is never polled: the
 /// legacy result cannot hand an incremental stream back, and draining a
 /// stream that may never end would block the caller forever.  The
 /// resumable tail ([`finish_resumable`] with `stream_event_streams`) is the
 /// way to deliver one.
-pub async fn finish_direct_write(
+pub fn finish_direct_write(
     out: &mut [u8],
     status: u16,
     headers: http::HeaderMap,
     metadata: ResponseMetadata,
     body: Body,
-) -> DirectWriteResult {
-    if is_event_stream(&headers) {
-        return write_wire_into(out, &error_wire(500, EVENT_STREAM_LEGACY_MSG));
-    }
-    match finish_resumable(&mut *out, status, headers, metadata, body, false).await {
-        ResumableDirectWrite::Complete(n) => DirectWriteResult::Complete(n),
-        ResumableDirectWrite::Overflow(pending) => pending.into_exact_overflow(out).await,
+) -> impl Future<Output = DirectWriteResult> {
+    // Decided before the future exists: a borrowed argument is stored in it
+    // twice (see `finish_resumable`).
+    let refused = is_open_event_stream(&headers, &body);
+    async move {
+        if refused {
+            return write_wire_into(out, &error_wire(500, EVENT_STREAM_LEGACY_MSG));
+        }
+        let pending =
+            match finish_resumable(&mut *out, status, headers, metadata, body, false).await {
+                ResumableDirectWrite::Complete(n) => return DirectWriteResult::Complete(n),
+                ResumableDirectWrite::Overflow(pending) => pending,
+            };
+        pending.into_exact_overflow(out).await
     }
 }
 
@@ -430,132 +455,144 @@ pub async fn finish_direct_write(
 /// frames straight into `out` and, the moment a frame does not fit (or up
 /// front, when the body's exact size hint already exceeds `out`), stops and
 /// returns the response as a [`PendingDirectResponse`] — at most the one frame
-/// that does not fit is read beyond `out` (and kept).  With `stream_event_streams`, a `text/event-stream` response
+/// that does not fit is read beyond `out` (and kept).  With `stream_event_streams`, an open `text/event-stream` response
 /// is returned as pending immediately (it may never end, so it must not be
 /// buffered, and it skips the `422` prefetch too).
-pub async fn finish_resumable(
+#[expect(
+    clippy::manual_async_fn,
+    reason = "an async fn stores an argument used after an await twice (rust-lang/rust#62958)"
+)]
+pub fn finish_resumable(
     out: &mut [u8],
     status: u16,
     headers: http::HeaderMap,
     metadata: ResponseMetadata,
     mut body: Body,
     stream_event_streams: bool,
-) -> ResumableDirectWrite {
-    let prefers_streaming = stream_event_streams && is_event_stream(&headers);
-    if status == 422 && !prefers_streaming {
-        // Bounded prefetch: a small 422 is materialised to preserve the
-        // `validation_errors` hoisting byte-for-byte; an oversized one falls
-        // through to the ordinary direct write below, unhoisted.
-        match prefetch_422_body(body).await {
-            Prefetched422::Small(bytes) => {
-                // Same cap check as the buffered `finish_buffered_wire` 422
-                // branch (and the direct body loop below), so the two modes
-                // agree when the cap is below the hoist prefetch bound.
-                let max = max_buffered_response_bytes();
-                let wire = if max != 0 && bytes.len() > max {
-                    response_too_large_wire(max)
-                } else {
-                    to_wire_bytes((status, headers, bytes, metadata))
-                };
-                return PendingDirectResponse::materialized(wire).copy_into(out);
-            }
-            Prefetched422::Large(rest) => body = rest,
-            Prefetched422::Failed => {
-                return PendingDirectResponse::materialized(error_wire(500, BODY_STREAM_ERROR_MSG))
+) -> impl Future<Output = ResumableDirectWrite> {
+    async move {
+        let prefers_streaming = stream_event_streams && is_open_event_stream(&headers, &body);
+        if status == 422 && !prefers_streaming {
+            // Bounded prefetch: a small 422 is materialised to preserve the
+            // `validation_errors` hoisting byte-for-byte; an oversized one falls
+            // through to the ordinary direct write below, unhoisted.
+            match prefetch_422_body(body).await {
+                Prefetched422::Small(bytes) => {
+                    // Same cap check as the buffered `finish_buffered_wire` 422
+                    // branch (and the direct body loop below), so the two modes
+                    // agree when the cap is below the hoist prefetch bound.
+                    let max = max_buffered_response_bytes();
+                    let wire = if max != 0 && bytes.len() > max {
+                        response_too_large_wire(max)
+                    } else {
+                        to_wire_bytes((status, headers, bytes, metadata))
+                    };
+                    return PendingDirectResponse::materialized(wire).copy_into(out);
+                }
+                Prefetched422::Large(rest) => body = rest,
+                Prefetched422::Failed => {
+                    return PendingDirectResponse::materialized(error_wire(
+                        500,
+                        BODY_STREAM_ERROR_MSG,
+                    ))
                     .copy_into(out);
+                }
             }
         }
-    }
 
-    let max = max_buffered_response_bytes();
-    // An exact-length body past the cap is the buffered path's `500`: its
-    // size is known before any frame is read, so it is refused here rather
-    // than handed back as an `Overflow` whose size a caller would allocate.
-    // An event stream is exempt (streamed, uncapped by design).
-    if !prefers_streaming
-        && body
-            .size_hint()
-            .exact()
-            .is_some_and(|exact| exceeds_cap(max, 0, usize::try_from(exact).unwrap_or(usize::MAX)))
-    {
-        return PendingDirectResponse::materialized(response_too_large_wire(max)).copy_into(out);
-    }
-    // Write the wire header straight into `out` — no intermediate Vec
-    // and no second copy.  `header_total` is the exact header byte count
-    // whether or not it fit.
-    let header_total = write_wire_header_into_slice(out, status, &headers, &metadata);
-    let overflow_now = header_total > out.len()
-        || prefers_streaming
-        || body.size_hint().exact().is_some_and(|exact| {
-            // Fast overflow: an exact-length body (a `Full` body / explicit
-            // `Content-Length`) that cannot fit is reported before a single
-            // frame is drained.
-            u64::try_from(header_total)
-                .unwrap_or(u64::MAX)
-                .saturating_add(exact)
-                > u64::try_from(out.len()).unwrap_or(u64::MAX)
-        });
-    if overflow_now {
-        // The header already serialized into `out` when it fit (a body
-        // overflow / event stream): copy those bytes instead of serializing
-        // it a second time.
-        let header = out.get(..header_total).map_or_else(
-            || build_wire_header_bytes(status, &headers, &metadata),
-            <[u8]>::to_vec,
-        );
-        let header_len = header.len();
-        return ResumableDirectWrite::Overflow(PendingDirectResponse::with_body(
-            header,
-            header_len,
-            Bytes::new(),
-            body,
-            prefers_streaming,
-        ));
-    }
+        let max = max_buffered_response_bytes();
+        // An exact-length body past the cap is the buffered path's `500`: its
+        // size is known before any frame is read, so it is refused here rather
+        // than handed back as an `Overflow` whose size a caller would allocate.
+        // An event stream is exempt (streamed, uncapped by design).
+        if !prefers_streaming
+            && body.size_hint().exact().is_some_and(|exact| {
+                exceeds_cap(max, 0, usize::try_from(exact).unwrap_or(usize::MAX))
+            })
+        {
+            return PendingDirectResponse::materialized(response_too_large_wire(max))
+                .copy_into(out);
+        }
+        // Write the wire header straight into `out` — no intermediate Vec
+        // and no second copy.  `header_total` is the exact header byte count
+        // whether or not it fit.
+        let header_total = write_wire_header_into_slice(out, status, &headers, &metadata);
+        let overflow_now = header_total > out.len()
+            || prefers_streaming
+            || body.size_hint().exact().is_some_and(|exact| {
+                // Fast overflow: an exact-length body (a `Full` body / explicit
+                // `Content-Length`) that cannot fit is reported before a single
+                // frame is drained.
+                u64::try_from(header_total)
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(exact)
+                    > u64::try_from(out.len()).unwrap_or(u64::MAX)
+            });
+        if overflow_now {
+            // The header already serialized into `out` when it fit (a body
+            // overflow / event stream): copy those bytes instead of serializing
+            // it a second time.
+            let header = out.get(..header_total).map_or_else(
+                || build_wire_header_bytes(status, &headers, &metadata),
+                <[u8]>::to_vec,
+            );
+            let header_len = header.len();
+            return ResumableDirectWrite::Overflow(PendingDirectResponse::with_body(
+                header,
+                header_len,
+                Bytes::new(),
+                body,
+                prefers_streaming,
+            ));
+        }
 
-    let mut written = header_total;
-    loop {
-        match body.frame().await {
-            Some(Ok(frame)) => {
-                let Ok(data) = frame.into_data() else {
-                    continue;
-                };
-                // The buffered path's response cap, so DIRECT and buffered
-                // answer the same `500` whatever the status and `out` size.
-                if exceeds_cap(max, written - header_total, data.len()) {
-                    return PendingDirectResponse::materialized(response_too_large_wire(max))
-                        .copy_into(out);
+        let mut written = header_total;
+        loop {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    // The buffered path's response cap, so DIRECT and buffered
+                    // answer the same `500` whatever the status and `out` size.
+                    if exceeds_cap(max, written - header_total, data.len()) {
+                        return PendingDirectResponse::materialized(response_too_large_wire(max))
+                            .copy_into(out);
+                    }
+                    // `checked_add` guards the bounds test against a
+                    // pathological frame length wrapping `usize`.
+                    if let Some(dst) = written
+                        .checked_add(data.len())
+                        .and_then(|end| out.get_mut(written..end))
+                    {
+                        dst.copy_from_slice(&data);
+                        written += data.len();
+                    } else {
+                        // Stop draining: keep what was produced (header and body
+                        // so far in ONE exact-size copy, the frame that did not
+                        // fit as is) and the unread rest of the body.
+                        return ResumableDirectWrite::Overflow(PendingDirectResponse::with_body(
+                            out[..written].to_vec(),
+                            header_total,
+                            data,
+                            body,
+                            false,
+                        ));
+                    }
                 }
-                // `checked_add` guards the bounds test against a
-                // pathological frame length wrapping `usize`.
-                if let Some(dst) = written
-                    .checked_add(data.len())
-                    .and_then(|end| out.get_mut(written..end))
-                {
-                    dst.copy_from_slice(&data);
-                    written += data.len();
-                } else {
-                    // Stop draining: keep what was produced (header and body
-                    // so far in ONE exact-size copy, the frame that did not
-                    // fit as is) and the unread rest of the body.
-                    return ResumableDirectWrite::Overflow(PendingDirectResponse::with_body(
-                        out[..written].to_vec(),
-                        header_total,
-                        data,
-                        body,
-                        false,
-                    ));
-                }
-            }
-            // Response body aborted mid-stream. Nothing has been committed to
-            // the caller yet (we write into `out` and only return at the end),
-            // so discard the partial write and emit a 500 error wire instead
-            // of reporting truncated bytes as a successful response.
-            Some(Err(_)) => {
-                return PendingDirectResponse::materialized(error_wire(500, BODY_STREAM_ERROR_MSG))
+                // Response body aborted mid-stream. Nothing has been committed to
+                // the caller yet (we write into `out` and only return at the end),
+                // so discard the partial write and emit a 500 error wire instead
+                // of reporting truncated bytes as a successful response.
+                Some(Err(_)) => {
+                    return PendingDirectResponse::materialized(error_wire(
+                        500,
+                        BODY_STREAM_ERROR_MSG,
+                    ))
                     .copy_into(out);
+                }
+                None => return ResumableDirectWrite::Complete(written),
             }
-            None => return ResumableDirectWrite::Complete(written),
         }
     }
 }

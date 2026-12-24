@@ -262,50 +262,56 @@ pub enum Prefetched422 {
 ///
 /// The common single-frame body (axum `Json` / `String`) is returned
 /// zero-copy; only a multi-frame small body is concatenated.
-pub async fn prefetch_422_body(mut body: Body) -> Prefetched422 {
-    let mut frames: VecDeque<Bytes> = VecDeque::new();
-    let mut first: Option<Bytes> = None;
-    let mut total = 0usize;
-    loop {
-        match body.frame().await {
-            Some(Ok(frame)) => {
-                let Ok(data) = frame.into_data() else {
-                    continue; // trailers: not carried by the wire format
-                };
-                if data.is_empty() {
-                    continue;
-                }
-                total = total.saturating_add(data.len());
-                if first.is_none() && frames.is_empty() {
-                    first = Some(data);
-                } else {
-                    if let Some(prev) = first.take() {
-                        frames.push_back(prev);
+#[expect(
+    clippy::manual_async_fn,
+    reason = "an async fn stores an argument used after an await twice (rust-lang/rust#62958)"
+)]
+pub fn prefetch_422_body(mut body: Body) -> impl Future<Output = Prefetched422> {
+    async move {
+        let mut frames: VecDeque<Bytes> = VecDeque::new();
+        let mut first: Option<Bytes> = None;
+        let mut total = 0usize;
+        loop {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue; // trailers: not carried by the wire format
+                    };
+                    if data.is_empty() {
+                        continue;
                     }
-                    frames.push_back(data);
-                }
-                if total > MAX_HOIST_BODY_BYTES {
-                    if let Some(only) = first.take() {
-                        frames.push_back(only);
+                    total = total.saturating_add(data.len());
+                    if first.is_none() && frames.is_empty() {
+                        first = Some(data);
+                    } else {
+                        if let Some(prev) = first.take() {
+                            frames.push_back(prev);
+                        }
+                        frames.push_back(data);
                     }
-                    return Prefetched422::Large(Body::new(PrefixedBody {
-                        prefix: frames,
-                        rest: body,
-                    }));
+                    if total > MAX_HOIST_BODY_BYTES {
+                        if let Some(only) = first.take() {
+                            frames.push_back(only);
+                        }
+                        return Prefetched422::Large(Body::new(PrefixedBody {
+                            prefix: frames,
+                            rest: body,
+                        }));
+                    }
                 }
+                Some(Err(_)) => return Prefetched422::Failed,
+                None => break,
             }
-            Some(Err(_)) => return Prefetched422::Failed,
-            None => break,
         }
+        if let Some(only) = first {
+            return Prefetched422::Small(only);
+        }
+        let mut joined = BytesMut::with_capacity(total);
+        for frame in frames {
+            joined.extend_from_slice(&frame);
+        }
+        Prefetched422::Small(joined.freeze())
     }
-    if let Some(only) = first {
-        return Prefetched422::Small(only);
-    }
-    let mut joined = BytesMut::with_capacity(total);
-    for frame in frames {
-        joined.extend_from_slice(&frame);
-    }
-    Prefetched422::Small(joined.freeze())
 }
 
 /// A [`Body`] that yields an already-read `prefix` before the unread

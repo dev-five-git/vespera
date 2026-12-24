@@ -162,11 +162,16 @@ async fn header_larger_than_out_is_pending() {
 #[case::short("text/plain", false)]
 #[case::longer_media_type("text/event-streaming", false)]
 #[case::suffix_glued("text/event-streamX; q=1", false)]
+#[case::padded(" \ttext/event-stream \t", true)]
+#[case::space_before_the_parameter("text/event-stream ;charset=utf-8", true)]
+#[case::second_word("text/event-stream x; q=1", false)]
+#[case::not_ascii_parameter("text/event-stream; title=\u{e9}", true)]
+#[case::empty("", false)]
 fn event_stream_detection(#[case] content_type: &str, #[case] expected: bool) {
     let mut headers = http::HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
-        http::HeaderValue::from_str(content_type).unwrap(),
+        http::HeaderValue::from_bytes(content_type.as_bytes()).unwrap(),
     );
     assert_eq!(is_event_stream(&headers), expected);
     assert!(!is_event_stream(&http::HeaderMap::new()));
@@ -488,6 +493,30 @@ async fn legacy_event_stream_422_is_refused_without_the_prefetch() {
         panic!("an event-stream 422 must not wait for its body");
     };
     assert_eq!(status(&out[..n]), 500);
+}
+
+/// axum answers a `HEAD` of an event stream with its headers and a body that
+/// has already ended: a complete response, which both tails write into `out`.
+#[tokio::test]
+async fn an_event_stream_that_already_ended_is_written() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/event-stream"),
+    );
+    let metadata = ResponseMetadata::current;
+    let expected = to_wire_bytes((200, headers.clone(), Bytes::new(), metadata()));
+
+    let mut out = vec![0u8; MIN_DIRECT_OUT_BYTES];
+    let written =
+        finish_direct_write(&mut out, 200, headers.clone(), metadata(), Body::empty()).await;
+    assert_eq!(written, DirectWriteResult::Complete(expected.len()));
+    assert_eq!(&out[..expected.len()], &expected[..]);
+
+    let mut out = vec![0u8; MIN_DIRECT_OUT_BYTES];
+    let written = resumable(&mut out, headers, Body::empty()).await;
+    assert!(matches!(written, ResumableDirectWrite::Complete(n) if n == expected.len()));
+    assert_eq!(&out[..expected.len()], &expected[..]);
 }
 
 /// Every wire response synthesized after the handler ran fits
