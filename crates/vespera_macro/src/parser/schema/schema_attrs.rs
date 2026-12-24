@@ -322,7 +322,7 @@ fn parse_usize(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<usize> {
 /// from a minimum for an inexact integer literal ([`outward_bound`]).
 fn parse_f64(meta: &syn::meta::ParseNestedMeta<'_>, key: &str, upper: bool) -> syn::Result<f64> {
     let expr: Expr = meta.value()?.parse()?;
-    let value = expr_to_f64(expr.clone())?;
+    let value = expr_to_f64(&expr)?;
     if !value.is_finite() {
         return Err(syn::Error::new_spanned(
             expr,
@@ -351,7 +351,7 @@ fn parse_checked_f64(
     expected: &str,
 ) -> syn::Result<f64> {
     let expr: Expr = meta.value()?.parse()?;
-    let value = expr_to_f64(expr.clone())?;
+    let value = expr_to_f64(&expr)?;
     if valid(value) {
         return Ok(value);
     }
@@ -423,7 +423,7 @@ fn integer_literal(expr: &Expr) -> Option<(bool, u128)> {
 /// A numeric literal expression (`5`, `0.5`, `-10`, `-0.5`) as `f64`.
 ///
 /// Shared with the `#[garde(range(...))]` reader in [`super::garde_rules`].
-pub(super) fn expr_to_f64(expr: Expr) -> syn::Result<f64> {
+pub(super) fn expr_to_f64(expr: &Expr) -> syn::Result<f64> {
     match expr {
         Expr::Lit(ExprLit {
             lit: Lit::Float(f), ..
@@ -434,7 +434,7 @@ pub(super) fn expr_to_f64(expr: Expr) -> syn::Result<f64> {
         // Allow `minimum = -5` etc. — negation parses as a unary expression.
         Expr::Unary(unary) => {
             if let syn::UnOp::Neg(_) = unary.op
-                && let Expr::Lit(ExprLit { lit, .. }) = *unary.expr
+                && let Expr::Lit(ExprLit { lit, .. }) = &*unary.expr
             {
                 let positive = match lit {
                     Lit::Float(f) => f.base10_parse::<f64>()?,

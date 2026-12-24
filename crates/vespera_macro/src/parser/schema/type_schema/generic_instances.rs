@@ -260,6 +260,13 @@ fn push_array_len(name: &mut String, len: &syn::Expr) {
     }
 }
 
+/// Whether no generic definition or instance is being built on this thread:
+/// what a type is documented as then depends on nothing around it
+/// ([`inline_or_reference`] reads both).
+pub fn none_open() -> bool {
+    DEFINITIONS.with_borrow(Vec::is_empty) && IN_PROGRESS.with_borrow(Vec::is_empty)
+}
+
 /// Inline the generic instantiation `name`, built by `build`, unless that
 /// would recurse forever — then a `$ref` to the materialised component.
 /// `args` are the identifiers the instance's arguments spell

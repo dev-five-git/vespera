@@ -4,7 +4,7 @@
 
 use rstest::rstest;
 
-use super::tests::kinds_by_ident;
+use super::test_support::kinds_by_ident;
 use super::*;
 
 /// A newtype or `transparent` wrapper reads what its parameter reads, so

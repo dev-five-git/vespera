@@ -1,15 +1,15 @@
 use syn::ext::IdentExt;
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
-use super::super::{
-    request_view::{current_side, in_request_view},
-    serde_attrs::{
-        SerdeSide, extract_aliases, extract_field_rename_for, rename_variant,
-        strip_raw_prefix_owned,
+use super::{
+    super::{
+        request_view::{current_side, in_request_view},
+        serde_attrs::SerdeSide,
     },
+    variant::WireVariant,
 };
 
-/// Parse a simple enum (all unit variants) to a string schema with enum values.
+/// The string schema with enum values of a simple enum (all unit `variants`).
 ///
 /// In the request view a `#[serde(other)]` variant makes serde accept ANY
 /// string (an unknown name deserializes as that variant), and each variant
@@ -23,25 +23,22 @@ use super::super::{
 /// the string is readable, and listing the map form would give every such
 /// enum a separate `{Name}Input` component for an input no client sends.
 pub(super) fn parse_unit_enum_to_schema(
-    enum_item: &syn::ItemEnum,
+    variants: &[WireVariant<'_>],
     description: Option<String>,
     rename_all: Option<&str>,
 ) -> Schema {
     let request = in_request_view();
-    let mut enum_values = Vec::with_capacity(enum_item.variants.len());
+    let mut enum_values = Vec::with_capacity(variants.len());
     let mut catch_all = false;
 
-    for variant in enum_item
-        .variants
-        .iter()
-        .filter(|variant| !super::variant::is_variant_omitted(variant))
-    {
-        if request && super::variant::is_other_variant(variant) {
+    for variant in variants {
+        if request && variant.is_other() {
             catch_all = true;
             continue;
         }
         enum_values.extend(
-            variant_keys(variant, rename_all)
+            variant
+                .wire_names(rename_all)
                 .into_iter()
                 .map(serde_json::Value::String),
         );
@@ -94,24 +91,6 @@ pub(super) fn other_tag_schema(known: Vec<serde_json::Value>) -> Schema {
     }
 }
 
-/// Get the variant key (name after rename transformations) on the serde side
-/// of the view being built.
-pub(super) fn get_variant_key(variant: &syn::Variant, rename_all: Option<&str>) -> String {
-    let variant_name = strip_raw_prefix_owned(variant.ident.unraw().to_string());
-
-    extract_field_rename_for(&variant.attrs, current_side())
-        .unwrap_or_else(|| rename_variant(&variant_name, rename_all))
-}
-
-/// Every name the variant is identified by in the view being built: its key
-/// and, in the request view, its `#[serde(alias)]` names.
-pub(super) fn variant_keys(variant: &syn::Variant, rename_all: Option<&str>) -> Vec<String> {
-    let mut keys = vec![get_variant_key(variant, rename_all)];
-    if in_request_view() {
-        keys.extend(extract_aliases(&variant.attrs));
-    }
-    keys
-}
 /// Whether the enum derives `serde_repr`'s impl for `side`:
 /// `Serialize_repr` (serialize) / `Deserialize_repr` (deserialize), by any
 /// path (`serde_repr::Serialize_repr`).

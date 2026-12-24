@@ -4,6 +4,7 @@
 use rstest::rstest;
 
 use super::*;
+use crate::parser::schema::parse_struct_to_schema;
 
 /// `resolve_type` sees through the wrappers serde sees through, and
 /// gives up on anything that is not a plain struct / enum definition.
@@ -521,9 +522,8 @@ fn cyclic_wrapper_member_terminates_under_deny() {
 
 /// A chain of distinct structs, each flattening the next, is bounded: the
 /// recursion limit and the resolution budget stop it, so a chain four times the
-/// limit neither overflows the stack nor takes unbounded time (each level
-/// re-resolves the one below it, which is exponential without the budget). The
-/// output stays finite, and the far end (past the limit) never reaches it.
+/// limit neither overflows the stack nor takes unbounded time. The output stays
+/// finite, and the far end (past the limit) never reaches it.
 #[test]
 fn flatten_chain_past_the_recursion_limit_stops() {
     // Four times the recursion limit (`MAX_SCHEMA_RECURSION_DEPTH`, 32).
@@ -552,6 +552,86 @@ fn flatten_chain_past_the_recursion_limit_stops() {
     // never resolved into the output.
     assert!(json.contains("#/components/schemas/Link0"), "{json}");
     assert!(!json.contains("\"end\""), "{json}");
+}
+
+/// A `serde_json::Map` holds any value, so the response of a struct that
+/// flattens one may have any key, whatever `deny_unknown_fields` or a typed map
+/// beside it says. The request view still refuses what serde refuses: a key no
+/// field reads, or a value the typed map cannot hold.
+#[test]
+fn a_flattened_map_of_any_values_keeps_the_response_open() {
+    use crate::parser::schema::struct_schema::tests_serde_fidelity::accepts;
+    type Any = serde_json::Map<String, serde_json::Value>;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Denied {
+        id: u8,
+        #[serde(flatten)]
+        rest: Any,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Counted {
+        id: u8,
+        #[serde(flatten)]
+        counts: HashMap<String, u8>,
+        #[serde(flatten)]
+        rest: Any,
+    }
+    let body = serde_json::json!({"id": 1, "note": "text"});
+    let (id, rest) = (1, Any::from_iter([("note".to_string(), "text".into())]));
+    let denied = serde_json::to_value(Denied {
+        id,
+        rest: rest.clone(),
+    })
+    .unwrap();
+    let counts = HashMap::new();
+    let counted = serde_json::to_value(Counted { id, counts, rest }).unwrap();
+    assert_eq!((&denied, &counted), (&body, &body));
+    assert!(serde_json::from_value::<Denied>(body.clone()).is_err());
+    assert!(serde_json::from_value::<Counted>(body.clone()).is_err());
+
+    let any = "serde_json::Map<String, serde_json::Value>";
+    for (src, read) in [
+        (
+            format!(
+                "#[serde(deny_unknown_fields)] struct S {{ id: u8, #[serde(flatten)] rest: {any} }}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "#[serde(deny_unknown_fields)] struct S {{ id: u8, #[serde(flatten)] rest: Option<{any}> }}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "struct S {{ id: u8, #[serde(flatten)] counts: HashMap<String, u8>, #[serde(flatten)] rest: {any} }}"
+            ),
+            false,
+        ),
+        (
+            format!("struct S {{ id: u8, #[serde(flatten)] rest: {any} }}"),
+            true,
+        ),
+    ] {
+        let item: syn::ItemStruct = syn::parse_str(&src).unwrap();
+        let takes = || {
+            let known = HashSet::<String>::new();
+            let schema = parse_struct_to_schema(&item, &known, &HashMap::<String, String>::new());
+            accepts(
+                &serde_json::to_value(schema).unwrap(),
+                &body,
+                &HashMap::new(),
+            )
+        };
+        assert!(takes(), "response of {src}");
+        assert_eq!(
+            request_view::with_request_view(takes),
+            read,
+            "request of {src}"
+        );
+    }
 }
 
 /// The resolution budget is per conversion, not per thread: a generic wrapper

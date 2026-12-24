@@ -43,6 +43,10 @@ pub fn registry_keys(modules: &[impl AsRef<str>], ident: &str) -> Vec<String> {
 /// as a suffix). `None` for a path with no module segment.
 #[must_use]
 pub fn lookup_key(path: &syn::Path) -> Option<String> {
+    // Most paths are a bare ident: there is nothing to read.
+    if path.segments.len() < 2 {
+        return None;
+    }
     let mut segments: Vec<String> = path
         .segments
         .iter()

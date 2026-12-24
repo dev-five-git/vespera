@@ -1,14 +1,13 @@
 //! The two bounds of one type-to-schema conversion (a sidecar of `conversion`):
 //! how deep it may nest, and how many stored definitions it may resolve.
 //!
-//! Neither is reached by a schema a person writes. Measured on a debug build
-//! (the profile proc macros run in): a chain of structs that each
-//! `#[serde(flatten)]` the next resolves every link twice per level, so its
-//! cost doubles with each link (10 links: 25 ms, 14 links: 0.4 s);
-//! [`MAX_DEFINITION_RESOLUTIONS`] is reached by a chain of
-//! eleven links, or by a flatten graph with more than a thousand paths, after
-//! about 50 ms. A flatten graph of distinct types costs one resolution per
-//! member, and a real one has a handful.
+//! Neither is reached by a schema a person writes. A definition reached again
+//! in one conversion is not resolved again (`struct_schema::flatten::resolve`),
+//! so a flatten graph costs one resolution per definition, and
+//! [`MAX_DEFINITION_RESOLUTIONS`] is reached by a type that flattens (or holds
+//! as tagged payloads) more than a thousand definitions, or by structs that
+//! flatten each other in cycles: what a cycle builds depends on where it was
+//! entered, so it is resolved once per path.
 //!
 //! A conversion that does reach a bound documents the type it stopped at as
 //! any value, with a description saying so, and records it
@@ -27,11 +26,10 @@ pub const MAX_SCHEMA_RECURSION_DEPTH: usize = 32;
 /// Definition resolutions one top-level conversion may make
 /// ([`resolve_definition`]).
 ///
-/// A definition reached through several flatten paths is resolved once per
-/// path, so the work of a flatten graph grows exponentially with its depth
-/// (see the module docs for the measurements; the depth limit alone does not
-/// bound it). Past the budget a resolution answers the documented fallback
-/// instead.
+/// The definitions of a cyclic flatten graph are resolved once per path, so the
+/// work grows exponentially with the size of the cycle (see the module docs;
+/// the depth limit alone does not bound it). Past the budget a resolution
+/// answers the documented fallback instead.
 pub const MAX_DEFINITION_RESOLUTIONS: usize = 1_024;
 
 /// Both bounds, for the warning that names them: the recursion depth and the
@@ -45,6 +43,8 @@ const MAX_STOPPED: usize = 16;
 thread_local! {
     pub static SCHEMA_RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static DEFINITION_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
+    /// See [`limited_answers`].
+    static LIMITED: Cell<usize> = const { Cell::new(0) };
     /// The types this thread's conversions stopped at.
     static STOPPED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
@@ -67,6 +67,19 @@ pub fn recursion_limit_schema(what: impl std::fmt::Display) -> Schema {
         description: Some(description),
         ..Schema::default()
     }
+}
+
+/// How many answers this thread gave in place of a conversion: a bound stopped
+/// it, or its definition was already being resolved. A schema built while the
+/// number stands still is what its definition always builds, whatever is open
+/// around it.
+pub fn limited_answers() -> usize {
+    LIMITED.with(Cell::get)
+}
+
+/// Counts one of the [`limited_answers`].
+pub fn note_limited_answer() {
+    LIMITED.with(|count| count.set(count.get().wrapping_add(1)));
 }
 
 /// The types this thread's conversions stopped at since the last call (see
@@ -109,6 +122,7 @@ pub fn resolve_definition<T>(body: impl FnOnce() -> T, stopped: impl FnOnce() ->
         spent
     });
     if spent >= MAX_DEFINITION_RESOLUTIONS {
+        note_limited_answer();
         return stopped();
     }
     one_level_deeper(body, stopped)
@@ -134,6 +148,7 @@ pub fn one_level_deeper<T>(body: impl FnOnce() -> T, stopped: impl FnOnce() -> T
     start_over_at_top_level();
     let current = SCHEMA_RECURSION_DEPTH.with(Cell::get);
     if current >= MAX_SCHEMA_RECURSION_DEPTH {
+        note_limited_answer();
         return stopped();
     }
     SCHEMA_RECURSION_DEPTH.with(|depth| depth.set(current + 1));

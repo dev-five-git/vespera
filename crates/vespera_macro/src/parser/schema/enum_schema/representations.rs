@@ -10,30 +10,18 @@ use super::super::{
     embedded::{constrains_unlisted, open_embedded, unwrap_wrappers},
     request_view::in_request_view,
     schema_attrs::extract_schema_constraints,
-    serde_attrs::{extract_doc_comment, extract_field_codec},
+    serde_attrs::extract_doc_comment,
     struct_schema::{
-        flattened_unit_variants, resolve_reference, resolve_type, tuple_fields_schema,
-        with_description,
+        absent_is_none, flattened_unit_variants, peel, resolve_reference, resolve_type,
+        tuple_fields_schema, with_description,
     },
 };
 use super::{
     EnumRenames,
-    unit::{other_tag_schema, variant_keys},
-    variant::{
-        build_struct_variant_fields, build_variant_data_schema, has_unit_style, is_other_variant,
-        is_variant_omitted, newtype_field_schema, variant_codec_schema,
-    },
+    unit::other_tag_schema,
+    variant::{WireVariant, newtype_field_schema},
 };
-use crate::schema_macro::type_utils::{is_option_type, option_inner};
-
-/// Variants that take part in the wire contract (not `skip` /
-/// `skip_serializing`).
-fn emitted_variants(enum_item: &syn::ItemEnum) -> impl Iterator<Item = &syn::Variant> {
-    enum_item
-        .variants
-        .iter()
-        .filter(|variant| !is_variant_omitted(variant))
-}
+use crate::schema_macro::type_utils::option_inner;
 
 /// `{type: string, enum: keys}` — the tag values of one variant.
 fn tag_value_schema(keys: Vec<String>) -> Schema {
@@ -43,45 +31,36 @@ fn tag_value_schema(keys: Vec<String>) -> Schema {
     }
 }
 
-/// Every name a non-`other` emitted variant is identified by (aliases
-/// included in the request view).
-fn known_keys(enum_item: &syn::ItemEnum, rename_all: Option<&str>) -> Vec<serde_json::Value> {
-    emitted_variants(enum_item)
-        .filter(|variant| !is_other_variant(variant))
-        .flat_map(|variant| variant_keys(variant, rename_all))
+/// Every name a non-`other` variant is identified by (aliases included in the
+/// request view).
+fn known_keys(variants: &[WireVariant<'_>], rename_all: Option<&str>) -> Vec<serde_json::Value> {
+    variants
+        .iter()
+        .filter(|variant| !variant.is_other())
+        .flat_map(|variant| variant.wire_names(rename_all))
         .map(serde_json::Value::String)
         .collect()
 }
 
-/// Every emitted variant of a tagged enum paired with its tag-value schema
+/// Every variant of a tagged enum paired with its tag-value schema
 /// (in declaration order). In the request view the `#[serde(other)]`
 /// catch-all accepts any string that is NOT one of the other variants' tags
 /// (`{type: string, not: {enum: [...]}}`), which keeps the `oneOf` branches
 /// mutually exclusive; serde writes it under its own name, so the response
 /// view lists just that.
-fn tagged_variants<'a>(
-    enum_item: &'a syn::ItemEnum,
-    rename_all: Option<&str>,
-) -> Vec<(&'a syn::Variant, SchemaRef)> {
+fn tagged_variants<'a, 'v>(
+    variants: &'a [WireVariant<'v>],
+    rename_all: Option<&'a str>,
+) -> impl Iterator<Item = (&'a WireVariant<'v>, SchemaRef)> {
     let request = in_request_view();
-    // Read only by the request view's `#[serde(other)]` variant.
-    let known_tags = if request && emitted_variants(enum_item).any(is_other_variant) {
-        known_keys(enum_item, rename_all)
-    } else {
-        Vec::new()
-    };
-    emitted_variants(enum_item)
-        .map(|variant| {
-            let schema = if request && is_other_variant(variant) {
-                SchemaRef::Inline(Box::new(other_tag_schema(known_tags.clone())))
-            } else {
-                SchemaRef::Inline(Box::new(tag_value_schema(variant_keys(
-                    variant, rename_all,
-                ))))
-            };
-            (variant, schema)
-        })
-        .collect()
+    variants.iter().map(move |variant| {
+        let schema = if request && variant.is_other() {
+            other_tag_schema(known_keys(variants, rename_all))
+        } else {
+            tag_value_schema(variant.wire_names(rename_all))
+        };
+        (variant, SchemaRef::Inline(Box::new(schema)))
+    })
 }
 
 fn non_empty<T>(items: Vec<T>) -> Option<Vec<T>> {
@@ -95,19 +74,19 @@ fn non_empty<T>(items: Vec<T>) -> Option<Vec<T>> {
 /// `{"alias": <data>}` branch, and a `#[serde(other)]` variant accepts any
 /// string that names no other variant.
 pub(super) fn parse_externally_tagged_enum(
-    enum_item: &syn::ItemEnum,
+    variants: &[WireVariant<'_>],
     description: Option<String>,
     renames: EnumRenames<'_>,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
-    let mut one_of_schemas = Vec::with_capacity(enum_item.variants.len());
+    let mut one_of_schemas = Vec::with_capacity(variants.len());
     let request = in_request_view();
 
-    for variant in emitted_variants(enum_item) {
-        let variant_description = extract_doc_comment(&variant.attrs);
-        if request && is_other_variant(variant) {
-            let known = known_keys(enum_item, renames.variants);
+    for variant in variants {
+        let variant_description = extract_doc_comment(&variant.variant.attrs);
+        if request && variant.is_other() {
+            let known = known_keys(variants, renames.variants);
             // Like any unit variant, also the map form `{"Unknown": null}`.
             let map_form = other_map_schema(&known);
             one_of_schemas.push(SchemaRef::Inline(Box::new(Schema {
@@ -120,11 +99,9 @@ pub(super) fn parse_externally_tagged_enum(
             })));
             continue;
         }
-        let keys = variant_keys(variant, renames.variants);
+        let keys = variant.wire_names(renames.variants);
 
-        if let Some(data_schema) =
-            build_variant_data_schema(variant, renames, known_schemas, struct_definitions)
-        {
+        if let Some(data_schema) = variant.data_schema(renames, known_schemas, struct_definitions) {
             // Tuple / struct variant: {"VariantName": <data>} — exactly
             // that one key: serde_json's `deserialize_enum` rejects anything
             // after the variant entry (see `without_single_key_bounds` for
@@ -374,17 +351,17 @@ fn with_tag_property(mut object: Schema, tag: &str, tag_schema: &SchemaRef) -> S
 /// (`reject_internally_tagged_non_object_refs`).
 #[allow(clippy::too_many_lines)]
 pub(super) fn parse_internally_tagged_enum(
-    enum_item: &syn::ItemEnum,
+    variants: &[WireVariant<'_>],
     description: Option<String>,
     renames: EnumRenames<'_>,
     tag: &str,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
-    let mut one_of_schemas = Vec::with_capacity(enum_item.variants.len());
+    let mut one_of_schemas = Vec::with_capacity(variants.len());
     let tag_string = tag.to_string();
-    for (variant, tag_schema) in tagged_variants(enum_item, renames.variants) {
-        let variant_description = extract_doc_comment(&variant.attrs);
+    for (variant, tag_schema) in tagged_variants(variants, renames.variants) {
+        let variant_description = extract_doc_comment(&variant.variant.attrs);
         let tag_object = |description: Option<String>| Schema {
             description,
             properties: Some(BTreeMap::from([(tag_string.clone(), tag_schema.clone())])),
@@ -398,20 +375,19 @@ pub(super) fn parse_internally_tagged_enum(
         };
         // A variant-level `with` hides the payload's shape (serde_derive
         // checks it before the style, so also on a unit variant).
-        let variant_schema = match (variant_codec_schema(variant), &variant.fields) {
+        let variant_schema = match (variant.codec_schema(), &variant.variant.fields) {
             (Some(codec), _) => tag_and(codec, variant_description),
             // Unit variant: {"tag": "VariantName"}
             (None, syn::Fields::Unit) => tag_object(variant_description),
             // A skipped newtype is a unit on this side: the tag alone.
-            (None, syn::Fields::Unnamed(_)) if has_unit_style(variant) => {
+            (None, syn::Fields::Unnamed(_)) if variant.unit_style => {
                 tag_object(variant_description)
             }
             (None, syn::Fields::Named(fields_named)) => {
                 // Struct variant: {"tag": "VariantName", field1: type1, ...}
-                let mut fields = build_struct_variant_fields(
+                let mut fields = variant.struct_fields(
                     fields_named,
                     renames.fields,
-                    &variant.attrs,
                     known_schemas,
                     struct_definitions,
                 );
@@ -424,9 +400,10 @@ pub(super) fn parse_internally_tagged_enum(
             (None, syn::Fields::Unnamed(fields_unnamed)) if fields_unnamed.unnamed.len() == 1 => {
                 // serde never writes an `Option` payload's `None` here
                 // (`TaggedSerializer::serialize_none` errors) and reads the
-                // tagged map as `Some`: the payload is the inner type's.
+                // tagged map as `Some`: the payload is the inner type's (also
+                // behind a `Box` / `Arc` / ..., which serde sees through).
                 let declared = &fields_unnamed.unnamed[0];
-                let peeled = option_inner(&declared.ty).map(|inner| syn::Field {
+                let peeled = option_inner(peel(&declared.ty)).map(|inner| syn::Field {
                     ty: inner.clone(),
                     ..declared.clone()
                 });
@@ -538,7 +515,7 @@ pub(super) fn parse_internally_tagged_enum(
 /// Parse adjacently tagged enum: `{"tag": "VariantName", "content": {...}}`
 /// Uses `OpenAPI` discriminator for the tag field.
 pub(super) fn parse_adjacently_tagged_enum(
-    enum_item: &syn::ItemEnum,
+    variants: &[WireVariant<'_>],
     description: Option<String>,
     renames: EnumRenames<'_>,
     tag: &str,
@@ -546,35 +523,39 @@ pub(super) fn parse_adjacently_tagged_enum(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
-    let mut one_of_schemas = Vec::with_capacity(enum_item.variants.len());
+    let mut one_of_schemas = Vec::with_capacity(variants.len());
     let tag_string = tag.to_string();
     let content_string = content.to_string();
-    for (variant, tag_schema) in tagged_variants(enum_item, renames.variants) {
-        let variant_description = extract_doc_comment(&variant.attrs);
+    for (variant, tag_schema) in tagged_variants(variants, renames.variants) {
+        let variant_description = extract_doc_comment(&variant.variant.attrs);
+        let fields = &variant.variant.fields;
 
         let mut properties = BTreeMap::new();
         let mut required = vec![tag_string.clone()];
         properties.insert(tag_string.clone(), tag_schema);
 
         // Add the content field if variant has data
-        if let Some(data_schema) =
-            build_variant_data_schema(variant, renames, known_schemas, struct_definitions)
-        {
+        if let Some(data_schema) = variant.data_schema(renames, known_schemas, struct_definitions) {
             properties.insert(content_string.clone(), data_schema);
             // serde reads a missing content key of a newtype variant
             // (without a variant `deserialize_with`) through
             // `missing_field`, which an `Option` payload answers with `None`;
             // a UNIT variant (here: one with a `deserialize_with`) is read
             // without its codec when the content key is missing.
-            let absent_is_none = in_request_view()
-                && (matches!(variant.fields, syn::Fields::Unit)
-                    || (!extract_field_codec(&variant.attrs).deserialize
-                        && matches!(&variant.fields, syn::Fields::Unnamed(fields)
-                            if fields.unnamed.len() == 1 && is_option_type(&fields.unnamed[0].ty))));
-            if !absent_is_none {
+            let may_be_absent = in_request_view()
+                && (matches!(fields, syn::Fields::Unit)
+                    || (!variant.keys.codec.deserialize
+                        && matches!(fields, syn::Fields::Unnamed(fields)
+                        if fields.unnamed.len() == 1
+                            && absent_is_none(
+                                &fields.unnamed[0].ty,
+                                known_schemas,
+                                struct_definitions,
+                            ))));
+            if !may_be_absent {
                 required.push(content_string.clone());
             }
-        } else if has_unit_style(variant) {
+        } else if variant.unit_style {
             // serde reads a unit variant's content key when present — even
             // in an open container it is the content, never an ignored key —
             // and accepts only `null` (`UntaggedUnitVisitor`), so it is
@@ -619,17 +600,17 @@ pub(super) fn parse_adjacently_tagged_enum(
 /// a struct variant whose fields are a subset of another) are legal — `oneOf`
 /// would make such values fail validation for matching more than one branch.
 pub(super) fn parse_untagged_enum(
-    enum_item: &syn::ItemEnum,
+    variants: &[WireVariant<'_>],
     description: Option<String>,
     renames: EnumRenames<'_>,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
-    let mut any_of_schemas = Vec::with_capacity(enum_item.variants.len());
+    let mut any_of_schemas = Vec::with_capacity(variants.len());
 
-    for variant in emitted_variants(enum_item) {
-        let variant_description = extract_doc_comment(&variant.attrs);
-        let variant_schema = match (variant_codec_schema(variant), &variant.fields) {
+    for variant in variants {
+        let variant_description = extract_doc_comment(&variant.variant.attrs);
+        let variant_schema = match (variant.codec_schema(), &variant.variant.fields) {
             (Some(codec), _) => {
                 let mut schema = with_description(codec, None);
                 schema.description = variant_description.or(schema.description);
@@ -644,7 +625,7 @@ pub(super) fn parse_untagged_enum(
                 }
             }
             // A skipped newtype is a unit on this side: serde writes `null`.
-            (None, syn::Fields::Unnamed(_)) if has_unit_style(variant) => Schema {
+            (None, syn::Fields::Unnamed(_)) if variant.unit_style => Schema {
                 description: variant_description,
                 schema_type: Some(SchemaType::Null),
                 ..Default::default()
@@ -671,14 +652,14 @@ pub(super) fn parse_untagged_enum(
                 description: variant_description,
                 ..tuple_fields_schema(fields_unnamed, false, known_schemas, struct_definitions)
             },
-            (None, syn::Fields::Named(fields_named)) => build_struct_variant_fields(
-                fields_named,
-                renames.fields,
-                &variant.attrs,
-                known_schemas,
-                struct_definitions,
-            )
-            .into_object_schema(variant_description, renames.deny_unknown_fields),
+            (None, syn::Fields::Named(fields_named)) => variant
+                .struct_fields(
+                    fields_named,
+                    renames.fields,
+                    known_schemas,
+                    struct_definitions,
+                )
+                .into_object_schema(variant_description, renames.deny_unknown_fields),
         };
 
         any_of_schemas.push(SchemaRef::Inline(Box::new(variant_schema)));

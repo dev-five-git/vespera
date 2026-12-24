@@ -18,7 +18,8 @@ pub use recursion::{LIMITS, merge_stopped, take_stopped};
 #[cfg(test)]
 pub(super) use recursion::{MAX_SCHEMA_RECURSION_DEPTH, SCHEMA_RECURSION_DEPTH};
 pub(in crate::parser::schema) use recursion::{
-    one_level_deeper, recursion_limit_schema, resolve_definition,
+    limited_answers, note_limited_answer, one_level_deeper, recursion_limit_schema,
+    resolve_definition,
 };
 
 use super::super::ident_text::ident_text;
@@ -33,6 +34,7 @@ use super::super::{
 mod relation;
 use relation::relation_target;
 mod schema_def;
+pub(in crate::parser::schema) use schema_def::may_assign;
 use schema_def::{
     SchemaDef, parse_schema_def, ref_override_of, schema_name_of, type_argument_types,
 };
@@ -140,7 +142,7 @@ pub(in crate::parser) fn is_external_crate_root(root: &str) -> bool {
 /// segment is a known component, unless the path is qualified with an
 /// external crate (as for `user_shadowed`). The request view's std-name
 /// heuristics stand aside for such a path.
-fn documented_ident(
+pub(in crate::parser::schema) fn documented_ident(
     path: &syn::Path,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
@@ -621,7 +623,9 @@ fn parse_type_impl(
                 let ref_override = parsed_def.as_ref().map_or_else(
                     || {
                         def_str
-                            .filter(|_| maybe_has_schema_attr && !is_generic)
+                            .filter(|def| {
+                                maybe_has_schema_attr && !is_generic && may_assign(def, "ref")
+                            })
                             .and_then(ref_override_of)
                     },
                     |parsed_item| extract_schema_ref_override(parsed_item.attrs()),
@@ -861,7 +865,7 @@ fn component_name(ident: &str, definition: Option<&str>) -> String {
 /// [`component_name`] with whether the definition holds `[schema` already scanned.
 fn component_name_of(ident: &str, definition: Option<&str>, has_schema_attr: bool) -> String {
     definition
-        .filter(|def| has_schema_attr && def.contains("name"))
+        .filter(|def| has_schema_attr && may_assign(def, "name"))
         .and_then(schema_name_of)
         .unwrap_or_else(|| ident.rsplit("::").next().unwrap_or(ident).to_owned())
 }
