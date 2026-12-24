@@ -438,7 +438,7 @@ fn collect_file(
         .iter()
         .filter(|route| !test_only.iter().any(|test_only| test_only.is(route)))
         .chain(&metadata.documented_twins[twins..]);
-    if !parsed::signature_is_read_off(place.file_path, documented, stored, test_only) {
+    if !parsed::signature_is_read_off(place, documented, stored, test_only) {
         return Ok(None);
     }
     let file_ast = route_file(file);

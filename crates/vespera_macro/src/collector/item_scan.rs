@@ -413,8 +413,9 @@ fn reduce(
             }
             (Item::Fn { .. }, Some(body)) => {
                 let name = text.get(item.name.start..item.name.end)?;
+                let head = item.head..body.start;
                 let inner = text.get(inner_attributes(text, body)?)?;
-                places.function([attributes, inner], name, item.name.start);
+                places.function([attributes, inner], name, item.name.start, head);
                 for part in ["\n", attributes, "\nfn ", name, "(){", inner, "\n}"] {
                     out.push_str(part);
                 }

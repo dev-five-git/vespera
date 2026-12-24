@@ -42,6 +42,8 @@ struct Function {
     module: usize,
     /// By an attribute of its own.
     test_only: bool,
+    /// Where the file holds it from past its attributes to its body.
+    head: Range<usize>,
 }
 
 /// The types, macro calls and fns of a file by position, with the inline module
@@ -105,6 +107,16 @@ impl Places {
         let of_the_call = || self.at(position).is_some_and(|place| place.test_only);
         let function = self.function(name, position);
         function.map_or_else(of_the_call, |function| function.test_only)
+    }
+
+    /// Whether the fns `name` (unraw) of the file itself, whose content is `text`,
+    /// are written alike up to their bodies, as `#[cfg]` twins often are.
+    pub(in crate::collector) fn one_signature(&self, text: &str, name: &str) -> bool {
+        let functions = self.functions.iter();
+        let of_name = functions.filter(|it| it.module == 0 && it.name == name);
+        let mut heads = of_name.map(|function| text.get(function.head.clone()));
+        let first = heads.next().flatten();
+        first.is_some() && heads.all(|head| head == first)
     }
 
     /// The fn `name` whose name stands at `position`.
@@ -259,15 +271,22 @@ impl<'a> Collect<'a> {
         });
     }
 
-    /// Notes the fn whose `name` starts at `start`, with its outer and its
-    /// inner `attributes`.
-    pub(super) fn function(&mut self, attributes: [&str; 2], name: &str, start: usize) {
+    /// Notes the fn `name`, which starts at `start`, with its outer and its
+    /// inner `attributes` and where the rest of it stands up to its body.
+    pub(super) fn function(
+        &mut self,
+        attributes: [&str; 2],
+        name: &str,
+        start: usize,
+        head: Range<usize>,
+    ) {
         let at = self.lines.position(start);
         self.places.functions.push(Function {
             at,
             name: unraw(name),
             module: self.module,
             test_only: test_only(attributes, false),
+            head,
         });
     }
 

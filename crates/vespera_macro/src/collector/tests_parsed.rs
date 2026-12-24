@@ -41,8 +41,8 @@ fn an_ordinary_route_file_is_not_parsed(#[case] beside: &str) {
 }
 
 /// A handler no stored entry describes, or one whose entry may be its test-only
-/// twin's, is described by the parse of its file. What is not documented needs
-/// none.
+/// twin's with another signature, is described by the parse of its file. What is
+/// not documented needs none.
 #[rstest]
 #[case::nothing_stored("#[route(get)] pub async fn list() {}", &[], &["get /users"], true)]
 #[case::nothing_stored_nor_documented(
@@ -57,6 +57,22 @@ fn an_ordinary_route_file_is_not_parsed(#[case] beside: &str) {
     &[("get", "async fn list()", true)],
     &["get /users"],
     true
+)]
+#[case::a_walked_twin_of_another_signature(
+    "#[cfg(unix)] #[route(put)] pub async fn replace() {}\n\
+     #[cfg(test)] #[route(get)] pub async fn list() {}\n\
+     #[cfg(not(test))] #[route(get)] pub async fn list(Json(a): Json<u8>) {}",
+    &[("get", "async fn list(Json(a): Json<u8>)", false)],
+    &["get /users"],
+    true
+)]
+#[case::a_walked_twin_of_the_same_signature(
+    "#[cfg(unix)] #[route(put)] pub async fn replace() {}\n\
+     #[cfg(test)] #[route(get)] pub async fn list() {}\n\
+     #[cfg(not(test))] #[route(get, tags = [\"a\"])] pub async fn list() {}",
+    &[("get", "async fn list()", false)],
+    &["get /users"],
+    false
 )]
 #[case::a_test_only_handler(
     "#[cfg(test)] #[route(post)] pub async fn reset() {}\n\
@@ -106,6 +122,24 @@ fn the_document_reads_what_no_entry_holds_off_the_file(
     {
         assert_eq!(folder.documented(&storage), documented);
     }
+}
+
+/// Telling twins apart by their signatures costs a parse of its own. A walked file
+/// whose stored handlers its text shows asks for none.
+#[test]
+fn a_walked_file_signs_no_handler() {
+    use crate::schema_macro::file_cache::derived_computes;
+    let computes = |list: &str| {
+        let gated = "#[cfg(unix)] #[route(put)] pub async fn replace() {}\n";
+        let folder = Folder::new("pub mod users;\n", &format!("{gated}{list}"));
+        let storage = [folder.stored("get", "async fn list()")];
+        let before = derived_computes();
+        folder.collected(&storage);
+        derived_computes() - before
+    };
+    let list = "#[route(get)] pub async fn list() {}\n";
+    let twins = format!("#[cfg(test)] {list}#[cfg(not(test))] {list}");
+    assert_eq!(computes(&twins), computes(list));
 }
 
 /// A handler whose signature does not parse is an error where the document needs

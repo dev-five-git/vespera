@@ -287,6 +287,20 @@ fn a_fn_of_a_macro_call_is_gated_like_the_call() {
     assert_eq!(gated, [true, false, false, false]);
 }
 
+/// The fns of a name are one signature where their text is, attributes and bodies
+/// aside. Those of the modules are others.
+#[rstest]
+#[case::one("fn a() {}", true)]
+#[case::none("fn b() {} mod m { fn a() {} }", false)]
+#[case::twins("#[x] pub fn a(b: u8) { 1 } #[y]\npub fn a(b: u8) { 2 }", true)]
+#[case::another_argument("fn a(b: u8) {} fn a(c: u8) {}", false)]
+#[case::another_return_type("fn a() {} fn a() -> u8 {}", false)]
+#[case::beside_a_module("mod m { fn a(b: u8) {} } fn a() {} fn b(b: u8) {}", true)]
+#[case::byte_order_mark("\u{feff}fn a() {} fn a() {}", true)]
+fn twins_of_one_signature(#[case] source: &str, #[case] expected: bool) {
+    assert_eq!(places(source).one_signature(source, "a"), expected);
+}
+
 /// The names more than one module declares; the same module written twice (its
 /// `#[cfg]` twins) is one.
 #[rstest]
