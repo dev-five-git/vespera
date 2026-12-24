@@ -91,6 +91,7 @@ Where the macro keeps work between invocations (approximate line counts):
 | `schema_macro/module_scope/{aliases,declared,file_lines}.rs` | ~140 / ~340 / ~240 | Alias targets of a scope; the module a file is declared as (walks the per-file `mod` index); per-file line index |
 | `schema_macro/module_scope/attribute_macros.rs` | ~250 | `inert`: the attributes of a struct that cannot be an attribute macro (rustc's own, tool attributes, the helpers `serde` / `garde` / `schema` of the derives a struct with a function carries, a `cfg_attr` of those); `inert_on_module`: the same for a `mod` item, where no name is a helper (a `mod` has no derive); `under_attribute_macro`: whether a `mod` between the crate root and a module carries any other attribute, read off the `mod` index of the files on the way (`declared::ModEntry::macro_attr`, `declared::module_mods`: no file is parsed for it and no scope built) |
 | `schema_macro/module_scope/struct_index.rs` | ~390 | `module_struct`: the struct definitions of ONE module as text (of `#[cfg]` twins the first the build keeps), one walk of the module tree per (crate layout, module) while the files it read or looked for are unchanged (`TrackedMemo`, thread-local, swept like the scopes; each worker thread builds its own, nothing is shared). Every struct lookup that goes through the module tree reads it: a source in an inline `mod` or behind `#[path]`, a bare name the call site imports, a re-export, a relation's related model (`file_lookup/lookup.rs`, `same_file_override.rs`). The walk also builds the module's scope from the same items when the thread keeps none (`scope_from` / `keep_scope`: the lookup asks for it next), both entries with the walk's inputs: `ModuleScope::build` reads nothing but the items (a glob's target is opened when a name is resolved), so that scope equals the one `module_scope` builds, names and inputs (`module_scope/tests_round12.rs` holds them against each other for every place a module can live in; "keeps none" asks the memo, so a stale scope is built again). `module_items` itself is never memoized: its `syn` items die with the expansion |
+| `schema_impl/default_fns/functions.rs` | ~350 | What the functions of a file (process-wide, by fingerprint) and of a crate module (`TrackedMemo`) return, as plain data: every `#[serde(default = "path")]` a derive documents reads it. NEVER look one up through `module_items` / `get_parsed_file` per field: a field whose function is not a literal one at the top level of the struct's own file parsed one to three files each time |
 | `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, one shallow parse per content |
 | `collector/module_tree.rs` | ~570 | The `mod` chain of every route file: the folder's own declarers, and, only when a scanned route file is left unloaded by them, a second walk from the crate root (`crate_layout`) for `#[path]` declarations outside the folder (`crate_rooted`: the call path then starts at the crate root). Keyed by the scanned file list. A `cfg_attr(p, path = "..")` declares both files whatever the build decides about `p` (`module_scope::gated_path_arms`): the one this build does not load is the module under the `#[cfg(..)]` that would load it, never a module no `mod` declares |
 | `collector/module_scope.rs` (`undecided_cfgs`) | ~700 | A `#[cfg]` predicate the build is known to satisfy (`cfg_eval`: an enabled feature) gates nothing: applied to module chains and handlers on BOTH collection paths, so the stored fast path and the walked slow path agree |
@@ -156,8 +157,10 @@ cargo insta review
   is run where it was written: the derive emits a hidden
   `__vespera_garde_<field>_<n>` associated function (`n` counts every `custom`
   of the field's `#[garde(..)]` attributes) that calls the rule with garde's
-  own argument types (`&Field`, `&&&Context`; under `inner(..)` the type the
-  closure gives its first parameter), and `schema_type!` emits
+  own argument types (`&Field`, `&&&Context`; under `inner(..)` a reference to
+  the element the field's type shows, `rule_fns::element`: the five types garde
+  implements `Inner` for, by their written form; for any other type, such as an
+  alias, what the rule's closure annotates), and `schema_type!` emits
   `custom(<Source>::__vespera_garde_<field>_<n>)`. The derive and
   `schema_type!` decide through ONE walk (`garde_paths/rule_fns.rs`,
   `walk_field`): never give either its own copy of the rules for "has a
@@ -182,7 +185,10 @@ cargo insta review
   `#[garde(..)]` rules are for declares `garde`; `sea_orm` is declared only
   by SeaORM's own derives, so it is NOT inert (round 12, built:
   `use tools::rewrite as sea_orm;` above `#[derive(Schema, Validate)]` ran
-  the macro, E0599 in the DTO expanded first), and on a `mod`, which has no
+  the macro, E0599 in the DTO expanded first) unless the struct lists one of
+  them (`derived.rs`, `HELPERS`: SeaORM's, diesel's and sqlx's; `KEEPING`
+  holds the attribute macros that hand the rules on as written, `serde_as`
+  among them, by the path their name resolves to), and on a `mod`, which has no
   derive, none of the four is (`inert_on_module`; round 12:
   `use tools::rewrite as schema; #[schema] mod models { .. }` was the same
   E0599). Such a macro is expanded
@@ -269,8 +275,8 @@ cargo insta review
   function gives it (`Self::Context` and `<Self>::Context`, E0223 in an
   inherent impl; a `return` outside a closure, which leaves `validate_into`),
   a rule under
-  `inner(..)` that is no closure typing its first parameter, a field with a
-  `garde` under `cfg_attr`, a field the DTO's module cannot read, a relation
+  `inner(..)` whose value neither the field's type nor its closure says, a field
+  with a `garde` under `cfg_attr`, a field the DTO's module cannot read, a relation
   field, container rules, and the expression arguments of the other rules.
   A DTO of a DTO copies the first DTO's `custom(<Source>::__vespera_garde_..)`
   through the walker, which must name `Source` from the second module. A
@@ -279,45 +285,24 @@ cargo insta review
   every module, so the first DTO is then NOT given `#[schema(__no_rule_fns)]`:
   its derive writes functions that call the source's, and the second DTO
   names those (cycle 2 round 9; the walker refused the second DTO, which
-  compiled when the closure was copied twice). The derive writes a function
-  for a path only outside `inner(..)`, so such a first DTO
-  (`field_sets::RuleFnNaming`, `Take::Forwarded`) writes a rule that stands
-  under one (in the source, or because `partial` wraps the field) as a
-  closure that says the element's type and calls the source's function
-  (`rule_fns.rs`, `calling`): `inner(custom(|value: &T, context|
-  (<Source>::function)(value, context)))` (cycle 2 round 10: round 9 left
-  the path there, the first DTO's derive wrote nothing for it, and the second
-  DTO was refused again). A rule that stands under `inner(..)` in the source
-  says the type its closure annotates, when that type names no parameter of
-  a generic source (`&T`, `&'a str`, `[u8; N]`, read off the tokens at any
-  depth) nor `Self`: the DTO is declared for the call's arguments, where
-  such a type means something else (round 11: round 10 wrote no closure for
-  a generic source, and a DTO of `schema_type!(First from hidden::Page<u8>,
-  partial)` was refused where the closure used to be copied twice); an
-  annotation that names one stays a path (`|v: &T, _|` never compiled in a
-  DTO, E0425). A rule OUTSIDE `inner(..)` takes the DTO's own field: its
-  marker asks for the closure (`"__vespera_garde_<field>_<n> &"`) and stays
-  a string literal through every pass, and `name_rule_fns` writes the
-  closure with the type the call gave the field, before `partial` wraps it
-  (round 12 for a field type that names a parameter, `#[garde(custom(check))]
-  items: Vec<T>`; round 13 for every rule). NEVER WRITE A TYPE INTO THAT
-  CLOSURE BEFORE THE WALKER HAS RUN (round 13): the source's text for the
-  type (round 10) and a placeholder identifier (round 12) are both names
-  the crate does not name (`Vec`, `u8`), so the walker repeated the source
-  module's glob imports of other crates around the closure; the DTO's
-  derive writes no function for a block, and a DTO of the DTO was refused
-  whenever the source module had such an import (`use
-  sea_orm::entity::prelude::*;`), where the rule used to be copied twice.
-  The placeholder was also replaced inside every copied rule (E0425 for a
-  rule naming a type of that name). Known limit: the closure of a rule
-  under `inner(..)` still carries its annotation through the walker, so
-  that one is still wrapped (and the second DTO refused) in a module with
-  such a glob import. ONLY A STRING THAT IS A FUNCTION NAME OF THE FIELD IT
-  STANDS ON IS A MARKER (`name_rule_fns`, `marker`; round 13: any string of
-  a copied rule that started with the prefix was read as one, a panic of
-  the macro for one that is no identifier). The lists of a forwarding DTO
-  are made when one asks (`FieldMarks::calling`), not for every marked
-  source, and a field without a function is not asked how to name any.
+  compiled when the closure was copied twice). Such a first DTO
+  (`field_sets::RuleFnNaming`, `Take::Forwarded`) names the source's functions
+  by their paths too, wherever `partial` moves them. Only where the source's
+  closure alone says what the value is does it repeat that annotation:
+  `inner(custom(|value: &Tag, context| (<Source>::function)(value, context)))`,
+  unless the annotation names a parameter of a generic source or `Self`, which
+  mean something else in the DTO. NO IMPORT MAY END UP AROUND A FORWARDED RULE:
+  the DTO's derive writes no function for a block, and the second DTO is refused.
+  The walker repeats the source module's glob imports of other crates (`use
+  sea_orm::entity::prelude::*;`) around every expression that holds a name the
+  crate does not name, `Vec` and `u8` among them, so nothing it reads as an
+  expression may carry a type (rounds 10 to 13 fell into this four times): the
+  annotation travels in the marker, a string literal, and is re-rooted there as
+  a type (`rule_fns/markers.rs`, `reroot_marker`). A MARKER IS A STRING LITERAL
+  ALONE IN A `custom(..)` RULE that starts with a function name of the field it
+  stands on; every other string of a rule is the user's, whatever it holds. The
+  lists of a forwarding DTO are made when one asks (`FieldMarks::calling`), and a
+  field without a function is not asked how to name any.
   A FIELD `partial` WRAPS WHOSE RULES STAY OUTSIDE `inner(..)` (`dive` /
   `skip`, `garde_meta_pins_rules`) NAMES NO FUNCTION (`RuleFnNaming::of`,
   `Take::No`; round 12): garde hands such a rule the `Option`, the function
