@@ -73,6 +73,7 @@ use super::{
     run_address_symbol, undersized_out_code,
 };
 use crate::jni_impl::{guard_void_symbol, panic_wire};
+use crate::raw_jni::LocalEnv;
 
 /// Bytes of the stash handle written into `out` on overflow.
 pub const STASH_HANDLE_LEN: usize = 9;
@@ -668,7 +669,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_dispatchResum
 ) -> jint {
     let stashed = Cell::new(0);
     run_address_symbol(
-        unowned_env,
+        LocalEnv::of(&unowned_env),
         in_addr,
         in_len,
         out_addr,
@@ -748,7 +749,7 @@ fn dispatch_resumable_noting(input: &[u8], out: &mut [u8], stashed: &Cell<u64>) 
 /// panic outside that guard — throws `RuntimeException`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetchAt0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     token: jlong,
     out_addr: jlong,
@@ -785,13 +786,10 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetchAt0<'loc
     });
     // A panic outside the fetch guard, or a panic wire that did not fit.
     if panicked || (fetch_panicked && code == DIRECT_UNREPRESENTABLE) {
-        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
-            let _ = env.throw_new(
-                jni::jni_str!("java/lang/RuntimeException"),
-                jni::jni_str!("panic in Rust engine while fetching a stashed DIRECT response"),
-            );
-            Ok(())
-        });
+        LocalEnv::of(&unowned_env).throw_new(
+            jni::jni_str!("java/lang/RuntimeException"),
+            jni::jni_str!("panic in Rust engine while fetching a stashed DIRECT response"),
+        );
     }
     code
 }

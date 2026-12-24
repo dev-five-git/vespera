@@ -45,6 +45,7 @@
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::ptr;
 use std::task::{Context, Poll, Waker};
 
 use futures_util::FutureExt;
@@ -59,6 +60,7 @@ use super::{
     wire_byte_array,
 };
 use crate::daemon_env::GlobalRef;
+use crate::raw_jni::LocalEnv;
 
 /// What the first poll left for the Java caller to do.
 enum PollFirst {
@@ -83,35 +85,31 @@ enum PollFirst {
 /// parks on a future nobody else can cancel.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPollFirst0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     future_obj: JObject<'local>,
     request_bytes: JByteArray<'local>,
 ) -> jbyteArray {
-    guard_byte_array_symbol(&mut unowned_env, |env| {
+    guard_byte_array_symbol(&unowned_env, |env, _| {
         // Same contract as `dispatch0`: a null future is rejected before any
         // permit or dispatch, so a spawned remainder never holds a null ref.
         if future_obj.is_null() {
-            let _ = env.throw_new(
+            env.throw_new(
                 jni::jni_str!("java/lang/IllegalArgumentException"),
                 jni::jni_str!("future must not be null"),
             );
-            return Ok(JObject::null());
+            return ptr::null_mut();
         }
-        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            super::streaming_buffer::drain_graveyard();
-            poll_first(env, &future_obj, &request_bytes)
-        }))
-        .unwrap_or_else(|_| PollFirst::Done(panic_wire()));
-        match outcome {
+        super::streaming_buffer::drain_graveyard();
+        match poll_first(env, &future_obj, &request_bytes) {
             PollFirst::Done(wire) => wire_byte_array(env, &wire),
-            PollFirst::Spawned => Ok(JObject::null()),
+            PollFirst::Spawned => ptr::null_mut(),
         }
     })
 }
 
 fn poll_first(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     future_obj: &JObject<'_>,
     request_bytes: &JByteArray<'_>,
 ) -> PollFirst {
@@ -142,11 +140,9 @@ fn poll_first(
         Poll::Pending => {}
     }
 
-    let promoted = env.get_java_vm().ok().and_then(|jvm| {
-        // SAFETY: this native method's own env, left clean by the request
-        // read; `future_obj` is non-null (checked by the symbol).
-        unsafe { GlobalRef::new(env.get_raw(), jvm, future_obj.as_raw()) }
-    });
+    // SAFETY: this native method's own env, left clean by the request
+    // read; `future_obj` is non-null (checked by the symbol).
+    let promoted = unsafe { GlobalRef::new(env, future_obj.as_raw()) };
     let Some(future) = promoted else {
         // Cannot complete the Java future from a worker: finish here instead
         // (pinned, but correct) rather than failing the request.
@@ -166,7 +162,9 @@ fn poll_first(
         let _lease = runtime;
         let wire = dispatch.await.unwrap_or_else(|_| panic_wire());
         drop(permit);
-        completion.complete(wire).await;
+        if let Some(retry) = completion.complete(wire) {
+            retry.await;
+        }
     });
     PollFirst::Spawned
 }

@@ -12,7 +12,9 @@
 //!
 //! One process-wide VM (the `jni` crate keeps a singleton), so every test
 //! using it runs in its own process.  An unimplemented table entry aborts
-//! with its slot number.
+//! with its slot number: only what this crate calls itself is implemented, so
+//! a class lookup or a throw through the `jni` crate (`NewStringUTF`,
+//! `Class.forName`, ...: see `raw_jni`) fails every test here.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -23,9 +25,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 
 use jni::sys::{
-    JNI_EDETACHED, JNI_ENOMEM, JNI_ERR, JNI_OK, JNI_VERSION_1_8, JNIEnv, JNIInvokeInterface_,
-    JNINativeInterface_, JavaVM, jarray, jboolean, jbyte, jbyteArray, jclass, jint, jlong,
-    jmethodID, jobject, jsize, jstring, jthrowable, jvalue, jweak,
+    JNI_EDETACHED, JNI_ERR, JNI_OK, JNIEnv, JNIInvokeInterface_, JNINativeInterface_, JavaVM,
+    jarray, jboolean, jbyte, jbyteArray, jclass, jint, jlong, jmethodID, jobject, jsize, jvalue,
+    jweak,
 };
 
 const OOM: &str = "java/lang/OutOfMemoryError";
@@ -69,7 +71,6 @@ impl Args {
 enum Object {
     Class(String),
     Bytes(Vec<u8>),
-    Text(String),
     Throwable(String),
     Direct(usize, usize),
     Java(Arc<dyn JavaObject>),
@@ -107,6 +108,7 @@ struct World {
     /// `(object, method)` of every Java method call attempted.
     log: Vec<(usize, String)>,
     fault: Option<Fault>,
+    hidden_class: Option<&'static str>,
     attached: usize,
     on_detach: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -264,24 +266,6 @@ fn text(chars: *const c_char) -> String {
         .into_owned()
 }
 
-fn superclass(class: &str) -> Option<&'static str> {
-    Some(match class {
-        "java/lang/Throwable" | "java/lang/Object" => return None,
-        "java/lang/RuntimeException" | "java/io/IOException" => "java/lang/Exception",
-        "java/lang/IllegalArgumentException" => "java/lang/RuntimeException",
-        "com/devfive/vespera/bridge/VesperaStreamAbortedException" => "java/io/IOException",
-        "java/lang/NoClassDefFoundError" | "java/lang/NoSuchMethodError" => {
-            "java/lang/LinkageError"
-        }
-        name if name.ends_with("Exception") || name.ends_with("Error") => "java/lang/Throwable",
-        _ => "java/lang/Object",
-    })
-}
-
-fn is_a(class: &str, of: &str) -> bool {
-    class == of || superclass(class).is_some_and(|parent| is_a(parent, of))
-}
-
 fn class_name(object: usize) -> String {
     match world().objects.get(object) {
         Some(Object::Class(name) | Object::Throwable(name)) => name.clone(),
@@ -291,30 +275,19 @@ fn class_name(object: usize) -> String {
 
 // ── the JNI functions ───────────────────────────────────────────────────
 
-unsafe extern "system" fn get_version(env: *mut JNIEnv) -> jint {
-    enter(env, "GetVersion", false);
-    JNI_VERSION_1_8
-}
-
 unsafe extern "system" fn find_class(env: *mut JNIEnv, name: *const c_char) -> jclass {
     let env = enter(env, "FindClass", false);
-    if fails("FindClass", false) {
+    let name = text(name);
+    // Loading a class allocates.
+    if fails("FindClass", true) {
+        env.throw(OOM);
+        return ptr::null_mut();
+    }
+    if world().hidden_class == Some(name.as_str()) {
         env.throw("java/lang/NoClassDefFoundError");
         return ptr::null_mut();
     }
-    env.new_local(Object::Class(text(name)))
-}
-
-unsafe extern "system" fn is_assignable_from(e: *mut JNIEnv, sub: jclass, sup: jclass) -> jboolean {
-    let env = enter(e, "IsAssignableFrom", false);
-    let (sub, sup) = (env.resolve("from", sub), env.resolve("to", sup));
-    is_a(&class_name(sub), &class_name(sup))
-}
-
-unsafe extern "system" fn is_instance_of(env: *mut JNIEnv, o: jobject, class: jclass) -> jboolean {
-    let env = enter(env, "IsInstanceOf", false);
-    let (object, class) = (env.resolve("of", o), env.resolve("class", class));
-    is_a(&class_name(object), &class_name(class))
+    env.new_local(Object::Class(name))
 }
 
 unsafe extern "system" fn throw_new(e: *mut JNIEnv, class: jclass, _: *const c_char) -> jint {
@@ -324,43 +297,12 @@ unsafe extern "system" fn throw_new(e: *mut JNIEnv, class: jclass, _: *const c_c
     JNI_OK
 }
 
-unsafe extern "system" fn throw(env: *mut JNIEnv, throwable: jthrowable) -> jint {
-    let env = enter(env, "Throw", false);
-    let class = class_name(env.resolve("Throw", throwable));
-    env.throw(&class);
-    JNI_OK
-}
-
-unsafe extern "system" fn exception_occurred(env: *mut JNIEnv) -> jthrowable {
-    let env = enter(env, "ExceptionOccurred", true);
-    env.pending
-        .get()
-        .map_or(ptr::null_mut(), |object| env.local(object))
-}
-
 unsafe extern "system" fn exception_clear(env: *mut JNIEnv) {
     enter(env, "ExceptionClear", true).pending.set(None);
 }
 
 unsafe extern "system" fn exception_check(env: *mut JNIEnv) -> jboolean {
     enter(env, "ExceptionCheck", true).pending.get().is_some()
-}
-
-unsafe extern "system" fn push_local_frame(env: *mut JNIEnv, _: jint) -> jint {
-    let env = enter(env, "PushLocalFrame", true);
-    if fails("PushLocalFrame", true) {
-        env.throw(OOM);
-        return JNI_ENOMEM;
-    }
-    env.frames.borrow_mut().push(Vec::new());
-    JNI_OK
-}
-
-unsafe extern "system" fn pop_local_frame(env: *mut JNIEnv, result: jobject) -> jobject {
-    let env = enter(env, "PopLocalFrame", true);
-    let object = env.resolve("PopLocalFrame", result);
-    env.pop_frame();
-    env.local(object)
 }
 
 fn new_ref(env: *mut JNIEnv, function: &'static str, obj: jobject, kind: Kind) -> jobject {
@@ -382,16 +324,6 @@ unsafe extern "system" fn new_global_ref(env: *mut JNIEnv, obj: jobject) -> jobj
 
 unsafe extern "system" fn new_weak_global_ref(env: *mut JNIEnv, obj: jobject) -> jweak {
     new_ref(env, "NewWeakGlobalRef", obj, Kind::Weak)
-}
-
-unsafe extern "system" fn is_same_object(env: *mut JNIEnv, a: jobject, b: jobject) -> jboolean {
-    let env = enter(env, "IsSameObject", false);
-    let object = |handle| {
-        let object = env.resolve("IsSameObject", handle);
-        let collected = matches!(world().objects.get(object), Some(Object::Collected));
-        if collected { 0 } else { object }
-    };
-    object(a) == object(b)
 }
 
 unsafe extern "system" fn new_local_ref(env: *mut JNIEnv, obj: jobject) -> jobject {
@@ -434,33 +366,21 @@ unsafe extern "system" fn get_object_class(env: *mut JNIEnv, obj: jobject) -> jc
     env.new_local(Object::Class(class))
 }
 
-fn method_id(env: *mut JNIEnv, function: &'static str, id: String) -> jmethodID {
-    let env = enter(env, function, false);
-    if fails(function, false) {
-        env.throw("java/lang/NoSuchMethodError");
-        return ptr::null_mut();
-    }
-    let mut world = world();
-    let next = 0x100 + world.methods.len() * 16;
-    ptr::without_provenance_mut(*world.methods.entry(id).or_insert(next))
-}
-
 unsafe extern "system" fn get_method_id(
     env: *mut JNIEnv,
     _class: jclass,
     name: *const c_char,
     sig: *const c_char,
 ) -> jmethodID {
-    method_id(env, "GetMethodID", text(name) + &text(sig))
-}
-
-unsafe extern "system" fn get_static_method_id(
-    env: *mut JNIEnv,
-    _class: jclass,
-    name: *const c_char,
-    sig: *const c_char,
-) -> jmethodID {
-    method_id(env, "GetStaticMethodID", text(name) + &text(sig))
+    let env = enter(env, "GetMethodID", false);
+    if fails("GetMethodID", false) {
+        env.throw("java/lang/NoSuchMethodError");
+        return ptr::null_mut();
+    }
+    let mut world = world();
+    let next = 0x100 + world.methods.len() * 16;
+    let id = text(name) + &text(sig);
+    ptr::without_provenance_mut(*world.methods.entry(id).or_insert(next))
 }
 
 fn method_name(id: jmethodID) -> String {
@@ -512,56 +432,6 @@ unsafe extern "system" fn call_boolean_method(
     args: A,
 ) -> jboolean {
     call(env, "CallBooleanMethodA", obj, id, args) != 0
-}
-
-/// Only `Thread.getContextClassLoader()`: `null` (the bootstrap loader).
-unsafe extern "system" fn call_object_method(
-    env: *mut JNIEnv,
-    _obj: jobject,
-    _id: M,
-    _args: A,
-) -> jobject {
-    enter(env, "CallObjectMethodA", false);
-    ptr::null_mut()
-}
-
-/// `Thread.currentThread()` and `Class.forName(name, init, loader)`.
-unsafe extern "system" fn call_static_object_method(
-    env: *mut JNIEnv,
-    _class: jclass,
-    id: M,
-    args: A,
-) -> jobject {
-    let env = enter(env, "CallStaticObjectMethodA", false);
-    let method = method_name(id);
-    if !method.starts_with("forName") {
-        return env.new_local(Object::Text(method));
-    }
-    let name = Args(args).object(0);
-    let class = match world().objects.get(name) {
-        Some(Object::Text(name)) => name.replace('.', "/"),
-        _ => panic!("Class.forName without a name"),
-    };
-    env.new_local(Object::Class(class))
-}
-
-unsafe extern "system" fn new_object(e: *mut JNIEnv, class: jclass, _: M, _: A) -> jobject {
-    let env = enter(e, "NewObjectA", false);
-    let class = class_name(env.resolve("NewObjectA", class));
-    if fails("NewObjectA", true) {
-        env.throw(OOM);
-        return ptr::null_mut();
-    }
-    env.new_local(Object::Throwable(class))
-}
-
-unsafe extern "system" fn new_string_utf(env: *mut JNIEnv, chars: *const c_char) -> jstring {
-    let env = enter(env, "NewStringUTF", false);
-    if fails("NewStringUTF", true) {
-        env.throw(OOM);
-        return ptr::null_mut();
-    }
-    env.new_local(Object::Text(text(chars)))
 }
 
 unsafe extern "system" fn get_array_length(env: *mut JNIEnv, array: jarray) -> jsize {
@@ -636,6 +506,9 @@ unsafe extern "system" fn set_byte_array_region(
 
 unsafe extern "system" fn get_java_vm(env: *mut JNIEnv, into: *mut *mut JavaVM) -> jint {
     enter(env, "GetJavaVM", false);
+    if fails("GetJavaVM", false) {
+        return JNI_ERR;
+    }
     // SAFETY: the caller provides the out pointer.
     unsafe { *into = vm() };
     JNI_OK
@@ -689,34 +562,21 @@ fn native_table() -> *const JNINativeInterface_ {
         // SAFETY: `table` is a leaked allocation of the struct's size; every
         // field is a function pointer (written, never read, here).
         unsafe {
-            (*table).v1_1.GetVersion = get_version;
             (*table).v1_1.FindClass = find_class;
-            (*table).v1_1.IsAssignableFrom = is_assignable_from;
-            (*table).v1_1.IsInstanceOf = is_instance_of;
             (*table).v1_1.ThrowNew = throw_new;
-            (*table).v1_1.Throw = throw;
-            (*table).v1_1.ExceptionOccurred = exception_occurred;
             (*table).v1_1.ExceptionClear = exception_clear;
             (*table).v1_2.ExceptionCheck = exception_check;
-            (*table).v1_2.PushLocalFrame = push_local_frame;
-            (*table).v1_2.PopLocalFrame = pop_local_frame;
             (*table).v1_1.NewGlobalRef = new_global_ref;
             (*table).v1_2.NewWeakGlobalRef = new_weak_global_ref;
             (*table).v1_2.NewLocalRef = new_local_ref;
-            (*table).v1_1.IsSameObject = is_same_object;
             (*table).v1_1.DeleteGlobalRef = delete_global_ref;
             (*table).v1_2.DeleteWeakGlobalRef = delete_weak_global_ref;
             (*table).v1_1.DeleteLocalRef = delete_local_ref;
             (*table).v1_1.GetObjectClass = get_object_class;
             (*table).v1_1.GetMethodID = get_method_id;
-            (*table).v1_1.GetStaticMethodID = get_static_method_id;
             (*table).v1_1.CallVoidMethodA = call_void_method;
             (*table).v1_1.CallIntMethodA = call_int_method;
             (*table).v1_1.CallBooleanMethodA = call_boolean_method;
-            (*table).v1_1.CallObjectMethodA = call_object_method;
-            (*table).v1_1.CallStaticObjectMethodA = call_static_object_method;
-            (*table).v1_1.NewObjectA = new_object;
-            (*table).v1_1.NewStringUTF = new_string_utf;
             (*table).v1_1.GetArrayLength = get_array_length;
             (*table).v1_1.NewByteArray = new_byte_array;
             (*table).v1_1.GetByteArrayRegion = get_byte_array_region;
@@ -748,31 +608,19 @@ unsafe extern "system" fn get_env(_: *mut JavaVM, env: *mut *mut c_void, _: jint
     }
 }
 
-fn attach_native(function: &'static str, env: *mut *mut c_void) -> jint {
-    count_vm(function);
-    if fails(function, false) {
-        return JNI_ERR;
-    }
-    // SAFETY: the caller provides the out pointer.
-    unsafe { *env = attach(function).cast() };
-    world().attached += 1;
-    JNI_OK
-}
-
-unsafe extern "system" fn attach_current(
-    _: *mut JavaVM,
-    env: *mut *mut c_void,
-    _: *mut c_void,
-) -> jint {
-    attach_native("AttachCurrentThread", env)
-}
-
 unsafe extern "system" fn attach_as_daemon(
     _: *mut JavaVM,
     env: *mut *mut c_void,
     _: *mut c_void,
 ) -> jint {
-    attach_native("AttachCurrentThreadAsDaemon", env)
+    count_vm("AttachCurrentThreadAsDaemon");
+    if fails("AttachCurrentThreadAsDaemon", false) {
+        return JNI_ERR;
+    }
+    // SAFETY: the caller provides the out pointer.
+    unsafe { *env = attach("Tokio thread").cast() };
+    world().attached += 1;
+    JNI_OK
 }
 
 unsafe extern "system" fn detach(_: *mut JavaVM) -> jint {
@@ -808,7 +656,6 @@ pub fn vm() -> *mut JavaVM {
         // SAFETY: as in `native_table`.
         unsafe {
             (*table).v1_2.GetEnv = get_env;
-            (*table).v1_1.AttachCurrentThread = attach_current;
             (*table).v1_1.DetachCurrentThread = detach;
             (*table).v1_4.AttachCurrentThreadAsDaemon = attach_as_daemon;
         }
@@ -892,6 +739,11 @@ pub fn fail_nth(n: u32, more: u32) {
 /// Disarm [`fail_nth`]: the function that failed (`None` = never reached).
 pub fn take_fault() -> Option<&'static str> {
     world().fault.take().and_then(|fault| fault.hit)
+}
+
+/// Let no class loader find `class` from now on (`None`: all are found).
+pub fn hide_class(class: Option<&'static str>) {
+    world().hidden_class = class;
 }
 
 pub fn take_violations() -> Vec<String> {

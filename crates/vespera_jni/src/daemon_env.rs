@@ -34,8 +34,8 @@
 //! pointer is produced by `GetEnv` / `AttachCurrentThreadAsDaemon` *for
 //! the current thread* inside [`with_cached_daemon_raw_env`] and dereferenced
 //! only within that same call, while the thread is provably attached.
-//! The raw pointer is `!Send`/`!Sync`, and the copy handed to the callback
-//! never escapes the closure.
+//! The callback gets it as a [`LocalEnv`] of a lifetime of its own, so no copy
+//! escapes the closure.
 //!
 //! A future polled across `.await` points may resume on a different
 //! worker thread; that thread resolves its own env, so correctness does not
@@ -48,7 +48,7 @@ use std::ptr;
 use jni::errors::jni_error_code_to_result;
 use jni::sys::{JNIEnv, jobject};
 
-use crate::raw_jni;
+use crate::raw_jni::{self, LocalEnv};
 
 /// Release this module's attachment of the current, exiting thread.
 ///
@@ -141,8 +141,7 @@ fn attach_daemon_thread(jvm: &jni::JavaVM) -> jni::errors::Result<*mut jni::sys:
         group: ptr::null_mut(),
     };
 
-    // SAFETY: `raw_vm` comes from `Env::get_java_vm()` and is therefore a
-    // valid JavaVM pointer for this process.  JNI 1.4 provides
+    // SAFETY: `raw_vm` is the process's JavaVM ([`java_vm`]).  JNI 1.4 provides
     // `AttachCurrentThreadAsDaemon`; the returned `JNIEnv` is valid only
     // on the current OS thread, is used only within the calling
     // `with_cached_daemon_raw_env` and re-resolved with `GetEnv` on every
@@ -186,6 +185,17 @@ fn attached_env(jvm: &jni::JavaVM) -> jni::errors::Result<*mut JNIEnv> {
     current_env(jvm).map_or_else(|| attach_daemon_thread(jvm), Ok)
 }
 
+/// The process's `JavaVM`, `None` when the JVM refuses it.
+fn java_vm(env: LocalEnv<'_>) -> Option<jni::JavaVM> {
+    // Set when the JVM loaded the library (`mark_jni_loaded`), except by a
+    // hand-written `JNI_OnLoad`.
+    jni::JavaVM::singleton().ok().or_else(|| {
+        // SAFETY: the current thread's env; the VM it names is valid as long
+        // as the process.
+        unsafe { raw_jni::java_vm(env.raw()).map(|vm| jni::JavaVM::from_raw(vm)) }
+    })
+}
+
 /// Run `callback` with the raw `JNIEnv` of the current thread, attaching it
 /// as a daemon on first use (once per thread) and reusing that attachment
 /// thereafter; the `JNIEnv` itself is re-resolved with `GetEnv` per call
@@ -216,15 +226,16 @@ fn attached_env(jvm: &jni::JavaVM) -> jni::errors::Result<*mut JNIEnv> {
 /// The pointer handed to `callback` was produced by `GetEnv` /
 /// `AttachCurrentThreadAsDaemon` for THIS thread inside this call and is
 /// valid until the thread detaches, which nothing on this thread does while
-/// the callback runs; `callback` only borrows it for the call (it is a plain
-/// `*mut`, so a callback that stashed it would itself need `unsafe` to use
-/// it).  See the module-level safety invariant.
+/// the callback runs; `callback` only borrows it for the call (the lifetime of
+/// the [`LocalEnv`]).  See the module-level safety invariant.
 pub fn with_cached_daemon_raw_env<F, T>(jvm: &jni::JavaVM, callback: F) -> jni::errors::Result<T>
 where
-    F: FnOnce(*mut jni::sys::JNIEnv) -> T,
+    F: FnOnce(LocalEnv<'_>) -> T,
 {
     let env_ptr = attached_env(jvm)?;
-    match catch_unwind(AssertUnwindSafe(|| callback(env_ptr))) {
+    // SAFETY: this thread's env, attached at least until the callback returned.
+    let env = unsafe { LocalEnv::from_raw(env_ptr) };
+    match catch_unwind(AssertUnwindSafe(|| callback(env))) {
         Ok(value) => {
             // SAFETY: `env_ptr` is this thread's attached env (above);
             // `ExceptionCheck` is exception-safe.
@@ -235,42 +246,54 @@ where
             Ok(value)
         }
         Err(payload) => {
-            // SAFETY: as above; `take_exception` only checks and clears.
-            let _ = unsafe { raw_jni::take_exception(env_ptr) };
+            env.clear_exception();
             resume_unwind(payload)
         }
     }
 }
 
-/// An owned global reference to an object a dispatch hands to another thread
-/// (the `InputStream` a producer reads, the future a worker completes),
-/// with the VM to reach it from there.
+/// An owned global reference (a weak one: [`WeakRef`]) to an object a dispatch
+/// hands to another thread (the `InputStream` a producer reads, the future a
+/// worker completes) or keeps for the next dispatch, with the VM to reach it
+/// from there.
 ///
 /// Created with ONE raw JNI call and released with one ([`Self::delete`], or
 /// on drop from any thread); `jni::refs::Global` spends an `ExceptionCheck`
 /// more on creation and builds an attach guard to drop.
-pub struct GlobalRef {
+pub struct GlobalRef<const WEAK: bool = false> {
     vm: jni::JavaVM,
     raw: jobject,
 }
 
+/// A weak global reference: the collector may clear it, so the object is only
+/// reached through a new strong one (`raw_jni::new_global_ref` /
+/// `raw_jni::new_local_ref` of [`GlobalRef::as_raw`]).
+pub type WeakRef = GlobalRef<true>;
+
 // SAFETY: a JNI global reference is valid on, and may be deleted from, any
 // thread; `raw` is only used through an env of the thread using it.
-unsafe impl Send for GlobalRef {}
+unsafe impl<const WEAK: bool> Send for GlobalRef<WEAK> {}
 // SAFETY: as above; a shared `GlobalRef` only hands out copies of the handle.
-unsafe impl Sync for GlobalRef {}
+unsafe impl<const WEAK: bool> Sync for GlobalRef<WEAK> {}
 
-impl GlobalRef {
-    /// A global reference to `obj`; `None` when the JVM is out of memory
-    /// (it raises no exception for that).
+impl<const WEAK: bool> GlobalRef<WEAK> {
+    /// A global reference to `obj`; `None` (nothing pending) when the JVM is
+    /// out of memory, or `obj` a weak reference whose object is gone.
     ///
     /// # Safety
     ///
     /// The common contract of [`crate::raw_jni`]; `obj` is a non-null live
     /// reference.
-    pub unsafe fn new(env: *mut JNIEnv, vm: jni::JavaVM, obj: jobject) -> Option<Self> {
+    pub unsafe fn new(env: LocalEnv<'_>, obj: jobject) -> Option<Self> {
+        let vm = java_vm(env)?;
         // SAFETY: forwarded.
-        let raw = unsafe { raw_jni::new_global_ref(env, obj) }?;
+        let raw = unsafe {
+            if WEAK {
+                raw_jni::new_weak_global_ref(env.raw(), obj)
+            } else {
+                raw_jni::new_global_ref(env.raw(), obj)
+            }
+        }?;
         Some(Self { vm, raw })
     }
 
@@ -284,26 +307,36 @@ impl GlobalRef {
     }
 
     /// Release the reference on an env already at hand.
-    ///
+    pub fn delete(self, env: LocalEnv<'_>) {
+        let owned = std::mem::ManuallyDrop::new(self);
+        // SAFETY: owned, and no `Drop` runs.
+        unsafe { owned.release(env) };
+    }
+
     /// # Safety
     ///
-    /// `env` is the current thread's valid `JNIEnv`.
-    pub unsafe fn delete(self, env: *mut JNIEnv) {
-        let owned = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `raw` is owned and never used again (no `Drop` runs).
-        unsafe { raw_jni::delete_global_ref(env, owned.raw) };
+    /// Called once; the reference is never used again.
+    unsafe fn release(&self, env: LocalEnv<'_>) {
+        // SAFETY: the current thread's env; `raw` is of the kind `WEAK` says.
+        unsafe {
+            if WEAK {
+                raw_jni::delete_weak_global_ref(env.raw(), self.raw);
+            } else {
+                raw_jni::delete_global_ref(env.raw(), self.raw);
+            }
+        }
     }
 }
 
-impl Drop for GlobalRef {
+impl<const WEAK: bool> Drop for GlobalRef<WEAK> {
     fn drop(&mut self) {
         // Only a VM that is shutting down refuses the env: nothing to free.
         // Not through `with_cached_daemon_raw_env`: a failed setup drops its
-        // reference with the `OutOfMemoryError` still pending, which
-        // `DeleteGlobalRef` allows.
+        // reference with the `OutOfMemoryError` still pending, which the
+        // deletion allows.
         if let Ok(env) = attached_env(&self.vm) {
-            // SAFETY: this thread's env; `raw` is owned and not used again.
-            unsafe { raw_jni::delete_global_ref(env, self.raw) };
+            // SAFETY: this thread's env; dropped, so not used again.
+            unsafe { self.release(LocalEnv::from_raw(env)) };
         }
     }
 }

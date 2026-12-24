@@ -6,14 +6,13 @@
 use std::cell::Cell;
 use std::ops::ControlFlow;
 
-use jni::objects::{JByteArray, JObject};
-use jni::sys::{JNIEnv, jbyteArray, jint, jobject};
-use jni::{JValue, jni_sig, jni_str};
+use jni::objects::JObject;
+use jni::sys::{jbyteArray, jint, jobject};
+use jni::{jni_sig, jni_str};
 
-use super::{LocalEnv, MethodCache, fallback_result, with_env_view};
-use crate::jni_impl::clear_pending_exception;
+use super::{MethodCache, local_byte_array};
 use crate::jni_impl::streaming_buffer::{PushArray, Retained, StreamingChunkBuffer, retain_array};
-use crate::raw_jni::{self, Thrown, int_arg, obj_arg};
+use crate::raw_jni::{self, LocalEnv, Thrown, int_arg, obj_arg};
 
 /// The response-body sink shared by every streaming JNI entry point that
 /// writes a response body (`dispatchStreaming`, `dispatchFullStreaming`, the
@@ -115,8 +114,7 @@ impl<'a> LocalPush<'a> {
             self.needed = self.needed.max(chunk.len().min(self.chunk_size));
             self.ensure_capacity(chunk.len());
             let seg_len = self.array_len;
-            let (env, stream, array, methods) =
-                (self.env.ptr, self.stream, self.array, self.methods);
+            let (env, stream, array, methods) = (self.env, self.stream, self.array, self.methods);
             write_segments(chunk, seg_len, self.reached, |seg| {
                 // SAFETY: caller thread inside the native method (`LocalEnv`),
                 // clean on entry; `array` is a live `byte[]` of `seg_len`
@@ -124,7 +122,7 @@ impl<'a> LocalPush<'a> {
                 // in bounds and cannot throw; `stream` is the caller's
                 // non-null local `OutputStream` ref.
                 unsafe {
-                    raw_jni::set_byte_array_region(env, array, 0, seg);
+                    raw_jni::set_byte_array_region(env.raw(), array, 0, seg);
                     output_stream_write(env, methods, stream, array, seg.len())
                 }
             })
@@ -138,25 +136,15 @@ impl<'a> LocalPush<'a> {
     }
 
     fn flush(&self) -> Result<(), Thrown> {
+        let (env, stream) = (self.env, self.stream);
+        // SAFETY: as in `push`; `flush` is `OutputStream.flush`, `()V`.
+        let call = |flush| unsafe { raw_jni::call_void_method(env.raw(), stream, flush, &[]) };
         if let Some(cache) = self.methods {
-            // SAFETY: as in `push`; `flush()V` takes no arguments.
-            return unsafe {
-                raw_jni::call_void_method(
-                    self.env.ptr,
-                    self.stream,
-                    cache.output_stream_flush.raw(),
-                    &[],
-                )
-            };
+            return call(cache.output_stream_flush.raw());
         }
-        // SAFETY: as in `push` (cold by-name fallback).
-        unsafe {
-            with_env_view(self.env.ptr, |env| {
-                let stream = JObject::from_raw(env, self.stream);
-                let flushed = env.call_method(&stream, jni_str!("flush"), jni_sig!("()V"), &[]);
-                fallback_result(env, flushed.map(|_| ()))
-            })
-        }
+        // SAFETY: as in `push`.
+        unsafe { env.call_method(stream, jni_str!("flush"), jni_sig!("()V"), call) }
+            .unwrap_or(Err(Thrown))
     }
 
     /// Grow the array so a `frame_len` frame crosses JNI in one segment,
@@ -171,16 +159,15 @@ impl<'a> LocalPush<'a> {
             return;
         };
         // SAFETY: caller thread inside the native method, clean on entry.
-        let Some(array) = (unsafe { raw_jni::new_byte_array(self.env.ptr, len) }) else {
+        let Some(array) = (unsafe { raw_jni::new_byte_array(self.env.raw(), len) }) else {
             // OOM: clear it (`CLEAN`) and keep writing through the old array.
-            // SAFETY: as above.
-            let _ = unsafe { raw_jni::take_exception(self.env.ptr) };
+            self.env.clear_exception();
             return;
         };
         if self.is_local {
             // SAFETY: a local ref of this native frame that only this sink
             // holds, and no longer uses.
-            unsafe { raw_jni::delete_local_ref(self.env.ptr, self.array) };
+            unsafe { raw_jni::delete_local_ref(self.env.raw(), self.array) };
         }
         self.array = array;
         self.array_len = target;
@@ -191,17 +178,12 @@ impl<'a> LocalPush<'a> {
     /// End of the dispatch (it returned normally): promote a grown array to the
     /// pool's (strong or weak) global ref.  Its local ref goes with the native
     /// frame, which ends right after.
-    pub fn finish(self, env: &mut jni::Env<'_>) -> PushReport {
-        let mut grown = None;
-        if self.grown {
-            // SAFETY: a live local `byte[]` ref of this native frame created
-            // by `ensure_capacity`; the wrapper does not own it.
-            let array = unsafe { JByteArray::from_raw(env, self.array) };
-            match retain_array(env, &array, self.array_len, None) {
-                Ok(retained) => grown = Some((retained, self.array_len)),
-                Err(_) => clear_pending_exception(env),
-            }
-        }
+    pub fn finish(self) -> PushReport {
+        let grown = self
+            .grown
+            .then(|| retain_array(self.env, self.array, self.array_len, None).ok())
+            .flatten()
+            .map(|retained| (retained, self.array_len));
         PushReport {
             needed: self.needed,
             grown,
@@ -223,6 +205,23 @@ pub fn grown_push_len(current: usize, frame_len: usize, chunk_size: usize) -> us
         .min(chunk_size)
 }
 
+/// Write a locally built response body to `stream`, the caller's **local**
+/// `OutputStream` ref (non-null), in one piece: the body half of the
+/// header-first fallbacks (`notify_local_wire` in
+/// `jni_impl_streaming_header.rs`).  `false` when it could not be written (the
+/// exception is cleared, so the caller decides what to surface).
+pub fn write_output_local(
+    env: LocalEnv<'_>,
+    stream: jobject,
+    methods: Option<&'static MethodCache>,
+    body: &[u8],
+) -> bool {
+    local_byte_array(env, body).is_some_and(|array| {
+        // SAFETY: as in `LocalPush::push`; `array` is as long as `body`.
+        unsafe { output_stream_write(env, methods, stream, array, body.len()) }.is_ok()
+    })
+}
+
 /// `OutputStream.write(byte[], 0, len)`.
 ///
 /// # Safety
@@ -230,7 +229,7 @@ pub fn grown_push_len(current: usize, frame_len: usize, chunk_size: usize) -> us
 /// `raw_jni` common contract; `stream` is a non-null `OutputStream`, `array`
 /// a non-null `byte[]` of at least `len` elements.
 unsafe fn output_stream_write(
-    env: *mut JNIEnv,
+    env: LocalEnv<'_>,
     methods: Option<&'static MethodCache>,
     stream: jobject,
     array: jbyteArray,
@@ -238,32 +237,15 @@ unsafe fn output_stream_write(
 ) -> Result<(), Thrown> {
     // `len` <= the array length, itself a `jsize`.
     let len = jint::try_from(len).map_err(|_| Thrown)?;
+    let args = [obj_arg(array), int_arg(0), int_arg(len)];
+    // SAFETY: `write` is `OutputStream.write`, `([BII)V`, which `args` match.
+    let call = |write| unsafe { raw_jni::call_void_method(env.raw(), stream, write, &args) };
     if let Some(cache) = methods {
-        // SAFETY: resolved on `java.io.OutputStream` as `([BII)V` (class
-        // pinned); the three arguments match that signature.
-        return unsafe {
-            raw_jni::call_void_method(
-                env,
-                stream,
-                cache.output_stream_write.raw(),
-                &[obj_arg(array), int_arg(0), int_arg(len)],
-            )
-        };
+        return call(cache.output_stream_write.raw());
     }
-    // SAFETY: forwarded (cold by-name fallback).
-    unsafe {
-        with_env_view(env, |env| {
-            let stream = JObject::from_raw(env, stream);
-            let array = JObject::from_raw(env, array);
-            let written = env.call_method(
-                &stream,
-                jni_str!("write"),
-                jni_sig!("([BII)V"),
-                &[JValue::Object(&array), JValue::Int(0), JValue::Int(len)],
-            );
-            fallback_result(env, written.map(|_| ()))
-        })
-    }
+    // SAFETY: forwarded.
+    unsafe { env.call_method(stream, jni_str!("write"), jni_sig!("([BII)V"), call) }
+        .unwrap_or(Err(Thrown))
 }
 
 /// Writes `chunk` through `write_segment` in `seg_len` pieces, latching

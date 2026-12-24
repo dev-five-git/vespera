@@ -7,6 +7,7 @@
 //! cap.  Semantics are unchanged.
 
 use std::cell::Cell;
+use std::pin::Pin;
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -15,10 +16,11 @@ use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jboolean, jlong};
 
 use super::{
-    RUNTIME_SHUT_DOWN_MSG, async_overloaded_wire, guard_env_void_symbol, panic_wire,
+    RUNTIME_SHUT_DOWN_MSG, async_overloaded_wire, guard_void_symbol, panic_wire,
     read_request_byte_array, runtime, runtime_unavailable_wire, try_acquire_async_permit,
 };
 use crate::daemon_env::{GlobalRef, with_cached_daemon_raw_env};
+use crate::raw_jni::LocalEnv;
 use crate::streaming_closures::{CompleteAttempt, complete_future};
 
 thread_local! {
@@ -93,14 +95,13 @@ fn complete_with_fallback(
 /// future pending because its first payload failed to allocate.  With no heap
 /// left for the fallback either, the native method throws: its caller must not
 /// wait for a future nobody completes.
-fn complete_on_thread(env: &mut jni::Env<'_>, future: &JObject<'_>, wire: &[u8]) {
-    super::clear_pending_exception(env);
-    let env_ptr = env.get_raw();
+fn complete_on_thread(env: LocalEnv<'_>, future: &JObject<'_>, wire: &[u8]) {
+    env.clear_exception();
     // SAFETY: this native method's own env, clean (scrubbed above, and by each
     // attempt); `future` is the caller's non-null local ref.
-    let complete = |bytes: &[u8]| unsafe { complete_future(env_ptr, future.as_raw(), bytes) };
+    let complete = |bytes: &[u8]| unsafe { complete_future(env, future.as_raw(), bytes) };
     if complete_with_fallback(complete, wire) == CompleteAttempt::NotReached {
-        let _ = env.throw_new(
+        env.throw_new(
             jni::jni_str!("java/lang/OutOfMemoryError"),
             jni::jni_str!("no memory to complete the dispatchAsync future"),
         );
@@ -173,11 +174,12 @@ fn complete_on_thread(env: &mut jni::Env<'_>, future: &JObject<'_>, wire: &[u8])
 /// `cancel0` finds nothing.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     future_obj: JObject<'local>,
     request_bytes: JByteArray<'local>,
 ) -> jlong {
+    let env = LocalEnv::of(&unowned_env);
     // Cancellation token of the spawned task; stays 0 on every on-thread path.
     let mut token: u64 = 0;
     // Whether the body completed the future (or threw instead of completing
@@ -185,7 +187,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
     // plain local like `token`: it never leaves this thread, and the
     // closure's `&mut` borrow ends when the guard returns.
     let mut future_notified = false;
-    // JNI-03: the entire body runs under `guard_env_void_symbol` so a panic
+    // JNI-03: the entire body runs under `guard_void_symbol` so a panic
     // in the setup that precedes the inner dispatch guard cannot unwind
     // across this `extern "system"` boundary — and is REPORTED, so the
     // fallback below completes the future.
@@ -194,20 +196,20 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
     // `complete` runs the future's non-async continuations inline, and one
     // that dispatches again must not find its own slot still taken (the same
     // order as the spawned path and the C ABI's `vespera_dispatch_async`).
-    let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
+    let panicked = guard_void_symbol(|| {
         if future_obj.is_null() {
-            let _ = env.throw_new(
+            env.throw_new(
                 jni::jni_str!("java/lang/IllegalArgumentException"),
                 jni::jni_str!("future must not be null"),
             );
             future_notified = true;
-            return Ok(());
+            return;
         }
         super::streaming_buffer::drain_graveyard();
-        // On-thread cold paths (oversized, JNI conversion failure, VM
+        // On-thread cold paths (oversized, JNI conversion failure, ref
         // promotion / scheduling failure) complete the future via the
         // still-valid LOCAL `future_obj` ref, so only the spawned task
-        // needs a `Global` ref (created just before the spawn below) —
+        // needs a global ref (created just before the spawn below) —
         // instead of a second one held solely for these paths.
         // Admission control BEFORE reading the request: a saturated
         // in-flight cap answers a retryable 503 immediately instead of
@@ -215,7 +217,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
         let Some(permit) = try_acquire_async_permit() else {
             complete_on_thread(env, &future_obj, &async_overloaded_wire());
             future_notified = true;
-            return Ok(());
+            return;
         };
         let input = match read_request_byte_array(env, &request_bytes) {
             Ok(buf) => buf,
@@ -223,23 +225,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                 drop(permit);
                 complete_on_thread(env, &future_obj, &err);
                 future_notified = true;
-                return Ok(());
-            }
-        };
-
-        // Promote the VM; on the (near-impossible) failure complete the
-        // future we already hold so it never dangles.
-        let jvm = match env.get_java_vm() {
-            Ok(jvm) => jvm,
-            Err(e) => {
-                drop(permit);
-                complete_on_thread(
-                    env,
-                    &future_obj,
-                    &vespera_inprocess::error_wire(500, "JNI VM promotion failed"),
-                );
-                future_notified = true;
-                return Err(e);
+                return;
             }
         };
 
@@ -249,7 +235,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
         // instead, so this is the only global ref created per call.
         // SAFETY: this native method's own env, left clean by every step
         // above; `future_obj` is non-null (checked first).
-        let promoted = unsafe { GlobalRef::new(env.get_raw(), jvm, future_obj.as_raw()) };
+        let promoted = unsafe { GlobalRef::new(env, future_obj.as_raw()) };
         let Some(future_for_task) = promoted else {
             drop(permit);
             complete_on_thread(
@@ -258,7 +244,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                 &vespera_inprocess::error_wire(500, "JNI global ref failed"),
             );
             future_notified = true;
-            return Ok(());
+            return;
         };
 
         // A panic in the dispatch future is caught **in place** with
@@ -311,7 +297,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                     None => vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG),
                 };
                 drop(permit);
-                completion.complete(response).await;
+                if let Some(retry) = completion.complete(response) {
+                    retry.await;
+                }
             });
             token = cancel_token;
             true
@@ -321,14 +309,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             complete_on_thread(env, &future_obj, &wire);
         }
         future_notified = true;
-
-        Ok(())
     });
     if panicked && !future_notified && !future_obj.is_null() {
-        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
-            complete_on_thread(env, &future_obj, &panic_wire());
-            Ok(())
-        });
+        guard_void_symbol(|| complete_on_thread(env, &future_obj, &panic_wire()));
     }
     // Tokens are sequential from 1, far below `i64::MAX`.
     jlong::try_from(token).unwrap_or(0)
@@ -367,18 +350,27 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_cancel0<'lo
 pub(super) struct AsyncCompletion(pub(super) Option<GlobalRef>);
 
 impl AsyncCompletion {
-    /// Hands `response` to Java.  While Java cannot take even the tiny
-    /// fallback `500` (its heap is exhausted, or the JVM refused to attach this
-    /// thread) that one is offered again and again: nobody else would ever
-    /// complete the future.
-    pub(super) async fn complete(mut self, response: Vec<u8>) {
+    /// Hands `response` to Java.  When Java could not take it, the task goes on
+    /// with the returned [`Self::retry`]: boxed, or every dispatch would carry
+    /// its timer.
+    #[must_use]
+    pub(super) fn complete(
+        mut self,
+        response: Vec<u8>,
+    ) -> Option<Pin<Box<impl Future<Output = ()>>>> {
         // A response no Java `byte[]` can hold is answered with its `500` wire
         // (the handler ran) instead of the generic completion-failure fallback.
         let response = super::oversized_response_wire(response.len()).unwrap_or(response);
         if self.attempt(&response) {
-            return;
+            return None;
         }
-        drop(response);
+        Some(Box::pin(self.retry()))
+    }
+
+    /// While Java cannot take even the tiny fallback `500` (its heap is
+    /// exhausted, or the JVM refused to attach this thread) that one is offered
+    /// again and again: nobody else would ever complete the future.
+    async fn retry(mut self) {
         let fallback = completion_failed_wire();
         let mut pause = Duration::from_millis(1);
         while !self.attempt(&fallback) {
@@ -402,18 +394,16 @@ impl AsyncCompletion {
             return true;
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_cached_daemon_raw_env(&vm, |env| {
+            with_cached_daemon_raw_env(&vm, |env: LocalEnv<'_>| {
                 let Some(future) = self.0.take() else {
                     return;
                 };
                 // SAFETY: `env` is this worker's env from the daemon wrapper,
                 // clean on entry (`CLEAN`); `future` owns its non-null global
-                // ref, which nothing uses once it is deleted.
-                unsafe {
-                    match complete_future(env, future.as_raw(), wire) {
-                        CompleteAttempt::Invoked => future.delete(env),
-                        CompleteAttempt::NotReached => self.0 = Some(future),
-                    }
+                // ref.
+                match unsafe { complete_future(env, future.as_raw(), wire) } {
+                    CompleteAttempt::Invoked => future.delete(env),
+                    CompleteAttempt::NotReached => self.0 = Some(future),
                 }
             })
         }));
@@ -423,9 +413,9 @@ impl AsyncCompletion {
 
 impl Drop for AsyncCompletion {
     fn drop(&mut self) {
-        // A panic unwinding out of the spawn (Tokio could not wake a worker)
-        // drops the task here, before the caller sees the panic: it answers
-        // the panic wire itself, a `503` here would race it.
+        // A panic unwinding out of `spawn` drops this completion before the
+        // caller returns: the caller then completes the future with the panic
+        // wire, so answering `503` here would shadow it.
         if leaves_completion_to_caller(IN_SPAWN.get(), std::thread::panicking()) {
             return;
         }

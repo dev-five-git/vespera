@@ -17,6 +17,7 @@ use super::streaming_buffer::{
     CheckedOutBuffer, PullPushBuffers, PushArray, checkout_pull_push_buffers, checkout_push_buffer,
 };
 use crate::daemon_env::GlobalRef;
+use crate::raw_jni::LocalEnv;
 use crate::streaming_closures::{MethodCache, method_cache};
 
 /// Exception class thrown when a streaming dispatch aborts the Java
@@ -90,25 +91,11 @@ impl AbortReason {
 /// `java.io.IOException` (same message) when the typed class cannot be
 /// resolved — a bridge JAR older than this cdylib, or a native image whose
 /// JNI metadata does not register it — so the abort is never lost.
-pub fn throw_streaming_abort(env: &mut jni::Env<'_>, reason: AbortReason) {
-    let result = env.throw_new(STREAM_ABORTED_CLASS, reason.message());
-    if !typed_throw_succeeded(&result, env.exception_check()) {
-        env.exception_clear();
-        let _ = env.throw_new(jni::jni_str!("java/io/IOException"), reason.message());
+pub fn throw_streaming_abort(env: LocalEnv<'_>, reason: AbortReason) {
+    if !env.throw_new(STREAM_ABORTED_CLASS, reason.message()) {
+        env.clear_exception();
+        env.throw_new(jni::jni_str!("java/io/IOException"), reason.message());
     }
-}
-
-/// Whether `Env::throw_new` left the requested exception pending.
-///
-/// jni 0.22 reports a SUCCESSFUL `ThrowNew` as `Err(Error::JavaException)`
-/// (the "an exception is now pending" signal meant for `?` propagation) —
-/// never `Ok`.  Treating any `Err` as a failure cleared the freshly thrown
-/// typed exception and replaced it with the plain `IOException` fallback on
-/// every call.  A lookup / constructor failure surfaces as another error
-/// variant (or leaves nothing pending).
-#[must_use]
-pub const fn typed_throw_succeeded(result: &jni::errors::Result<()>, pending: bool) -> bool {
-    pending && matches!(result, Err(jni::errors::Error::JavaException))
 }
 
 /// Liveness token of the request-pull closure handed to a bidirectional
@@ -251,7 +238,7 @@ pub struct StreamSetup {
 /// global ref any more: the header callback runs on the caller thread and
 /// uses the caller's local ref.
 pub fn setup_stream_with_header(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
 ) -> jni::errors::Result<StreamSetup> {
@@ -278,7 +265,7 @@ pub struct FullStreamSetup {
 /// `NullPtr("input_stream")` / `NullPtr("output_stream")` error identity and
 /// precedence are unchanged.
 pub fn setup_full_stream_with_header(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     input_stream: &JObject<'_>,
     output_stream: &JObject<'_>,
@@ -296,7 +283,7 @@ pub fn setup_full_stream_with_header(
 /// returns a `500` wire response, keeping the "every failure is a valid wire
 /// response" contract.  The buffer checkout is the only fallible JNI step.
 pub fn setup_stream(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     output_stream: &JObject<'_>,
 ) -> jni::errors::Result<StreamSetup> {
     if output_stream.is_null() {
@@ -315,7 +302,7 @@ pub fn setup_stream(
 /// for us if the push checkout fails, and no lease is held if an earlier
 /// ref/VM promotion fails (the checkout is last).
 pub fn setup_full_stream(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     input_stream: &JObject<'_>,
     output_stream: &JObject<'_>,
     pull_wanted: usize,
@@ -326,10 +313,9 @@ pub fn setup_full_stream(
     if output_stream.is_null() {
         return Err(jni::errors::Error::NullPtr("output_stream"));
     }
-    let jvm = env.get_java_vm()?;
     // SAFETY: this native method's own env, left clean by the header read;
     // `input_stream` is non-null (checked above).
-    let input_global = unsafe { GlobalRef::new(env.get_raw(), jvm, input_stream.as_raw()) }
+    let input_global = unsafe { GlobalRef::new(env, input_stream.as_raw()) }
         .ok_or(jni::errors::Error::NullPtr("NewGlobalRef"))?;
     let methods = method_cache(env);
     let buffers = checkout_pull_push_buffers(env, pull_wanted)?;

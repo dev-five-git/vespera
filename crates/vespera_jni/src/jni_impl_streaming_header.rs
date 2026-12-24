@@ -4,8 +4,7 @@ use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject};
 
 use crate::jni_impl::{
-    clear_pending_exception, guard_env_void_symbol, panic_wire, read_request_byte_array, runtime,
-    runtime_unavailable_wire,
+    guard_void_symbol, panic_wire, read_request_byte_array, runtime, runtime_unavailable_wire,
     streaming_buffer::{
         PullPushBuffers, mark_streaming_buffer_reusable, pull_buffer_len, release_pull_lease,
         release_push_lease,
@@ -17,9 +16,10 @@ use crate::jni_impl::{
         setup_full_stream_with_header, setup_stream_with_header, throw_streaming_abort,
     },
 };
+use crate::raw_jni::LocalEnv;
 use crate::streaming_closures::{
-    DynChunk, DynHeader, LocalEnv, LocalPush, MethodCache, call_header_consumer_local,
-    close_on_finish, deliver_header_local, make_pull_closure, write_output_local,
+    DynChunk, DynHeader, LocalPush, MethodCache, close_on_finish, deliver_header_local,
+    make_pull_closure, method_cache, write_output_local,
 };
 
 /// Header-callback state of one header-first dispatch, on the native
@@ -62,7 +62,7 @@ impl StreamingFlags {
 }
 
 fn handle_header_dispatch_panic(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
     flags: &StreamingFlags,
@@ -100,7 +100,7 @@ fn handle_header_dispatch_panic(
 /// the prior inline blocks.
 #[inline]
 fn throw_if_stream_aborted(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     flags: &StreamingFlags,
     outcome: vespera_inprocess::StreamOutcome,
 ) {
@@ -134,12 +134,12 @@ fn throw_if_stream_aborted(
 /// keeps codegen identical to the prior inline `match` blocks.
 #[inline]
 fn finish_header_dispatch(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
     flags: &StreamingFlags,
     panic_result: &std::thread::Result<vespera_inprocess::StreamOutcome>,
-    release_buffers: impl FnOnce(&mut jni::Env<'_>),
+    release_buffers: impl FnOnce(),
 ) {
     // Borrowed, not consumed: `StreamOutcome` is `Copy` and the panic
     // payload is never inspected, so taking it by value would only move a
@@ -148,7 +148,7 @@ fn finish_header_dispatch(
     // its own scope, exactly as the prior inline `match` arms did.
     match panic_result {
         Ok(outcome) => {
-            release_buffers(env);
+            release_buffers();
             throw_if_stream_aborted(env, flags, *outcome);
         }
         // Deliberately does NOT call `release_buffers` — see the doc above.
@@ -157,14 +157,14 @@ fn finish_header_dispatch(
 }
 
 fn reject_null_header_consumer(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     flags: &StreamingFlags,
 ) -> bool {
     if !header_consumer.is_null() {
         return false;
     }
-    let _ = env.throw_new(
+    env.throw_new(
         jni::jni_str!("java/lang/IllegalArgumentException"),
         jni::jni_str!("headerConsumer must not be null"),
     );
@@ -177,7 +177,7 @@ fn reject_null_header_consumer(
 /// (`dispatchStreaming` / `dispatchFullStreaming`), not the `500 JNI
 /// streaming setup failed` the null check inside the setup would produce.
 fn reject_null_streams(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
     streams: &[&JObject<'_>],
@@ -218,22 +218,27 @@ fn split_local_wire(wire: &[u8]) -> (&[u8], &[u8]) {
 /// `VesperaStreamAbortedException` as the main path is thrown:
 /// `HeaderCallbackFailed`, or `HeaderCallbackFailedAndPanicked` when the
 /// delivered wire is the panic wire, so Java still sees the panic bit (the
-/// consumer's own exception was scrubbed by the cold-path helper so the
+/// consumer's own exception was cleared so the
 /// abort can be raised).  A body write that fails after the
 /// header was applied is a truncated response, thrown as `BodyAborted`.
+///
+/// The exception of the failure this answers (a setup out of memory) may
+/// still be pending: it is cleared first.
 ///
 /// A null `output_stream` has nowhere to take the body, so only the header is
 /// delivered; the callers that can receive a null stream reject it with a
 /// `400` before any body is produced.
 fn notify_local_wire(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
     wire: &[u8],
     flags: &StreamingFlags,
 ) {
+    env.clear_exception();
+    let methods = method_cache(env);
     let (header, body) = split_local_wire(wire);
-    let delivered = call_header_consumer_local(env, header_consumer, header).is_ok();
+    let delivered = deliver_header_local(env, header_consumer.as_raw(), methods, header);
     flags.record_header_callback_result(delivered);
     if !delivered {
         throw_streaming_abort(env, header_failure_reason(wire));
@@ -241,23 +246,22 @@ fn notify_local_wire(
     }
     if !body.is_empty()
         && !output_stream.is_null()
-        && write_output_local(env, output_stream, body).is_err()
+        && !write_output_local(env, output_stream.as_raw(), methods, body)
     {
         throw_streaming_abort(env, AbortReason::BodyAborted);
     }
 }
 
 /// JNI setup (global refs, the chunk `byte[]`) failed before the dispatch:
-/// clear the pending Java exception and deliver the same
+/// deliver the same
 /// `500 JNI streaming setup failed` as the non-header streaming symbols —
 /// not `panic_wire()`, which the bridge would log and count as a Rust panic.
 fn notify_setup_failed(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
     flags: &StreamingFlags,
 ) {
-    clear_pending_exception(env);
     notify_local_wire(
         env,
         header_consumer,
@@ -296,7 +300,7 @@ fn make_header_callback<'a>(
 }
 
 /// Outer-panic header fallback shared by the `dispatch*WithHeader` and
-/// `DirectStash.stream0` JNI symbols.  When `guard_env_void_symbol` reports a
+/// `DirectStash.stream0` JNI symbols.  When `guard_void_symbol` reports a
 /// panic that escaped the body (outside the dispatch's own `catch_unwind`,
 /// e.g. in the setup) AND the header consumer has not yet been
 /// notified AND the caller passed a non-null consumer, deliver the
@@ -305,29 +309,28 @@ fn make_header_callback<'a>(
 /// header only), so the Java caller never hangs waiting for a header that
 /// will never arrive.
 ///
-/// Shared by the symbols' post-`guard_env_void_symbol` tails so a future
+/// Shared by the symbols' post-`guard_void_symbol` tails so a future
 /// edit to the panic-recovery predicate (logging,
 /// changed `panic_wire` shape) can never drift between them.  `#[inline]`
 /// folds it back into each caller so codegen matches the prior inline block
 /// byte-for-byte.
 #[inline]
-fn deliver_panic_header_if_needed<'local>(
-    unowned_env: &mut EnvUnowned<'local>,
-    header_consumer: &JObject<'local>,
-    output_stream: &JObject<'local>,
+fn deliver_panic_header_if_needed(
+    env: LocalEnv<'_>,
+    header_consumer: &JObject<'_>,
+    output_stream: &JObject<'_>,
     flags: &StreamingFlags,
     panicked: bool,
 ) {
     if panicked && !flags.notified.get() && !header_consumer.is_null() {
-        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        guard_void_symbol(|| {
             notify_local_wire(env, header_consumer, output_stream, &panic_wire(), flags);
-            Ok(())
         });
     }
 }
 
 fn read_header_or_notify(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_bytes: &JByteArray<'_>,
     header_consumer: &JObject<'_>,
     output_stream: &JObject<'_>,
@@ -343,7 +346,7 @@ fn read_header_or_notify(
 }
 
 fn setup_full_header_or_notify(
-    env: &mut jni::Env<'_>,
+    env: LocalEnv<'_>,
     header_consumer: &JObject<'_>,
     input_stream: &JObject<'_>,
     output_stream: &JObject<'_>,
@@ -374,7 +377,7 @@ struct FullHeaderArgs<'a, 'local> {
     flags: &'a StreamingFlags,
 }
 
-fn dispatch_full_streaming_with_header_body(env: &mut jni::Env<'_>, args: &FullHeaderArgs<'_, '_>) {
+fn dispatch_full_streaming_with_header_body(env: LocalEnv<'_>, args: &FullHeaderArgs<'_, '_>) {
     if reject_null_header_consumer(env, args.header_consumer, args.flags) {
         return;
     }
@@ -451,28 +454,20 @@ fn dispatch_full_streaming_with_header_body(env: &mut jni::Env<'_>, args: &FullH
     let pull_fn = make_pull_closure(input_global, pull.array, pull.len, methods);
     // Push sink, header callback and request close run on THIS thread (the
     // root future `block_on` polls) with this native frame's local refs.
-    let local_env = LocalEnv::of(env);
-    let mut sink = LocalPush::new(
-        local_env,
-        args.output_stream,
-        push.array,
-        push.len,
-        methods,
-        None,
-    );
+    let mut sink = LocalPush::new(env, args.output_stream, push.array, push.len, methods, None);
     let input_stream_raw = args.input_stream.as_raw();
     let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut on_chunk = |chunk: &[u8]| {
             push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
         };
-        let mut on_header = make_header_callback(local_env, args.header_consumer, methods, flags);
+        let mut on_header = make_header_callback(env, args.header_consumer, methods, flags);
         runtime.block_on(
             vespera_inprocess::dispatch_bidirectional_streaming_with_header_closing(
                 header_input,
                 pull_fn,
                 &mut on_chunk as DynChunk<'_>,
                 &mut on_header as DynHeader<'_>,
-                close_on_finish(local_env, input_stream_raw, methods),
+                close_on_finish(env, input_stream_raw, methods),
             ),
         )
     }));
@@ -482,9 +477,9 @@ fn dispatch_full_streaming_with_header_body(env: &mut jni::Env<'_>, args: &FullH
         args.output_stream,
         args.flags,
         &panic_result,
-        |env| {
+        || {
             release_pull_lease(pull.lease, pull_wanted, pull_token.producer_dropped());
-            release_push_lease(push.lease, sink.finish(env));
+            release_push_lease(push.lease, sink.finish());
         },
     );
 }
@@ -496,7 +491,7 @@ struct StreamHeaderArgs<'a, 'local> {
     flags: &'a StreamingFlags,
 }
 
-fn dispatch_streaming_with_header_body(env: &mut jni::Env<'_>, args: &StreamHeaderArgs<'_, '_>) {
+fn dispatch_streaming_with_header_body(env: LocalEnv<'_>, args: &StreamHeaderArgs<'_, '_>) {
     if reject_null_header_consumer(env, args.header_consumer, args.flags) {
         return;
     }
@@ -550,20 +545,12 @@ fn dispatch_streaming_with_header_body(env: &mut jni::Env<'_>, args: &StreamHead
     };
 
     let flags: &StreamingFlags = args.flags;
-    let local_env = LocalEnv::of(env);
-    let mut sink = LocalPush::new(
-        local_env,
-        args.output_stream,
-        push.array,
-        push.len,
-        methods,
-        None,
-    );
+    let mut sink = LocalPush::new(env, args.output_stream, push.array, push.len, methods, None);
     let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut on_chunk = |chunk: &[u8]| {
             push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
         };
-        let mut on_header = make_header_callback(local_env, args.header_consumer, methods, flags);
+        let mut on_header = make_header_callback(env, args.header_consumer, methods, flags);
         runtime.block_on(vespera_inprocess::dispatch_streaming_with_header_async(
             input,
             &mut on_header as DynHeader<'_>,
@@ -576,7 +563,7 @@ fn dispatch_streaming_with_header_body(env: &mut jni::Env<'_>, args: &StreamHead
         args.output_stream,
         args.flags,
         &panic_result,
-        |env| release_push_lease(push.lease, sink.finish(env)),
+        || release_push_lease(push.lease, sink.finish()),
     );
 }
 
@@ -584,14 +571,15 @@ fn dispatch_streaming_with_header_body(env: &mut jni::Env<'_>, args: &StreamHead
 pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStreamingWithHeader<
     'local,
 >(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     request_bytes: JByteArray<'local>,
     header_consumer: JObject<'local>,
     output_stream: JObject<'local>,
 ) {
+    let env = LocalEnv::of(&unowned_env);
     let flags = StreamingFlags::new();
-    let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
+    let panicked = guard_void_symbol(|| {
         dispatch_streaming_with_header_body(
             env,
             &StreamHeaderArgs {
@@ -601,30 +589,24 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchStr
                 flags: &flags,
             },
         );
-        Ok(())
     });
-    deliver_panic_header_if_needed(
-        &mut unowned_env,
-        &header_consumer,
-        &output_stream,
-        &flags,
-        panicked,
-    );
+    deliver_panic_header_if_needed(env, &header_consumer, &output_stream, &flags, panicked);
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFullStreamingWithHeader<
     'local,
 >(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     header_bytes_in: JByteArray<'local>,
     header_consumer: JObject<'local>,
     input_stream: JObject<'local>,
     output_stream: JObject<'local>,
 ) {
+    let env = LocalEnv::of(&unowned_env);
     let flags = StreamingFlags::new();
-    let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
+    let panicked = guard_void_symbol(|| {
         dispatch_full_streaming_with_header_body(
             env,
             &FullHeaderArgs {
@@ -635,15 +617,8 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchFul
                 flags: &flags,
             },
         );
-        Ok(())
     });
-    deliver_panic_header_if_needed(
-        &mut unowned_env,
-        &header_consumer,
-        &output_stream,
-        &flags,
-        panicked,
-    );
+    deliver_panic_header_if_needed(env, &header_consumer, &output_stream, &flags, panicked);
 }
 
 /// Wire `500` body when a DIRECT overflow stash token is no longer known.
@@ -660,7 +635,7 @@ struct StashStreamArgs<'a, 'local> {
 /// the same header-first streaming contract as
 /// `dispatchStreamingWithHeader` (header consumer exactly once, flush hints,
 /// `IOException` on a post-header truncation) — the handler is NOT re-run.
-fn stream_stashed_body(env: &mut jni::Env<'_>, args: &StashStreamArgs<'_, '_>) {
+fn stream_stashed_body(env: LocalEnv<'_>, args: &StashStreamArgs<'_, '_>) {
     if reject_null_header_consumer(env, args.header_consumer, args.flags) {
         return;
     }
@@ -718,20 +693,12 @@ fn stream_stashed_body(env: &mut jni::Env<'_>, args: &StashStreamArgs<'_, '_>) {
     // polled by `block_on` on this thread, like the dispatch symbols: the
     // sink and header callback use this native frame's env and local refs.
     let flags: &StreamingFlags = args.flags;
-    let local_env = LocalEnv::of(env);
-    let mut sink = LocalPush::new(
-        local_env,
-        args.output_stream,
-        push.array,
-        push.len,
-        methods,
-        None,
-    );
+    let mut sink = LocalPush::new(env, args.output_stream, push.array, push.len, methods, None);
     let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut on_chunk = |chunk: &[u8]| {
             push_unless_header_failed(&flags.failed, &mut |c: &[u8]| sink.push(c), chunk)
         };
-        let mut on_header = make_header_callback(local_env, args.header_consumer, methods, flags);
+        let mut on_header = make_header_callback(env, args.header_consumer, methods, flags);
         runtime.block_on(pending.stream(
             &mut on_header as DynHeader<'_>,
             &mut on_chunk as DynChunk<'_>,
@@ -743,7 +710,7 @@ fn stream_stashed_body(env: &mut jni::Env<'_>, args: &StashStreamArgs<'_, '_>) {
         args.output_stream,
         args.flags,
         &panic_result,
-        |env| release_push_lease(push.lease, sink.finish(env)),
+        || release_push_lease(push.lease, sink.finish()),
     );
 }
 
@@ -755,14 +722,15 @@ fn stream_stashed_body(env: &mut jni::Env<'_>, args: &StashStreamArgs<'_, '_>) {
 /// stash, so a token it dropped reads as unknown).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_stream0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     token: jni::sys::jlong,
     header_consumer: JObject<'local>,
     output_stream: JObject<'local>,
 ) {
+    let env = LocalEnv::of(&unowned_env);
     let flags = StreamingFlags::new();
-    let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
+    let panicked = guard_void_symbol(|| {
         stream_stashed_body(
             env,
             &StashStreamArgs {
@@ -772,15 +740,8 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_stream0<'loca
                 flags: &flags,
             },
         );
-        Ok(())
     });
-    deliver_panic_header_if_needed(
-        &mut unowned_env,
-        &header_consumer,
-        &output_stream,
-        &flags,
-        panicked,
-    );
+    deliver_panic_header_if_needed(env, &header_consumer, &output_stream, &flags, panicked);
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use axum::routing::{get, post};
 use jni::sys::{JNIEnv, jbyteArray, jclass, jint, jlong, jobject};
 
 use crate::fake_jvm::{self as jvm, Args, JavaObject};
+use crate::raw_jni::LocalEnv;
 
 const APP: &str = "protocol";
 const ABORTED: &str = "com/devfive/vespera/bridge/VesperaStreamAbortedException";
@@ -462,7 +463,7 @@ fn native_thread(calls: usize) -> Vec<Result<(), jni::errors::Error>> {
     std::thread::spawn(move || {
         // SAFETY: the fake VM lives as long as the process.
         let vm = unsafe { jni::JavaVM::from_raw(jvm::vm()) };
-        let call = |env: *mut JNIEnv| assert!(!env.is_null());
+        let call = |env: LocalEnv<'_>| assert!(!env.raw().is_null());
         (0..calls)
             .map(|_| crate::daemon_env::with_cached_daemon_raw_env(&vm, call))
             .collect()
@@ -648,24 +649,46 @@ fn every_jni_failure_is_answered() {
     }
 }
 
-/// The same when resolving the method cache failed: every callback looks its
-/// method up by name from then on.
+/// The same while the method cache cannot be resolved, whichever class it
+/// fails at: every callback looks its method up by name.
 #[test]
 fn every_jni_failure_is_answered_through_the_by_name_fallbacks() {
     if !in_child("every_jni_failure_is_answered_through_the_by_name_fallbacks") {
         return;
     }
-    let request = wire("GET", "/ok", "");
-    for n in 0.. {
-        jvm::fail_nth(n, 0);
-        let _ = streaming(&request, true, Sink::default());
-        if jvm::take_fault() == Some("GetMethodID") {
-            break;
-        }
-        assert!(n < 100, "the method cache was never resolved");
+    for class in [
+        "java/io/InputStream",
+        "java/io/OutputStream",
+        "java/util/function/Consumer",
+        "java/util/concurrent/CompletableFuture",
+    ] {
+        jvm::hide_class(Some(class));
+        every_mode_survives_every_jni_failure();
     }
-    let _ = jvm::take_violations();
-    every_mode_survives_every_jni_failure();
+    // A failed resolution is not for ever: the next dispatch tries again.
+    jvm::hide_class(None);
+    let request = wire("GET", "/ok", "");
+    let lookups = || {
+        let calls = jvm::calls_during(|| {
+            streaming(&request, true, Sink::default());
+        });
+        calls.contains("GetMethodID")
+    };
+    assert_eq!([lookups(), lookups()], [true, false]);
+}
+
+/// A handler that calls back into Java finds the JVM before the first
+/// dispatch, whatever that one's mode is.
+#[test]
+fn loading_the_library_hands_the_jvm_to_the_jni_crate() {
+    if !in_child("loading_the_library_hands_the_jvm_to_the_jni_crate") {
+        return;
+    }
+    super::mark_jni_loaded(super::LoadingVm(ptr::null_mut()));
+    assert!(jni::JavaVM::singleton().is_err());
+    super::mark_jni_loaded(super::LoadingVm(jvm::vm()));
+    let vm = jni::JavaVM::singleton().expect("the JVM that loaded the library");
+    assert_eq!(vm.get_raw(), jvm::vm());
 }
 
 /// An `OutputStream` that throws (a disconnected client) aborts the response,
@@ -676,14 +699,20 @@ fn a_throwing_output_stream_aborts_the_response() {
         return;
     }
     let frames = wire("GET", "/frames", "");
-    for with_header in [false, true] {
+    // Without a header callback nothing was committed yet: a clean `500`.
+    // An older bridge JAR has no `ABORTED`: the plain exception then.
+    for (with_header, hidden, thrown) in [
+        (false, None, None),
+        (true, None, Some(ABORTED)),
+        (true, Some(ABORTED), Some(IO)),
+    ] {
+        jvm::hide_class(hidden);
         let broken = Sink {
             throws: Some(IO),
             ..Sink::default()
         };
         let outcome = streaming(&frames, with_header, broken);
-        // Without a header callback nothing was committed yet: a clean `500`.
-        assert_eq!(outcome.thrown.as_deref(), with_header.then_some(ABORTED));
+        assert_eq!(outcome.thrown.as_deref(), thrown);
         assert_eq!(outcome.status(), Some(if with_header { 200 } else { 500 }));
         assert_eq!(outcome.writes, 1);
     }
