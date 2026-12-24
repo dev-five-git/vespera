@@ -71,6 +71,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --all-features
+      - name: Doctests
+        # The coverage run (`test`) never compiles doc tests, which let a
+        # never-passing doctest land unnoticed.
+        run: cargo test --workspace --doc
       - name: Install JS dependencies
         run: bun install --frozen-lockfile
       - name: Version alignment
@@ -122,12 +126,18 @@ jobs:
   # or are too slow interpreted carry `#[cfg_attr(miri, ignore = "...")]`.
   # nextest runs one process per test (`.config/nextest.toml`
   # `default-miri` profile), so an unsupported operation fails that test
-  # only. Gating: ~5 minutes on a runner and deterministic (isolation on,
-  # fixed seed), so a regression here is a real UB report, not flake.
+  # only. Gating: deterministic (isolation on, fixed seed), so a regression
+  # here is a real UB report, not flake. Every test process re-analyses the
+  # crate first (~5 s), so the suite takes 14 minutes on one runner: two
+  # runners take every other test each (`--partition`).
   miri:
-    name: Miri (unsafe + data races)
+    name: Miri (unsafe + data races, ${{ matrix.part }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@2c76c034f9e32a5d6e2c104dc4df23a22476db04 # nightly
@@ -143,6 +153,7 @@ jobs:
         run: >-
           cargo miri nextest run -p vespera_inprocess -p vespera_jni --lib
           --features vespera_inprocess/ffi
+          --partition count:${{ matrix.part }}/2
           -E 'package(vespera_inprocess) | (package(vespera_jni) & test(/^(jni_buf|jni_impl::direct::direct_tests)::/))'
 
   # loom: exhaustively explores thread interleavings (bounded preemptions)
@@ -283,14 +294,15 @@ jobs:
       - name: cargo deny check
         run: cargo deny check
 
-  # CycloneDX SBOMs of all seven published packages (scripts/sbom.sh: the five
-  # crates via a hash-pinned cargo-cyclonedx, the two Java libraries via the
-  # org.cyclonedx.bom Gradle plugin). The release job regenerates them from the
-  # released commit and the attest job signs them; building them here on every
-  # PR is what keeps that main-only path from breaking unnoticed. No attestation and no
-  # publishing happen here — the job only reads the repository.
+  # What the main-only release path needs, checked on every PR so that it does
+  # not break unnoticed: the five crates package and build (`cargo publish
+  # --dry-run`), and the CycloneDX SBOMs of all seven published packages
+  # (scripts/sbom.sh: the five crates via a hash-pinned cargo-cyclonedx, the two
+  # Java libraries via the org.cyclonedx.bom Gradle plugin), which the release
+  # job regenerates from the released commit and the attest job signs. No
+  # attestation and no publishing happen here — the job only reads the repository.
   sbom:
-    name: SBOM (CycloneDX)
+    name: Release dry run (cargo publish, SBOMs)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -306,7 +318,11 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
+      - uses: ./.github/actions/gradle-home
+      - name: cargo publish --dry-run
+        # Packages the five crates and builds each from its own .crate. Before
+        # the SBOMs: cargo refuses to package a tree with uncommitted files.
+        run: cargo publish --dry-run
       - name: Generate and check SBOMs
         run: bash scripts/sbom.sh "$RUNNER_TEMP/sbom"
       - name: Upload SBOMs
@@ -426,25 +442,16 @@ jobs:
       options: --security-opt seccomp=unconfined
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          # tarpaulin runs `cargo clean` before it builds, so a cached `target`
+          # (1.4 GB, 47 s to restore) was never used, and the crates themselves
+          # download in 2 s.
+          cache: false
       - name: Install
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          components: clippy, rustfmt
-      - name: Build
-        run: cargo check
-      - name: Lint
-        run: cargo clippy --all-targets --all-features -- -D warnings
-      - name: Test Deploy
-        run: cargo publish --dry-run
-      - name: Doctest
-        # tarpaulin's --all-targets / default run never compiles doc
-        # tests, which let a never-passing doctest land unnoticed —
-        # run them explicitly before the (slow) coverage step.
-        run: cargo test --workspace --doc
+          components: rustfmt
       - name: Test and enforce 100% line coverage
         run: |
           # rust coverage issue
@@ -562,7 +569,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: scripts/expand-diff.sh
-        run: scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
+        # The Rust cache is saved by a cancelled run as well, with the lock and
+        # the planted cache file that run could not remove.
+        run: |
+          rm -rf target/vespera
+          scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
 
   # OBSERVATIONAL PERCENTAGE ONLY — this job never gates on the percentage.
   # "observational" applies only to the percentage: instrumented test failures
@@ -647,6 +658,7 @@ jobs:
     name: changepacks (PR status)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       # create / update the changepacks PR comment
@@ -673,20 +685,8 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        with:
-          cache-provider: basic
-          # Pull requests read the cache saved by main, never write it.
-          cache-read-only: true
-          validate-wrappers: false
-          add-job-summary: never
-      - name: Expose JDK 17 to Gradle toolchain detection
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.gradle"
-          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_17_ARM64' >> "$HOME/.gradle/gradle.properties"
-          echo 'systemProp.org.gradle.internal.repository.max.retries=6' >> "$HOME/.gradle/gradle.properties"
-          echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> "$HOME/.gradle/gradle.properties"
+      - uses: ./.github/actions/gradle-home
+        id: gradle
       - name: Make gradlew executable
         run: |
           chmod +x libs/vespera-bridge/gradlew
@@ -694,6 +694,7 @@ jobs:
       - name: Resolve Gradle dependencies and plugins (retried on network errors)
         # Warms the Gradle cache for the action's metadata discovery; only a
         # repository network error is retried (scripts/gradle-retry.sh).
+        if: steps.gradle.outputs.cache-hit != 'true'
         shell: bash
         run: |
           scripts/gradle-retry.sh libs/vespera-bridge-gradle-plugin testClasses
@@ -710,6 +711,9 @@ jobs:
     name: changepacks
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # A release takes about 5 minutes. Main runs queue behind this one, so a
+    # hung registry upload must not hold them for the default 6 hours.
+    timeout-minutes: 60
     # Every gate must pass before a release: a release must never ship with
     # unformatted/lint-failing code, a broken MSRV, a disallowed dependency,
     # a platform-specific test failure, a compile-time cache whose hit differs
@@ -746,22 +750,13 @@ jobs:
         run: |
           chmod +x libs/vespera-bridge/gradlew
           chmod +x libs/vespera-bridge-gradle-plugin/gradlew
-      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: ./.github/actions/gradle-home
+        id: gradle
+      - name: Resolve Gradle dependencies and plugins (retried on network errors)
         # Same warm-up as the PR-status job: the action's `./gradlew publish`
         # cannot be retried itself, so its dependencies and plugins are
         # resolved here first, retried on repository network errors only.
-        with:
-          cache-provider: basic
-          validate-wrappers: false
-          add-job-summary: never
-      - name: Expose JDK 17 to Gradle toolchain detection
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.gradle"
-          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_17_ARM64' >> "$HOME/.gradle/gradle.properties"
-          echo 'systemProp.org.gradle.internal.repository.max.retries=6' >> "$HOME/.gradle/gradle.properties"
-          echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> "$HOME/.gradle/gradle.properties"
-      - name: Resolve Gradle dependencies and plugins (retried on network errors)
+        if: steps.gradle.outputs.cache-hit != 'true'
         shell: bash
         run: |
           scripts/gradle-retry.sh libs/vespera-bridge-gradle-plugin testClasses
@@ -885,6 +880,14 @@ jobs:
         run: |
           if ! git fetch --depth 1 origin changepacks/main 2>/dev/null; then
             echo "no version PR branch"; exit 0
+          fi
+          # The branch outlives its PR. Once that is merged both carry the same
+          # version: nothing to sync, and the dispatch below would run every CI
+          # job again on a merged commit. An open version PR always bumps it.
+          # ($GITHUB_SHA, not HEAD: changepacks leaves its branch checked out.)
+          version() { git show "$1:Cargo.toml" | grep -m1 '^version = '; }
+          if [ "$(version "$GITHUB_SHA")" = "$(version FETCH_HEAD)" ]; then
+            echo "the version PR is already merged"; exit 0
           fi
           # The sync script and the modules it imports are copied from this
           # (main) checkout first, so the code that runs is main's.
@@ -1107,7 +1110,8 @@ jobs:
   jni-e2e:
     name: JNI E2E (${{ matrix.os }}, JDK ${{ matrix.java }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # macos-15-intel: median 15 minutes, but 27 on a slow runner.
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -1136,29 +1140,8 @@ jobs:
           java-version: |
             17
             ${{ matrix.java }}
-      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
-        # Gradle User Home cache (dependencies, plugins, wrapper distributions)
-        # with the open-source `basic` provider: restored on every run, saved
-        # only outside pull requests, so a run needs the network only for what
-        # changed since main. Wrappers are validated by the step above.
-        with:
-          cache-provider: basic
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
-          validate-wrappers: false
-          add-job-summary: never
-      - name: Expose JDK 17 to Gradle toolchain detection
-        # setup-java installs into the tool cache, which Gradle's toolchain
-        # auto-detection does not scan; point it at the env vars setup-java
-        # exports (whichever arch exists on this runner).
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.gradle"
-          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_17_ARM64' >> "$HOME/.gradle/gradle.properties"
-          # Gradle's own per-request retry of a remote repository (429 / 5xx /
-          # timeouts): more attempts and a longer initial backoff than the
-          # 3 x 1 s default, so a rate-limited Maven Central request recovers.
-          echo 'systemProp.org.gradle.internal.repository.max.retries=6' >> "$HOME/.gradle/gradle.properties"
-          echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000' >> "$HOME/.gradle/gradle.properties"
+      - uses: ./.github/actions/gradle-home
+        id: gradle
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: Build rust-jni-demo cdylib (release)
         # The vespera-bridge Gradle plugin's bundleNativeLib task copies
@@ -1205,6 +1188,9 @@ jobs:
         # network error (Maven Central / Plugin Portal 429, 5xx, timeouts).
         # The test steps below are never retried. demo-app is warmed after the
         # bridge and plugin are published to mavenLocal (it resolves them).
+        # Skipped when this key's own entry was restored: it was saved after a
+        # whole run, so there is nothing to download.
+        if: steps.gradle.outputs.cache-hit != 'true'
         shell: bash
         run: |
           if [ "${{ matrix.java }}" = 17 ]; then
@@ -1213,7 +1199,7 @@ jobs:
             scripts/gradle-retry.sh libs/vespera-bridge-gradle-plugin classes
           fi
           scripts/gradle-retry.sh libs/vespera-bridge testClasses
-      - name: Run vespera-bridge Gradle plugin tests
+      - name: Test the vespera-bridge Gradle plugin, publish it to mavenLocal
         # The plugin's own suite: NativePlatform OS/arch → cdylib-name
         # detection plus Gradle TestKit functional tests of the applied
         # plugin (extension defaults, bundleNativeLib wiring, bridge
@@ -1221,33 +1207,30 @@ jobs:
         # every host OS/arch (native detection is platform-specific) but only
         # on the JDK 17 legs: the plugin compiles for a JDK 17 toolchain, so
         # the 21/25 legs would repeat the same run.
-        if: matrix.java == '17'
-        shell: bash
-        working-directory: libs/vespera-bridge-gradle-plugin
-        run: ./gradlew test --console=plain --no-daemon
-      - name: Publish vespera-bridge Gradle plugin to mavenLocal
+        #
         # demo-app's plugins block resolves kr.devfive.vespera-bridge from
         # mavenLocal first (settings.gradle.kts pluginManagement), pinned to
         # the version in libs/vespera-bridge-gradle-plugin/build.gradle.kts —
         # the plugin IS released to the Gradle Plugin Portal by changepacks
         # (`publishPlugins`), but CI must test the in-repo source, not the
         # last published release.
+        #
+        # One Gradle run for both, here and for the bridge (a run that only
+        # publishes took 8 s on ubuntu, 16 s on macos-15-intel). The tasks run
+        # in this order and a failing `test` ends the run, so nothing broken is
+        # published.
         shell: bash
         working-directory: libs/vespera-bridge-gradle-plugin
-        run: ./gradlew publishToMavenLocal --console=plain --no-daemon
-      - name: Run vespera-bridge unit tests
+        run: ./gradlew ${{ matrix.java == '17' && 'test' || '' }} publishToMavenLocal --console=plain --no-daemon
+      - name: Test vespera-bridge, publish it to mavenLocal
         # The bridge's own suite: wire codec, zero-copy header reader, direct
         # buffer pool, hop-by-hop header policy, dispatch-mode resolvers and
         # the Spring autoconfiguration. Until now the workflow only PUBLISHED
         # this library, so none of these ever ran in CI — the Rust side was
-        # gated while ~2 kLOC of Java shipped untested. Runs before the publish
-        # step so a broken bridge fails here rather than as a confusing
-        # demo-app failure. Bench knobs are NOT propagated, so the
-        # `vespera.bench`-gated PerfAllocBench cases stay skipped.
-        shell: bash
-        working-directory: libs/vespera-bridge
-        run: ./gradlew test --console=plain --no-daemon
-      - name: Publish vespera-bridge to mavenLocal
+        # gated while ~2 kLOC of Java shipped untested. Bench knobs are NOT
+        # propagated, so the `vespera.bench`-gated PerfAllocBench cases stay
+        # skipped.
+        #
         # demo-app resolves kr.devfive:vespera-bridge from mavenLocal at the
         # version declared in libs/vespera-bridge/build.gradle.kts (see
         # examples/rust-jni-demo/java/demo-app/build.gradle.kts — the version
@@ -1255,23 +1238,22 @@ jobs:
         # silently fall back to the last release on Maven Central).
         shell: bash
         working-directory: libs/vespera-bridge
-        run: ./gradlew publishToMavenLocal --console=plain --no-daemon
+        run: ./gradlew test publishToMavenLocal --console=plain --no-daemon
       - name: Resolve demo dependencies (retried on network errors)
+        if: steps.gradle.outputs.cache-hit != 'true'
         shell: bash
         run: scripts/gradle-retry.sh examples/rust-jni-demo/java :demo-app:testClasses :demo-reactive-app:testClasses
-      - name: Run demo-app JNI E2E tests
-        # Includes StreamingClosureStressTest (1000 × 1 MiB SHA256
+      - name: Run the demo-app JNI and demo-reactive-app WebFlux E2E tests
+        # demo-app includes StreamingClosureStressTest (1000 × 1 MiB SHA256
         # bidirectional round-trip). Bench knobs are NOT propagated —
-        # gated bench tests stay skipped in CI.
-        shell: bash
-        working-directory: examples/rust-jni-demo/java
-        run: ./gradlew :demo-app:test --console=plain --no-daemon
-      - name: Run demo-reactive-app WebFlux E2E tests
+        # gated bench tests stay skipped in CI. demo-reactive-app:
         # VesperaReactiveProxyHandler on reactor-netty against the same cdylib,
         # on a classpath with WebFlux but no servlet API / Spring MVC.
+        # --no-parallel: the build enables parallel projects, and the stress
+        # tests must not share the runner with a second test JVM.
         shell: bash
         working-directory: examples/rust-jni-demo/java
-        run: ./gradlew :demo-reactive-app:test --console=plain --no-daemon
+        run: ./gradlew :demo-app:test :demo-reactive-app:test --no-parallel --console=plain --no-daemon
       - name: Merge Java coverage
         # Regenerates the bridge's JaCoCo report now that demo-app has run, so
         # it also credits the classes only reachable with a loaded cdylib — the
@@ -1281,6 +1263,18 @@ jobs:
         shell: bash
         working-directory: libs/vespera-bridge
         run: ./gradlew jacocoTestReport --console=plain --no-daemon
+      - name: Save the Gradle User Home
+        # The only writer of what .github/actions/gradle-home restores. Entries
+        # are immutable, so only a complete one may be saved: after every step
+        # above passed, and from a JDK 17 leg (21 / 25 skip the plugin tests,
+        # and share the host with the ubuntu 17 leg).
+        if: github.ref == 'refs/heads/main' && matrix.java == '17' && steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle.outputs.key }}
       - name: Upload Java test results and coverage
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

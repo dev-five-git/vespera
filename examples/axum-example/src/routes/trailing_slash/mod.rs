@@ -1,4 +1,4 @@
-//! Trailing-slash fixtures (`tests/integration_trailing_slash.rs`). `path = "/"`
+//! Trailing-slash fixtures (`tests/integration/trailing_slash.rs`). `path = "/"`
 //! in a folder's `mod.rs` is the folder route itself: served at
 //! `/trailing-slash`, never `/trailing-slash/`.
 

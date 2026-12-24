@@ -6,10 +6,10 @@
 #   scripts/gradle-retry.sh <gradle project dir> <task>... [gradle args]
 #
 # CI uses it for the dependency-warming steps before the test steps (which
-# are never retried): a build that fails for any other reason (a compile
-# error, a failing task) fails at once with its own exit code and output, so
-# real failures are not hidden. Attempts: GRADLE_RETRY_ATTEMPTS (default 3),
-# backoff 20 s, 40 s, ...
+# are never retried) and for the SBOMs: a build that fails for any other
+# reason (a compile error, a failing task) fails at once with its own exit code
+# and output, so real failures are not hidden. Attempts: GRADLE_RETRY_ATTEMPTS
+# (default 3), backoff 20 s, 40 s, ...
 set -euo pipefail
 
 dir=$1

@@ -19,6 +19,20 @@ license = "Apache-2.0"
 repository = "https://github.com/dev-five-git/vespera"
 homepage = "https://vespera.devfive.kr"
 readme = "README.md"
+# What nobody who depends on a crate can use: contributor notes, benches and
+# tests (40 % of the `vespera_macro` download, 1100 of its 1400 files). The
+# inline `#[cfg(test)]` modules stay.
+exclude = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "benches/",
+    "snapshots/",
+    "tests/",
+    "tests.rs",
+    "tests_*",
+    "*_tests.rs",
+    "*_tests_*.rs",
+]
 
 # Release profile tuned for the shipped artifacts (JNI cdylibs, server
 # binaries): FAT LTO + single codegen unit deliberately trade much

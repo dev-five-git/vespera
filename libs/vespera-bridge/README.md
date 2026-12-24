@@ -138,7 +138,7 @@ Out of the box the autoconfigure module wires up:
 | Concern | Default | Override |
 |---|---|---|
 | **App selection** | Read `X-Vespera-App` request header; absent → default app. **Client-controlled — restrict it with `vespera.bridge.exposed-apps`** (see [Multi-app routing → Security](#security-the-app-header-is-client-controlled)) | Properties `vespera.bridge.app-header` / `vespera.bridge.exposed-apps`, or custom [`AppNameResolver`](src/main/java/com/devfive/vespera/bridge/AppNameResolver.java) bean |
-| **Dispatch mode** | [`SmartDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/SmartDispatchModeResolver.java) since 0.2.0 — picks per request: a request whose `Accept` asks for an event stream / NDJSON streams (`STREAMING` when it is bodyless or fits the SYNC gate, else `BIDIRECTIONAL_STREAMING`); otherwise [`DIRECT`](src/main/java/com/devfive/vespera/bridge/DispatchMode.java) (pooled direct buffers, no JNI array copies) for small/bodyless safe requests (GET/HEAD/OPTIONS with Content-Length ≤ 1 MiB, or provably bodyless — a chunked or still-open HTTP/2 GET streams) ~2.2 µs (response-only `STREAMING` on a virtual thread); `DIRECT` too for small unsafe requests (POST/PUT/PATCH/DELETE ≤ 256 KiB) since 0.9.2 — the pooled path runs the handler exactly once for any method (an overflow is fetched or streamed from the native stash; `SYNC`, heap-buffered ~3.2 µs, on a virtual thread); `BIDIRECTIONAL_STREAMING` for the rest ~24.1 µs | Property `vespera.bridge.dispatch-mode: bidirectional-streaming` (opt out, restore pre-0.2.0 default), or custom [`DispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/DispatchModeResolver.java) bean |
+| **Dispatch mode** | [`SmartDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/SmartDispatchModeResolver.java) since 0.2.0 — picks per request: a request whose `Accept` asks for an event stream / NDJSON streams (`STREAMING` when it is bodyless or fits the SYNC gate, else `BIDIRECTIONAL_STREAMING`); otherwise [`DIRECT`](src/main/java/com/devfive/vespera/bridge/DispatchMode.java) (pooled direct buffers, no JNI array copies) for small/bodyless safe requests (GET/HEAD/OPTIONS with Content-Length ≤ 1 MiB, or provably bodyless — a chunked or still-open HTTP/2 GET streams) ~2.2 µs (response-only `STREAMING` on a virtual thread); `DIRECT` too for small unsafe requests (POST/PUT/PATCH/DELETE ≤ 256 KiB) since 0.10.0 — the pooled path runs the handler exactly once for any method (an overflow is fetched or streamed from the native stash; `SYNC`, heap-buffered ~3.2 µs, on a virtual thread); `BIDIRECTIONAL_STREAMING` for the rest ~24.1 µs | Property `vespera.bridge.dispatch-mode: bidirectional-streaming` (opt out, restore pre-0.2.0 default), or custom [`DispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/DispatchModeResolver.java) bean |
 | **URL pattern** | Single `@RequestMapping("/**")` catch-all — every vespera router URL exactly mirrors the published OpenAPI path | Properties `vespera.bridge.include-patterns` / `vespera.bridge.exclude-patterns` (see [Proxied paths](#proxied-paths-include--exclude-patterns)), or `vespera.bridge.controller-enabled: false` and your own controller |
 | **Body handling** | Servlet `InputStream` straight through to Rust (no buffering) for `BIDIRECTIONAL_STREAMING`; read fully (capped by `max-buffered-request-bytes`) for `SYNC` / `ASYNC` / `DIRECT` / response-only `STREAMING` | (encoded by the chosen `DispatchMode`) |
 | **Programmatic client** | A [`VesperaClient`](src/main/java/com/devfive/vespera/bridge/VesperaClient.java) bean for the default app (see [Programmatic client](#programmatic-client-vesperaclient)), also with `controller-enabled: false` and in non-web applications (`spring.main.web-application-type=none`) | Your own `VesperaClient` bean (e.g. `VesperaClient.create().forApp("admin")`) |
@@ -148,7 +148,7 @@ Why `smart` as the default mode (since 0.2.0)? Measured on a small `GET /health`
 | Request shape | Mode | ns/round-trip |
 |---|---|---|
 | Small/bodyless + safe (GET/HEAD/OPTIONS, Content-Length ≤ 1 MiB or provably bodyless) | `DIRECT` (`STREAMING` on a virtual thread) | ~2,200 (~7,700) |
-| Small (≤ 256 KiB Content-Length) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.9.2 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
+| Small (≤ 256 KiB Content-Length) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.10.0 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | ~24,100 |
 
 Trade-offs the new default makes on your behalf:
@@ -787,6 +787,13 @@ subclass, carrying `requiredSize`) and streams it from the stash.  Only the
 non-keeping variant releases the stash entry and throws a plain
 `BufferTooSmallException(requiredSize)`.
 
+A request larger than `vespera.direct.maxBufferBytes`, and any pooled
+dispatch on a virtual thread, goes through the heap path instead. Start the
+JVM with `-Dvespera.direct.oversize-policy=throw` (default `heap-fallback`)
+to have such a call rejected with a `BufferTooSmallException` whose
+`dispatched()` is `false`, before anything ran; the Spring proxy streams that
+request.
+
 The fastest variant skips the intermediate wire `byte[]` entirely —
 `dispatchDirectPooled(appName, method, path, query, headers, body,
 retryOnOverflow)` encodes straight into the pooled direct buffer via
@@ -817,7 +824,7 @@ vespera:
 | `Accept: text/event-stream` / `application/x-ndjson` / `application/stream+json` | `STREAMING` (body ≤ 256 KiB) | — |
 | Small/bodyless + safe (GET/HEAD/OPTIONS) | `DIRECT` | ~2,200 |
 | Small/bodyless + safe, on a **virtual thread** | `STREAMING` | ~7,700 |
-| Small (≤ 256 KiB Content-Length) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.9.2 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
+| Small (≤ 256 KiB Content-Length) + unsafe (POST/PUT/PATCH/DELETE) | `DIRECT` since 0.10.0 (`SYNC` on a virtual thread) | ~2,200 (`SYNC` ~3,200) |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | ~24,100 |
 
 A response that overflows the pooled buffer is fetched from the native
@@ -863,8 +870,8 @@ public DispatchModeResolver dispatchModeResolver() {
 
 ### Virtual thread (Project Loom) limitation
 
-The pooled direct-buffer methods (`dispatchDirectPooled`) use
-`ThreadLocal<ByteBuffer[]>` to maintain per-thread reusable buffers
+The pooled direct-buffer methods (`dispatchDirectPooled`) keep their
+reusable buffers in a `ThreadLocal`
 (16 KiB response / 8 KiB request initial, growing to `vespera.direct.maxBufferBytes`, default
 4 MiB).  In Java 21+, `ThreadLocal` binds to the **virtual thread**
 (not the carrier thread) — so on a virtual thread each dispatch would
@@ -1267,8 +1274,8 @@ Backpressure is enforced naturally — if axum reads slowly,
 
 #### Streaming tuning
 
-Both knobs are fixed for the process lifetime once the first dispatch
-runs. Configuration precedence (first hit wins, then cached):
+The settings below are fixed for the process lifetime once the first
+dispatch runs. Configuration precedence (first hit wins, then cached):
 
 1. **Programmatic setter** — `VesperaBridge.configureStreaming(chunkBytes, channelCapacity)` (Java API, call before or after init; returns `void` for 0.5.x binary compatibility — a value the native side already fixed is logged as a warning)
 2. **System properties** — `vespera.streaming.chunkBytes`, `vespera.streaming.channelCapacity`
@@ -1280,6 +1287,12 @@ runs. Configuration precedence (first hit wins, then cached):
 | Chunk buffer size | `vespera.streaming.chunkBytes` | `VESPERA_STREAMING_CHUNK_BYTES` | 256 KiB | 4 KiB – 8 MiB |
 | Request channel slots | `vespera.streaming.channelCapacity` | `VESPERA_STREAMING_CHANNEL_CAPACITY` | 4 | 1 – 1024 |
 | Tokio worker threads | `vespera.runtime.workerThreads` | `VESPERA_RUNTIME_WORKERS` | logical CPUs | 1 – 1024 |
+| Tokio blocking pool | `vespera.runtime.maxBlockingThreads` | `VESPERA_RUNTIME_MAX_BLOCKING_THREADS` | 512 | 1 – 8192 |
+| Buffered request cap (wire header + body) → `413` | `vespera.limits.maxRequestBytes` | `VESPERA_MAX_REQUEST_BYTES` | 64 MiB | `0` = unlimited |
+| Streamed request body cap → `413` | `vespera.limits.maxStreamingRequestBytes` | `VESPERA_MAX_STREAMING_REQUEST_BYTES` | `0` | `0` = unlimited |
+| Buffered response cap → `500` | `vespera.limits.maxBufferedResponseBytes` | `VESPERA_MAX_BUFFERED_RESPONSE_BYTES` | 256 MiB (64 MiB under Spring) | `0` = unlimited |
+| Dispatch deadline in ms → `504` | `vespera.dispatch.timeoutMillis` | `VESPERA_DISPATCH_TIMEOUT_MS` | `0` | `0` = no deadline |
+| `dispatchAsync` calls in flight → `503` | `vespera.async.maxInFlight` | `VESPERA_ASYNC_MAX_IN_FLIGHT` | 4096 | `0` = unlimited |
 | Concurrent upload producers (bidirectional streaming; further uploads wait for a slot) | `vespera.streaming.maxRequestProducers` | `VESPERA_MAX_STREAMING_REQUEST_PRODUCERS` | 256 | `0` = unlimited |
 | Inline request-body reads before the upload producer starts (bidirectional streaming) | `vespera.streaming.inlinePulls` | `VESPERA_STREAMING_INLINE_PULLS` | 3 | `0` = off, up to 4096 (clamped with a WARNING); see the caveat below |
 | DIRECT overflow stash: responses kept | `vespera.direct.stash.maxEntries` | `VESPERA_DIRECT_STASH_MAX_ENTRIES` | 4096 | 1 – 2^20 (a value outside the range is clamped with a WARNING) |
@@ -1294,7 +1307,7 @@ The slots actually used are further capped so that `chunkBytes x slots` stays at
 chunk every configured value up to 256 applies unchanged, but `configureStreaming(8 MiB, 32)`
 runs with 8 slots, silently (no warning).
 
-`maxRequestProducers` is also set by `VesperaBridge.configureMaxRequestProducers(n)` and by the Spring property `vespera.bridge.native.max-request-producers`; the stash ceilings by `vespera.bridge.native.direct-stash-max-entries` / `direct-stash-max-bytes` / `direct-stash-ttl`.
+`maxRequestProducers` is also set by `VesperaBridge.configureMaxRequestProducers(n)` and by the Spring property `vespera.bridge.native.max-request-producers`; the stash ceilings by `vespera.bridge.native.direct-stash-max-entries` / `direct-stash-max-bytes` / `direct-stash-ttl`; the limits, the deadline, the in-flight cap and the runtime sizes by `VesperaBridge.configureLimits(...)`, `configureDispatchTimeout(ms)`, `configureAsyncMaxInFlight(n)`, `configureRuntime(workers, maxBlocking)` and the `vespera.bridge.native.*` properties [above](#1-tweak-via-applicationyml).
 
 `streaming.inlinePulls` (default `3`) caps how many request-body reads of a bidirectional dispatch run inline on the calling thread before the upload producer takes over. The default covers a body of up to two chunks, so small uploads never start the producer. A higher value applies only to bodies that declare `Content-Length`, and `0` turns the inline path off. It is set by `VesperaBridge.configureStreamingInlinePulls(n)` (before or after `init`; negative = untouched), the system property `vespera.streaming.inlinePulls`, the environment variable `VESPERA_STREAMING_INLINE_PULLS`, or the Spring property `vespera.bridge.native.streaming-inline-pulls`. **Caveat:** an inline read blocks the calling thread inside the body read, so a timer the handler races against a body read (`tokio::time::timeout` around a read, a `select!` against a sleep) cannot fire while the host source blocks. Raise the cap only when handlers do not time their own body reads. A dispatch timeout turns inline reads off.
 
@@ -1423,7 +1436,7 @@ WebFlux is unaffected: it only parses multipart data when something calls `excha
 `@RequestMapping("/**")` catches every HTTP request, regardless of method or content type, and:
 
 1. Collects all incoming headers (lowercased keys), minus hop-by-hop headers and the app-selection header.
-2. Asks the configured `DispatchModeResolver` which mode serves this request (default since 0.2.0: `SmartDispatchModeResolver` — an event-stream / NDJSON `Accept` streams (`STREAMING`, or `BIDIRECTIONAL_STREAMING` over the SYNC gate), DIRECT for small/bodyless safe requests and (since 0.9.2, SYNC on a virtual thread) small unsafe requests, BIDIRECTIONAL_STREAMING for everything else; opt out with `vespera.bridge.dispatch-mode=bidirectional-streaming`).
+2. Asks the configured `DispatchModeResolver` which mode serves this request (default since 0.2.0: `SmartDispatchModeResolver` — an event-stream / NDJSON `Accept` streams (`STREAMING`, or `BIDIRECTIONAL_STREAMING` over the SYNC gate), DIRECT for small/bodyless safe requests and (since 0.10.0, SYNC on a virtual thread) small unsafe requests, BIDIRECTIONAL_STREAMING for everything else; opt out with `vespera.bridge.dispatch-mode=bidirectional-streaming`).
 3. For `SYNC` / `ASYNC` / `STREAMING` / `DIRECT` modes the body is read into `byte[]` first (provably bodyless requests — `Content-Length: 0`, or a safe `GET` / `HEAD` / `OPTIONS` without `Content-Length` and `Transfer-Encoding` (HTTP/1.x; on HTTP/2 when the stream already ended), e.g. the small safe GETs the SmartDispatch resolver routes through DIRECT — skip the read and reuse a shared empty array), then encoded via `VesperaBridge.encodeRequest(...)` and dispatched through the matching native method.
    - **Form bodies consumed by Spring.** Spring's `FormContentFilter` (PUT/PATCH/DELETE) and any earlier `getParameter()` call (e.g. Spring Security's `CsrfFilter`, POST) drain an `application/x-www-form-urlencoded` body into request parameters before the proxy runs. When the stream comes back empty/short, the proxy rebuilds the body from `getParameterMap()` minus the query-string parameters (re-encoded in the charset it was decoded with) and forwards the matching `Content-Length`, so a Rust `Form<T>` extractor still sees every field. Form requests a resolver routes to `BIDIRECTIONAL_STREAMING` are served as `STREAMING` (request buffered, response streamed) for the same reason. `FormContentFilter` itself is left enabled for the host app. Values are grouped per name (`a=1&b=2&a=3` arrives as `a=1&a=3&b=2`).
 4. Buffered responses are parsed straight from the wire response via the allocation-lean `WireHeaderReader` (status + headers); the `Content-Type` header is carried verbatim for **every** content type, so no text/binary branching is needed. `SYNC`, `STREAMING` and `DIRECT` write status/headers and body straight to the servlet response. `ASYNC` returns a `DeferredResult<ResponseEntity<?>>` whose body is a zero-copy `InputStreamResource` view of the wire tail (no body object for `HEAD` or a no-body status), written byte for byte by `VesperaAsyncResponseBodyAdvice`.
@@ -1477,7 +1490,7 @@ vespera.bridge:
 - `VesperaBridge.shutdown(Duration)` stops the shared Tokio runtime and returns `false` if it was already shut down (or the library is not loaded). New dispatches answer `503` at once; in-flight dispatches of every mode are drained for up to the timeout, then the runtime stops — an `ASYNC` dispatch still pending completes its future with a `503` wire, and cron jobs stop. Called from a Tokio worker (an inline `CompletableFuture` continuation) it returns immediately and finishes in the background. It is one-way: the runtime cannot be restarted in the same process. Registered apps and the loaded library stay in memory.
 - `shutdown-on-close` only acts when the library was loaded by `library-name` (the autoconfiguration owns it); a library you initialised yourself is never shut down by Spring.
 - **Several contexts in one JVM** (cached test contexts, a parent and a child context, a context closed with `@DirtiesContext`) share the one native runtime. Every context that applied `vespera.bridge.native.*` holds a lease on it, released when the context closes (the `vesperaBridgeNativeSettings` bean's destroy). The owning context's `shutdown-on-close=true` stop is deferred while another context is still open and runs when the last one closes, so a context that closes first never answers `503` to the contexts still running. Only the last close stops the runtime, with the owner's `shutdown-timeout`. The bean is `vesperaBridgeNativeSettings` (the separate `vesperaBridgeShutdown` bean no longer exists).
-- **Per-thread direct buffers on context close.** In a **WAR** deployment (the container's worker threads outlive the context) the autoconfigured `VesperaBridgeThreadLocalCleanup` request listener clears a worker's buffers as each request ends once the context closes, as before. On an **embedded** server (since 0.9.2) no `ServletRequestListener` is registered — with one, Tomcat builds a `ServletRequestEvent` per request and a `ServletRequestAttributeEvent` per request-attribute change for every request of the application — and the server's worker threads stop with the context anyway: the close clears the closing thread, and each **proxied** request finishing after the close clears its thread (other threads keep their buffers until the server's pool stops them). Declare a `VesperaBridgeThreadLocalCleanup` bean to get the listener on an embedded server too. `clear-threadlocals-after-request=true` is unchanged: its filter clears after every request in both deployments. **When the embedded server's worker threads outlive the context** — a shared long-lived `Executor` handed to the connector (`TomcatConnectorCustomizer`, a Jetty / Undertow worker pool shared between servers), several contexts behind one server, or an in-place context restart (Spring Cloud `/actuator/restart`, devtools) — a worker that serves no proxied request after the close keeps its buffers (two direct buffers of 8–16 KiB, grown ones up to `vespera.direct.maxRetainedBytes`, plus small heap scratches) for as long as the thread lives. Restore the per-request cleanup there with `@Bean VesperaBridgeThreadLocalCleanup vesperaBridgeThreadLocalCleanup() { return new VesperaBridgeThreadLocalCleanup(); }` (each worker is cleared as its next request ends once the context closed; the cost is the per-request listener events described above), or with `clear-threadlocals-after-request=true` (clears after every request, so `DIRECT` reallocates its buffers per request).
+- **Per-thread direct buffers on context close.** In a **WAR** deployment (the container's worker threads outlive the context) the autoconfigured `VesperaBridgeThreadLocalCleanup` request listener clears a worker's buffers as each request ends once the context closes, as before. On an **embedded** server (since 0.10.0) no `ServletRequestListener` is registered — with one, Tomcat builds a `ServletRequestEvent` per request and a `ServletRequestAttributeEvent` per request-attribute change for every request of the application — and the server's worker threads stop with the context anyway: the close clears the closing thread, and each **proxied** request finishing after the close clears its thread (other threads keep their buffers until the server's pool stops them). Declare a `VesperaBridgeThreadLocalCleanup` bean to get the listener on an embedded server too. `clear-threadlocals-after-request=true` is unchanged: its filter clears after every request in both deployments. **When the embedded server's worker threads outlive the context** — a shared long-lived `Executor` handed to the connector (`TomcatConnectorCustomizer`, a Jetty / Undertow worker pool shared between servers), several contexts behind one server, or an in-place context restart (Spring Cloud `/actuator/restart`, devtools) — a worker that serves no proxied request after the close keeps its buffers (two direct buffers of 8–16 KiB, grown ones up to `vespera.direct.maxRetainedBytes`, plus small heap scratches) for as long as the thread lives. Restore the per-request cleanup there with `@Bean VesperaBridgeThreadLocalCleanup vesperaBridgeThreadLocalCleanup() { return new VesperaBridgeThreadLocalCleanup(); }` (each worker is cleared as its next request ends once the context closed; the cost is the per-request listener events described above), or with `clear-threadlocals-after-request=true` (clears after every request, so `DIRECT` reallocates its buffers per request).
 
 ## Release profile
 
@@ -1545,7 +1558,7 @@ With Spring Boot, the autoconfigurations also contribute Spring AOT hints via `@
 ```kotlin
 plugins {
     id("org.springframework.boot") version "4.2.1"
-    id("org.graalvm.buildtools.native") version "1.1.14"   // the version Spring Boot manages
+    id("org.graalvm.buildtools.native") version "1.1.21"   // the version Spring Boot manages
     id("kr.devfive.vespera-bridge") version "0.10.1"
 }
 ```
@@ -1620,12 +1633,12 @@ See [`examples/rust-jni-demo`](../../examples/rust-jni-demo/) for a complete Rus
 
 ### 1. Autoconfigured default `DispatchModeResolver` flipped to `SmartDispatchModeResolver`
 
-Pre-0.2.0 the autoconfigured default was [`BidirectionalStreamingDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/BidirectionalStreamingDispatchModeResolver.java) — every request that may carry a body streamed both ways, ~24.1 µs per round-trip uniform. Since 0.2.0 the default is [`SmartDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/SmartDispatchModeResolver.java) — small bounded safe requests take `DIRECT` (~2.2 µs), small unsafe requests take `SYNC` (~3.2 µs; `DIRECT` since 0.9.2), everything else still streams (~24.1 µs).
+Pre-0.2.0 the autoconfigured default was [`BidirectionalStreamingDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/BidirectionalStreamingDispatchModeResolver.java) — every request that may carry a body streamed both ways, ~24.1 µs per round-trip uniform. Since 0.2.0 the default is [`SmartDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/SmartDispatchModeResolver.java) — small bounded safe requests take `DIRECT` (~2.2 µs), small unsafe requests take `SYNC` (~3.2 µs; `DIRECT` since 0.10.0), everything else still streams (~24.1 µs).
 
 | Request shape | Pre-0.2.0 mode | 0.2.0+ mode |
 |---|---|---|
 | Small/bodyless safe (GET/HEAD/OPTIONS, ≤ 1 MiB CL or provably bodyless) | `STREAMING` / `BIDIRECTIONAL_STREAMING` | `DIRECT` |
-| Small unsafe (POST/PUT/PATCH/DELETE, ≤ 256 KiB CL) | `BIDIRECTIONAL_STREAMING` | `SYNC` (`DIRECT` since 0.9.2) |
+| Small unsafe (POST/PUT/PATCH/DELETE, ≤ 256 KiB CL) | `BIDIRECTIONAL_STREAMING` | `SYNC` (`DIRECT` since 0.10.0) |
 | Large or unknown-length body | `BIDIRECTIONAL_STREAMING` | `BIDIRECTIONAL_STREAMING` |
 
 Trade-offs the new default makes:

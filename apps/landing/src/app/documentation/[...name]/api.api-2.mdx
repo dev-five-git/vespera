@@ -25,13 +25,13 @@ pub async fn get_user(Path(id): Path<u32>) -> Json<User> { ... }
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| method | `get`, `post`, `put`, `patch`, `delete`, `head`, `options` | `get` | HTTP method |
+| method | `get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `trace` | `get` | HTTP method |
 | `path` | string | `""` | Path suffix appended to the file-based prefix |
 | `tags` | string array | `[]` | OpenAPI tags for grouping in Swagger UI |
 | `operation_id` | string | function name | OpenAPI `operationId`. Colliding default ids are module-qualified; two identical explicit ids are a compile error |
 | `summary` | string | first paragraph of the doc comment | OpenAPI operation summary |
 | `description` | string | doc comment after its first paragraph | OpenAPI operation description (the whole doc comment when `summary` is given). An explicit value disables doc-comment extraction |
-| `status` | `2xx` integer | `200` | Success status, e.g. `status = 204`; `204` / `304` document no body. A non-`2xx` value is a compile error |
+| `status` | `2xx` integer | `200` | Success status, e.g. `status = 204`; `204` / `205` document no body. A non-`2xx` value is a compile error |
 | `error_status` | integer array | none | Extra schema-less error statuses, e.g. `error_status = [404]` |
 | `responses` | `[(status, Type)]` | none | Typed error bodies, e.g. `responses = [(404, NotFoundError)]`; `Type` must implement `Schema` |
 | `security` | string array | document default | Security requirements, e.g. `security = ["bearerAuth"]`; `security = []` marks the operation unauthenticated |
@@ -73,7 +73,7 @@ Vespera reads your handler's extractor types and maps them to OpenAPI parameters
     <TableRow>
       <TableCell>`Path<T>`</TableCell>
       <TableCell>Path parameters</TableCell>
-      <TableCell>`T` can be a primitive or a struct</TableCell>
+      <TableCell>`T` can be a primitive, a tuple or a struct</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`Query<T>`</TableCell>
@@ -133,7 +133,7 @@ Vespera reads your handler's extractor types and maps them to OpenAPI parameters
 pub async fn get_user(Path(id): Path<u32>) -> Json<User> { ... }
 
 // Multiple path params via struct
-#[derive(Deserialize)]
+#[derive(Deserialize, Schema)]
 pub struct PostParams {
     pub user_id: u32,
     pub post_id: u32,

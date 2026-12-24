@@ -129,16 +129,18 @@ pub async fn create_upload(
 For dynamic fields not known at compile time, use Axum's built-in `Multipart` extractor. Vespera generates a generic `{ "type": "object" }` schema:
 
 ```rust
-use vespera::axum::extract::Multipart;
+use vespera::axum::extract::{Multipart, multipart::MultipartError};
 
-#[vespera::route(post, tags = ["uploads"])]
-pub async fn upload(mut multipart: Multipart) -> Json<UploadResponse> {
-    while let Some(field) = multipart.next_field().await.unwrap() {
+#[vespera::route(post, tags = ["uploads"], error_status = [400, 413])]
+pub async fn upload(mut multipart: Multipart) -> Result<Json<UploadResponse>, (StatusCode, String)> {
+    // A malformed or oversized body is the client's error: answer it, do not panic
+    let reject = |e: MultipartError| (e.status(), e.body_text());
+    while let Some(field) = multipart.next_field().await.map_err(reject)? {
         let name = field.name().unwrap_or("unknown").to_string();
-        let data = field.bytes().await.unwrap();
+        let data = field.bytes().await.map_err(reject)?;
         // Process each field dynamically...
     }
-    Json(UploadResponse { success: true })
+    Ok(Json(UploadResponse { success: true }))
 }
 ```
 
@@ -157,8 +159,8 @@ mod routes;
 // Export for merging (scans "routes" folder by default)
 vespera::export_app!(ThirdApp);
 
-// Or with a custom directory
-vespera::export_app!(ThirdApp, dir = "api");
+// Or a custom directory (one export per name and crate)
+// vespera::export_app!(ThirdApp, dir = "api");
 ```
 
 This generates:
@@ -190,6 +192,8 @@ Vespera automatically:
 When embedding Vespera in a Java/Spring application via JNI, you can register multiple independent apps and route between them per request.
 
 ```rust
+use vespera::{axum, vespera};
+
 pub fn create_app()  -> axum::Router { vespera!(title = "Default") }
 pub fn admin_app()   -> axum::Router { vespera!(dir = "admin_routes",  title = "Admin") }
 pub fn public_app()  -> axum::Router { vespera!(dir = "public_routes", title = "Public") }

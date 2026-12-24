@@ -14,7 +14,6 @@ tower-http = { version = "0.7", features = ["cors"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 sea-orm = { version = "^2.0.4", features = ["sqlx-sqlite", "runtime-tokio", "macros", "with-uuid"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-tempfile = "3"
 # `url::Url` field in `routes/network.rs` (documented as `string`/`uri`).
 url = { version = "2", features = ["serde"] }
 # `#[derive(garde::Validate)]` + `#[garde(context(..))]` for the
@@ -31,7 +30,7 @@ rstest = "0.29"
 # Checks the documented `pattern` values of `openapi.json` against samples
 # (`regex` is already in the lock file through garde).
 regex = "1.13"
-# Inflates the gzip docs responses (`tests/integration_docs.rs`).
+# Inflates the gzip docs responses (`tests/integration/docs.rs`).
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 
 

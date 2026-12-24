@@ -10,7 +10,6 @@ import {
   SheetRouteTrigger,
 } from '@/components/sheet/router'
 import { SideMenu } from '@/components/side-menu'
-import { SideMenuProvider } from '@/components/side-menu/side-menu-provider'
 
 describe('SheetRouteTrigger', () => {
   it('opens its own route while another route is open', () => {
@@ -47,9 +46,7 @@ describe('SideMenuClickDetector', () => {
     const { getByText, queryByText } = render(
       <SheetProvider defaultOpen>
         <SideMenuClickDetector>
-          <Link aria-label="side menu" href="/documentation/overview">
-            Leaf item
-          </Link>
+          <SideMenu value="overview">Leaf item</SideMenu>
         </SideMenuClickDetector>
         <SheetBoundary>sheet is open</SheetBoundary>
       </SheetProvider>,
@@ -65,20 +62,34 @@ describe('SideMenuClickDetector', () => {
       <SheetProvider defaultOpen>
         <SideMenuClickDetector>
           {/* Expandable parents are buttons (no link), as SideMenu renders them. */}
-          <SideMenuProvider>
-            <SideMenu
-              childMenus={[{ label: 'Child one', value: 'child-1' }]}
-              value="parent"
-            >
-              Parent item
-            </SideMenu>
-          </SideMenuProvider>
+          <SideMenu
+            childMenus={[{ label: 'Child one', value: 'child-1' }]}
+            value="parent"
+          >
+            Parent item
+          </SideMenu>
         </SideMenuClickDetector>
         <SheetBoundary>sheet is open</SheetBoundary>
       </SheetProvider>,
     )
 
     fireEvent.click(getByText('Parent item'))
+    expect(queryByText('sheet is open')).toBeTruthy()
+  })
+
+  it('keeps the sheet open when a link opens a tab of its own', () => {
+    const { getByText, queryByText } = render(
+      <SheetProvider defaultOpen>
+        <SideMenuClickDetector>
+          <Link href="https://example.com" target="_blank">
+            Community
+          </Link>
+        </SideMenuClickDetector>
+        <SheetBoundary>sheet is open</SheetBoundary>
+      </SheetProvider>,
+    )
+
+    fireEvent.click(getByText('Community'))
     expect(queryByText('sheet is open')).toBeTruthy()
   })
 })

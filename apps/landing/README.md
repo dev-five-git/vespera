@@ -43,3 +43,7 @@ from either directory.
 ```bash
 bun run build        # from the repository root, or `bun run build` here
 ```
+
+`bun dev` and the build first run `script.js`, which writes the search index
+(`public/search.json`) from the MDX pages. It is generated output and not
+tracked; restart `bun dev` to index an edited page.
