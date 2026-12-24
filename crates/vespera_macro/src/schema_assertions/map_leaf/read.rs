@@ -73,7 +73,7 @@ impl UseCollector {
         {
             if let OutlinedItem::Whole(item) = item {
                 self.origin = Some(at);
-                self.read_parsed(std::slice::from_ref(item.parsed()?), outside);
+                item.read(|item| self.read_parsed(std::slice::from_ref(item), outside))?;
                 self.origin = None;
                 continue;
             }

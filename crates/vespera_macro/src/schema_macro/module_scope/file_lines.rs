@@ -116,8 +116,10 @@ impl FileLines {
                     }));
                 }
                 OutlinedItem::Whole(whole) => {
-                    let parsed = std::slice::from_ref(whole.parsed()?);
-                    self.walk(parsed, chain, |start| placed(*at, start).line);
+                    whole.read(|item| {
+                        let line_of = |start| placed(*at, start).line;
+                        self.walk(std::slice::from_ref(item), chain, line_of);
+                    })?;
                 }
                 _ => {}
             }
