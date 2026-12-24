@@ -71,7 +71,7 @@ pub const fn is_builtin_openapi_type(ident: &str) -> bool {
         // std::marker — a unit struct to serde
         | b"PhantomData"
         // Result + axum extractor wrappers that have no schema themselves
-        // (`Path` without an argument is std::path's, a string)
+        // (std::path's `Path` is told by the pointer it is behind)
         | b"Result" | b"Json" | b"Path" | b"Query" | b"Header"
     )
 }

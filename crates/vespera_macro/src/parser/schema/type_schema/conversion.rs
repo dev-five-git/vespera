@@ -43,7 +43,7 @@ use json_paths::{is_json_value_path, is_serde_json_map_path, serde_json_map_memb
 mod map_keys;
 mod time_schemas;
 mod unsigned_int;
-use crate::parser::type_groups::strip_expr_groups;
+use crate::parser::type_groups::{strip_expr_groups, strip_type_groups};
 use unsigned_int::is_unsigned_int_type;
 mod builtin_names;
 mod tuple_schema;
@@ -253,11 +253,7 @@ fn parse_type_impl(
                     // `first_type_arg` skips `Cow`'s leading lifetime argument.
                     "Box" | "Arc" | "Rc" | "Cow" => {
                         if let Some(inner_ty) = first_type_arg(args) {
-                            return parse_type_to_schema_ref(
-                                inner_ty,
-                                known_schemas,
-                                struct_definitions,
-                            );
+                            return behind_a_pointer(inner_ty, known_schemas, struct_definitions);
                         }
                     }
                     // std::num::NonZero<T> -> T's integer schema; unsigned
@@ -535,9 +531,6 @@ fn parse_type_impl(
                 // of the user's own wins, see `user_shadowed`.)
                 "Ipv4Addr" | "Ipv6Addr" | "Url" | "IpAddr" | "SocketAddr" | "SocketAddrV4"
                 | "SocketAddrV6" | "PathBuf" => Some(string_like_std_schema(&ident_str)),
-                // `std::path::Path`, behind a pointer: axum's `Path<T>` (below)
-                // is never written without its argument.
-                "Path" if segment.arguments.is_none() => Some(string_like_std_schema(&ident_str)),
                 // serde writes and reads a unit struct.
                 "PhantomData" => Some(SchemaRef::Inline(Box::new(Schema::new(SchemaType::Null)))),
                 // std::num::NonZeroU* can never be 0, so they carry `minimum: 1`
@@ -770,7 +763,7 @@ fn parse_type_impl(
         }
         Type::Reference(type_ref) => {
             // Handle &T, &mut T, etc. — goes through depth guard via public entry point
-            parse_type_to_schema_ref(&type_ref.elem, known_schemas, struct_definitions)
+            behind_a_pointer(&type_ref.elem, known_schemas, struct_definitions)
         }
         // () unit type → null (e.g. Json<()> serializes to JSON null)
         Type::Tuple(tuple) if tuple.elems.is_empty() => {
@@ -814,6 +807,29 @@ fn parse_type_impl(
         // shape of their own → any value.
         _ => SchemaRef::Inline(Box::default()),
     }
+}
+
+/// The schema of `ty` behind a `Box` / `Arc` / `Rc` / `Cow` / `&`, which serde looks
+/// through: its own. Only here a `Path` is `std::path::Path`, which is unsized and
+/// the text of the path to serde. By itself the name is a type of the crate's own,
+/// and axum's `Path<T>` is never written without its argument.
+fn behind_a_pointer(
+    ty: &Type,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> SchemaRef {
+    if let Type::Path(ty) = strip_type_groups(ty)
+        && let Some(last) = ty.path.segments.last()
+        && last.arguments.is_none()
+        && last.ident == "Path"
+        && !documented_path(
+            &crate::schema_assertions::call_site_path(&ty.path),
+            known_schemas,
+        )
+    {
+        return SchemaRef::Inline(Box::new(Schema::string()));
+    }
+    parse_type_to_schema_ref(ty, known_schemas, struct_definitions)
 }
 
 /// The component a module-scoped path names (`b::Foo`, `crate::b::Foo`, and
@@ -863,7 +879,7 @@ fn first_type_arg(args: &syn::AngleBracketedGenericArguments) -> Option<&Type> {
 // String schema of a std / `url` type whose serde impl writes a JSON string:
 /// `Ipv4Addr` / `Ipv6Addr` carry the `ipv4` / `ipv6` formats and `Url` the
 /// `uri` format. `IpAddr` (either family), the `SocketAddr` set
-/// (`ip:port` — no registered format), `PathBuf` and `Path` stay plain strings.
+/// (`ip:port` — no registered format) and `PathBuf` stay plain strings.
 fn string_like_std_schema(ident: &str) -> SchemaRef {
     match ident {
         "Ipv4Addr" => string_with_format("ipv4"),

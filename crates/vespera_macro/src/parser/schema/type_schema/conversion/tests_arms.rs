@@ -188,8 +188,8 @@ fn bare_map_is_a_json_object_unless_it_is_a_known_schema() {
 }
 
 /// `PhantomData<T>` is a unit to serde, and `std::path::Path` (behind a pointer)
-/// its text. axum's `Path<T>` always has an argument, and a type of the crate
-/// keeps its name.
+/// its text. axum's `Path<T>` always has an argument, a `Path` by itself is no
+/// type of std, and a documented one keeps its name.
 #[rstest::rstest]
 #[case::marker("PhantomData<User>", r#"{"type":"null"}"#)]
 #[case::marker_by_path("std::marker::PhantomData<fn() -> u8>", r#"{"type":"null"}"#)]
@@ -198,7 +198,9 @@ fn bare_map_is_a_json_object_unless_it_is_a_known_schema() {
 #[case::borrowed("&'a Path", r#"{"type":"string"}"#)]
 #[case::owned_or_not("Cow<'a, Path>", r#"{"type":"string"}"#)]
 #[case::optional("Option<Box<Path>>", r#"{"type":["string","null"]}"#)]
+#[case::by_itself("Path", "{}")]
 #[case::extractor("Path<u32>", "{}")]
+#[case::boxed_extractor("Box<Path<u32>>", "{}")]
 #[case::extractor_by_path("axum::extract::Path<PathBuf>", "{}")]
 #[case::own_type("Box<models::Path>", r##"{"$ref":"#/components/schemas/Path"}"##)]
 fn a_marker_is_null_and_a_path_is_text(#[case] ty: &str, #[case] expected: &str) {
