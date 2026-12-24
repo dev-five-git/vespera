@@ -155,7 +155,7 @@ Trade-offs the new default makes on your behalf:
 
 - **DIRECT** writes the wire response straight into a pooled direct `ByteBuffer` (per-thread: 16 KiB response / 8 KiB request buffers growing to `vespera.direct.maxBufferBytes`, default 4 MiB, and decaying back when requests stop needing them). A response larger than the pooled buffer is kept natively and copied into a bigger buffer (or, beyond the cap and for `text/event-stream`, streamed) — the Rust handler runs once. Requests that `Accept` an event stream / NDJSON are streamed from the start.
 - **SYNC** fully buffers the response on the JVM heap. The 256 KiB request-size gate keeps the response size reasonable for JSON-RPC-shaped traffic; large or unknown-length bodies still stream.
-- **`BIDIRECTIONAL_STREAMING`** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download still runs chunk-bounded: about `chunkBytes x (slots + 1)` resident per stream (slots = `channelCapacity`, capped at 64 MiB / `chunkBytes` — see [Streaming tuning](#streaming-tuning)), ~4 MiB with the defaults (256 KiB x 17).
+- **`BIDIRECTIONAL_STREAMING`** is unchanged for large/unknown-length bodies — multi-GB upload + multi-GB download still runs chunk-bounded: about `chunkBytes x (slots + 1)` resident per stream (slots = `channelCapacity`, capped at 64 MiB / `chunkBytes` — see [Streaming tuning](#streaming-tuning)), ~1.25 MiB with the defaults (256 KiB x 5).
 
 The Spring endpoints **always** mirror vespera's `openapi.json` — `smart` picks the JNI path per request without any URL prefix or path-based heuristic that could diverge from the Rust router's view of the world.
 
@@ -1273,7 +1273,7 @@ runs. Configuration precedence (first hit wins, then cached):
 1. **Programmatic setter** — `VesperaBridge.configureStreaming(chunkBytes, channelCapacity)` (Java API, call before or after init; returns `void` for 0.5.x binary compatibility — a value the native side already fixed is logged as a warning)
 2. **System properties** — `vespera.streaming.chunkBytes`, `vespera.streaming.channelCapacity`
 3. **Environment variables** — `VESPERA_STREAMING_CHUNK_BYTES`, `VESPERA_STREAMING_CHANNEL_CAPACITY`
-4. **Built-in defaults** — 256 KiB chunk size, 16 channel slots
+4. **Built-in defaults** — 256 KiB chunk size, 4 channel slots
 
 | Setting | System property | Env var (fallback) | Default | Range |
 |---|---|---|---|---|
