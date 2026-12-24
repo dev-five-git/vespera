@@ -1,3 +1,5 @@
+mod pretty;
+
 use std::{collections::HashMap, path::Path};
 
 use crate::{
@@ -90,23 +92,23 @@ impl<'a> PreviousOutputs<'a> {
     }
 }
 
-/// A generated document: the pretty text (written to every `openapi.json`)
-/// with its content hash, and the document itself while the compact spec is
-/// still to be serialized (see [`compact_spec`]), so the two texts never
-/// coexist.
+/// The texts of a generated document.
+#[derive(Default)]
 pub(super) struct GeneratedOpenApi {
+    /// The compact text a router that serves the document embeds.
+    pub(super) spec_json: Option<String>,
+    /// The pretty text (written to every `openapi.json`) with its content hash.
     pub(super) pretty: Option<(String, u64)>,
     /// The recorded output fingerprints, when every output already held the
     /// pretty spec (nothing was compared or written).
     pub(super) intact_outputs: Option<HashMap<String, u64>>,
-    pub(super) doc: Option<vespera_core::openapi::OpenApi>,
 }
 
-/// The compact spec for embedding (smaller binary, faster downstream
-/// compilation).
-pub(super) fn compact_spec(doc: &vespera_core::openapi::OpenApi) -> MacroResult<String> {
+/// The compact text of the document: the one embedded (smaller binary, faster
+/// downstream compilation), and the one the pretty text is made from.
+fn compact_spec(doc: &vespera_core::openapi::OpenApi) -> MacroResult<String> {
     super::profile::bump(super::profile::Counter::SpecSerialize);
-    serde_json::to_string(doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))
+    super::json::to_string(doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))
 }
 
 pub(super) struct EmbeddedSpecWrite {
@@ -176,15 +178,17 @@ pub(super) fn write_if_changed(
     Ok(verified_fingerprint(path, content))
 }
 
-/// [`write_if_changed`] of a content-addressed sidecar whose stem is pruned
-/// right after (see `sidecar_write::write_atomic_in_stem`).
-pub(super) fn write_sidecar_if_changed(
+/// [`write_if_changed`] of the content-addressed sidecar `path` of `stem`, whose
+/// superseded files are pruned (see `sidecar_write::write_in_stem`). It has an
+/// old time from the start and its name says what it holds, so its fingerprint
+/// is known at once.
+pub(super) fn write_sidecar(
     path: &Path,
+    stem: &str,
     content: impl AsRef<[u8]>,
 ) -> std::io::Result<Option<u64>> {
-    let content = content.as_ref();
-    super::sidecar_write::write_atomic_in_stem(path, content)?;
-    Ok(verified_fingerprint(path, content))
+    super::sidecar_write::write_in_stem(path, stem, content)?;
+    Ok(recordable_fingerprint(path))
 }
 
 /// Whether the router serves the spec at runtime (docs pages or `spec_url`),
@@ -211,7 +215,7 @@ pub fn generate_and_write_openapi(
         &PreviousOutputs::default(),
     )?;
     Ok(OpenApiWriteResult {
-        spec_json: generated.doc.as_ref().map(compact_spec).transpose()?,
+        spec_json: generated.spec_json,
         spec_pretty: generated.pretty.map(|(pretty, _)| pretty),
     })
 }
@@ -235,11 +239,7 @@ pub(super) fn generate_openapi(
         // still a mistake: check it against the declared schemes plus those
         // the merged children publish, like the document path does.
         validate_security_without_doc(input, metadata, merge_specs)?;
-        return Ok(GeneratedOpenApi {
-            pretty: None,
-            intact_outputs: None,
-            doc: None,
-        });
+        return Ok(GeneratedOpenApi::default());
     }
 
     let mut openapi_doc = try_generate_openapi_doc_with_metadata(
@@ -333,23 +333,17 @@ pub(super) fn generate_openapi(
         validate_operation_security(&openapi_doc.paths, merged_schemes)?;
     }
 
-    // NOTE on F-01: an earlier audit suggested serialising the
-    // `OpenApi` document once into `serde_json::Value` and emitting
-    // pretty + compact from the cached `Value`.  We deliberately do
-    // **not** do that here.  Going through `Value` re-orders every
-    // object's keys alphabetically (because the default
-    // `serde_json::Map` is `BTreeMap`-backed), which silently changes
-    // the field order in every user-visible `openapi.json` file.  The
-    // marginal build-time saving is not worth churning the output of a
-    // file users diff in CI.  Keep two direct serialisations.
-    //
-    // Pretty-print for user-visible files.
+    // Serialized once, straight from the document (through a
+    // `serde_json::Value` its keys would come out in alphabetical order); the
+    // pretty text for the user-visible files is this one with its lines broken.
+    let spec_json = compact_spec(&openapi_doc)?;
+    drop(openapi_doc);
     let (pretty, intact_outputs) =
-        write_pretty_outputs(&input.openapi_file_names, &openapi_doc, previous)?;
+        write_pretty_outputs(&input.openapi_file_names, &spec_json, previous)?;
     Ok(GeneratedOpenApi {
+        spec_json: serves_spec(input).then_some(spec_json),
         pretty,
         intact_outputs,
-        doc: serves_spec(input).then_some(openapi_doc),
     })
 }
 
@@ -357,20 +351,19 @@ pub(super) fn generate_openapi(
 /// outputs when they were all intact.
 type PrettyOutputs = (Option<(String, u64)>, Option<HashMap<String, u64>>);
 
-/// Serialise the pretty document (with its content hash) and write it to every
-/// `openapi.json` output; `None` when no output is configured. Outputs that
+/// Break the document's text `spec_json` into lines and write that (returned with
+/// its content hash) to every `openapi.json` output; `None` when no output is configured. Outputs that
 /// `previous` proves already hold it are not touched: their recorded
 /// fingerprints come back.
 fn write_pretty_outputs(
     openapi_file_names: &[String],
-    openapi_doc: &vespera_core::openapi::OpenApi,
+    spec_json: &str,
     previous: &PreviousOutputs<'_>,
 ) -> MacroResult<PrettyOutputs> {
     if openapi_file_names.is_empty() {
         return Ok((None, None));
     }
-    super::profile::bump(super::profile::Counter::SpecSerialize);
-    let json_pretty = serde_json::to_string_pretty(openapi_doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))?;
+    let json_pretty = pretty::pretty(spec_json);
     let hash = super::cache::hash_str(&json_pretty);
     if let Some(stored) = previous.output_fingerprints.filter(|stored| {
         previous.pretty_hash == Some(hash) && openapi_outputs_intact(openapi_file_names, stored)
@@ -650,9 +643,9 @@ pub(super) fn write_pretty_sidecar(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let fingerprint = write_sidecar_if_changed(&path, pretty).ok().flatten();
-    super::sidecar_write::prune_superseded(&path, &pretty_stem(tag));
-    fingerprint
+    write_sidecar(&path, &pretty_stem(tag), pretty)
+        .ok()
+        .flatten()
 }
 
 /// Write compact spec JSON to target dir for `include_str!` embedding.
@@ -684,7 +677,7 @@ pub(super) fn write_spec_for_embedding(
             )
         })?;
     }
-    let fingerprint = write_sidecar_if_changed(&spec_file, &json).map_err(|e| {
+    let fingerprint = write_sidecar(&spec_file, &embed_stem(tag), &json).map_err(|e| {
         syn::Error::new(
             Span::call_site(),
             format!(
@@ -694,7 +687,6 @@ pub(super) fn write_spec_for_embedding(
             ),
         )
     })?;
-    super::sidecar_write::prune_superseded(&spec_file, &embed_stem(tag));
     Ok(Some(EmbeddedSpecWrite {
         tokens: embed_tokens(&spec_file),
         fingerprint,

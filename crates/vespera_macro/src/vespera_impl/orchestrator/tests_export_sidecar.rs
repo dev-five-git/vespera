@@ -133,7 +133,9 @@ fn export_hit_trusts_the_include_copy_fingerprint(
         .expect("the spec is embedded");
     let content = std::fs::read_to_string(&include).unwrap();
     let cache = get_export_cache_path("IncludeApp", &folder, "");
-    crate::vespera_impl::cache::mark_cache_hit_probe(&cache);
+    // A hit keeps the metadata text, whatever it records in the header.
+    let text = std::fs::read_to_string(&cache).unwrap();
+    std::fs::write(&cache, format!("{text} ")).unwrap();
     match rewrite {
         Some(true) => std::fs::write(&include, format!("{content} ")).unwrap(),
         Some(false) => std::fs::write(&include, &content).unwrap(),
@@ -141,11 +143,6 @@ fn export_hit_trusts_the_include_copy_fingerprint(
     }
     crate::schema_macro::file_cache::bump_epoch();
     assert_eq!(expand(), first);
-    assert_eq!(
-        std::fs::read_to_string(&cache)
-            .unwrap()
-            .contains("hit_probe"),
-        hit
-    );
+    assert_eq!(std::fs::read_to_string(&cache).unwrap().ends_with(' '), hit);
     assert_eq!(std::fs::read_to_string(&include).unwrap(), content);
 }

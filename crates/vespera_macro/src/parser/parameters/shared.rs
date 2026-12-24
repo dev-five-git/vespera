@@ -2,17 +2,19 @@ use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
 
 use syn::Type;
-use vespera_core::schema::SchemaRef;
+use vespera_core::schema::{SchemaRef, SchemaType};
 
+use super::path::is_string_schema;
 use crate::{
     parser::schema::{
         SerdeSide, definition_key, extract_field_codec, extract_field_rename_for,
         extract_rename_all_for, extract_serde_skip_flags, extract_transparent, is_primitive_type,
-        nullable_schema_ref, rename_field, schema_attrs::extract_schema_constraints,
+        nullable_schema_ref, parse_enum_to_schema, peel, rename_field,
+        schema_attrs::{SchemaConstraints, extract_schema_constraints},
         single_emitted_field, strip_raw_prefix_owned, substitute_type,
-        wire_override::container_override_type,
+        wire_override::{container_override_type, field_documented_type},
     },
-    parser::type_groups::{strip_type_groups, unwrap_option},
+    parser::type_groups::unwrap_option,
     schema_macro::type_utils::is_primitive_like as utils_is_primitive_like,
 };
 
@@ -27,42 +29,6 @@ pub(super) fn convert_to_inline_schema(field_schema: SchemaRef, is_optional: boo
     field_schema
 }
 
-pub(super) fn is_known_type(
-    ty: &Type,
-    known_schemas: &HashSet<&str>,
-    struct_definitions: &HashMap<&str, &str>,
-) -> bool {
-    if is_primitive_type(ty) {
-        return true;
-    }
-
-    if let Type::Path(type_path) = ty {
-        // A segment-less path names no known type: report `false` rather than panic.
-        let Some(segment) = type_path.path.segments.last() else {
-            return false;
-        };
-        let ident_str = segment.ident.unraw().to_string();
-        if struct_definitions.contains_key(ident_str.as_str())
-            || known_schemas.contains(ident_str.as_str())
-        {
-            return true;
-        }
-
-        if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-            match ident_str.as_str() {
-                "Vec" | "HashSet" | "BTreeSet" | "Option" => {
-                    if let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first() {
-                        return is_known_type(inner_ty, known_schemas, struct_definitions);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    false
-}
-
 /// The struct named by `ty`'s last path segment, when `struct_definitions`
 /// holds it as a struct with **named** fields (see [`struct_definition`]).
 pub(super) fn named_struct_fields(
@@ -74,7 +40,8 @@ pub(super) fn named_struct_fields(
 }
 
 /// The struct named by `ty`'s last path segment, of any shape (named, tuple
-/// or unit), when `struct_definitions` holds it.
+/// or unit), when `struct_definitions` holds it. serde reads a `Box<T>` /
+/// `Arc<T>` / `Rc<T>` / `Cow<'_, T>` as the `T`, so they are looked through.
 ///
 /// A generic struct's field types are instantiated with `ty`'s type
 /// arguments (`Paged<Filter>` → `T` = `Filter`; a missing argument takes the
@@ -93,7 +60,7 @@ pub(super) fn struct_definition_keyed(
     ty: &Type,
     struct_definitions: &HashMap<&str, &str>,
 ) -> Option<(String, syn::ItemStruct)> {
-    let Type::Path(type_path) = strip_type_groups(ty) else {
+    let Type::Path(type_path) = peel(ty) else {
         return None;
     };
     let segment = type_path.path.segments.last()?;
@@ -272,19 +239,23 @@ pub(super) fn newtype_source(struct_item: &syn::ItemStruct) -> Option<Type> {
         return None;
     };
     let flags = extract_serde_skip_flags(&field.attrs);
-    let constraints = extract_schema_constraints(&field.attrs);
-    if flags.skip
-        || flags.skip_deserializing
-        || constraints.any_decides()
-        || extract_field_codec(&field.attrs).custom_for(SerdeSide::Deserialize)
-    {
+    if flags.skip || flags.skip_deserializing {
         return None;
     }
-    Some(
-        constraints
-            .value_type
-            .map_or_else(|| field.ty.clone(), |value_type| value_type.0),
-    )
+    read_as(field)
+}
+
+/// The type serde reads `field` as: its `#[schema(value_type = T)]`, else its
+/// own. `None` when its wire shape is not known (`#[schema(any)]`, a custom
+/// `deserialize_with`).
+fn read_as(field: &syn::Field) -> Option<Type> {
+    let constraints = extract_schema_constraints(&field.attrs);
+    if let Some(value_type) = constraints.value_type {
+        return Some(value_type.0);
+    }
+    let unknown = constraints.any_decides()
+        || extract_field_codec(&field.attrs).custom_for(SerdeSide::Deserialize);
+    (!unknown).then(|| field.ty.clone())
 }
 
 /// How many container `from` / `try_from` / `transparent` hops are followed
@@ -301,21 +272,21 @@ pub(super) fn deserialized_instead(struct_item: &syn::ItemStruct) -> Option<Type
         extract_transparent(&struct_item.attrs)
             .then(|| single_emitted_field(struct_item.fields.iter(), SerdeSide::Deserialize))
             .flatten()
-            .map(|field| field.ty.clone())
+            .and_then(read_as)
     })
 }
 
 /// `ty` with every container conversion / `transparent` hop followed: the
-/// type a `Query<ty>` / `Path<ty>` actually reads (`ty` itself when it is
-/// not such a struct).
+/// type a `Query<ty>` / `Path<ty>` actually reads (`ty` itself, without the
+/// pointers around it, when it is not such a struct).
 pub(super) fn deserialized_source(ty: &Type, struct_definitions: &HashMap<&str, &str>) -> Type {
-    let mut current = ty.clone();
+    let mut current = peel(ty).clone();
     for _ in 0..MAX_CONVERSION_DEPTH {
         match struct_definition(&current, struct_definitions)
             .as_ref()
             .and_then(deserialized_instead)
         {
-            Some(source) => current = source,
+            Some(source) => current = peel(&source).clone(),
             None => break,
         }
     }
@@ -333,6 +304,32 @@ pub(super) fn is_defined_struct(ty: &Type, struct_definitions: &HashMap<&str, &s
         .is_some_and(|definition| syn::parse_str::<syn::ItemStruct>(definition).is_ok())
 }
 
+/// Whether serde reads a `field` documented as `schema` from a string: all it is
+/// given below a `#[serde(flatten)]`, which buffers the values of a query string
+/// or a path as the text they are. An enum whose values are strings is, a number
+/// is not.
+pub(super) fn is_read_from_a_string(
+    schema: &SchemaRef,
+    field: &syn::Field,
+    constraints: &SchemaConstraints,
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> bool {
+    let string_enum = |ty: Type| {
+        let Type::Path(path) = peel(unwrap_option(peel(&ty))) else {
+            return None;
+        };
+        let key = definition_key(&path.path, |key| struct_definitions.contains_key(key))?;
+        let item = syn::parse_str(struct_definitions.get(key.as_str())?).ok()?;
+        let schema = parse_enum_to_schema(&item, known_schemas, struct_definitions);
+        Some(schema.schema_type == Some(SchemaType::String))
+    };
+    is_string_schema(schema)
+        || field_documented_type(field, constraints, SerdeSide::Deserialize)
+            .and_then(string_enum)
+            .unwrap_or(false)
+}
+
 /// The struct definition a documented field type names, for inlining the
 /// `$ref` its field schema carries. The definition is read from the type, not
 /// looked up by the ref's component name: `#[schema(name)]` may give another
@@ -343,40 +340,15 @@ pub(super) fn nested_struct_definition(
     ty: &Type,
     struct_definitions: &HashMap<&str, &str>,
 ) -> Option<syn::ItemStruct> {
-    let mut ty = unwrap_option(ty);
-    while let Some(inner) = transparent_pointer_inner(ty) {
-        ty = inner;
-    }
+    let ty = peel(unwrap_option(ty));
     let generic = matches!(
-        strip_type_groups(ty),
+        ty,
         Type::Path(type_path) if type_path.path.segments.last().is_some_and(|segment| !segment.arguments.is_none())
     );
     if generic {
         return None;
     }
     struct_definition(ty, struct_definitions)
-}
-
-/// The `T` of a `Box<T>` / `Arc<T>` / `Rc<T>` / `Cow<'_, T>`, which a schema
-/// reads through (see `parse_type_impl`).
-fn transparent_pointer_inner(ty: &Type) -> Option<&Type> {
-    let Type::Path(type_path) = strip_type_groups(ty) else {
-        return None;
-    };
-    let segment = type_path.path.segments.last()?;
-    let transparent = matches!(
-        segment.ident.unraw().to_string().as_str(),
-        "Box" | "Arc" | "Rc" | "Cow"
-    );
-    match &segment.arguments {
-        syn::PathArguments::AngleBracketed(args) if transparent => {
-            args.args.iter().find_map(|arg| match arg {
-                syn::GenericArgument::Type(inner) => Some(inner),
-                _ => None,
-            })
-        }
-        _ => None,
-    }
 }
 
 /// The container `rename_all` rule serde applies when DESERIALIZING — path
@@ -399,7 +371,7 @@ pub(super) fn serde_field_name(field: &syn::Field, rename_all: Option<&str>) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use rstest::rstest;
     use syn::Type;
@@ -429,64 +401,10 @@ mod tests {
         assert_eq!(utils_is_map_type(&ty), expected);
     }
 
-    #[rstest]
-    #[case("i32", HashSet::new(), HashMap::new(), true)]
-    #[case("User", HashSet::new(), {
-        let mut map = HashMap::new();
-        map.insert("User", "pub struct User { id: i32 }");
-        map
-    }, true)]
-    #[case("Product", {
-        let mut set = HashSet::new();
-        set.insert("Product");
-        set
-    }, HashMap::new(), true)]
-    #[case("Vec<i32>", HashSet::new(), HashMap::new(), true)]
-    #[case("Option<String>", HashSet::new(), HashMap::new(), true)]
-    #[case("UnknownType", HashSet::new(), HashMap::new(), false)]
-    fn known_type(
-        #[case] type_str: &str,
-        #[case] known_schemas: HashSet<&str>,
-        #[case] struct_definitions: HashMap<&str, &str>,
-        #[case] expected: bool,
-    ) {
-        let ty: Type = syn::parse_str(type_str).unwrap();
-        assert_eq!(
-            is_known_type(&ty, &known_schemas, &struct_definitions),
-            expected
-        );
-    }
-
     #[test]
-    fn known_type_empty_segments() {
-        use syn::punctuated::Punctuated;
-
-        let ty = Type::Path(syn::TypePath {
-            attrs: Vec::new(),
-            qself: None,
-            path: syn::Path {
-                leading_colon: None,
-                segments: Punctuated::new(),
-            },
-        });
-        assert!(!is_known_type(&ty, &HashSet::new(), &HashMap::new()));
-    }
-
-    #[test]
-    fn known_type_non_path_type_is_false() {
+    fn a_tuple_is_no_defined_struct() {
         let ty: Type = syn::parse_str("(i32, String)").unwrap();
-        assert!(!is_known_type(&ty, &HashSet::new(), &HashMap::new()));
         assert!(!is_defined_struct(&ty, &HashMap::new()));
-    }
-
-    #[test]
-    fn known_type_non_vec_option_generic() {
-        let known_schemas = HashSet::new();
-        let struct_definitions = HashMap::new();
-        let ty: Type = syn::parse_str("Box<i32>").unwrap();
-        assert!(!is_known_type(&ty, &known_schemas, &struct_definitions));
-        let ty: Type = syn::parse_str("Result<i32, String>").unwrap();
-        assert!(!is_known_type(&ty, &known_schemas, &struct_definitions));
     }
 
     #[test]
@@ -596,7 +514,8 @@ mod tests {
     #[case::option_box("Option<Box<Inner>>", true)]
     #[case::cow_lifetime_first("Cow<'static, Inner>", true)]
     #[case::generic_instance("Page<Inner>", false)]
-    #[case::reference("&Inner", false)]
+    #[case::reference("&Inner", true)]
+    #[case::no_path("(Inner, u8)", false)]
     #[case::unknown("Missing", false)]
     fn nested_struct_definition_reads_the_documented_type(#[case] src: &str, #[case] found: bool) {
         let definitions = HashMap::from([("Inner", "struct Inner { a: u8 }")]);

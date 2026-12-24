@@ -5,7 +5,7 @@ expression: "prettyplease::unparse(&file)"
 #[derive(serde::Serialize, vespera::Schema)]
 #[serde(transparent)]
 #[schema(ref = "UserInArticle", nullable)]
-struct __Vespera15_ArticleResponse_user_Relation(pub Option<UserInArticle>);
+pub(crate) struct __Vespera15_ArticleResponse_user_Relation(pub Option<UserInArticle>);
 impl Clone for __Vespera15_ArticleResponse_user_Relation {
     fn clone(&self) -> Self {
         Self(
@@ -44,14 +44,14 @@ impl ::core::default::Default for __Vespera15_ArticleResponse_user_Proxy {
     }
 }
 impl<'de> serde::Deserialize<'de> for __Vespera15_ArticleResponse_user_Relation {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let proxy = <Option<
             __Vespera15_ArticleResponse_user_Proxy,
         > as serde::Deserialize>::deserialize(deserializer)?;
-        Ok(
+        ::core::result::Result::Ok(
             Self(
                 proxy
                     .map(|proxy| UserInArticle {
@@ -69,9 +69,9 @@ for __Vespera15_ArticleResponse_user_Relation {
         Self(
             source
                 .map(|source| UserInArticle {
-                    id: source.id.clone(),
+                    id: source.id,
                     #[cfg(test)]
-                    name: source.name.clone(),
+                    name: source.name,
                 }),
         )
     }

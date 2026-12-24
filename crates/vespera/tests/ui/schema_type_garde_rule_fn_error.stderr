@@ -1,5 +1,17 @@
 error[E0425]: cannot find value `LIMIT` in this scope
   --> tests/ui/schema_type_garde_rule_fn_error.rs:10:52
    |
+ 8 |     #[derive(serde::Deserialize, vespera::Schema, garde::Validate)]
+   |                                  --------------- in this derive macro
+ 9 |     pub struct Src {
+10 |         #[garde(custom(|v: &usize, _: &()| if *v < LIMIT { Ok(()) } else { Err(garde::Error::new("over")) }))]
+   |                                                    ^^^^^ not found in this scope
+
+error[E0425]: cannot find value `LIMIT` in this scope
+  --> tests/ui/schema_type_garde_rule_fn_error.rs:10:52
+   |
+ 8 |     #[derive(serde::Deserialize, vespera::Schema, garde::Validate)]
+   |                                                   --------------- in this derive macro
+ 9 |     pub struct Src {
 10 |         #[garde(custom(|v: &usize, _: &()| if *v < LIMIT { Ok(()) } else { Err(garde::Error::new("over")) }))]
    |                                                    ^^^^^ not found in this scope

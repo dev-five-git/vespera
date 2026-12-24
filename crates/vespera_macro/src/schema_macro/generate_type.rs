@@ -10,8 +10,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 
 use super::defaults::{gate_sea_orm_defaults, generate_sea_orm_default_attrs_in};
-use super::field_attrs::carried_field_attrs;
-use super::file_cache;
+use super::field_attrs::{carried_field_attrs, hoist_cfg_attr_cfgs};
 use super::file_lookup::call_site_module;
 use super::from_model::{
     FieldMapping, generate_from_model_with_relations, source_column_read, source_field_named,
@@ -30,15 +29,19 @@ use super::module_scope::readable_from;
 use super::module_scope::segment_ident as field_ident;
 use super::same_file_override::maybe_generate_same_file_relation_override;
 use super::seaorm::{
-    RelationFieldInfo, convert_relation_type_to_schema_with_info, convert_type_with_chrono,
-    has_sea_orm_database_default, has_sea_orm_primary_key, primary_key_count,
+    RelationFieldInfo, SeaOrmAttrs, convert_relation_type_to_schema_with_info,
+    convert_type_with_chrono, has_sea_orm_database_default, has_sea_orm_primary_key,
+    primary_key_count,
 };
 use super::transformation::{
-    OptionWrap, build_partial_config, build_rename_map, container_serde_attrs, dto_renaming,
-    extract_doc_attrs, extract_form_data_attrs, field_form_name, field_serde_attrs,
-    renamed_field_serde_rename, reroot_serde_paths, should_skip_field, should_wrap_in_option,
+    OptionWrap, build_partial_config, build_rename_map, camel_case_pin, container_serde_attrs,
+    dto_renaming, extract_doc_attrs, extract_form_data_attrs, field_form_name, field_serde_attrs,
+    renamed_field_serde_rename, should_skip_field, should_wrap_in_option,
 };
-use super::type_utils::{extract_module_path, extract_type_name, is_option_type, is_seaorm_model};
+use super::type_utils::{
+    ModuleTypes, SeaOrmRelationKind, extract_module_path, extract_type_name, is_seaorm_model,
+    seaorm_relation_kind,
+};
 use super::validation::{SpannedSource, extract_source_field_names};
 use crate::metadata::StructMetadata;
 use crate::parser::schema::SerdeSide;
@@ -47,7 +50,8 @@ use crate::parser::strip_raw_prefix_owned;
 /// Generate a new struct type from an existing type with field filtering
 ///
 /// Returns (`TokenStream`, Option<StructMetadata>) where the metadata is returned
-/// when a custom `name` is provided (for direct registration in `SCHEMA_STORAGE`).
+/// for an `ignore`d type with a custom `name` (for direct registration in
+/// `SCHEMA_STORAGE`: any other type is registered by its own derive, or not at all).
 #[allow(clippy::too_many_lines)]
 pub fn generate_schema_type_code(
     input: &SchemaTypeInput,
@@ -63,20 +67,26 @@ pub fn generate_schema_type_code(
         )?;
     }
 
+    // The module the DTO is emitted in (`None` unknown): a `From` reading a
+    // field it cannot see is not emitted.
+    let call_site = call_site_module();
     // SCHEMA_STORAGE first (no file I/O), else a file lookup (e.g. a SeaORM
     // Model); the defining module overrides the path as written.
-    let (struct_def, defined_in) =
-        resolve::resolve_source(input, &source_type_name, schema_storage)?;
+    let (struct_def, defined_in) = resolve::resolve_source(
+        input,
+        &source_type_name,
+        schema_storage,
+        call_site.as_deref(),
+    )?;
     let source_module_path = defined_in.unwrap_or_else(|| extract_module_path(&input.source_type));
 
     // Parse the struct definition
-    let mut parsed_struct: syn::ItemStruct =
-        file_cache::parse_struct_cached(&struct_def.definition).map_err(|e| {
-            syn::Error::new_spanned(
-                &input.source_type,
-                format!("failed to parse struct definition for `{source_type_name}`: {e}"),
-            )
-        })?;
+    let mut parsed_struct = super::parse_stored(
+        &struct_def.definition,
+        &input.source_type,
+        &source_type_name,
+        "schema_type!",
+    )?;
     // A tuple / unit source has no field names to pick, rename or carry:
     // the DTO used to come out empty (and its `From` dropped every value).
     if !matches!(parsed_struct.fields, syn::Fields::Named(_)) {
@@ -87,12 +97,13 @@ pub fn generate_schema_type_code(
             ),
         ));
     }
-    // The module the DTO is emitted in (`None` unknown): a `From` reading a
-    // field it cannot see is not emitted.
-    let call_site = call_site_module();
+    // A word the source's text does not have names no attribute of a field:
+    // the fields are then not asked for one.
+    let has = |word: &str| struct_def.definition.contains(word);
+    let (has_garde, has_cfg) = (has("garde"), has("cfg"));
     // A `custom(..)` rule the source's `#[derive(Schema)]` wrote a hidden
     // function for is named, not copied (marked before any pass reads it).
-    let custom_rules = has_custom_rule(&parsed_struct.fields);
+    let custom_rules = has_garde && has_custom_rule(&parsed_struct.fields);
     let naming = field_sets::RuleFnNaming::new(
         input,
         &source_module_path,
@@ -109,18 +120,22 @@ pub fn generate_schema_type_code(
             &source_module_path,
             &|field| naming.of(field),
         );
-    super::instantiate::name_self_in_types(&mut parsed_struct);
+    // The two walks over every type and attribute that spell `Self` out: only
+    // for a source whose text has one.
+    let names_self = has("Self");
+    if names_self {
+        super::instantiate::name_self_in_types(&mut parsed_struct);
+    }
     // A generic source takes the call's type arguments (`Page<User>`).
-    let generic_fields: Vec<syn::Type> = parsed_struct
-        .fields
-        .iter()
-        .map(|field| field.ty.clone())
-        .collect();
     let (mut parsed_struct, bindings) =
-        instantiate_with_bindings(&parsed_struct, &input.source_type, "schema_type!")?;
-    let self_path = self_path(&parsed_struct.ident, bindings.as_ref(), &source_module_path);
-    super::transformation::name_self_in_paths(&mut parsed_struct, &self_path);
-    super::field_attrs::hoist_cfg_attr_cfgs(&mut parsed_struct);
+        instantiate_with_bindings(parsed_struct, &input.source_type, "schema_type!")?;
+    if names_self {
+        let self_path = self_path(&parsed_struct.ident, bindings.as_ref(), &source_module_path);
+        super::transformation::name_self_in_paths(&mut parsed_struct, &self_path);
+    }
+    if has_cfg {
+        hoist_cfg_attr_cfgs(&mut parsed_struct);
+    }
     let garde = GardeSource::of(&source_module_path, &parsed_struct);
 
     // Extract all field names from source struct for validation
@@ -181,6 +196,7 @@ pub fn generate_schema_type_code(
 
     // Generate new struct with filtered fields
     let new_type_name = &input.new_type;
+    let dto_name = strip_raw_prefix_owned(new_type_name.to_string());
     // Pre-size the two dense per-field codegen vectors from the source field
     // count (the sparser relation / inline / default / override vectors stay
     // `Vec::new()`: most structs have neither).
@@ -204,22 +220,15 @@ pub fn generate_schema_type_code(
     // The same fields as `field_tokens`, but always with their `#[schema]`
     // attributes: the registered metadata feeds the OpenAPI document even
     // when `ignore` leaves the emitted struct without a `Schema` derive.
-    // (`None` for a field the build's `#[cfg]` removes.)
-    let mut metadata_field_tokens: Vec<Option<TokenStream>> = Vec::with_capacity(field_capacity);
+    // (`None` for a field the build's `#[cfg]` removes.) Built only for the
+    // type that is registered here: an `ignore`d one with a `name`.
     let schema_derived = !input.ignore_schema;
+    let registers = !schema_derived && input.schema_name.is_some();
+    let mut metadata_field_tokens: Vec<Option<TokenStream>> = Vec::with_capacity(field_capacity);
     // A source field with `#[garde(..)]` makes the DTO derive
     // `garde::Validate`; every other field then needs `#[garde(skip)]`.
-    // Only a direct `#[garde]` or one inside a `cfg_attr` sets it, so the
-    // full attribute carry (clone, quote, `cfg_attr` parse) runs only for a
-    // field with a `cfg_attr`.
-    let any_garde = parsed_struct.fields.iter().any(|field| {
-        field.attrs.iter().any(|attr| attr.path().is_ident("garde"))
-            || (field
-                .attrs
-                .iter()
-                .any(|attr| attr.path().is_ident("cfg_attr"))
-                && carried_field_attrs(&field.attrs, schema_derived, garde.field(), false).garde)
-    });
+    let fields = &parsed_struct.fields;
+    let any_garde = has_garde && field_sets::any_garde(fields);
     // A carried `#[deprecated]` field: the struct (and so its serde
     // derives) `#[allow(deprecated)]`.
     let mut any_deprecated = false;
@@ -235,9 +244,8 @@ pub fn generate_schema_type_code(
     let mut garde_peer_refs: Vec<PeerRef> = Vec::new();
     // `#[cfg]` twins (their helpers are named by field index) and the fields
     // `partial` wraps in `Option`.
-    let twin_names = field_sets::twin_names(&parsed_struct.fields);
-    let wrapped_fields =
-        field_sets::wrapped_fields(&parsed_struct.fields, partial_all, &partial_set);
+    let twin_names = field_sets::twin_names(fields, source_field_names.len());
+    let wrapped_fields = field_sets::wrapped_fields(input, fields, any_garde, &partial_set);
     let mut all_readable = true;
     // A source container default fills a missing `Vec` part itself (the
     // Multipart derive reads the container's value, not `[]`).
@@ -249,8 +257,10 @@ pub fn generate_schema_type_code(
     let mut container_vec_fields: Vec<(usize, TokenStream, Option<TokenStream>)> = Vec::new();
 
     if let syn::Fields::Named(fields_named) = &parsed_struct.fields {
-        let pk_count = primary_key_count(&parsed_struct.fields);
-        for (field_index, field) in fields_named.named.iter().enumerate() {
+        let sea_orm = SeaOrmAttrs::of_fields(fields);
+        let pk_count = || primary_key_count(&struct_def.definition, fields, &sea_orm);
+        let source_types = ModuleTypes::of(&source_module_path, call_site.as_deref());
+        for (field_index, (field, sea_orm)) in fields_named.named.iter().zip(&sea_orm).enumerate() {
             let rust_field_name = field.ident.as_ref().map_or_else(
                 || "unknown".to_string(),
                 |i| strip_raw_prefix_owned(i.to_string()),
@@ -263,8 +273,8 @@ pub fn generate_schema_type_code(
 
             // Apply omit_default: skip fields with sea_orm(default_value / default_expr) or sea_orm(primary_key)
             if input.omit_default
-                && (has_sea_orm_database_default(&field.attrs)
-                    || has_sea_orm_primary_key(&field.attrs, &field.ty, pk_count))
+                && (has_sea_orm_database_default(sea_orm)
+                    || has_sea_orm_primary_key(sea_orm, &field.ty, &pk_count))
             {
                 dropped.insert(
                     rust_field_name,
@@ -273,8 +283,14 @@ pub fn generate_schema_type_code(
                 continue;
             }
 
+            // The field's conditions. A field the build's `#[cfg]` removes is
+            // never read: it is no relation, blocks nothing and is absent from
+            // the metadata.
+            let cfgs = assignments::conditions(&field.attrs, has_cfg);
+            let removed = super::cfg_eval::statically_inactive(&cfgs);
             // Check if this is a SeaORM relation type
-            let is_relation = field_sets::is_live_relation(field);
+            let relation_kind = seaorm_relation_kind(&field.ty).filter(|_| !removed);
+            let is_relation = relation_kind.is_some();
 
             // In multipart mode, skip ALL relation fields (multipart forms can't represent nested objects)
             if input.multipart && is_relation {
@@ -285,9 +301,20 @@ pub fn generate_schema_type_code(
             if is_relation {
                 relation_names.insert(rust_field_name.clone());
             }
+            // HasMany (reverse references) are excluded by default: only an
+            // explicit `pick` includes one.
+            if relation_kind == Some(SeaOrmRelationKind::HasMany)
+                && !pick_set.contains(&rust_field_name)
+            {
+                dropped.insert(
+                    rust_field_name,
+                    "a HasMany relation is only included when `pick`ed",
+                );
+                continue;
+            }
             // The field's `#[cfg]`, repeated on its helpers and assignments,
             // and the name its helpers are generated under.
-            let field_cfg = assignments::field_cfg(&field.attrs);
+            let field_cfg = quote! { #(#cfgs)* };
             let helper_key = if twin_names.contains(&rust_field_name) {
                 helper_key::twin_helper_key(&parsed_struct.fields, &rust_field_name, field_index)
             } else {
@@ -295,11 +322,12 @@ pub fn generate_schema_type_code(
             };
             // Get field components, applying partial wrapping if needed
             let original_ty = &field.ty;
+            let is_option = field_sets::is_optional(field, input.multipart);
             let should_wrap_option = should_wrap_in_option(
                 &rust_field_name,
                 partial_all,
                 &partial_set,
-                is_option_type(original_ty),
+                is_option,
                 is_relation,
             );
             // `T` of a field `partial` wrapped into `Option<T>`.
@@ -318,17 +346,7 @@ pub fn generate_schema_type_code(
                             field.ident.clone().unwrap(),
                         )
                     {
-                        // NEW RULE: HasMany (reverse references) are excluded by default
-                        // They can only be included via explicit `pick`
                         if rel_info.relation_type == "HasMany" {
-                            // HasMany is only included if explicitly picked
-                            if !pick_set.contains(&rust_field_name) {
-                                dropped.insert(
-                                    rust_field_name,
-                                    "a HasMany relation is only included when `pick`ed",
-                                );
-                                continue;
-                            }
                             // When HasMany IS picked, generate inline type with ALL relations stripped
                             if let Some(inline_type) = generate_inline_relation_type_no_relations(
                                 new_type_name,
@@ -342,10 +360,7 @@ pub fn generate_schema_type_code(
                                     .push(assignments::gate_items(&field_cfg, inline_type_def));
 
                                 let inline_type_name = &inline_type.type_name;
-                                rel_info.inline_type_info = Some((
-                                    inline_type.type_name.clone(),
-                                    inline_type.field_names(),
-                                ));
+                                rel_info.inline_type_info = Some(inline_type.construction());
 
                                 let inline_field_ty = quote! { Vec<#inline_type_name> };
                                 (Box::new(inline_field_ty), Some(rel_info))
@@ -385,7 +400,7 @@ pub fn generate_schema_type_code(
                             // Check for circular references and potentially use inline type
                             if let Some(inline_type) = generate_inline_relation_type(
                                 new_type_name,
-                                &rel_info,
+                                &mut rel_info,
                                 &source_module_path,
                                 input.schema_name.as_deref(),
                             ) {
@@ -397,11 +412,7 @@ pub fn generate_schema_type_code(
 
                                 // Use inline type instead of direct schema reference
                                 let inline_type_name = &inline_type.type_name;
-                                // Store inline type info
-                                rel_info.inline_type_info = Some((
-                                    inline_type.type_name.clone(),
-                                    inline_type.field_names(),
-                                ));
+                                rel_info.inline_type_info = Some(inline_type.construction());
 
                                 // Generate field type using inline type
                                 let inline_field_ty = if rel_info.is_optional {
@@ -439,10 +450,8 @@ pub fn generate_schema_type_code(
                     // arguments are inserted: they are written at the call
                     // site, not in the source module.
                     let converted_ty = bindings.as_ref().map_or_else(
-                        || convert_type_with_chrono(original_ty, &source_module_path),
-                        |bindings| {
-                            bindings.field_type(&generic_fields[field_index], &source_module_path)
-                        },
+                        || convert_type_with_chrono(original_ty, &source_types),
+                        |bindings| bindings.field_type(field_index, &source_module_path),
                     );
                     if should_wrap_option {
                         wrapped_inner_ty = Some(converted_ty.clone());
@@ -457,9 +466,8 @@ pub fn generate_schema_type_code(
             relation_fields.extend(relation_info);
             // `pub(super)` / `pub(in ..)` name source-relative modules.
             let vis = assignments::dto_visibility(&field.vis);
-            // A field the build's `#[cfg]` removes is never read, so it blocks nothing.
             all_readable &= relation.is_some()
-                || super::cfg_eval::compiled_out(&field.attrs)
+                || removed
                 || readable_from(&field.vis, &source_module_path, call_site.as_deref());
             let source_field_ident: syn::Ident = field.ident.clone().unwrap();
             // A `rename`d field gets the new name; the wire name stays.
@@ -476,7 +484,7 @@ pub fn generate_schema_type_code(
                 carried = carried.for_option_wrap(&|name| wrapped_fields.contains(name));
             }
             // A `#[cfg]`-removed field's peer rules are never checked.
-            if carried.garde && !super::cfg_eval::compiled_out(&field.attrs) {
+            if carried.garde && !removed {
                 let peers = carried.rename_garde_peers(&rename_map).into_iter();
                 garde_peer_refs.extend(peers.map(|(peer, matches)| PeerRef {
                     field: rust_field_name.clone(),
@@ -486,11 +494,7 @@ pub fn generate_schema_type_code(
                 }));
             }
             if rule_fns {
-                // The field's type before `partial` wraps it: what garde hands a rule.
-                let plain: &dyn quote::ToTokens =
-                    wrapped_inner_ty.as_ref().map_or(&*field_ty, |ty| ty);
-                let source = &input.source_type;
-                name_rule_fns(&mut carried.other, source, &source_field_ident, plain);
+                name_rule_fns(&mut carried.other, &input.source_type, &source_field_ident);
             }
             any_deprecated |= carried.deprecated;
             let cfg_serde = carried.cfg_serde_attrs();
@@ -566,57 +570,39 @@ pub fn generate_schema_type_code(
                 // ORM-specific attributes the DTO must not).
                 // The DTO name's length leads the helper name (R48-SM1-L1):
                 // `Order_item` + `id` and `Order` + `item_id` must not share one.
-                let dto_name = strip_raw_prefix_owned(new_type_name.to_string());
-                let adapter_prefix =
-                    format!("__vespera_{}_{dto_name}_{helper_key}", dto_name.len());
+                let adapter_prefix = wrapped_inner_ty.as_ref().map_or_else(String::new, |_| {
+                    format!("__vespera_{}_{dto_name}_{helper_key}", dto_name.len())
+                });
                 let wrap = wrapped_inner_ty.as_ref().map(|inner_ty| OptionWrap {
                     adapter_prefix: &adapter_prefix,
                     inner_ty,
                 });
                 let (serde_field_attrs, adapters) = field_serde_attrs(
-                    &reroot_serde_paths(&field.attrs, &source_module_path),
+                    &field.attrs,
+                    Some(&source_module_path),
                     wrap.as_ref(),
                     renamed,
                 );
-                codec_adapters.push(assignments::gate_items(&field_cfg, adapters));
-                // A `cfg_attr` codec of a `partial` field: the same `Option`
-                // adapters as an unconditional codec, gated by its predicate, so
-                // the DTO serializes like its source whenever the codec is on.
-                let mut codec_attrs: Vec<TokenStream> = Vec::new();
-                if let Some(inner_ty) = wrapped_inner_ty.as_ref() {
-                    for (index, (predicate, metas)) in carried.cfg_codecs.iter().enumerate() {
-                        let attr: syn::Attribute = syn::parse_quote!(#[serde(#(#metas),*)]);
-                        let codec_prefix = format!("{adapter_prefix}_c{index}");
-                        let codec_wrap = OptionWrap {
-                            adapter_prefix: &codec_prefix,
-                            inner_ty,
-                        };
-                        let (codec_serde, codec_adapter) =
-                            field_serde_attrs(&[attr], Some(&codec_wrap), renamed);
-                        let gate = quote! { #[cfg(#predicate)] };
-                        codec_adapters.push(assignments::gate_items(&gate, codec_adapter));
-                        codec_attrs.extend(codec_serde.into_iter().filter_map(|serde_attr| {
-                            let attr =
-                                syn::parse::Parser::parse2(syn::Attribute::parse_outer, serde_attr)
-                                    .ok()?
-                                    .pop()?;
-                            let tokens = attr.meta.require_list().ok()?.tokens.clone();
-                            Some(quote! { #[cfg_attr(#predicate, serde(#tokens))] })
-                        }));
-                    }
+                if !adapters.is_empty() {
+                    codec_adapters.push(assignments::gate_items(&field_cfg, adapters));
                 }
+                let codec_attrs = wrap.as_ref().map_or_else(Vec::new, |wrap| {
+                    let codecs = &carried.cfg_codecs;
+                    codecs::conditional_codecs(codecs, wrap, renamed, &mut codec_adapters)
+                });
 
                 // Generate serde default + schema(default) from sea_orm(default_value) or primary_key
                 // Handles literal defaults, SQL function defaults, and implicit auto-increment
                 let mut field_defaults = Vec::new();
                 let generated = generate_sea_orm_default_attrs_in(
                     &field.attrs,
+                    sea_orm,
                     new_type_name,
                     &helper_key,
                     original_ty,
                     &field_ty,
-                    should_wrap_option || is_option_type(original_ty),
-                    pk_count,
+                    should_wrap_option || is_option,
+                    &pk_count,
                     &source_module_path,
                     &mut field_defaults,
                 );
@@ -641,9 +627,16 @@ pub fn generate_schema_type_code(
                 // The JSON key of a renamed field stays the source's: its
                 // explicit serde rename, else rename_all applied to the
                 // SOURCE name (`serde_field_attrs` already dropped `rename`).
-                let rename_attr = new_name.map(|_| {
-                    renamed_field_serde_rename(&field.attrs, &rust_field_name, &rename_all)
-                });
+                let rename_attr = if new_name.is_some() {
+                    let attrs = &field.attrs;
+                    Some(renamed_field_serde_rename(
+                        attrs,
+                        &rust_field_name,
+                        &rename_all,
+                    ))
+                } else {
+                    camel_case_pin(&rust_field_name, &field.attrs, &rename_all)
+                };
 
                 field_tokens.push(quote! {
                     #(#doc_attrs)*
@@ -657,31 +650,33 @@ pub fn generate_schema_type_code(
                     #vis #dto_field_ident: #field_ty
                 });
             }
-            live_fields += usize::from(!super::cfg_eval::compiled_out(&field.attrs));
+            live_fields += usize::from(!removed);
             field_mappings.push(FieldMapping {
+                index: field_index,
                 new_ident: dto_field_ident,
                 source_ident: source_field_ident,
                 wrapped: should_wrap_option,
                 relation,
                 cfg: field_cfg,
-                cfg_undecided: super::cfg_eval::undecided_cfg(&field.attrs),
-                removed: super::cfg_eval::compiled_out(&field.attrs),
+                cfg_undecided: super::cfg_eval::undecided_cfg(&cfgs),
+                removed,
             });
-            // A field the build's `#[cfg]` removes is absent from the
-            // registered metadata too: nothing downstream reads field cfgs.
-            let live = !super::cfg_eval::compiled_out(&field.attrs);
-            let emitted = field_tokens.last().cloned().unwrap_or_default();
-            metadata_field_tokens.push(live.then(|| quote! { #metadata_only #emitted }));
+            let metadata = |field: Option<&TokenStream>| {
+                (registers && !removed).then(|| quote! { #metadata_only #field })
+            };
+            metadata_field_tokens.push(metadata(field_tokens.last()));
             if let Some(twin) = container_vec_twin {
-                let metadata = live.then(|| quote! { #metadata_only #twin });
+                let metadata = metadata(Some(&twin));
                 container_vec_fields.push((field_tokens.len() - 1, twin, metadata));
             }
         }
     }
+    let emitted = checks::emitted_source_names(&field_mappings);
     checks::check_emitted(
         input,
         partial_fields_to_validate,
         &checks::Emitted {
+            names: &emitted,
             dropped: &dropped,
             relation_names: &relation_names,
             used_adapters: &used_adapters,
@@ -691,7 +686,6 @@ pub fn generate_schema_type_code(
         &at,
         &source_type_name,
     )?;
-    let emitted = checks::emitted_source_names(&field_mappings);
     checks::check_transparent(&parsed_struct.attrs, input, live_fields)?;
     let peer_context = PeerContext {
         source_fields: &source_field_names,
@@ -701,8 +695,11 @@ pub fn generate_schema_type_code(
         dropped: &dropped,
         wrapped: &wrapped_fields,
     };
-    checks::check_serde_paths(&parsed_struct.fields, &peer_context, &source_module_path)?;
-    checks::check_field_garde_paths(&parsed_struct.fields, &peer_context, garde.field())?;
+    let (module, site) = (source_module_path.as_slice(), call_site.as_deref());
+    checks::check_serde_paths(fields, &field_mappings, module, site)?;
+    if any_garde {
+        checks::check_field_garde_paths(fields, &field_mappings, garde.field(), site)?;
+    }
     check_garde_peers(&garde_peer_refs, &peer_context, &at)?;
     // Add new fields from `add` parameter
     let add_garde_skip = any_garde.then(|| quote! { #[garde(skip)] });
@@ -711,13 +708,15 @@ pub fn generate_schema_type_code(
         // A bare `Vec` part reads "no parts" as `[]` (as a source one does).
         let vec_default = (input.multipart && crate::multipart_impl::is_vec_type(field_ty))
             .then(|| quote! { #[form_data(default)] });
+        let pin = camel_case_pin(field_name, &[], &rename_all).filter(|_| !input.multipart);
         let field = quote! {
             #add_garde_skip
             #vec_default
+            #pin
             pub #field_ident: #field_ty
         };
-        field_tokens.push(field.clone());
-        metadata_field_tokens.push(Some(field));
+        metadata_field_tokens.push(registers.then(|| field.clone()));
+        field_tokens.push(field);
     }
 
     // Build derive list
@@ -781,8 +780,8 @@ pub fn generate_schema_type_code(
     // readable from the call site (a private field of another module is
     // E0616; the `From` is left out instead).
     let buildable = input.add.is_none() && !has_relation_fields && all_readable;
-    checks::check_container_default_path(&parsed_struct.attrs, buildable, &source_module_path)?;
-    checks::check_container_garde_path(&parsed_struct.attrs, any_garde, garde.container())?;
+    checks::check_container_default_path(&parsed_struct.attrs, buildable, module, site)?;
+    checks::check_container_garde_path(&parsed_struct.attrs, any_garde, garde.container(), site)?;
 
     // In multipart mode, skip From and from_model impls entirely
     let source_type: &syn::Type = &input.source_type;
@@ -838,15 +837,16 @@ pub fn generate_schema_type_code(
     // modes keep a source container `#[serde(default)]` as a DTO-building fn.
     let multipart_rename_all_attr =
         (!multipart_raw_names).then(|| quote! { #[serde(rename_all = #effective_rename_all)] });
-    let default_assignments =
-        buildable.then(|| assignments::source_field_assignments(&field_mappings, true));
+    let default_assignments: multipart_carry::Assignments<'_> =
+        &|| assignments::source_field_assignments(&field_mappings, true);
+    let default_assignments = buildable.then_some(default_assignments);
     let (container_attrs, container_default_fn) = if input.multipart {
         let carry = multipart_carry::container(
             &parsed_struct.attrs,
             &source_module_path,
             source_type,
             new_type_name,
-            default_assignments.as_deref(),
+            default_assignments,
         );
         let container_carry = carry.attrs;
         // The container default is not carried: the bare `Vec` parts it
@@ -870,7 +870,7 @@ pub fn generate_schema_type_code(
             &source_module_path,
             source_type,
             new_type_name,
-            default_assignments.as_deref(),
+            default_assignments,
         );
         let default_attr = carry.attrs;
         (
@@ -884,7 +884,7 @@ pub fn generate_schema_type_code(
     };
 
     // Generate the new struct (with inline types for circular relations first)
-    let generated_tokens: proc_macro2::TokenStream = if input.multipart {
+    let mut generated_tokens: proc_macro2::TokenStream = if input.multipart {
         // Multipart mode: derive Multipart instead of serde
         quote! {
             #(#inline_type_definitions)*
@@ -937,8 +937,8 @@ pub fn generate_schema_type_code(
     // This ensures the schema appears in OpenAPI even when `ignore` is set.
     // The definition is the emitted struct without its derives: the docs
     // (schema description) and the same container attributes.
-    let mut own_fns = TokenStream::new();
-    let metadata = input.schema_name.as_ref().map(|custom_name| {
+    let registered = input.schema_name.as_ref().filter(|_| registers);
+    let metadata = registered.map(|custom_name| {
         let metadata_fields = metadata_field_tokens.iter().flatten();
         let struct_def = quote! {
             #(#struct_doc_attrs)*
@@ -951,19 +951,22 @@ pub fn generate_schema_type_code(
         let mut metadata =
             crate::schema_impl::named_type_metadata(custom_name, new_type_name, definition);
         if rule_fns {
-            (own_fns, metadata.rule_fns) = naming.own_fns(input, struct_def);
+            let (own_fns, recorded) = naming.own_fns(input, struct_def);
+            generated_tokens.extend(own_fns);
+            metadata.rule_fns = recorded;
         }
         metadata
     });
 
-    Ok((quote!(#generated_tokens #own_fns), metadata))
+    Ok((generated_tokens, metadata))
 }
 
 pub(super) mod assignments;
 
 mod checks;
+mod codecs;
 mod field_sets;
-mod helper_key;
+pub(super) mod helper_key;
 mod multipart_carry;
 mod params;
 mod resolve;

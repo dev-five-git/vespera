@@ -7,8 +7,8 @@ impl TestSchema {
     pub async fn from_model(
         __vespera_model: Model,
         __vespera_db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, sea_orm::DbErr> {
-        Ok(Self {
+    ) -> ::core::result::Result<Self, sea_orm::DbErr> {
+        ::core::result::Result::Ok(Self {
             id: __vespera_model.id,
             unknown: Default::default(),
         })

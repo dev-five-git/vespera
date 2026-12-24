@@ -203,6 +203,7 @@ struct TestEntry {
     file_path: Option<String>,
     payload: &'static str,
     scope: Option<&'static str>,
+    macro_call: Option<u32>,
 }
 
 impl SourceIdentified for TestEntry {
@@ -215,6 +216,9 @@ impl SourceIdentified for TestEntry {
     fn scope(&self) -> Option<&str> {
         self.scope
     }
+    fn macro_call(&self) -> Option<u32> {
+        self.macro_call
+    }
 }
 
 static TEST_STORAGE: CrateStorage<TestEntry> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -225,6 +229,7 @@ fn entry(fn_name: &str, file_path: &str, payload: &'static str) -> TestEntry {
         file_path: Some(file_path.to_string()),
         payload,
         scope: None,
+        macro_call: None,
     }
 }
 
@@ -276,6 +281,40 @@ fn register_replaces_same_fn_with_separator_equivalent_path() {
     );
 
     assert_eq!(payloads_for("__replace_me"), vec!["after"]);
+}
+
+/// The functions of two macro calls are two while nothing tells where the calls are.
+/// In the end the last one of a name, file and known scope is left, as of a function
+/// expanded twice.
+#[test]
+fn entries_of_two_macro_calls_stay_until_they_are_merged() {
+    let of_call =
+        |call: Option<u32>, scope: Option<&'static str>, payload: &'static str| TestEntry {
+            macro_call: call,
+            scope,
+            ..entry("__two_calls", "C:/vespera/macros.rs", payload)
+        };
+    for entry in [
+        of_call(Some(1), Some(""), "first"),
+        of_call(None, Some(""), "placed"),
+        of_call(Some(2), Some(""), "second"),
+        of_call(Some(2), Some(""), "second again"),
+        of_call(Some(3), None, "of no known scope"),
+        of_call(Some(4), None, "nor this one"),
+        of_call(Some(5), Some("a"), "in a module"),
+    ] {
+        register(&TEST_STORAGE, entry);
+    }
+    let kept = ["of no known scope", "nor this one", "in a module"];
+    let expected = [&["first", "placed", "second again"][..], &kept].concat();
+    assert_eq!(payloads_for("__two_calls"), expected);
+
+    let items = current_crate_items(&TEST_STORAGE);
+    let of_name = items.iter().filter(|item| item.fn_name == "__two_calls");
+    let mut items: Vec<TestEntry> = of_name.cloned().collect();
+    merge_unplaced(&mut items);
+    let payloads: Vec<_> = items.iter().map(|item| item.payload).collect();
+    assert_eq!(payloads, [&["placed", "second again"][..], &kept].concat());
 }
 
 /// Under rustc two unknown-scope entries of one name and file are two

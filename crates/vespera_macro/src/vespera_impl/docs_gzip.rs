@@ -3,6 +3,12 @@
 //! (`redoc_url`), so the user's binary carries ready gzip members
 //! (`vespera::__docs::Precompressed`) and compresses nothing at runtime.
 //!
+//! Only in an optimised build. In any other the expansion, unoptimised itself,
+//! would pay for it after every edit that shows in the document, a quarter of
+//! its time and for `cargo check` too, where nobody asks for the page: there
+//! each document is compressed on its first gzip request
+//! (`vespera::__docs::Gzip::Lazy`), by the same encoder to the same bytes.
+//!
 //! The members go into one **bundle** sidecar, `vespera_gzip-<tag>-<key>.bin`:
 //! three slots, each a little-endian `u32` length and that many bytes, empty
 //! for a route the invocation does not serve. The generated code `include_bytes!` it.
@@ -34,8 +40,9 @@ use vespera_core::{
 };
 
 use super::{
-    openapi_io::{PreviousOutputs, vespera_dir, write_sidecar_if_changed},
-    sidecar_write::{content_addressed_bin, prune_superseded},
+    cache::hash_str,
+    openapi_io::{PreviousOutputs, embed_spec_path, vespera_dir, write_sidecar},
+    sidecar_write::content_addressed_bin,
     stable_hash::{StableHasher, feed_str},
     stamps::{fingerprint_holds, note_fallback},
 };
@@ -61,15 +68,17 @@ pub(super) struct DocsGzip {
 }
 
 impl DocsGzip {
-    /// `None` when the router serves no document, or serves a merged spec
-    /// (compressed at runtime).
+    /// `None` when the router serves no document, or one compressed at runtime:
+    /// a merged spec, and any in a build without optimisation (see the module
+    /// docs).
     pub(super) fn of(input: &ProcessedVesperaInput) -> Option<Self> {
         let docs = Self {
             spec: input.spec_url.is_some(),
             swagger_ui: input.docs_url.is_some(),
             redoc: input.redoc_url.is_some(),
         };
-        (input.merge.is_empty() && (docs.spec || docs.swagger_ui || docs.redoc)).then_some(docs)
+        let served = docs.spec || docs.swagger_ui || docs.redoc;
+        (served && input.merge.is_empty() && crate::env_access::optimised_build()).then_some(docs)
     }
 
     /// The bundle's content address for the compact spec of hash `spec_hash`
@@ -185,7 +194,7 @@ pub(super) fn write_docs_gzip(
     }
     let bundle = docs.bundle(spec)?;
     let hash = Some(crate::trust::content_hash(&bundle));
-    let fingerprint = write_sidecar_if_changed(&path, bundle).map_err(|e| {
+    let fingerprint = write_sidecar(&path, &stem(tag), bundle).map_err(|e| {
         syn::Error::new(
             Span::call_site(),
             format!(
@@ -194,7 +203,6 @@ pub(super) fn write_docs_gzip(
             ),
         )
     })?;
-    prune_superseded(&path, &stem(tag));
     Ok(GzipWrite {
         tokens: bundle_tokens(&path),
         key,
@@ -204,7 +212,8 @@ pub(super) fn write_docs_gzip(
 }
 
 /// A cache hit whose recorded bundle is missing, changed or keyed for other
-/// inputs: the hit is treated as a miss, which rebuilds it.
+/// inputs, without the embedded spec to make it from: the hit is treated as a
+/// miss, which rebuilds both.
 #[derive(Debug)]
 pub(super) struct StaleBundle;
 
@@ -212,6 +221,8 @@ pub(super) struct StaleBundle;
 /// bundle, `Ok(Some(tokens))` when the bundle recorded (`recorded`: key,
 /// fingerprint, content hash) under the key recomputed from `spec_hash` still
 /// carries its fingerprint or, when that is unknown or changed, its content.
+/// Any other bundle is made again from the embedded spec: a build without
+/// optimisation, which shares the cache, records none.
 ///
 /// # Errors
 ///
@@ -225,7 +236,8 @@ pub(super) fn load_docs_gzip(
     let Some(docs) = docs else {
         return Ok(None);
     };
-    let key = docs.key(spec_hash.ok_or(StaleBundle)?);
+    let spec_hash = spec_hash.ok_or(StaleBundle)?;
+    let key = docs.key(spec_hash);
     let path = bundle_path(tag, key);
     let (recorded_key, fingerprint, hash) = recorded;
     let intact = recorded_key == Some(key)
@@ -234,10 +246,14 @@ pub(super) fn load_docs_gzip(
             hash.is_some() && crate::trust::file_content_hash(&path) == hash
         });
     if intact {
-        Ok(Some(bundle_tokens(&path)))
-    } else {
-        Err(StaleBundle)
+        return Ok(Some(bundle_tokens(&path)));
     }
+    note_fallback();
+    let spec = std::fs::read_to_string(embed_spec_path(tag, spec_hash)).ok();
+    let spec = spec.filter(|spec| hash_str(spec) == spec_hash);
+    let spec = spec.ok_or(StaleBundle)?;
+    let written = write_docs_gzip(tag, docs, &spec, spec_hash, &PreviousOutputs::default());
+    written.map_or(Err(StaleBundle), |written| Ok(Some(written.tokens)))
 }
 
 #[cfg(test)]

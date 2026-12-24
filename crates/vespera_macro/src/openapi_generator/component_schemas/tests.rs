@@ -79,6 +79,7 @@ fn schema_lookups_include_hidden_structs_for_references() {
         field_defaults: BTreeMap::new(),
         source_identity: None,
         rust_ident: None,
+        name_in_macro: None,
         rule_fns: Vec::new(),
     });
 
@@ -253,6 +254,7 @@ fn unparseable_component_definition_surfaces_error() {
         field_defaults: BTreeMap::new(),
         source_identity: None,
         rust_ident: None,
+        name_in_macro: None,
         rule_fns: Vec::new(),
     });
 
@@ -434,6 +436,7 @@ pub fn get_config() -> Config { Config { count: 0, name: String::new() } }
         ]),
         source_identity: None,
         rust_ident: None,
+        name_in_macro: None,
         rule_fns: Vec::new(),
     });
     metadata.routes.push(route_meta(
@@ -452,10 +455,45 @@ pub fn get_config() -> Config { Config { count: 0, name: String::new() } }
     );
 }
 
+/// A renamed type declared in a file no crate holds: its module is not known.
 fn renamed(name: &str, ident: &str, definition: &str) -> StructMetadata {
     StructMetadata {
         rust_ident: Some(ident.to_string()),
         ..StructMetadata::new(name.to_string(), definition.to_string())
+    }
+    .with_source_identity(format!("{name}.rs::{ident}@1:1"))
+}
+
+/// Two types of the Rust ident `Foo`, registered as `A` and `B`.
+fn renamed_twins() -> Vec<StructMetadata> {
+    vec![
+        renamed("A", "Foo", "struct Foo { a: i32 }"),
+        renamed("B", "Foo", "struct Foo { b: i32 }"),
+    ]
+}
+
+/// The document of `metadata` with the route files parsed as `files`, or the
+/// message it is refused with.
+fn document(
+    metadata: &CollectedMetadata,
+    files: &[(&str, &str)],
+    storage: &[crate::route_impl::StoredRouteInfo],
+) -> Result<Value, String> {
+    let files = files
+        .iter()
+        .map(|(path, text)| ((*path).to_string(), syn::parse_file(text).unwrap()))
+        .collect();
+    try_generate_openapi_doc_with_metadata(None, None, None, None, metadata, Some(files), storage)
+        .map(|doc| serde_json::to_value(&doc).unwrap())
+        .map_err(|error| error.to_string())
+}
+
+fn stored_h(signature: &str) -> crate::route_impl::StoredRouteInfo {
+    crate::route_impl::StoredRouteInfo {
+        fn_sig_str: signature.to_string(),
+        fn_name: "h".to_string(),
+        method: Some("get".to_string()),
+        ..Default::default()
     }
 }
 
@@ -553,53 +591,52 @@ fn scoped_rust_idents_come_from_source_identities() {
     );
 }
 
-/// Two renamed types sharing a Rust ident resolve the same way whatever
-/// order the storage handed them over in.
+/// The Rust ident of two renamed types is an alias of neither, whatever order
+/// the storage handed them over in (it was one of the first by name): a use of
+/// it is resolved to its declaration, or names no known type. One rename is.
 #[test]
-fn shared_rust_ident_alias_is_order_independent() {
-    let a = renamed("A", "Foo", "struct Foo { a: i32 }");
-    let b = renamed("B", "Foo", "struct Foo { b: String }");
-    let resolve = |structs: Vec<StructMetadata>| {
+fn a_shared_rust_ident_is_an_alias_of_neither() {
+    let lookup = |structs: Vec<StructMetadata>| {
         let mut metadata = CollectedMetadata::new();
         metadata.structs = structs;
-        let (_, definitions) = build_schema_lookups(&metadata, &[]);
+        let (known, definitions) = build_schema_lookups(&metadata, &[]);
+        assert_eq!(known.contains("Foo"), definitions.contains_key("Foo"));
         definitions.get("Foo").map(|d| (*d).to_string())
     };
-    let forward = resolve(vec![a.clone(), b.clone()]);
-    assert_eq!(forward, resolve(vec![b, a]));
-    assert_eq!(forward.as_deref(), Some("struct Foo { a: i32 }"));
+    let [a, b] = <[StructMetadata; 2]>::try_from(renamed_twins()).unwrap();
+    assert_eq!(lookup(vec![a.clone(), b.clone()]), None);
+    assert_eq!(lookup(vec![b.clone(), a.clone()]), None);
+    assert_eq!(lookup(vec![a]).as_deref(), Some("struct Foo { a: i32 }"));
+    // A schema named like the ident wins whatever else is renamed.
+    let real = StructMetadata::new("Foo".to_string(), "struct Foo { c: i32 }".to_string());
+    let lookup = lookup(vec![b, real]);
+    assert_eq!(lookup.as_deref(), Some("struct Foo { c: i32 }"));
 }
 
 #[rstest::rstest]
 // A handler signature uses the shared ident → ambiguous.
 #[case::used_by_route(
-    vec![renamed("A", "Foo", "struct Foo { a: i32 }"), renamed("B", "Foo", "struct Foo { b: i32 }")],
+    renamed_twins(),
     "async fn h(Json(body): Json<Foo>) -> String",
     Some("ambiguous type `Foo`: `#[schema(name = ...)]` registers it as `A` and `B`")
 )]
 // Another schema's field uses it → ambiguous.
 #[case::used_by_schema(
-    vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-        StructMetadata::new("Wrap".to_string(), "struct Wrap { inner: Foo }".to_string()),
-    ],
+    [
+        renamed_twins(),
+        vec![StructMetadata::new("Wrap".to_string(), "struct Wrap { inner: Foo }".to_string())],
+    ].concat(),
     "async fn h() -> String",
     Some("ambiguous type `Foo`")
 )]
 // Nothing names `Foo` → harmless.
-#[case::unused(
-    vec![renamed("A", "Foo", "struct Foo { a: i32 }"), renamed("B", "Foo", "struct Foo { b: i32 }")],
-    "async fn h() -> String",
-    None
-)]
+#[case::unused(renamed_twins(), "async fn h() -> String", None)]
 // A real schema named `Foo` wins over both aliases.
 #[case::real_schema_wins(
-    vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-        StructMetadata::new("Foo".to_string(), "struct Foo { c: i32 }".to_string()),
-    ],
+    [
+        renamed_twins(),
+        vec![StructMetadata::new("Foo".to_string(), "struct Foo { c: i32 }".to_string())],
+    ].concat(),
     "async fn h(Json(body): Json<Foo>) -> String",
     None
 )]
@@ -609,6 +646,12 @@ fn shared_rust_ident_alias_is_order_independent() {
     "async fn h(Json(body): Json<Foo>) -> String",
     None
 )]
+// A path names its module, and is not refused.
+#[case::module_path(
+    renamed_twins(),
+    "async fn h(Json(body): Json<m::Foo>) -> String",
+    None
+)]
 fn ambiguous_alias_is_rejected_only_when_used(
     #[case] structs: Vec<StructMetadata>,
     #[case] signature: &str,
@@ -616,19 +659,13 @@ fn ambiguous_alias_is_rejected_only_when_used(
 ) {
     let mut metadata = CollectedMetadata::new();
     metadata.structs = structs;
-    let storage = [crate::route_impl::StoredRouteInfo {
-        own_test_only: false,
-        fn_sig_str: signature.to_string(),
-        inline_module: None,
-        fn_name: "h".to_string(),
-        ..Default::default()
-    }];
-    let result = check_ambiguous_aliases(&metadata, &HashMap::new(), &storage);
+    metadata.routes.push(route_meta("/h", "h", "h.rs"));
+    let result = document(&metadata, &[], &[stored_h(signature)]);
     match expected {
         None => assert!(result.is_ok(), "{result:?}"),
         Some(message) => {
-            let err = result.expect_err("ambiguous").to_string();
-            assert!(err.contains(message), "{err}");
+            let error = result.unwrap_err();
+            assert!(error.contains(message), "{error}");
         }
     }
 }
@@ -639,10 +676,7 @@ fn ambiguous_alias_is_rejected_only_when_used(
 #[test]
 fn ambiguous_alias_used_only_by_a_test_only_route_is_not_rejected() {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     metadata
         .test_only_routes
         .push(crate::metadata::TestOnlyRoute {
@@ -650,33 +684,24 @@ fn ambiguous_alias_used_only_by_a_test_only_route_is_not_rejected() {
             function_name: "h".to_string(),
             method: "get".to_string(),
         });
-    let storage = [crate::route_impl::StoredRouteInfo {
-        own_test_only: false,
-        fn_sig_str: "async fn h(Json(body): Json<Foo>) -> String".to_string(),
-        fn_name: "h".to_string(),
-        method: Some("get".to_string()),
-        ..Default::default()
-    }];
-    assert!(check_ambiguous_aliases(&metadata, &HashMap::new(), &storage).is_ok());
+    let storage = [stored_h("async fn h(Json(body): Json<Foo>) -> String")];
+    assert!(document(&metadata, &[], &storage).is_ok());
 
     metadata.routes.push(route_meta("/h", "h", "h.rs"));
-    assert!(check_ambiguous_aliases(&metadata, &HashMap::new(), &storage).is_err());
+    let error = document(&metadata, &[], &storage).unwrap_err();
+    assert!(error.contains("(in handler `h` of `h.rs`)"), "{error}");
 }
 
 /// A route found only through the file cache contributes its signature.
 #[test]
 fn ambiguous_alias_used_by_a_parsed_route_file() {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     metadata.routes.push(route_meta("/h", "h", "h.rs"));
-    let file_cache = HashMap::from([(
-        "h.rs".to_string(),
-        syn::parse_file("pub struct X; pub async fn h(Json(b): Json<Foo>) {}").unwrap(),
-    )]);
-    assert!(check_ambiguous_aliases(&metadata, &file_cache, &[]).is_err());
+    let file = "pub struct X; pub async fn h(Json(b): Json<Foo>) {}";
+    let error = document(&metadata, &[("h.rs", file)], &[]).unwrap_err();
+    assert!(error.contains("ambiguous type `Foo`"), "{error}");
+    assert!(error.contains("(in handler `h` of `h.rs`)"), "{error}");
 }
 
 /// A bare `responses = [(404, Foo)]` type is a use of the shared ident too;
@@ -687,18 +712,15 @@ fn ambiguous_alias_used_by_a_parsed_route_file() {
 // A generic use (`Foo<i32>`) is still a use of the bare ident.
 #[case::bare_generic("Foo<i32>", true)]
 #[case::qualified_generic("crate::b::Foo<i32>", false)]
-// R73-MR2-L1: the outer head decides, so a bare head with a qualified argument is a use.
+// R73-MR2-L1: a bare head with a qualified argument is a use.
 #[case::bare_head_qualified_argument("Foo<crate::b::Bar>", true)]
 fn ambiguous_alias_used_by_a_typed_response(#[case] path: &str, #[case] ambiguous: bool) {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     let mut route = route_meta("/h", "h", "h.rs");
     route.typed_responses = Some(vec![(404, path.to_string())]);
     metadata.routes.push(route);
-    let result = check_ambiguous_aliases(&metadata, &HashMap::new(), &[]);
+    let result = document(&metadata, &[], &[stored_h("async fn h() -> String")]);
     assert_eq!(result.is_err(), ambiguous, "{result:?}");
 }
 
@@ -745,6 +767,7 @@ fn renamed_self_reference_resolves_to_its_own_component() {
         &definitions,
         &HashMap::new(),
         &HashMap::new(),
+        Views::Both,
     )
     .unwrap();
     for name in ["TreeA", "TreeB"] {
@@ -769,19 +792,6 @@ fn struct_file_index_is_path_ordered() {
     );
 }
 
-#[test]
-fn mentions_ident_ignores_unparsable_source() {
-    assert!(!mentions_ident("\"unterminated", "Foo"));
-    assert!(mentions_ident("fn f(x: Vec<(Foo, u8)>)", "Foo"));
-    assert!(mentions_ident("struct S { a: Option<Foo> }", "Foo"));
-    // Attributes and module-qualified paths are not ambiguous uses.
-    assert!(!mentions_ident(
-        "#[derive(vespera::Foo)] struct S { a: super::m::Foo }",
-        "Foo"
-    ));
-    assert!(!mentions_ident("fn f(x: Foobar)", "Foo"));
-}
-
 /// Set / `Duration` / `Decimal` fields, `Option` fields, enums mixing unit
 /// and data variants, `#[form_data(default)]` and one-sided `serde_repr`
 /// derives make the request view differ without any `serde` attribute in the
@@ -803,7 +813,7 @@ fn mentions_ident_ignores_unparsable_source() {
 fn input_views_without_serde_attributes(#[case] definition: &str, #[case] differs: bool) {
     let mut metadata = CollectedMetadata::new();
     metadata.structs = vec![struct_meta("Tags", definition)];
-    let names = input_names(&metadata, &HashSet::from(["Tags"]), &[]);
+    let names = input_names(&metadata, &HashSet::from(["Tags"]), &[], &[true]);
     assert_eq!(names.contains_key("Tags"), differs, "{names:?}");
 }
 

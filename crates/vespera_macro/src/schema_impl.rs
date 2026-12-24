@@ -28,18 +28,23 @@
 //! # Key Functions
 //!
 //! - [`extract_schema_name_attr`] - Extract custom name from `#[schema]` attribute
-//! - [`process_derive_schema`] - Process the derive macro input and register the type
+//! - [`derive_schema`] - Process the derive macro input: the metadata to register, and the items
 
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, LazyLock, Mutex},
 };
 
+use proc_macro2::{LineColumn, TokenStream};
+
 use crate::metadata::StructMetadata;
 use crate::parser::{extract_default, strip_raw_prefix_owned};
-use crate::schema_macro::file_cache::{FileFingerprint, get_file_fingerprint};
+use crate::schema_assertions::ItemSite;
 
+use checked::{Checked, SerdeKeys};
+use default_fns::DefaultFns;
 use item_count::{count_items_named, count_named, count_named_with};
 use macro_items::generator_names;
 
@@ -56,9 +61,6 @@ type SchemaBucket = Arc<HashMap<String, StructMetadata>>;
 type SchemaStorage = HashMap<String, SchemaBucket>;
 
 pub static SCHEMA_STORAGE: LazyLock<Mutex<SchemaStorage>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-static DEFAULT_FUNCTION_CACHE: LazyLock<Mutex<HashMap<PathBuf, DefaultFunctionCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Crate-identity key for the process-global metadata registries
@@ -134,6 +136,14 @@ pub fn register_schema(name: String, metadata: StructMetadata) -> Result<(), ()>
                 bucket.insert(name, metadata);
                 return Ok(());
             }
+            // One macro calls both so: the author has no name to change where it is
+            // called. The document shows the last one.
+            if metadata.name_in_macro.is_some() && existing.name_in_macro == metadata.name_in_macro
+            {
+                eprintln!("{}", same_macro_warning(&name));
+                bucket.insert(name, metadata);
+                return Ok(());
+            }
             return Err(());
         }
         bucket.insert(name, metadata);
@@ -141,7 +151,16 @@ pub fn register_schema(name: String, metadata: StructMetadata) -> Result<(), ()>
     })
 }
 
-/// The `(line, column)` of an item's ident, when its span reports one.
+/// The warning for two types a macro calls `name` in two modules.
+fn same_macro_warning(name: &str) -> String {
+    format!(
+        "warning: vespera: a macro writes several types with the schema name `{name}` and \
+         other fields; the OpenAPI document describes the last one wherever one of them is \
+         used. Let the macro give each its own name: `#[schema(name = ..)]`."
+    )
+}
+
+/// The position of an item's ident, when its span reports one.
 ///
 /// On rustc 1.88+ (the crate's MSRV) proc-macro2 enables real `Span::start`,
 /// so a derive's input reports its position there. `None` is the answer for a
@@ -149,13 +168,13 @@ pub fn register_schema(name: String, metadata: StructMetadata) -> Result<(), ()>
 /// where `Span::start` is a dummy), which is why the identity keeps a token
 /// fallback (R23-SM1). Re-parsed text (the fallback parser) always carries real
 /// positions.
-fn ident_position(ident: &syn::Ident) -> Option<(usize, usize)> {
+fn ident_position(ident: &syn::Ident) -> Option<LineColumn> {
     #[cfg(test)]
     if HIDE_POSITIONS.with(std::cell::Cell::get) {
         return None;
     }
-    let start = ident.span().start();
-    (start.line != 0).then_some((start.line, start.column))
+    let start = crate::schema_macro::crate_layout::item_position(ident.span());
+    (start.line != 0).then_some(start)
 }
 
 // Test seam: unit tests parse with a fallback parser that always reports real
@@ -189,10 +208,13 @@ pub fn hide_positions() -> PositionsHidden {
 /// Two same-named items of one file with different bodies then keep distinct
 /// identities where no position is reported (a span without a line). The tokens
 /// are only built (`item_tokens`) when no position is reported.
-fn source_suffix<S: AsRef<str>>(ident: &syn::Ident, item_tokens: impl FnOnce() -> S) -> String {
+fn source_suffix<S: AsRef<str>>(
+    position: Option<LineColumn>,
+    item_tokens: impl FnOnce() -> S,
+) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    if let Some((line, column)) = ident_position(ident) {
-        return format!("{line}:{column}");
+    if let Some(at) = position {
+        return format!("{}:{}", at.line, at.column);
     }
     let mut hasher = DefaultHasher::new();
     item_tokens().as_ref().hash(&mut hasher);
@@ -207,18 +229,17 @@ fn source_suffix<S: AsRef<str>>(ident: &syn::Ident, item_tokens: impl FnOnce() -
 /// the first instead of raising the duplicate-name error).
 fn derive_source_identity(
     input: &syn::DeriveInput,
-    call_site_file: Option<&Path>,
-) -> Option<String> {
-    call_site_file.map(|path| {
-        format!(
-            "{}::{}@{}",
-            path.display(),
-            input.ident,
-            source_suffix(&input.ident, || {
-                quote::ToTokens::to_token_stream(input).to_string()
-            })
-        )
-    })
+    position: Option<LineColumn>,
+    call_site_file: &Path,
+) -> String {
+    format!(
+        "{}::{}@{}",
+        call_site_file.display(),
+        input.ident,
+        source_suffix(position, || {
+            quote::ToTokens::to_token_stream(input).to_string()
+        })
+    )
 }
 
 /// Two identities that differ only in their `@line:column` suffix are the
@@ -254,21 +275,26 @@ fn is_same_item_moved(existing: Option<&str>, incoming: Option<&str>) -> bool {
 
 /// Builds derive metadata while preserving the invariant that source identity is
 /// attached only when the caller supplies the macro call-site file explicitly.
+/// `declared` becomes the item the stored text spells.
 fn build_struct_metadata(
-    input: &syn::DeriveInput,
+    declared: &mut syn::DeriveInput,
     schema_name: String,
     call_site_file: Option<&Path>,
+    site: &ItemSite,
 ) -> StructMetadata {
+    let identity =
+        call_site_file.map(|file| derive_source_identity(declared, site.position(), file));
     // The stored text is parsed later by the `vespera!` expansion, which may sit
     // in another file: its type paths must name what the declaring file meant
     // (its crate aliases resolved here, R82-P4-L1).
-    let mut declared = input.clone();
-    crate::schema_assertions::resolve_file_aliases(&mut declared, call_site_file);
-    let metadata = StructMetadata::new(schema_name, quote::quote!(#declared).to_string());
-    match derive_source_identity(input, call_site_file) {
-        Some(identity) => metadata.with_source_identity(identity),
-        None => metadata,
-    }
+    let definition = site.name_the_files_items(declared);
+    let definition = crate::source_tokens::without_dollar_crate(definition, declared);
+    let mut metadata = StructMetadata::new(schema_name, definition);
+    metadata.name_in_macro = crate::schema_macro::crate_layout::name_in_macro();
+    // No call-site file (unit tests): no identity.
+    identity
+        .into_iter()
+        .fold(metadata, StructMetadata::with_source_identity)
 }
 
 /// A custom schema name must match the OpenAPI component-key pattern
@@ -295,17 +321,18 @@ pub fn require_component_key(name: &str, span: proc_macro2::Span) -> syn::Result
 /// aliases it (`Json<Dto>` → `$ref: DtoSchema`), and the macro call site is
 /// its source identity.
 pub fn named_type_metadata(name: &str, ident: &syn::Ident, definition: String) -> StructMetadata {
-    let identity = proc_macro2::Span::call_site().local_file().map(|file| {
+    let identity = crate::schema_macro::crate_layout::call_site_file().map(|file| {
         format!(
             "{}::{ident}@{}",
             file.display(),
-            source_suffix(ident, || definition.as_str())
+            source_suffix(ident_position(ident), || definition.as_str())
         )
     });
     let mut metadata = StructMetadata::new(name.to_string(), definition);
     metadata.explicit_schema_name = true;
     let rust_ident = syn::ext::IdentExt::unraw(ident).to_string();
     metadata.rust_ident = (rust_ident != name).then_some(rust_ident);
+    metadata.name_in_macro = crate::schema_macro::crate_layout::name_in_macro();
     // No call-site file (unit tests): no identity.
     identity
         .into_iter()
@@ -413,15 +440,6 @@ fn collect_schema_attribute_summary(
     Ok(summary)
 }
 
-#[derive(Clone)]
-struct DefaultFunctionCacheEntry {
-    fingerprint: FileFingerprint,
-    /// `Arc` so a cache hit hands back a single pointer-clone instead of
-    /// deep-cloning the whole `field -> default JSON` map on every derive that
-    /// shares a file (the previous `BTreeMap` clone copied every entry).
-    values: Arc<BTreeMap<String, serde_json::Value>>,
-}
-
 /// Extract custom schema name from #[schema(name = "...")] attribute.
 ///
 /// A malformed `#[schema(..)]` yields `None` here rather than an error. That
@@ -433,84 +451,76 @@ pub fn extract_schema_name_attr(attrs: &[syn::Attribute]) -> Option<String> {
     collect_schema_attribute_summary(attrs).ok()?.name
 }
 
-/// Process derive input and return metadata + expanded code
-pub fn process_derive_schema(
-    input: &syn::DeriveInput,
-) -> (Option<StructMetadata>, proc_macro2::TokenStream) {
-    let (mut metadata, mut expanded) = derive_schema_items(input);
+/// Processes the input of a `#[derive(Schema)]`: the metadata to register (`None` with the
+/// `compile_error!` of a refused input), and the items to emit.
+pub fn derive_schema(input: syn::DeriveInput) -> (Option<StructMetadata>, TokenStream) {
     // The field-level `custom(..)` garde rules as hidden functions of the
     // type, which a `schema_type!` DTO names instead of copying the rule
     // (nothing for a struct without such a rule). Written when the derive is
     // refused too: a DTO that reads the struct from its file names them, and
     // would add an E0599 per rule to the error reported here.
-    let (rule_fns, rule_fn_names) = rule_fns::emit(input);
-    expanded.extend(rule_fns);
-    if let Some(metadata) = &mut metadata {
-        metadata.rule_fns = rule_fn_names;
-    }
+    let (rule_fns, rule_fn_names) = rule_fns::emit(&input);
+    let (metadata, mut expanded) = match derive_schema_items(input) {
+        Ok((mut metadata, items, names_deprecated)) => {
+            metadata.rule_fns = rule_fn_names;
+            if names_deprecated {
+                return (Some(metadata), allowing_deprecated(&items, &rule_fns));
+            }
+            (Some(metadata), items)
+        }
+        Err(error) => (None, error.to_compile_error()),
+    };
+    // `extend` with one stream joins it in one step; with its tokens it takes them apart.
+    expanded.extend([rule_fns]);
     (metadata, expanded)
 }
 
-/// [`process_derive_schema`] without the hidden rule functions: the metadata
-/// (`None` with the `compile_error!` of a refused input) and the items.
+/// The items of a derive that names something deprecated (`Checked::names_deprecated`), without
+/// the lint. They name the type and its fields' types by the user's own tokens, so rustc reports
+/// each as a use of the user's, at the type that is deprecated and at a field that allows it.
+///
+/// `rule_fns` is a constant already: an `impl` inside two of them is what rustc's
+/// `non_local_definitions` reports.
+fn allowing_deprecated(items: &TokenStream, rule_fns: &TokenStream) -> TokenStream {
+    let allow = quote::quote! { #[allow(deprecated)] };
+    let rule_fns = (!rule_fns.is_empty()).then(|| quote::quote! { #allow #rule_fns });
+    quote::quote! {
+        #allow
+        const _: () = { #items };
+        #rule_fns
+    }
+}
+
+/// [`derive_schema`] of a copy of `input`.
+#[cfg(test)]
+pub fn process_derive_schema(input: &syn::DeriveInput) -> (Option<StructMetadata>, TokenStream) {
+    derive_schema(input.clone())
+}
+
+/// [`derive_schema`] without the hidden rule functions, the first refusal as an error; and
+/// whether the items name something deprecated.
 fn derive_schema_items(
-    input: &syn::DeriveInput,
-) -> (Option<StructMetadata>, proc_macro2::TokenStream) {
-    let name = &input.ident;
-
-    // Parse every field's `#[schema(...)]` constraints ONCE here and thread the
-    // resulting slice into the supplement emitter (and, behind the `validation`
-    // feature gate, into garde's `Validate` emitter). The previous codepath
-    // re-ran `try_extract_schema_constraints` per field inside each callee — two
-    // walks by default, three with `validation` on — for byte-identical output.
-    let mut field_constraints: Vec<crate::parser::schema::schema_attrs::SchemaConstraints> =
-        Vec::new();
-    if let syn::Data::Struct(data_struct) = &input.data
-        && let syn::Fields::Named(fields_named) = &data_struct.fields
-    {
-        field_constraints.reserve(fields_named.named.len());
-        for field in &fields_named.named {
-            match crate::parser::schema::schema_attrs::try_extract_schema_constraints(&field.attrs)
-            {
-                Ok(constraints) => field_constraints.push(constraints),
-                Err(error) => return (None, error.to_compile_error()),
-            }
-        }
-    }
-    // Every other `#[schema(...)]` the schema parser reads (the container,
-    // tuple-struct positions, enum variant fields) is checked too: there a
-    // malformed recognized key would silently drop every constraint of that
-    // attribute.
-    let positional: Vec<&syn::Field> = match &input.data {
-        syn::Data::Struct(data) if !matches!(data.fields, syn::Fields::Named(_)) => {
-            data.fields.iter().collect()
-        }
-        syn::Data::Enum(data) => data.variants.iter().flat_map(|v| v.fields.iter()).collect(),
-        _ => Vec::new(),
-    };
-    if let Err(error) = std::iter::once(input.attrs.as_slice())
-        .chain(positional.iter().map(|field| field.attrs.as_slice()))
-        .try_for_each(|attrs| {
-            crate::parser::schema::schema_attrs::try_extract_schema_constraints(attrs).map(drop)
-        })
-    {
-        return (None, error.to_compile_error());
-    }
-
+    mut input: syn::DeriveInput,
+) -> syn::Result<(StructMetadata, TokenStream, bool)> {
+    // Every `#[schema(..)]` list is parsed once here, and the steps below ask an
+    // attribute question only where some list can answer it.
+    let checked = Checked::read(&input)?;
     // A custom serde codec whose wire shape is unknown and not overridden by
     // `#[schema(value_type = ..)]` is a compile error on the field.
-    if let Some(error) = crate::parser::schema::wire_override::derive_codec_error(input) {
-        return (None, error.to_compile_error());
+    if checked.has_codec
+        && let Some(error) = crate::parser::schema::wire_override::derive_codec_error(&input)
+    {
+        return Err(error);
     }
     // Check for custom schema settings from #[schema(...)] attributes in one pass.
-    let schema_attr = match collect_schema_attribute_summary(&input.attrs) {
-        Ok(summary) => summary,
-        Err(error) => return (None, error.to_compile_error()),
-    };
-    // Enum shapes serde cannot represent (e.g. an internally tagged newtype
-    // variant wrapping a scalar) are compile errors, not dropped variants.
-    if let syn::Data::Enum(data_enum) = &input.data {
-        let enum_item = syn::ItemEnum {
+    let schema_attr = collect_schema_attribute_summary(&input.attrs)?;
+    // Enum shapes serde cannot represent (an internally tagged newtype variant
+    // wrapping a scalar) are compile errors, not dropped variants. Only a tag
+    // makes one.
+    if let syn::Data::Enum(data_enum) = &input.data
+        && checked.container_keys.has(SerdeKeys::TAG)
+    {
+        crate::parser::validate_enum_for_schema(&syn::ItemEnum {
             attrs: input.attrs.clone(),
             vis: input.vis.clone(),
             enum_token: data_enum.enum_token,
@@ -518,13 +528,11 @@ fn derive_schema_items(
             generics: input.generics.clone(),
             brace_token: data_enum.brace_token,
             variants: data_enum.variants.clone(),
-        };
-        if let Err(error) = crate::parser::validate_enum_for_schema(&enum_item) {
-            return (None, error.to_compile_error());
-        }
+        })?;
     }
     // Unraw'd like every other schema name (`struct r#type` is `type`).
-    let rust_name = strip_raw_prefix_owned(name.to_string());
+    let ident = input.ident.to_string();
+    let rust_name = strip_raw_prefix_owned(ident.clone());
     // The schema name is the `components.schemas` key: a value outside the
     // OpenAPI key pattern would otherwise reach the document unchecked. The
     // default is the Rust ident (R29-SM0-L2: a non-ASCII ident such as `회원`
@@ -535,38 +543,58 @@ fn derive_schema_items(
         .name
         .as_deref()
         .or((!schema_attr.has_ref_override).then_some(rust_name.as_str()));
-    if let Some(Err(error)) = component_key.map(|key| require_component_key(key, name.span())) {
-        return (None, error.to_compile_error());
+    component_key.map_or(Ok(()), |key| require_component_key(key, input.ident.span()))?;
+
+    // The file the derive stands in (none in unit tests: a fallback span has no
+    // file), and what it says about the item.
+    let call_site_file = crate::schema_macro::crate_layout::call_site_file();
+    let site = call_site_file
+        .as_deref()
+        .map_or_else(ItemSite::default, |file| {
+            ItemSite::of(&ident, ident_position(&input.ident), file)
+        });
+    // Extract default values from serde(default = "fn_name") attributes at derive time.
+    let defaulted = defaulted_fields(&input, &checked);
+    let mut field_defaults = BTreeMap::new();
+    if !defaulted.is_empty() {
+        let types = TypeDefaults::of(&site);
+        if let Some(file_path) = call_site_file.as_deref() {
+            let line = site.position().map_or(0, |name| name.line);
+            let functions = DefaultFns::of(&rust_name, line, file_path);
+            field_defaults = extract_field_defaults(&defaulted, &types, &functions);
+        }
+        validate_serde_defaults(
+            &defaulted,
+            &field_defaults,
+            &types,
+            call_site_file.is_some(),
+        )?;
     }
+    serde_repr::ambiguous_declaration(&input, &site).map_or(Ok(()), Err)?;
+
+    // When the `validation` feature is enabled on `vespera_macro`,
+    // additionally emit `impl ::vespera::__validation::garde::Validate
+    // for #StructName { ... }` so the field-level `#[schema(...)]`
+    // constraints carry runtime checks alongside their OpenAPI metadata.
+    // The emit function returns an empty `TokenStream` when no field
+    // requests a runtime rule or when the feature is off.
+    let mut expanded = crate::garde_emit::emit_garde_validate(&input, &checked);
+    // Emit the `::vespera::Schema` marker impl + per-field
+    // `T: ::vespera::Schema` leaf assertions: a field of a custom type
+    // that forgot its own `#[derive(Schema)]` becomes a compile error
+    // instead of a silent `{type:"object"}` in the spec. Additive — it
+    // does not change the emitted OpenAPI bytes for any field.
+    let supplements = crate::schema_assertions::emit_schema_supplements(&input, &checked, &site);
+    expanded.extend([supplements]);
+
+    // The input is spelled last: it becomes the item the stored text names, so no
+    // step copies it. Schema-derived types appear in the OpenAPI document
+    // (include_in_openapi: true) unless they refer to another one.
+    serde_repr::add_source_derives(&mut input, checked.container_keys, &site);
     let has_explicit_schema_name = schema_attr.name.is_some();
     let schema_name = schema_attr.name.unwrap_or_else(|| rust_name.clone());
-
-    // Extract default values from serde(default = "fn_name") attributes at derive time.
-    // Span::call_site().local_file() returns None in unit tests — the map/unwrap_or_default
-    // chain ensures the line is always executed even when the closure is not entered.
-    let call_site_file = proc_macro2::Span::call_site().local_file();
-    let field_defaults = call_site_file
-        .as_deref()
-        .map(|file_path| extract_field_defaults_from_path(input, file_path))
-        .unwrap_or_default();
-
-    if let Err(error) = check_derive_input(input, &field_defaults, call_site_file.as_deref()) {
-        return (None, error.to_compile_error());
-    }
-    // Schema-derived types appear in OpenAPI spec (include_in_openapi: true)
-    let repr_input = serde_repr::with_serde_repr_derives(input, call_site_file.as_deref())
-        .or_else(|| serde_repr::with_multipart_vec_defaults(input, call_site_file.as_deref()));
-    // Applied on top of the copies above: a struct can need several.
-    let serialized = serde_repr::with_serialize_derive(
-        repr_input.as_ref().unwrap_or(input),
-        call_site_file.as_deref(),
-    );
-    let repr_input = serialized.or(repr_input);
-    let mut metadata = build_struct_metadata(
-        repr_input.as_ref().unwrap_or(input),
-        schema_name,
-        call_site_file.as_deref(),
-    );
+    let mut metadata =
+        build_struct_metadata(&mut input, schema_name, call_site_file.as_deref(), &site);
     if has_explicit_schema_name {
         metadata.explicit_schema_name = true;
         if rust_name != metadata.name {
@@ -577,140 +605,150 @@ fn derive_schema_items(
         metadata.include_in_openapi = false;
     }
     metadata.field_defaults = field_defaults;
-
-    // When the `validation` feature is enabled on `vespera_macro`,
-    // additionally emit `impl ::vespera::__validation::garde::Validate
-    // for #StructName { ... }` so the field-level `#[schema(...)]`
-    // constraints carry runtime checks alongside their OpenAPI metadata.
-    // The emit function returns an empty `TokenStream` when no field
-    // requests a runtime rule or when the feature is off.
-    let garde = crate::garde_emit::emit_garde_validate(input, &field_constraints);
-    // Emit the `::vespera::Schema` marker impl + per-field
-    // `T: ::vespera::Schema` leaf assertions: a field of a custom type
-    // that forgot its own `#[derive(Schema)]` becomes a compile error
-    // instead of a silent `{type:"object"}` in the spec. Additive — it
-    // does not change the emitted OpenAPI bytes for any field.
-    let supplements = crate::schema_assertions::emit_schema_supplements(input, &field_constraints);
-    let expanded = quote::quote! {
-        #garde
-        #supplements
-    };
-    (Some(metadata), expanded)
+    Ok((metadata, expanded, checked.names_deprecated))
 }
 
-/// Extract default values from `#[serde(default = "fn_name")]` attributes
-/// using the given source file path.
+/// A named field with a serde default.
+struct Defaulted<'f> {
+    field: &'f syn::Field,
+    /// The function of a `default = "fn"`; `None` for the type's `Default`: a bare
+    /// `default`, and any on a `#[form_data(default)]` field.
+    function: Option<String>,
+    /// `#[form_data(default)]`: the Multipart derive fills the field with
+    /// `Default::default()`, whatever serde default it also names.
+    form_data: bool,
+    /// Whether serde never reads the field (`skip` / `skip_deserializing`): there is no
+    /// request property whose default could be documented.
+    unread: bool,
+}
+
+impl Defaulted<'_> {
+    /// The field's name, the key of its default.
+    fn name(&self) -> String {
+        self.field.ident.as_ref().map_or_else(
+            || "unknown".to_string(),
+            |ident| strip_raw_prefix_owned(ident.to_string()),
+        )
+    }
+}
+
+/// The fields of a struct with a serde default. Only those `checked` found the key on are
+/// asked for one.
+fn defaulted_fields<'f>(input: &'f syn::DeriveInput, checked: &Checked) -> Vec<Defaulted<'f>> {
+    let syn::Data::Struct(data) = &input.data else {
+        return Vec::new();
+    };
+    data.fields
+        .iter()
+        .zip(&checked.keys)
+        .filter(|(_, keys)| keys.has(SerdeKeys::DEFAULT))
+        .filter_map(|(field, keys)| {
+            let function = extract_default(&field.attrs)?;
+            let form_data = crate::multipart_impl::has_form_data_default(&field.attrs);
+            let unread = keys.has(SerdeKeys::SKIP) && {
+                let skip = crate::parser::schema::extract_serde_skip_flags(&field.attrs);
+                skip.skip || skip.skip_deserializing
+            };
+            Some(Defaulted {
+                field,
+                function: function.filter(|_| !form_data),
+                form_data,
+                unread,
+            })
+        })
+        .collect()
+}
+
+/// What `Default::default()` is for the field types of one derive, where it is known.
+struct TypeDefaults<'s> {
+    site: &'s ItemSite,
+    /// The module the types are written in, looked up for the first type that needs it.
+    module: OnceCell<Vec<String>>,
+}
+
+impl<'s> TypeDefaults<'s> {
+    const fn of(site: &'s ItemSite) -> Self {
+        Self {
+            site,
+            module: OnceCell::new(),
+        }
+    }
+
+    /// The value for a field of type `ty` (see `get_type_default`).
+    ///
+    /// Nearly every such type starts with a name its file leaves alone (`Vec`, `bool`,
+    /// `std`): it reads the same in any module, so none is looked for. Finding the module
+    /// and confirming its scope cost more than the rest of the derive.
+    fn value(&self, ty: &syn::Type) -> Option<serde_json::Value> {
+        let unbound = matches!(ty, syn::Type::Path(path) if path.path.segments.first().is_some_and(|root| {
+            let root = strip_raw_prefix_owned(root.ident.to_string());
+            !crate::schema_macro::is_crate_local_root(&root) && self.site.leaves_unbound(&root)
+        }));
+        let module: &[String] = if unbound {
+            &[]
+        } else {
+            self.module
+                .get_or_init(|| crate::schema_macro::call_site_module().unwrap_or_default())
+        };
+        crate::schema_macro::type_utils::get_type_default(ty, module)
+    }
+}
+
+/// The defaults the `fields` of a struct document: the value a `default = "fn"` names, and
+/// the type's own on a `#[form_data(default)]` field. One whose value is not known is left
+/// out.
 ///
-/// Separated from [`process_derive_schema`] (which passes the call-site
-/// file) for testability: `Span::call_site().local_file()`
-/// returns `None` in unit tests, so this function accepts the path directly.
-pub fn extract_field_defaults_from_path(
-    input: &syn::DeriveInput,
-    file_path: &Path,
+/// Each function is looked up from the struct's own module (see `default_fns`): a bare name
+/// in the inline `mod` declaring the struct, a `crate::..` path (what `schema_type!` re-roots
+/// a source field's function to) in that module.
+fn extract_field_defaults(
+    fields: &[Defaulted],
+    types: &TypeDefaults,
+    functions: &DefaultFns,
 ) -> BTreeMap<String, serde_json::Value> {
     let mut defaults = BTreeMap::new();
-
-    let fields = match &input.data {
-        syn::Data::Struct(data) => match &data.fields {
-            syn::Fields::Named(named) => &named.named,
-            _ => return defaults,
-        },
-        _ => return defaults,
-    };
-
-    // Each function is looked up from the struct's own module (see
-    // `default_fns`): a bare name in the inline `mod` declaring the struct,
-    // a `crate::..` path (what `schema_type!` re-roots a source field's
-    // function to) in that module.
-    let struct_name = strip_raw_prefix_owned(input.ident.to_string());
-    let line = input.ident.span().start().line;
-    for (ident, field) in fields.iter().filter_map(|f| Some((f.ident.as_ref()?, f))) {
-        // The Multipart derive fills a `#[form_data(default)]` field with
-        // `Default::default()`, whatever serde default it also names.
-        if form_data_default_wins(field) {
-            // The derive sits on the struct, so the call site is its module.
-            let module = crate::schema_macro::call_site_module().unwrap_or_default();
-            if let Some(value) =
-                crate::schema_macro::type_utils::get_type_default(&field.ty, &module)
-            {
-                defaults.insert(strip_raw_prefix_owned(ident.to_string()), value);
-            }
-            continue;
-        }
-        if let Some(Some(fn_path)) = crate::parser::extract_default(&field.attrs)
-            && let Some(value) =
-                default_fns::resolve_default_fn(&fn_path, &struct_name, line, file_path)
-                    .or_else(|| default_fns::std_type_default(&fn_path, &field.ty))
-        {
-            defaults.insert(strip_raw_prefix_owned(ident.to_string()), value);
+    for defaulted in fields {
+        let ty = &defaulted.field.ty;
+        let value = match &defaulted.function {
+            Some(function) => functions
+                .value(function)
+                .or_else(|| default_fns::std_type_default(function, ty, types)),
+            None if defaulted.form_data => types.value(ty),
+            None => None,
+        };
+        if let Some(value) = value {
+            defaults.insert(defaulted.name(), value);
         }
     }
     defaults
 }
 
-/// A multipart field whose `#[form_data(default)]` decides the missing-part
-/// value (`Default::default()`) over its serde default.
-fn form_data_default_wins(field: &syn::Field) -> bool {
-    extract_default(&field.attrs).is_some()
-        && crate::multipart_impl::has_form_data_default(&field.attrs)
-}
-
-/// Static checks of a derive input before any metadata is built.
+/// The `#[serde(default ..)]` fields whose default cannot be documented, as one error.
 ///
 /// Without the call-site file no `default = "fn"` function can be looked up,
 /// so those defaults are skipped (left undocumented); a bare `#[serde(default)]`
 /// is still checked against the type's static default.
-/// Same-named items of this file that derive different serde / Multipart sets
-/// cannot be told apart without a reported position (a span without a line,
-/// R23-SM1): an error beats copying one of their derive sets onto the other.
-fn check_derive_input(
-    input: &syn::DeriveInput,
-    field_defaults: &BTreeMap<String, serde_json::Value>,
-    call_site_file: Option<&Path>,
-) -> Result<(), syn::Error> {
-    validate_serde_default_values(input, field_defaults, call_site_file.is_some())?;
-    serde_repr::ambiguous_declaration(input, call_site_file).map_or(Ok(()), Err)
-}
-
+///
 /// `file_known`: the call-site file is known, so `default = "fn"` values
 /// could be resolved (without it they are not checked).
-fn validate_serde_default_values(
-    input: &syn::DeriveInput,
+fn validate_serde_defaults(
+    fields: &[Defaulted],
     field_defaults: &BTreeMap<String, serde_json::Value>,
+    types: &TypeDefaults,
     file_known: bool,
 ) -> Result<(), syn::Error> {
-    let fields = match &input.data {
-        syn::Data::Struct(data) => match &data.fields {
-            syn::Fields::Named(named) => &named.named,
-            _ => return Ok(()),
-        },
-        _ => return Ok(()),
-    };
-
     let mut errors: Option<syn::Error> = None;
-    for field in fields {
-        let Some(default_kind) = extract_default(&field.attrs) else {
-            continue;
+    for defaulted in fields.iter().filter(|defaulted| !defaulted.unread) {
+        let field = defaulted.field;
+        let known = || match defaulted.function {
+            Some(_) => !file_known || field_defaults.contains_key(&defaulted.name()),
+            None => types.value(&field.ty).is_some(),
         };
-        // Never read from the wire (`skip` / `skip_deserializing`): there is
-        // no request property whose default could be documented.
-        let skip = crate::parser::schema::extract_serde_skip_flags(&field.attrs);
-        if skip.skip || skip.skip_deserializing {
-            continue;
-        }
-        // `#[form_data(default)]`: the type's `Default` is the value.
-        let default_kind = default_kind.filter(|_| !form_data_default_wins(field));
-        if has_schema_default(&field.attrs)
-            || (default_kind.is_some() && !file_known)
-            || serde_default_is_resolvable(field, default_kind.as_ref(), field_defaults)
-        {
+        if has_schema_default(&field.attrs) || known() {
             continue;
         }
 
-        let field_name = field.ident.as_ref().map_or_else(
-            || "unknown".to_string(),
-            |ident| strip_raw_prefix_owned(ident.to_string()),
-        );
+        let field_name = defaulted.name();
         let error = syn::Error::new_spanned(
             field,
             format!(
@@ -727,18 +765,38 @@ fn validate_serde_default_values(
     errors.map_or(Ok(()), Err)
 }
 
-fn serde_default_is_resolvable(
-    field: &syn::Field,
-    default_kind: Option<&String>,
+/// [`extract_field_defaults`] for a struct of the file at `file_path`, as a derive whose
+/// place in it is not known.
+#[cfg(test)]
+pub fn extract_field_defaults_from_path(
+    input: &syn::DeriveInput,
+    file_path: &Path,
+) -> BTreeMap<String, serde_json::Value> {
+    let checked = Checked::read(input).unwrap();
+    let fields = defaulted_fields(input, &checked);
+    let site = ItemSite::default();
+    let name = strip_raw_prefix_owned(input.ident.to_string());
+    let functions = DefaultFns::of(&name, input.ident.span().start().line, file_path);
+    extract_field_defaults(&fields, &TypeDefaults::of(&site), &functions)
+}
+
+/// [`validate_serde_defaults`] for the fields of `input`, as a derive whose place in its file
+/// is not known.
+#[cfg(test)]
+fn validate_serde_default_values(
+    input: &syn::DeriveInput,
     field_defaults: &BTreeMap<String, serde_json::Value>,
-) -> bool {
-    if default_kind.is_some() {
-        return field.ident.as_ref().is_some_and(|ident| {
-            field_defaults.contains_key(&strip_raw_prefix_owned(ident.to_string()))
-        });
-    }
-    let module = crate::schema_macro::call_site_module().unwrap_or_default();
-    crate::schema_macro::type_utils::get_type_default(&field.ty, &module).is_some()
+    file_known: bool,
+) -> Result<(), syn::Error> {
+    let checked = Checked::read(input).unwrap();
+    let fields = defaulted_fields(input, &checked);
+    let site = ItemSite::default();
+    validate_serde_defaults(
+        &fields,
+        field_defaults,
+        &TypeDefaults::of(&site),
+        file_known,
+    )
 }
 
 /// A `#[schema(default ...)]` key on the field, wherever it sits in the list.
@@ -746,116 +804,7 @@ fn has_schema_default(attrs: &[syn::Attribute]) -> bool {
     crate::parser::schema::extract_schema_default(attrs).is_some()
 }
 
-fn cached_default_functions(file_path: &Path) -> Option<Arc<BTreeMap<String, serde_json::Value>>> {
-    // Fingerprint via the SHARED per-epoch file cache: this populates the
-    // epoch cache so the `get_parsed_file` below reuses it instead of issuing
-    // a second `fs::metadata` syscall (the previous direct `fs::metadata` here
-    // double-stat'd every derive with function defaults). The mtime+len
-    // fingerprint also matches the file-content cache, so a size-changing
-    // timestamp-preserving edit invalidates this cache too.
-    let fingerprint = get_file_fingerprint(file_path)?;
-    if let Some(values) = DEFAULT_FUNCTION_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(file_path)
-        .and_then(|entry| (entry.fingerprint == fingerprint).then(|| Arc::clone(&entry.values)))
-    {
-        return Some(values);
-    }
-
-    let file_ast = crate::schema_macro::file_cache::get_parsed_file(file_path)?;
-    let values = Arc::new(extract_default_functions_from_file(&file_ast));
-    DEFAULT_FUNCTION_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            file_path.to_path_buf(),
-            DefaultFunctionCacheEntry {
-                fingerprint,
-                values: Arc::clone(&values),
-            },
-        );
-    Some(values)
-}
-
-/// The literal defaults of `file_ast`'s functions, keyed by their qualified name
-/// (`name` at the file's top level, `inner::name` inside `mod inner`). Only what
-/// `default_fns` resolves to one function in one active module is kept: a name
-/// with several active items in its module is a cfg twin pair, and a module
-/// name with several active declarations is a twin module, neither entered
-/// (both are left to the parse-based lookup, which reports them as ambiguous).
-fn extract_default_functions_from_file(
-    file_ast: &syn::File,
-) -> BTreeMap<String, serde_json::Value> {
-    let mut values = BTreeMap::new();
-    collect_module_defaults(&file_ast.items, "", &mut values);
-    values
-}
-
-/// [`extract_default_functions_from_file`] for the items of the module `module`
-/// (`""` = the file's top level), recursing into its unique inline modules.
-fn collect_module_defaults(
-    items: &[syn::Item],
-    module: &str,
-    values: &mut BTreeMap<String, serde_json::Value>,
-) {
-    use crate::schema_macro::cfg_eval::compiled_out;
-    let active_fns: Vec<&syn::ItemFn> = items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Fn(func) if !compiled_out(&func.attrs) => Some(func),
-            _ => None,
-        })
-        .collect();
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for func in &active_fns {
-        *counts
-            .entry(strip_raw_prefix_owned(func.sig.ident.to_string()))
-            .or_default() += 1;
-    }
-    for func in active_fns {
-        let name = strip_raw_prefix_owned(func.sig.ident.to_string());
-        if counts.get(&name) != Some(&1) {
-            continue;
-        }
-        if let Some(value) = crate::openapi_generator::extract_default_value_from_function(func) {
-            values.insert(qualified_name(module, &name), value);
-        }
-    }
-    let active_mods: Vec<&syn::ItemMod> = items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(module) if !compiled_out(&module.attrs) => Some(module),
-            _ => None,
-        })
-        .collect();
-    let mut module_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for item in &active_mods {
-        *module_counts
-            .entry(strip_raw_prefix_owned(item.ident.to_string()))
-            .or_default() += 1;
-    }
-    for item in active_mods {
-        let name = strip_raw_prefix_owned(item.ident.to_string());
-        if module_counts.get(&name) != Some(&1) {
-            continue;
-        }
-        if let Some((_, inner)) = &item.content {
-            collect_module_defaults(inner, &qualified_name(module, &name), values);
-        }
-    }
-}
-
-/// `name` qualified by the module path `module` (`""` = the top level), the key
-/// [`extract_default_functions_from_file`] stores a default under.
-fn qualified_name(module: &str, name: &str) -> String {
-    if module.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{module}::{name}")
-    }
-}
-
+pub mod checked;
 mod default_fns;
 mod item_count;
 mod macro_items;
@@ -880,6 +829,9 @@ mod tests_wire_override;
 
 #[cfg(test)]
 mod tests_defaults;
+
+#[cfg(test)]
+mod tests_type_defaults;
 
 #[cfg(test)]
 mod tests_twins_and_raw;

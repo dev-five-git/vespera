@@ -8,15 +8,18 @@ use vespera_core::{
 };
 
 use super::shared::{
-    MAX_CONVERSION_DEPTH, deserialized_instead, input_rename_all, named_struct_fields,
-    newtype_source, serde_field_name, struct_definition,
+    MAX_CONVERSION_DEPTH, deserialized_instead, input_rename_all, is_read_from_a_string,
+    named_struct_fields, newtype_source, serde_field_name, struct_definition,
 };
 use crate::parser::type_groups::{strip_type_groups, unwrap_option};
 use crate::{
-    parser::schema::{
-        SerdeSide, apply_field_rules, definition_key, extract_aliases, extract_doc_comment,
-        extract_flatten, extract_serde_skip_flags, parse_type_to_schema_ref,
-        schema_attrs::extract_schema_constraints, wire_override::field_schema_ref,
+    parser::{
+        response::Shadows,
+        schema::{
+            SerdeKeys, SerdeSide, apply_field_rules, definition_key, extract_doc_comment,
+            extract_serde_skip_flags, flattened_member, parse_type_to_schema_ref, peel,
+            schema_attrs::extract_schema_constraints, wire_override::field_schema_ref,
+        },
     },
     schema_macro::type_utils::{is_map_type as utils_is_map_type, last_path_segment},
 };
@@ -68,8 +71,8 @@ pub(in crate::parser) fn path_extractor_parameters(
 ) -> Vec<Parameter> {
     // A `$t:ty` / `(T)` argument is the type it wraps, and axum reads an
     // `Option<T>` extractor as its `Some` (`visit_some`): `Path<Option<Ids>>`
-    // is read as `Path<Ids>` in every shape below.
-    let inner_ty = unwrap_option(inner_ty);
+    // is read as `Path<Ids>` in every shape below, and so is `Path<Box<Ids>>`.
+    let inner_ty = peel(unwrap_option(peel(inner_ty)));
     if let Type::Tuple(tuple) = inner_ty {
         // axum fills the tuple in full-path order, so a tuple LONGER than the
         // route's own parameters starts with the ones a nest prefix
@@ -101,6 +104,7 @@ fn path_parameters_from(
     struct_definitions: &HashMap<&str, &str>,
     depth: usize,
 ) -> Vec<Parameter> {
+    let inner_ty = peel(inner_ty);
     if let Type::Tuple(_) = inner_ty {
         return path_extractor_parameters(inner_ty, path_params, known_schemas, struct_definitions);
     }
@@ -110,9 +114,15 @@ fn path_parameters_from(
     // object or array. `Path<[T; N]>` is the same: serde reads it as a tuple
     // whose elements all share the type `T`. This arm also runs after a
     // newtype / `serde(from | try_from | transparent)` hop, so
-    // `struct Segs([u32; 2]);` documents each segment as `T`.
+    // `struct Segs([u32; 2]);` documents each segment as `T`. The crate's own
+    // `HashSet<T>` is none.
+    let shadows = Shadows {
+        known_schemas,
+        struct_definitions,
+    };
     let collection_element = match inner_ty {
         Type::Array(array) => Some(array.elem.as_ref()),
+        _ if shadows.names_user_type(inner_ty) => None,
         _ => path_collection_element(inner_ty),
     };
     if let Some(element) = collection_element {
@@ -167,10 +177,19 @@ fn path_parameters_from(
                                 typed_field_schema(field, known_schemas, struct_definitions);
                             // serde buffers a flattened struct's values through
                             // `deserialize_any`, which axum's path deserializer
-                            // answers with a string: only a string field reads it
-                            // back (a number / bool field rejects it, or an `Option`
-                            // flatten silently becomes `None`).
-                            if *flattened && !is_string_schema(&schema) {
+                            // answers with a string: only a field read from one
+                            // reads it back (a number / bool field rejects it, or
+                            // an `Option` flatten silently becomes `None`).
+                            let read = || {
+                                is_read_from_a_string(
+                                    &schema,
+                                    field,
+                                    &extract_schema_constraints(&field.attrs),
+                                    known_schemas,
+                                    struct_definitions,
+                                )
+                            };
+                            if *flattened && !read() {
                                 string_path_schema()
                             } else {
                                 schema
@@ -185,38 +204,11 @@ fn path_parameters_from(
             .collect();
     }
 
-    // `Path<Ids>` with `struct Ids(u32, Uuid)`: axum fills a tuple struct
-    // positionally, like a tuple (only the positions serde reads count, and a
-    // longer struct is aligned from the end).
-    if let Some(syn::Fields::Unnamed(fields)) = struct_item.as_ref().map(|item| &item.fields) {
-        let read: Vec<&syn::Field> = fields
-            .unnamed
-            .iter()
-            .filter(|field| {
-                let flags = extract_serde_skip_flags(&field.attrs);
-                !(flags.skip || flags.skip_deserializing)
-            })
-            .collect();
-        // Every tuple struct but a syntactic newtype (serde reads that as its
-        // field): one read position next to skipped ones is still a
-        // one-element `deserialize_tuple_struct`.
-        if fields.unnamed.len() > 1 && !read.is_empty() {
-            let offset = read.len().saturating_sub(path_params.len());
-            return path_params
-                .iter()
-                .enumerate()
-                .map(|(idx, name)| {
-                    let field = read.get(offset + idx);
-                    let schema = field.map_or_else(string_path_schema, |field| {
-                        typed_field_schema(field, known_schemas, struct_definitions)
-                    });
-                    Parameter {
-                        description: field.and_then(|field| extract_doc_comment(&field.attrs)),
-                        ..path_parameter(name, schema)
-                    }
-                })
-                .collect();
-        }
+    if let Some(syn::Fields::Unnamed(fields)) = struct_item.as_ref().map(|item| &item.fields)
+        && let Some(parameters) =
+            tuple_struct_parameters(fields, path_params, known_schemas, struct_definitions)
+    {
+        return parameters;
     }
 
     if let [name] = path_params {
@@ -231,6 +223,42 @@ fn path_parameters_from(
         .iter()
         .map(|name| path_parameter(name, string_path_schema()))
         .collect()
+}
+
+/// `Path<Ids>` with `struct Ids(u32, Uuid)`: axum fills a tuple struct
+/// positionally, like a tuple (only the positions serde reads count, and a
+/// longer struct is aligned from the end). `None` for a syntactic newtype,
+/// which serde reads as its field: one read position next to skipped ones is
+/// still a one-element `deserialize_tuple_struct`.
+fn tuple_struct_parameters(
+    fields: &syn::FieldsUnnamed,
+    path_params: &[String],
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> Option<Vec<Parameter>> {
+    let read: Vec<&syn::Field> = fields
+        .unnamed
+        .iter()
+        .filter(|field| {
+            let flags = extract_serde_skip_flags(&field.attrs);
+            !(flags.skip || flags.skip_deserializing)
+        })
+        .collect();
+    if fields.unnamed.len() < 2 || read.is_empty() {
+        return None;
+    }
+    let offset = read.len().saturating_sub(path_params.len());
+    let parameters = path_params.iter().enumerate().map(|(idx, name)| {
+        let field = read.get(offset + idx);
+        let schema = field.map_or_else(string_path_schema, |field| {
+            typed_field_schema(field, known_schemas, struct_definitions)
+        });
+        Parameter {
+            description: field.and_then(|field| extract_doc_comment(&field.attrs)),
+            ..path_parameter(name, schema)
+        }
+    });
+    Some(parameters.collect())
 }
 
 /// The type a path segment is read as. serde hands a path segment to an
@@ -312,25 +340,25 @@ fn find_path_field(
     // serde matches the own named fields first: the flattened structs only see
     // a segment none of them reads, so they are searched after the loop.
     for field in &struct_item.fields {
-        let flags = extract_serde_skip_flags(&field.attrs);
-        if flags.skip || flags.skip_deserializing {
+        let keys = SerdeKeys::of(&field.attrs);
+        if keys.skip.skip || keys.skip.skip_deserializing {
             continue;
         }
-        if extract_flatten(&field.attrs) {
-            flattened.push(unwrap_option(&field.ty));
+        if keys.flatten {
+            flattened.push(field);
             continue;
         }
         if serde_field_name(field, rename_all.as_deref()) == name
-            || extract_aliases(&field.attrs)
-                .iter()
-                .any(|alias| alias == name)
+            || keys.aliases.iter().any(|alias| alias == name)
         {
             return Some((field.clone(), false));
         }
     }
-    flattened.into_iter().find_map(|ty| {
-        let inner =
-            named_struct_fields(ty, struct_definitions).filter(|_| depth < MAX_CONVERSION_DEPTH)?;
+    flattened.into_iter().find_map(|field| {
+        let constraints = extract_schema_constraints(&field.attrs);
+        let (member, _) = flattened_member(field, constraints.value_type.as_ref());
+        let inner = named_struct_fields(member, struct_definitions)
+            .filter(|_| depth < MAX_CONVERSION_DEPTH)?;
         find_path_field(&inner, name, struct_definitions, depth + 1).map(|(found, _)| (found, true))
     })
 }

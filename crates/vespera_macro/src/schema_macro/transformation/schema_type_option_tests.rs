@@ -194,10 +194,12 @@ fn test_generate_schema_type_code_with_custom_name() {
     // Should contain schema(name = "...") attribute
     assert!(output.contains("schema"));
     assert!(output.contains("CustomUserSchema"));
-    // Metadata should be returned
-    assert!(metadata.is_some());
-    let meta = metadata.unwrap();
-    assert_eq!(meta.name, "CustomUserSchema");
+    // Metadata is only built for a type no derive registers (`ignore`).
+    assert!(metadata.is_none());
+    let tokens = quote!(UserResponse from User, name = "CustomUserSchema", ignore);
+    let input: SchemaTypeInput = syn::parse2(tokens).unwrap();
+    let (_, metadata) = generate_schema_type_code(&input, &storage).unwrap();
+    assert_eq!(metadata.unwrap().name, "CustomUserSchema");
 }
 
 #[test]

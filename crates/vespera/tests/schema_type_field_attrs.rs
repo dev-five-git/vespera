@@ -3,6 +3,8 @@
 //! (they used to be dropped: constraints vanished from the DTO's OpenAPI
 //! schema and validation, a `cfg`-gated field broke the generated `From`).
 #![deny(warnings)]
+// Every spelling of the attribute is meant; the lint is new in Rust 1.101.
+#![allow(unknown_lints, clippy::deprecated_attributes_without_since)]
 
 use garde::Validate;
 use serde::{Deserialize, Serialize};

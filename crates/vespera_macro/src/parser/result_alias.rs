@@ -59,7 +59,7 @@ use crate::{
     collector::test_scope::attrs_test_only,
     file_utils::normalize_path_key,
     parser::{ident_is, ident_text},
-    schema_macro::file_cache,
+    schema_macro::{file_cache, module_scope::generated_name},
 };
 
 /// How many alias-of-alias levels are followed before giving up.
@@ -120,15 +120,22 @@ impl Scope<'_> {
     }
 }
 
+/// Whether `items` hold a non-test function `name`. The name is compared first:
+/// the attributes are those of every handler of the file otherwise, read again
+/// for each of them.
+fn declares_fn(items: &[syn::Item], name: &str) -> bool {
+    items.iter().any(|item| {
+        matches!(item, syn::Item::Fn(function)
+            if ident_is(&function.sig.ident, name) && !attrs_test_only(&function.attrs))
+    })
+}
+
 /// The inline module path of the function `name` among `items`, preferring
 /// the shallowest one: a same-named helper in an inline module never shadows
 /// a top-level handler, and test-only (`#[cfg(test)]`) modules and functions
 /// are skipped (a test twin of the handler is not the handler).
 fn fn_module(items: &[syn::Item], name: &str) -> Option<Vec<String>> {
-    if items.iter().any(|item| {
-        matches!(item, syn::Item::Fn(function)
-            if !attrs_test_only(&function.attrs) && ident_is(&function.sig.ident, name))
-    }) {
+    if declares_fn(items, name) {
         return Some(Vec::new());
     }
     items.iter().find_map(|item| match item {
@@ -648,7 +655,8 @@ fn collect_aliases<'a>(
     }));
 }
 
-/// Whether `items` declare a non-test struct / enum / union `name`.
+/// Whether `items` declare a non-test struct / enum / union `name`, the DTO of
+/// a `schema_type!` item included.
 fn declares_nominal(items: &[syn::Item], name: &str) -> bool {
     if let Some(names) = item_index::names(items) {
         return names.nominal.contains(name);
@@ -657,6 +665,9 @@ fn declares_nominal(items: &[syn::Item], name: &str) -> bool {
         syn::Item::Struct(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
         syn::Item::Enum(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
         syn::Item::Union(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
+        syn::Item::Macro(written) => {
+            generated_name(item).is_some_and(|dto| dto == name) && !attrs_test_only(&written.attrs)
+        }
         _ => false,
     })
 }

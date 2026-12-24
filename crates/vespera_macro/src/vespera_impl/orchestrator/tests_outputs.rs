@@ -29,6 +29,10 @@ fn app(dir: &TempDir) -> (ProcessedVesperaInput, PathBuf) {
     (processed, openapi)
 }
 
+fn compiled_with(args: &str) -> crate::env_access::test_env::EnvGuard {
+    crate::env_access::test_env::set_var(crate::env_access::COMPILER_ARGS_KEY, args)
+}
+
 fn expand(processed: &ProcessedVesperaInput) {
     process_vespera_macro(processed, &HashMap::new(), &[], Span::call_site())
         .expect("vespera! expands");
@@ -112,6 +116,50 @@ fn a_deleted_or_edited_output_is_rewritten_on_a_hit(#[case] replacement: Option<
     assert_eq!(fs::read_to_string(&openapi).unwrap(), written);
 }
 
+/// The key of the cache covers the merged specs, so a hit parses none of them:
+/// what the check of them found on the miss is emitted again.
+#[test]
+fn a_hit_of_a_merging_app_parses_no_merged_spec() {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let (mut processed, _) = app(&dir);
+    processed.folder_name = "routes".to_owned();
+    processed.merge = vec![syn::parse_quote!(child::ChildApp)];
+    fs::create_dir_all(dir.path().join("src/routes")).unwrap();
+    fs::write(
+        dir.path().join("src/routes/users.rs"),
+        "#[cfg(feature = \"admin\")]\n#[vespera::route(delete)]\npub async fn purge() {}\n",
+    )
+    .unwrap();
+    let vespera_dir = crate::vespera_impl::path_utils::find_target_dir(dir.path()).join("vespera");
+    fs::create_dir_all(&vespera_dir).unwrap();
+    let child =
+        crate::vespera_impl::merge_lookup::child_spec_path(&vespera_dir, "child", "ChildApp");
+    let spec = |method: &str| {
+        let info = r#""info": {"title": "child", "version": "1"}"#;
+        let paths = format!(r#""paths": {{"/users": {{"{method}": {{"responses": {{}}}}}}}}"#);
+        format!(r#"{{"openapi": "3.1.0", {info}, {paths}}}"#)
+    };
+    fs::write(&child, spec("delete")).unwrap();
+    let tokens = || {
+        crate::schema_macro::file_cache::bump_epoch();
+        let tokens = process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site());
+        let counters = crate::vespera_impl::profile::take_summary();
+        (tokens.expect("vespera! expands").to_string(), counters)
+    };
+    let (miss, counters) = tokens();
+    assert!(miss.contains("compile_error"), "{miss}");
+    assert!(!counters.contains("merge_parse=0 "), "{counters}");
+    let (hit, counters) = tokens();
+    assert_eq!(hit, miss);
+    assert!(counters.contains("merge_parse=0 "), "{counters}");
+    // Another spec is another key.
+    fs::write(&child, spec("put")).unwrap();
+    let (miss, counters) = tokens();
+    assert!(!miss.contains("compile_error"), "{miss}");
+    assert!(!counters.contains("merge_parse=0 "), "{counters}");
+}
+
 /// A miss that regenerates the same specs (an edit that changes no route)
 /// trusts the stale cache's record: no output or sidecar is compared or
 /// rewritten, every mtime stays, and the expansion is unchanged. An output or
@@ -126,6 +174,7 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
 ) {
     let dir = TempDir::new().unwrap();
     let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let _optimised = compiled_with("rustc\n-C\nopt-level=3");
     let (mut processed, openapi) = app(&dir);
     processed.docs_url = Some("/docs".to_string());
     let tokens = || {
@@ -165,10 +214,10 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
         }
     }
     let output_mtime = fs::metadata(&openapi).unwrap().modified().unwrap();
-    // A whitespace edit of the route file: a miss with the same specs.
+    // A new helper in the route file: a miss with the same specs.
     let route = dir.path().join("users.rs");
     let source = fs::read_to_string(&route).unwrap();
-    fs::write(&route, format!("{source}\n")).unwrap();
+    fs::write(&route, format!("{source}fn helper() {{}}\n")).unwrap();
     crate::schema_macro::file_cache::bump_epoch();
     assert_eq!(tokens(), first);
     let counters = crate::vespera_impl::profile::take_summary();
@@ -190,4 +239,109 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
     let cache = mark_cache(dir.path());
     assert_eq!(tokens(), first);
     assert!(fs::read_to_string(&cache).unwrap().contains("hit_probe"));
+}
+
+/// A build without optimisation leaves the documents to the runtime and makes no
+/// bundle. It shares the cache with an optimised one, whose hit makes the bundle
+/// from the embedded spec and records it; neither turns the other's build into a
+/// miss.
+#[test]
+fn builds_with_and_without_a_bundle_share_the_cache() {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let (mut processed, _) = app(&dir);
+    processed.docs_url = Some("/docs".to_string());
+    // The tokens of a build, and whether it was a hit.
+    let build = |args: &str| {
+        let _args = compiled_with(args);
+        crate::schema_macro::file_cache::bump_epoch();
+        let _ = crate::vespera_impl::profile::take_summary();
+        let tokens = process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site())
+            .expect("vespera! expands")
+            .to_string();
+        // The document and the cache; a hit writes at most the latter.
+        let counters = crate::vespera_impl::profile::take_summary();
+        (tokens, !counters.contains("spec_serialize=2 "))
+    };
+    let bundles = || {
+        let target = crate::vespera_impl::path_utils::find_target_dir(dir.path());
+        let files = fs::read_dir(target.join("vespera")).unwrap().flatten();
+        let names = files.map(|entry| entry.path());
+        let bundle = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "bin");
+        names.filter(bundle).collect::<Vec<_>>()
+    };
+    let (plain, optimised) = ("rustc", "rustc\n-C\nopt-level=3");
+
+    let (lazy, hit) = build(plain);
+    assert!(lazy.contains("Gzip :: Lazy") && !hit, "{lazy}");
+    assert_eq!(bundles(), [] as [PathBuf; 0]);
+
+    let (embedded, hit) = build(optimised);
+    assert!(embedded.contains("include_bytes") && hit, "{embedded}");
+    let [bundle] = &bundles()[..] else {
+        panic!("one bundle: {:?}", bundles());
+    };
+
+    // A damaged one is made again, and nobody else's build is a miss.
+    let made = fs::read(bundle).unwrap();
+    crate::trust::test_support::backdate_tree(dir.path());
+    assert_eq!(build(optimised), (embedded.clone(), true));
+    fs::write(bundle, "damaged").unwrap();
+    assert_eq!(build(optimised), (embedded.clone(), true));
+    assert_eq!(fs::read(bundle).unwrap(), made);
+    assert_eq!(build(plain), (lazy, true));
+    assert_eq!(build(optimised), (embedded.clone(), true));
+
+    // Without the spec to make it from, the hit is a miss.
+    let written = |ext: &str| {
+        let files = fs::read_dir(bundle.parent().unwrap()).unwrap().flatten();
+        let paths = files.map(|entry| entry.path());
+        paths
+            .filter(|path| path.to_string_lossy().ends_with(ext))
+            .collect::<Vec<_>>()
+    };
+    for path in written(".bin").iter().chain(&written(".json")) {
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(build(optimised), (embedded, false));
+    assert_eq!(fs::read(bundle).unwrap(), made);
+}
+
+/// The files the generated code includes are inputs of the crate to cargo, which
+/// compiles it again when one is newer than the start of the build that read it:
+/// the build that wrote it. So they are old from the start, and the build after
+/// one that changed the document has nothing to do.
+#[test]
+fn what_the_code_includes_is_older_than_the_build() {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let _args = compiled_with("rustc\n-C\nopt-level=3");
+    let (mut processed, openapi) = app(&dir);
+    processed.docs_url = Some("/docs".to_string());
+    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let router = process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site())
+        .expect("vespera! expands");
+    let export = process_export_app(
+        &syn::parse_quote!(OldApp),
+        &processed.folder_name,
+        &HashMap::new(),
+        &dir.path().to_string_lossy(),
+        &[],
+        "",
+        Span::call_site(),
+    )
+    .expect("export_app! expands");
+    for (tokens, files) in [(router, 2), (export, 1)] {
+        let tokens = tokens.to_string();
+        let included = tokens
+            .split('"')
+            .filter(|text| [".json", ".bin"].iter().any(|ext| text.ends_with(ext)));
+        let times: Vec<_> = included
+            .map(|file| fs::metadata(file).unwrap().modified().unwrap())
+            .collect();
+        assert_eq!(times.len(), files, "{tokens}");
+        assert!(times.iter().all(|time| *time < started), "{times:?}");
+    }
+    // The document of the user has the time it was written at.
+    assert!(fs::metadata(openapi).unwrap().modified().unwrap() > started);
 }

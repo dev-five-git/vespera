@@ -9,8 +9,8 @@ use crate::route_impl::StoredRouteInfo;
 /// A crate with two `Page<T>` / `Item` pairs (`a`: plain names, `b`: renamed
 /// to `RowPage` / `RowItem`), a crate-root `Item` renamed `RootItem`, and
 /// modules importing them in different ways.
-struct Crate {
-    temp: tempfile::TempDir,
+pub(super) struct Crate {
+    pub(super) temp: tempfile::TempDir,
     _manifest: crate::env_access::test_env::EnvGuard,
 }
 
@@ -81,7 +81,7 @@ const FILES: &[(&str, &str)] = &[
     ("src/routes/two.rs", "use crate::b::{Item, Page};\n"),
 ];
 
-fn krate() -> Crate {
+pub(super) fn krate() -> Crate {
     let temp = tempfile::TempDir::new().unwrap();
     for (file, content) in FILES {
         let path = temp.path().join(file);
@@ -99,7 +99,13 @@ fn krate() -> Crate {
 impl Crate {
     /// A documented struct declared in `file` (at its first line) as
     /// `rust_ident`, registered as `name`.
-    fn schema(&self, file: &str, rust_ident: &str, name: &str, definition: &str) -> StructMetadata {
+    pub(super) fn schema(
+        &self,
+        file: &str,
+        rust_ident: &str,
+        name: &str,
+        definition: &str,
+    ) -> StructMetadata {
         let identity = format!(
             "{}::{rust_ident}@1:1",
             self.temp.path().join(file).display()
@@ -111,7 +117,7 @@ impl Crate {
     }
 
     /// The two pairs, the root `Item` and `extra`.
-    fn structs(&self, extra: Vec<StructMetadata>) -> Vec<StructMetadata> {
+    pub(super) fn structs(&self, extra: Vec<StructMetadata>) -> Vec<StructMetadata> {
         let mut structs = vec![
             self.schema(
                 "src/a.rs",
@@ -149,7 +155,7 @@ impl Crate {
     }
 }
 
-fn module(path: &str) -> Vec<String> {
+pub(super) fn module(path: &str) -> Vec<String> {
     path.split("::").map(str::to_string).collect()
 }
 
@@ -163,8 +169,8 @@ fn shared_idents_are_the_ones_two_modules_declare() {
     let mut idents: Vec<&str> = shared.idents.iter().map(String::as_str).collect();
     idents.sort_unstable();
     assert_eq!(idents, ["Item", "Page"]);
-    assert_eq!(shared.paths["crate::b::Page"], "RowPage");
-    assert_eq!(shared.paths["crate::Item"], "RootItem");
+    assert_eq!(shared.paths["crate::b::Page"].schema, "RowPage");
+    assert_eq!(shared.paths["crate::Item"].schema, "RootItem");
 
     let twins = [
         krate.schema("src/a.rs", "Page", "Page", "pub struct Page ;"),
@@ -190,7 +196,7 @@ fn shared_idents_are_the_ones_two_modules_declare() {
     Some("Vec < crate :: a :: Page < u8 > >")
 )]
 #[case::no_import("crate::none", "Page<Item>", None)]
-#[case::crate_root_declaration("crate::rooted", "Vec<Item>", Some("Vec < RootItem >"))]
+#[case::crate_root_declaration("crate::rooted", "Vec<Item>", Some("Vec < crate :: Item >"))]
 #[case::already_qualified("crate::uses_b", "crate::a::Page<u8>", None)]
 #[case::leading_colon("crate::uses_b", "::Page", None)]
 #[case::qualified_self(
@@ -220,14 +226,15 @@ fn shared_idents_are_the_ones_two_modules_declare() {
     Some("Vec < crate :: b :: Page < u8 > >")
 )]
 #[case::path_of_a_re_export("crate::none", "crate::reexport::Item", Some("crate :: b :: Item"))]
-#[case::path_of_a_crate_root_declaration("crate::none", "crate::Item", Some("RootItem"))]
+#[case::path_of_a_crate_root_declaration("crate::none", "crate::Item", None)]
 #[case::uses_naming_each_other("crate::uses_cycle", "Page<u8>", None)]
 #[case::a_long_chain_of_re_exports(
     "crate::uses_hops",
     "Page<u8>",
     Some("crate :: b :: Page < u8 >")
 )]
-#[case::an_undocumented_local_type("crate::local", "Page", None)]
+// Neither of the two documented ones.
+#[case::an_undocumented_local_type("crate::local", "Page", Some(":: crate :: local :: Page"))]
 #[case::an_external_item("crate::uses_external", "Page", None)]
 #[case::arguments_before_the_last_segment("crate::uses_b", "Wrapper<u8>::Page", None)]
 fn bare_shared_idents_are_named_through_the_module_scope(
@@ -237,28 +244,8 @@ fn bare_shared_idents_are_named_through_the_module_scope(
 ) {
     let krate = krate();
     let shared = SharedIdents::of(&krate.structs(Vec::new()));
-    assert_eq!(
-        shared.qualify_type(ty, &module(module_path)).as_deref(),
-        expected
-    );
-}
-
-/// A crate-root declaration has no module-scoped key, so it is named by its
-/// schema name: only when that is an identifier, and not a shared one itself.
-#[rstest]
-#[case::not_an_identifier("Root.Item")]
-#[case::a_shared_ident_itself("Page")]
-fn a_crate_root_declaration_without_a_usable_name_stays_bare(#[case] name: &str) {
-    let krate = krate();
-    let mut structs = krate.structs(Vec::new());
-    structs[4] = krate.schema(
-        "src/lib.rs",
-        "Item",
-        name,
-        "pub struct Item { pub root : bool }",
-    );
-    let shared = SharedIdents::of(&structs);
-    assert_eq!(shared.qualify_type("Item", &module("crate::rooted")), None);
+    let named = shared.qualify_type(ty, &module(module_path)).unwrap();
+    assert_eq!(named.as_deref(), expected);
 }
 
 /// A signature is rewritten only when it names a shared ident; a type
@@ -274,6 +261,7 @@ fn signatures_are_rewritten_only_when_they_name_a_shared_ident() {
             &sig("async fn two(body: Json<Item>) -> Json<Page<u8>>"),
             &uses_b,
         )
+        .unwrap()
         .map(|sig| quote::ToTokens::to_token_stream(&sig).to_string())
         .unwrap();
     assert!(
@@ -287,16 +275,19 @@ fn signatures_are_rewritten_only_when_they_name_a_shared_ident() {
     assert!(
         shared
             .qualify_signature(&sig("async fn plain() -> u8"), &uses_b)
+            .unwrap()
             .is_none()
     );
     assert!(
         shared
             .qualify_signature(&sig("async fn generic<Item>(item: Item)"), &uses_b)
+            .unwrap()
             .is_none()
     );
     assert!(
         SharedIdents::default()
             .qualify_signature(&sig("async fn two() -> Page<u8>"), &uses_b)
+            .unwrap()
             .is_none()
     );
 }
@@ -313,7 +304,7 @@ fn definitions_are_resolved_in_their_own_module() {
             ..CollectedMetadata::new()
         };
         let shared = SharedIdents::of(&metadata.structs);
-        match shared.qualified(&metadata) {
+        match shared.qualified(&metadata).unwrap() {
             Cow::Borrowed(_) => None,
             Cow::Owned(owned) => owned.structs.last().map(|meta| meta.definition.clone()),
         }
@@ -359,7 +350,7 @@ fn definitions_are_resolved_in_their_own_module() {
     let lone = CollectedMetadata::new();
     assert!(matches!(
         SharedIdents::default().qualified(&lone),
-        Cow::Borrowed(_)
+        Ok(Cow::Borrowed(_))
     ));
 }
 
@@ -412,12 +403,15 @@ fn key_material_follows_the_import() {
     assert_ne!(moved, resolved);
     assert!(moved.iter().any(|item| item.contains("crate :: b :: Item")));
 
-    // The route file's own import decides its part, a name it does not import
-    // resolves to nothing.
-    fs::write(&route, "use crate::a::Page;\n").unwrap();
+    // The route file's own import decides its part, a name it writes without an
+    // import resolves to nothing, and one it does not write has no part.
+    fs::write(&route, "use crate::a::Page;\nfn one(_: Item) {}\n").unwrap();
     let rerouted = material(true);
     assert!(rerouted.contains(&"crate::routes::two\u{0}Page\u{0}crate::a::Page".to_string()));
-    assert!(rerouted.contains(&"crate::routes::two\u{0}Item\u{0}".to_string()));
+    let of_item = "crate::routes::two\u{0}Item\u{0}".to_string();
+    assert!(rerouted.contains(&of_item));
+    fs::write(&route, "use crate::a::Page;\n").unwrap();
+    assert!(!material(true).contains(&of_item));
 
     let one = [&structs[0]];
     assert_eq!(
@@ -616,10 +610,13 @@ fn an_import_renaming_a_documented_type_is_resolved() {
     ];
     let with = |files: &[std::path::PathBuf]| {
         let files = files.iter().map(std::path::PathBuf::as_path);
-        SharedIdents::of(&structs).with_renames(&structs, files)
+        SharedIdents::of_crate(&structs, files, &[])
     };
     let shared = with(&files);
-    let named = |module_path: &str, ty: &str| shared.qualify_type(ty, &module(module_path));
+    let named = |module_path: &str, ty: &str| {
+        let named = shared.qualify_type(ty, &module(module_path));
+        named.unwrap()
+    };
     let user = Some("crate :: models :: User");
     assert_eq!(
         named("crate::routes::three", "Vec<UserModel>").as_deref(),
@@ -636,12 +633,13 @@ fn an_import_renaming_a_documented_type_is_resolved() {
     let plain = with(&[file("src/none.rs")]);
     assert_eq!(plain.idents.len(), 2);
     assert_eq!(
-        plain.qualify_type("UserModel", &module("crate::routes::three")),
+        plain
+            .qualify_type("UserModel", &module("crate::routes::three"))
+            .unwrap(),
         None
     );
     // A crate that shares no ident either stays empty.
-    let alone = SharedIdents::of(&structs[..1])
-        .with_renames(&structs[..1], [file("src/none.rs").as_path()]);
+    let alone = SharedIdents::of_crate(&structs[..1], [file("src/none.rs").as_path()], &[]);
     assert!(alone.is_empty());
 }
 

@@ -24,9 +24,10 @@
 //!   file once it was ten minutes old (it is never rewritten while its
 //!   content is unchanged), and the next `cargo build` failed to read it.
 //!
-//! A kept file's mtime is deliberately never refreshed: it is an
-//! `include_str!` input in cargo's dep-info, and an mtime newer than the
-//! build start makes cargo rebuild the crate on every invocation.
+//! The mtime of such a file is an old one from the start ([`write_in_stem`]) and
+//! never refreshed: the file is an input in cargo's dep-info, and one newer than
+//! the start of the build that read it makes cargo compile the crate, and all
+//! that depend on it, once more.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -63,7 +64,7 @@ pub(super) fn write_atomic(path: &Path, content: impl AsRef<[u8]>) -> io::Result
 /// marker that [`prune_superseded`] of its stem runs after: that scan sweeps
 /// its interrupted temp files ([`is_temp_leftover`]), so the write does not
 /// scan the directory for them too.
-pub(super) fn write_atomic_in_stem(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
+fn write_atomic_in_stem(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
     write_atomic_swept(path, content.as_ref(), false)
 }
 
@@ -176,12 +177,36 @@ pub(super) fn strip_sidecar_extension(name: &str) -> Option<&str> {
         .find_map(|extension| name.strip_suffix(extension))
 }
 
+/// The mtime of every content-addressed file: 2006-07-24, which cargo gives the
+/// files it packages.
+const FILE_TIME: Duration = Duration::from_secs(1_153_704_088);
+
+/// Write the content-addressed file `path` of `stem` and prune what it
+/// supersedes.
+///
+/// It then gets [`FILE_TIME`]. The compiler that writes the file runs in a build
+/// that has started before, so with its own time cargo took it for a changed
+/// input: every build that changed the document was followed by one more that
+/// compiled the crate again. The time says nothing here, the name does, and once
+/// the marker names the file it is dated by the marker. One it does not name
+/// keeps its own time: that costs the extra build, nothing else.
+pub(super) fn write_in_stem(path: &Path, stem: &str, content: impl AsRef<[u8]>) -> io::Result<()> {
+    write_atomic_in_stem(path, content)?;
+    if prune_superseded(path, stem) {
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(UNIX_EPOCH + FILE_TIME));
+    }
+    Ok(())
+}
+
 /// Remove `<stem>-<16 hex>.json` / `.bin` siblings of `keep` that have been superseded
 /// for at least [`PRUNE_AFTER`] (the age runs from the supersession time in the
 /// marker, not from the file's creation). Best-effort: failures only leave a
-/// stale file behind.
-pub(super) fn prune_superseded(keep: &Path, stem: &str) {
-    prune_superseded_older_than(keep, stem, PRUNE_AFTER);
+/// stale file behind. False when the marker could not be made to name `keep`.
+fn prune_superseded(keep: &Path, stem: &str) -> bool {
+    prune_superseded_older_than(keep, stem, PRUNE_AFTER)
 }
 
 /// The `<stem>.selected` marker. Its first line names the file `stem` last
@@ -248,7 +273,7 @@ fn unix_secs(time: SystemTime) -> u64 {
         .as_secs()
 }
 
-pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration) {
+pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration) -> bool {
     // The marker's mtime BEFORE this selection rewrites it (R49-MR6-L1): the
     // latest move that ran before this call. With no marker yet, this call is
     // the first move, so it is the supersession time of what it replaces.
@@ -266,7 +291,7 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
             std::fs::read_dir(dir).ok()?,
         ))
     }) else {
-        return;
+        return false;
     };
     super::profile::bump(super::profile::Counter::ReadDir);
     let prefix = format!("{stem}-");
@@ -305,6 +330,7 @@ pub(super) fn prune_superseded_older_than(keep: &Path, stem: &str, age: Duration
             let _ = std::fs::remove_file(path);
         }
     }
+    true
 }
 
 /// Whether `name` is a temp file of `write_atomic` for this stem: one of a
@@ -393,7 +419,8 @@ mod tests {
 
     /// A selection whose marker cannot be written (here the marker path is a
     /// directory) prunes nothing this round: the superseded file is old, but
-    /// the supersession time is unknown.
+    /// the supersession time is unknown. A file written then keeps its own time,
+    /// which a later round dates it by.
     #[test]
     fn failed_marker_write_skips_the_prune() {
         let temp = TempDir::new().unwrap();
@@ -405,8 +432,20 @@ mod tests {
         set_age(&old, Duration::from_secs(60 * 60));
         fs::create_dir(dir.join("vespera_spec-app.selected")).unwrap();
 
-        prune_superseded_older_than(&keep, "vespera_spec-app", Duration::ZERO);
+        assert!(!prune_superseded_older_than(
+            &keep,
+            "vespera_spec-app",
+            Duration::ZERO
+        ));
         assert!(old.exists());
+
+        let written = |stem: &str| {
+            let path = content_addressed(dir, stem, 3);
+            write_in_stem(&path, stem, "{}").unwrap();
+            fs::metadata(path).unwrap().modified().unwrap()
+        };
+        assert!(written("vespera_spec-app") > UNIX_EPOCH + FILE_TIME);
+        assert_eq!(written("vespera_spec-other"), UNIX_EPOCH + FILE_TIME);
     }
 
     #[test]

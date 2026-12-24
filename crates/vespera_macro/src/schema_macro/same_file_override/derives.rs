@@ -6,16 +6,12 @@
 use syn::punctuated::Punctuated;
 
 use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
-use crate::schema_macro::file_cache;
 
 type DerivePaths = Punctuated<syn::Path, syn::Token![,]>;
 
-/// Whether the struct `definition` has `Schema` in one of its `derive`s.
-pub(super) fn derives_schema(definition: &str) -> bool {
-    let Ok(item) = file_cache::parse_struct_cached(definition) else {
-        return false;
-    };
-    derive_paths(&item.attrs)
+/// Whether a struct with `attrs` has `Schema` in one of its `derive`s.
+pub(super) fn derives_schema(attrs: &[syn::Attribute]) -> bool {
+    derive_paths(attrs)
         .iter()
         .any(|path| path.segments.last().is_some_and(|s| s.ident == "Schema"))
 }
@@ -76,7 +72,8 @@ mod tests {
         #[case] definition: &str,
         #[case] expected: bool,
     ) {
-        assert_eq!(derives_schema(definition), expected);
+        let item: syn::ItemStruct = syn::parse_str(definition).unwrap();
+        assert_eq!(derives_schema(&item.attrs), expected);
     }
 
     /// A call-site struct whose `Schema` derive sits behind `cfg_attr` is the
@@ -88,9 +85,12 @@ mod tests {
             "struct UserInArticle { pub name: String }".to_string(),
         );
         let file = "#[cfg_attr(feature = \"openapi\", derive(vespera::Schema))] \
-                    struct UserInArticle { pub id: i32 }"
-            .to_string();
-        let chosen = choose_same_file("UserInArticle", Some(file.clone()), Some(&stored));
-        assert_eq!(chosen.map(|meta| meta.definition.clone()), Some(file));
+                    struct UserInArticle { pub id: i32 }";
+        let (item, from) = choose_same_file(Some(file), Some(&stored)).unwrap();
+        assert!(from.is_none());
+        assert_eq!(
+            item.fields.iter().next().unwrap().ident.as_ref().unwrap(),
+            "id"
+        );
     }
 }

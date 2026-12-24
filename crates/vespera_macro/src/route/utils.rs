@@ -1,4 +1,8 @@
-use crate::{args::RouteArgs, metadata::HeaderParam};
+use crate::{
+    args::RouteArgs,
+    metadata::HeaderParam,
+    schema_macro::cfg_eval::{cfg_attr_metas, statically_false},
+};
 
 // Re-export the canonical `extract_doc_comment` implementation from the
 // parser/schema/serde_attrs module so `crate::route::extract_doc_comment`
@@ -158,7 +162,7 @@ pub fn response_type_path(path: &syn::Path) -> Option<String> {
     let segments: Vec<String> = path
         .segments
         .iter()
-        .map(|segment| segment.ident.to_string())
+        .map(|segment| crate::source_tokens::text_of(&segment.ident))
         .collect();
     (!segments.is_empty()).then(|| segments.join("::"))
 }
@@ -189,12 +193,28 @@ pub fn check_route_by_meta(meta: &syn::Meta) -> bool {
 /// the expansion rejects the second attribute (R68-MR3-M1), so no route is
 /// documented or mounted for it here either.
 pub fn extract_route_info(attrs: &[syn::Attribute]) -> Option<RouteInfo> {
-    let mut routes = attrs.iter().filter(|attr| check_route_by_meta(&attr.meta));
+    single_route_info(attrs.iter().map(|attr| &attr.meta))
+}
+
+/// [`extract_route_info`] of a top-level handler, whose `#[route]` may also
+/// be written `#[cfg_attr(p, route(..))]`: a route where `p` holds (the
+/// collector reads `p` as the handler's gate), none where it is known not to.
+pub fn conditional_route_info(attrs: &[syn::Attribute]) -> Option<RouteInfo> {
+    let conditional = cfg_attr_metas(attrs);
+    let applied = conditional
+        .iter()
+        .filter(|(predicate, _)| !statically_false(predicate))
+        .map(|(_, meta)| meta);
+    single_route_info(attrs.iter().map(|attr| &attr.meta).chain(applied))
+}
+
+fn single_route_info<'a>(metas: impl Iterator<Item = &'a syn::Meta>) -> Option<RouteInfo> {
+    let mut routes = metas.filter(|meta| check_route_by_meta(meta));
     let first = routes.next()?;
     if routes.next().is_some() {
         return None;
     }
-    try_extract_from_meta(&first.meta)
+    try_extract_from_meta(first)
 }
 
 /// Translate a single `#[route(...)]` / `#[vespera::route(...)]` meta into

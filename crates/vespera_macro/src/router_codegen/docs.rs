@@ -29,8 +29,8 @@ impl DocsPage {
 /// A representation built at run time is built on the blocking pool first
 /// (`CachedDocument::prepare`), never on the worker polling the handler: every
 /// identity representation (a page is rendered from the spec on first use,
-/// and a spec is static text), the gzip of a `merge = [...]` spec, and the gzip
-/// of an empty compile-time slot. `prepare` is a no-op once built, and for a
+/// and a spec is static text), the gzip of a `merge = [...]` spec or of an
+/// unoptimised build, and the gzip of an empty compile-time slot. `prepare` is a no-op once built, and for a
 /// compile-time gzip (served from static data).
 fn cached_document_route(
     url: &str,
@@ -38,14 +38,14 @@ fn cached_document_route(
     build: &proc_macro2::TokenStream,
     gzip: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    let method_path = http_method_to_token_stream(HttpMethod::Get);
+    let mount = http_method_to_token_stream(HttpMethod::Get);
     quote!(
-        .route(#url, #method_path(|__vespera_request: vespera::axum::extract::Request| async move {
+        .#mount(#url, |__vespera_request: vespera::axum::extract::Request| async move {
             static DOCUMENT: vespera::__docs::CachedDocument = vespera::__docs::CachedDocument::new();
             let __vespera_gzip = #gzip;
             DOCUMENT.prepare(&__vespera_request, || (#build).into(), __vespera_gzip).await;
             DOCUMENT.respond(&__vespera_request, #content_type, || (#build).into(), __vespera_gzip)
-        }))
+        })
     )
 }
 

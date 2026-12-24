@@ -11,7 +11,6 @@ use crate::parser::strip_raw_prefix_owned;
 use super::super::field_selection::resolve_name;
 use super::super::from_model::FieldMapping;
 use super::super::garde_paths::{RuleScope, unreadable_garde_path};
-use super::super::garde_peers::PeerContext;
 use super::super::input::SchemaTypeInput;
 use super::super::transformation::{
     unreadable_container_serde_path, unreadable_serde_path, unreadable_wrapped_serde_path,
@@ -22,6 +21,8 @@ use super::super::validation::{
 
 /// What the field loop recorded for the checks.
 pub(super) struct Emitted<'a> {
+    /// The source names of the emitted fields ([`emitted_source_names`]).
+    pub names: &'a HashSet<String>,
     /// Source fields `omit` / `pick` keep that the type still does not
     /// emit, with the reason.
     pub dropped: &'a HashMap<String, &'static str>,
@@ -46,11 +47,10 @@ pub(super) fn emitted_source_names(field_mappings: &[FieldMapping]) -> HashSet<S
 /// `omit_default` leaves its sibling twin emitted, so the name is not dropped
 /// (R28-SM2-L1: `rename` / `pick` / `partial` used to reject it).
 fn names_not_emitted(emitted: &Emitted<'_>) -> HashMap<String, &'static str> {
-    let emitted_names = emitted_source_names(emitted.field_mappings);
     emitted
         .dropped
         .iter()
-        .filter(|(name, _)| !emitted_names.contains(name.as_str()))
+        .filter(|(name, _)| !emitted.names.contains(name.as_str()))
         .map(|(name, reason)| (name.clone(), *reason))
         .collect()
 }
@@ -65,11 +65,13 @@ pub(super) fn check_emitted(
 ) -> syn::Result<()> {
     let dropped = names_not_emitted(emitted);
     // Each `pick` name as written (its span and message) with the Rust
-    // identifier it resolves to (the `dropped` key), R43-SM5-V1.
+    // identifier it resolves to (the `dropped` key), R43-SM5-V1. Without a
+    // dropped field no name can be one.
     let mut picked: Vec<(&str, String)> = input
         .pick
         .iter()
         .flatten()
+        .filter(|_| !dropped.is_empty())
         .filter_map(|written| {
             resolve_name(source, written)
                 .ok()
@@ -129,6 +131,10 @@ pub(super) fn check_emitted(
             ),
         ));
     }
+    // Only a `rename` target or an `add` field can reuse another field's name.
+    if input.rename.is_none() && input.add.is_none() {
+        return Ok(());
+    }
     validate_unique_field_names(
         emitted
             .field_mappings
@@ -155,51 +161,46 @@ pub(super) fn check_container_default_path(
     attrs: &[syn::Attribute],
     carried: bool,
     source_module: &[String],
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
     if !carried {
         return Ok(());
     }
-    let call_site = super::super::file_lookup::call_site_module();
-    unreadable_container_serde_path(attrs, source_module, call_site.as_deref()).map_or(Ok(()), Err)
+    unreadable_container_serde_path(attrs, source_module, call_site).map_or(Ok(()), Err)
 }
 
 /// The serde function paths of the emitted fields must name items the call
 /// site can read (a private `default_name` of the source module is `E0603` in
-/// the DTO emitted elsewhere). A field `peer.wrapped` (`partial` makes it an
-/// `Option`) keeps no `default` / `skip_serializing_if` fn path in the DTO.
+/// the DTO emitted elsewhere). A field `partial` wraps in an `Option` keeps no
+/// `default` / `skip_serializing_if` fn path in the DTO.
 pub(super) fn check_serde_paths(
     fields: &syn::Fields,
-    peer: &PeerContext<'_>,
+    emitted: &[FieldMapping],
     source_module: &[String],
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    let call_site = super::super::file_lookup::call_site_module();
-    for field in fields {
-        let name = field
-            .ident
-            .as_ref()
-            .map(|ident| strip_raw_prefix_owned(ident.to_string()));
-        let check = if name
-            .as_ref()
-            .is_some_and(|name| peer.wrapped.contains(name))
-        {
+    let refused = emitted_fields(fields, emitted).find_map(|(field, wrapped)| {
+        let check = if wrapped {
             unreadable_wrapped_serde_path
         } else {
             unreadable_serde_path
         };
-        if emitted_field(field, name.as_ref(), peer)
-            && let Some(error) = check(&field.attrs, source_module, call_site.as_deref())
-        {
-            return Err(error);
-        }
-    }
-    Ok(())
+        check(&field.attrs, source_module, call_site)
+    });
+    refused.map_or(Ok(()), Err)
 }
 
-/// Whether the source `field` (named `name`) is emitted in the DTO. A
-/// `#[cfg]`-removed twin is never read, so its paths are not checked.
-fn emitted_field(field: &syn::Field, name: Option<&String>, peer: &PeerContext<'_>) -> bool {
-    !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
-        && name.is_some_and(|name| peer.emitted.contains(name))
+/// The `emitted` fields as the source declares them, and whether `partial` wraps
+/// each. A `#[cfg]`-removed twin is never read, so its paths are not checked.
+fn emitted_fields<'a>(
+    fields: &'a syn::Fields,
+    emitted: &'a [FieldMapping],
+) -> impl Iterator<Item = (&'a syn::Field, bool)> {
+    let fields: Vec<&syn::Field> = fields.iter().collect();
+    emitted
+        .iter()
+        .filter(|mapping| !mapping.removed)
+        .filter_map(move |mapping| Some((*fields.get(mapping.index)?, mapping.wrapped)))
 }
 
 /// The garde rule paths of the emitted fields must name items the call site can
@@ -208,18 +209,12 @@ fn emitted_field(field: &syn::Field, name: Option<&String>, peer: &PeerContext<'
 /// garde binds around the rules (`GardeSource`).
 pub(super) fn check_field_garde_paths(
     fields: &syn::Fields,
-    peer: &PeerContext<'_>,
+    emitted: &[FieldMapping],
     source: RuleScope<'_>,
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    let call_site = super::super::file_lookup::call_site_module();
-    let refused = fields.iter().find_map(|field| {
-        let name = field
-            .ident
-            .as_ref()
-            .map(|ident| strip_raw_prefix_owned(ident.to_string()));
-        emitted_field(field, name.as_ref(), peer)
-            .then(|| unreadable_garde_path(&field.attrs, source, call_site.as_deref(), true))?
-    });
+    let refused = emitted_fields(fields, emitted)
+        .find_map(|(field, _)| unreadable_garde_path(&field.attrs, source, call_site, true));
     refused.map_or(Ok(()), Err)
 }
 
@@ -229,10 +224,10 @@ pub(super) fn check_container_garde_path(
     attrs: &[syn::Attribute],
     any_garde: bool,
     source: RuleScope<'_>,
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    let call_site = super::super::file_lookup::call_site_module();
     let container: &[syn::Attribute] = if any_garde { attrs } else { &[] };
-    unreadable_garde_path(container, source, call_site.as_deref(), false).map_or(Ok(()), Err)
+    unreadable_garde_path(container, source, call_site, false).map_or(Ok(()), Err)
 }
 
 /// `#[serde(transparent)]` (copied from the source) is serde's newtype form:

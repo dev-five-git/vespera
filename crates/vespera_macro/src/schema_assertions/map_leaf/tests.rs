@@ -2,46 +2,35 @@
 //! `map_leaf`).
 
 use rstest::rstest;
+use syn::visit_mut::VisitMut;
 
+use super::test_support::{bare_names_at, collect, crate_aliases_at, name_the_files_items};
 use super::*;
+use crate::schema_macro::file_cache;
 
 fn parse_ty(src: &str) -> Type {
     syn::parse_str::<Type>(src).expect("valid type")
 }
 
-/// A lazy import that must never be read: qualified spellings decide alone.
-fn unread() -> BareImports {
-    LazyCell::new(Box::new(|| {
-        panic!("a qualified path does not read the file")
-    }))
-}
+/// The bare names of a file that imports neither, and of one that imports both.
+const NOT_IMPORTED: BareNames = BareNames {
+    map: false,
+    json_value: false,
+};
+const IMPORTED: BareNames = BareNames {
+    map: true,
+    json_value: true,
+};
 
-/// A bare-name import that holds both names.
-fn imported() -> BareImports {
-    LazyCell::new(Box::new(|| BareNames {
-        map: true,
-        json_value: true,
-    }))
-}
-
-fn not_imported() -> BareImports {
-    LazyCell::new(Box::new(BareNames::default))
-}
-
-/// A crate-alias import that already holds `aliases`.
-fn aliased(aliases: &[(&str, &str)]) -> CrateAliasImport {
-    let owned: Vec<(String, String)> = aliases
+fn aliased(aliases: &[(&str, &str)]) -> Vec<(String, String)> {
+    aliases
         .iter()
         .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
-        .collect();
-    LazyCell::new(Box::new(move || owned.clone()) as AliasReader)
+        .collect()
 }
 
 fn crate_aliases_of(src: &str) -> Vec<(String, String)> {
-    let file: syn::File = syn::parse_str(src).expect("valid file");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector.crate_aliases(None)
+    collect(src).crate_aliases(None)
 }
 
 #[rstest]
@@ -101,7 +90,8 @@ fn crate_aliases_bind_serde_json_extern_and_std_items(
 #[test]
 fn resolve_names_a_raw_ident_segment_of_an_alias_target() {
     let aliases = aliased(&[("t", "std::r#try")]);
-    let resolved = through_crate_alias(&parse_ty("t::Foo"), &aliases);
+    let written = parse_ty("t::Foo");
+    let resolved = through_crate_alias(&written, &aliases);
     assert_eq!(
         quote::quote!(#resolved).to_string().replace(' ', ""),
         "std::r#try::Foo"
@@ -116,7 +106,11 @@ fn resolve_names_a_raw_ident_segment_of_an_alias_target() {
 fn alias_rewrite_moves_the_qualified_self_position_with_a_grown_root() {
     let mut ty = parse_ty("<T as sj::Tr>::X");
     let aliases = vec![("sj".to_string(), "vespera::serde_json".to_string())];
-    AliasRewriter(&aliases).visit_type_mut(&mut ty);
+    PathRewriter {
+        aliases: &aliases,
+        targets: &[],
+    }
+    .visit_type_mut(&mut ty);
     let out = quote::quote!(#ty).to_string();
     assert!(out.contains("as vespera :: serde_json :: Tr >"), "{out}");
 }
@@ -138,8 +132,11 @@ fn resolve_rewrites_attribute_tokens_and_trait_bounds() {
         }
     };
     let aliases = vec![("sj".to_string(), "serde_json".to_string())];
-    AliasRewriter(&aliases).visit_derive_input_mut(&mut input);
-    let out = quote::ToTokens::to_token_stream(&input).to_string();
+    let out = PathRewriter {
+        aliases: &aliases,
+        targets: &[],
+    }
+    .text(&mut input);
     assert!(out.contains("T : serde_json :: Trait"), "{out}");
     assert!(out.contains("T : serde_json :: Other"), "{out}");
     assert!(out.contains("dyn serde_json :: Trait"), "{out}");
@@ -155,7 +152,8 @@ fn resolve_rewrites_attribute_tokens_and_trait_bounds() {
 #[case::bare_alias_name("sj", "sj")]
 fn through_crate_alias_renames_the_root(#[case] src: &str, #[case] expected: &str) {
     let aliases = aliased(&[("sj", "serde_json")]);
-    let resolved = through_crate_alias(&parse_ty(src), &aliases);
+    let written = parse_ty(src);
+    let resolved = through_crate_alias(&written, &aliases);
     assert_eq!(
         quote::quote!(#resolved).to_string().replace(' ', ""),
         expected
@@ -175,41 +173,41 @@ fn through_crate_alias_leaves_a_non_path_type_alone() {
 
 #[test]
 fn serde_json_map_is_exempt_through_any_serde_json_path() {
-    let unread = unread();
+    let unread = NOT_IMPORTED;
     assert!(is_serde_json_map_leaf(
         &parse_ty("serde_json::Map<String, u8>"),
-        &unread
+        unread
     ));
     assert!(is_serde_json_map_leaf(
         &parse_ty("vespera::serde_json::Map<String, serde_json::Value>"),
-        &unread
+        unread
     ));
     assert!(is_serde_json_map_leaf(
         &parse_ty("::serde_json::Map"),
-        &unread
+        unread
     ));
     assert!(is_serde_json_map_leaf(
         &parse_ty("serde_json::map::Map<String, u8>"),
-        &unread
+        unread
     ));
-    assert!(!is_serde_json_map_leaf(&parse_ty("foo::Map"), &unread));
+    assert!(!is_serde_json_map_leaf(&parse_ty("foo::Map"), IMPORTED));
     // A `serde_json` segment under `crate` / `self` / `super` is a module of
     // the call-site crate, not the external crate.
     assert!(!is_serde_json_map_leaf(
         &parse_ty("crate::serde_json::Map<String, u8>"),
-        &unread
+        unread
     ));
     assert!(!is_serde_json_map_leaf(
         &parse_ty("self::serde_json::Map"),
-        &unread
+        unread
     ));
     assert!(!is_serde_json_map_leaf(
         &parse_ty("super::serde_json::Map"),
-        &unread
+        unread
     ));
     assert!(!is_serde_json_map_leaf(
         &parse_ty("&serde_json::Map"),
-        &unread
+        unread
     ));
 }
 
@@ -217,19 +215,29 @@ fn serde_json_map_is_exempt_through_any_serde_json_path() {
 fn bare_map_is_exempt_only_when_the_file_imports_it() {
     assert!(is_serde_json_map_leaf(
         &parse_ty("Map<String, u8>"),
-        &imported()
+        IMPORTED
     ));
     assert!(!is_serde_json_map_leaf(
         &parse_ty("Map<String, u8>"),
-        &not_imported()
+        NOT_IMPORTED
     ));
 }
 
+/// A derive whose call-site file is not known (a unit test's) has no declaration and no
+/// binding.
 #[test]
-fn bare_imports_read_no_file_without_a_call_site() {
-    // Unit tests have no call-site file, so no import is found.
-    let bare = bare_imports(DeriveSite::named("Page"));
+fn a_site_without_a_file_knows_nothing() {
+    let site = ItemSite::default();
+    assert!(site.position().is_none() && site.declarations().is_empty());
+    let ScopeFacts {
+        bare,
+        aliases,
+        targets,
+        inherited,
+        ..
+    } = &*site.facts;
     assert!(!bare.map && !bare.json_value);
+    assert!(aliases.is_empty() && targets.is_empty() && inherited.is_empty());
 }
 
 /// A bare `std` / `core` item alias expands to the item (its generic
@@ -246,23 +254,30 @@ fn bare_alias_expands_only_to_a_std_item(#[case] src: &str, #[case] expected: &s
         ("D".to_string(), "std::time::Duration".to_string()),
         ("sj".to_string(), "serde_json".to_string()),
     ];
-    let resolved = through_crate_alias(&parse_ty(src), &aliases);
+    let written = parse_ty(src);
+    let resolved = through_crate_alias(&written, &aliases);
     assert_eq!(quote::quote!(#resolved).to_string(), expected);
 }
 
-/// `expand_std_aliases` rewrites a std alias anywhere in the type and leaves a
-/// crate alias as written.
+/// The type a derive classifies: a std alias and a bare name with a full path are
+/// rewritten anywhere in it, a crate alias stays as written, and a type of a file without
+/// such a name is not copied.
 #[test]
-fn expand_std_aliases_rewrites_nested_std_aliases_only() {
-    let aliases = [
-        ("Map".to_string(), "std::collections::HashMap".to_string()),
-        ("sj".to_string(), "serde_json".to_string()),
-    ];
-    let expanded = expand_std_aliases(&parse_ty("Vec<Map<sj::Key, u8>>"), &aliases);
+fn named_by_the_file_rewrites_nested_std_aliases_and_targets_only() {
+    let aliases = aliased(&[("Map", "std::collections::HashMap"), ("sj", "serde_json")]);
+    let std_items = std_aliases(&aliases);
+    assert_eq!(std_items, aliased(&[("Map", "std::collections::HashMap")]));
+    let targets = aliased(&[("V", "vespera::serde_json::Value")]);
+    let written = parse_ty("Vec<Map<sj::Key, V>>");
+    let named = named_by_the_file(&written, &std_items, &targets);
     assert_eq!(
-        quote::quote!(#expanded).to_string(),
-        "Vec < std :: collections :: HashMap < sj :: Key , u8 > >"
+        quote::quote!(#named).to_string(),
+        "Vec < std :: collections :: HashMap < sj :: Key , vespera :: serde_json :: Value > >"
     );
+    assert!(matches!(
+        named_by_the_file(&written, &[], &[]),
+        Cow::Borrowed(_)
+    ));
 }
 
 #[test]
@@ -295,7 +310,7 @@ fn std_module_alias_expands_to_the_whole_module_path() {
 /// the crates they name in the file that declares the struct; a root the
 /// file does not alias is kept.
 #[test]
-fn resolve_file_aliases_rewrites_the_declaring_files_roots() {
+fn the_stored_text_names_the_declaring_files_roots() {
     let path = std::env::temp_dir().join(format!("vespera-resolve-{}.rs", std::process::id()));
     std::fs::write(
         &path,
@@ -306,7 +321,7 @@ fn resolve_file_aliases_rewrites_the_declaring_files_roots() {
         "struct Page { extra: Option<sj::Map<String, st::Duration>>, plain: chrono::Utc }",
     )
     .unwrap();
-    resolve_file_aliases(&mut input, Some(&path));
+    name_the_files_items(&mut input, &path);
     std::fs::remove_file(&path).unwrap();
     let text = quote::quote!(#input).to_string().replace(' ', "");
     assert!(
@@ -320,13 +335,13 @@ fn resolve_file_aliases_rewrites_the_declaring_files_roots() {
 /// of the file stays the parameter (the stored definition would otherwise
 /// lose it), while the same name outside the generics is still rewritten.
 #[test]
-fn resolve_file_aliases_keeps_a_generic_parameter_named_like_a_std_alias() {
+fn the_stored_text_keeps_a_generic_parameter_named_like_a_std_alias() {
     let path = std::env::temp_dir().join(format!("vespera-generic-{}.rs", std::process::id()));
     std::fs::write(&path, "use std::collections::HashMap as Map;\n").unwrap();
     let mut generic: syn::DeriveInput = syn::parse_str("struct Holder<Map> { m: Map }").unwrap();
     let mut plain: syn::DeriveInput = syn::parse_str("struct Page { m: Map }").unwrap();
-    resolve_file_aliases(&mut generic, Some(&path));
-    resolve_file_aliases(&mut plain, Some(&path));
+    name_the_files_items(&mut generic, &path);
+    name_the_files_items(&mut plain, &path);
     std::fs::remove_file(&path).unwrap();
     let generic = quote::quote!(#generic).to_string().replace(' ', "");
     let plain = quote::quote!(#plain).to_string().replace(' ', "");
@@ -335,67 +350,41 @@ fn resolve_file_aliases_keeps_a_generic_parameter_named_like_a_std_alias() {
     assert!(plain.contains("std::collections::HashMap"), "{plain}");
 }
 
-/// The memo answers a file's aliases from its path and mtime: a second
-/// call on the same file is a hit, another file is read on its own.
-#[test]
-fn memoized_crate_aliases_are_keyed_by_file() {
-    let dir = std::env::temp_dir();
-    let with_alias = dir.join(format!("vespera-memo-{}-a.rs", std::process::id()));
-    let without = dir.join(format!("vespera-memo-{}-b.rs", std::process::id()));
-    std::fs::write(&with_alias, "use vespera::serde_json as sj;\n").unwrap();
-    std::fs::write(&without, "use crate::game::Map;\n").unwrap();
-    let expected = vec![("sj".to_string(), "vespera::serde_json".to_string())];
-    assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
-    assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
-    assert_eq!(memoized_crate_aliases(Some(&without)), Vec::new());
-    assert_eq!(memoized_crate_aliases(None), Vec::new());
-    std::fs::remove_file(&with_alias).unwrap();
-    std::fs::remove_file(&without).unwrap();
-}
-
 /// R80-MR4-L1: an edit that changes the length but restores the mtime (a
-/// coarse-timestamp filesystem, a `cp -p`) is not answered from the memo.
+/// coarse-timestamp filesystem, a `cp -p`) is seen by the next invocation, and each file
+/// is read on its own.
 #[test]
-fn memoized_crate_aliases_notice_an_edit_that_keeps_the_mtime() {
-    let path = std::env::temp_dir().join(format!("vespera-memo-{}-c.rs", std::process::id()));
+fn crate_aliases_notice_an_edit_that_keeps_the_mtime() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let (path, other) = (temp.path().join("a.rs"), temp.path().join("b.rs"));
     std::fs::write(&path, "use vespera::serde_json as sj;\n").unwrap();
+    std::fs::write(&other, "use crate::game::Map;\n").unwrap();
     let original = std::fs::metadata(&path).unwrap().modified().unwrap();
     file_cache::bump_epoch();
     let before = vec![("sj".to_string(), "vespera::serde_json".to_string())];
-    assert_eq!(memoized_crate_aliases(Some(&path)), before);
+    assert_eq!(crate_aliases_at(Some(&path)), before);
+    assert_eq!(crate_aliases_at(Some(&other)), Vec::new());
 
     std::fs::write(&path, "use vespera::serde_json as renamed;\n").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(original)
-        .unwrap();
+    crate::trust::test_support::set_mtime(&path, original);
     file_cache::bump_epoch();
     let after = vec![("renamed".to_string(), "vespera::serde_json".to_string())];
-    assert_eq!(memoized_crate_aliases(Some(&path)), after);
-    std::fs::remove_file(&path).unwrap();
-}
-
-#[test]
-fn crate_alias_import_reads_no_file_without_a_call_site() {
-    // Unit tests have no call-site file, so no alias is found.
-    assert!(crate_alias_import(&HashSet::new(), DeriveSite::named("Page")).is_empty());
+    assert_eq!(crate_aliases_at(Some(&path)), after);
 }
 
 /// A generic parameter named like an alias shadows it, and only that alias
 /// (R96-M4-L1): `struct Holder<Text> { t: Text }` must not assert the std item.
 #[test]
-fn drop_generic_aliases_keeps_only_the_aliases_no_parameter_shadows() {
-    let generics: HashSet<String> = HashSet::from(["Text".to_string(), "'a".to_string()]);
-    let aliases = vec![
-        ("Text".to_string(), "std::ffi::OsString".to_string()),
-        ("Map".to_string(), "std::collections::HashMap".to_string()),
-    ];
-    assert_eq!(
-        drop_generic_aliases(aliases, &generics),
-        vec![("Map".to_string(), "std::collections::HashMap".to_string())]
-    );
+fn unshadowed_keeps_only_the_names_no_parameter_shadows() {
+    let aliases = aliased(&[
+        ("Text", "std::ffi::OsString"),
+        ("Map", "std::collections::HashMap"),
+    ]);
+    let kept = unshadowed(&aliases, |name| ["Text", "'a"].contains(&name));
+    assert_eq!(*kept, aliased(&[("Map", "std::collections::HashMap")]));
+    // Nothing to leave out: the list itself.
+    let every = unshadowed(&aliases, |name| name == "T");
+    assert!(matches!(every, Cow::Borrowed(names) if names == aliases));
 }
 
 #[rstest]
@@ -437,10 +426,7 @@ fn drop_generic_aliases_keeps_only_the_aliases_no_parameter_shadows() {
 #[case::declared_out_of_line("mod models;", false)]
 #[case::not_a_use("struct Map;", false)]
 fn import_of_map_from_serde_json(#[case] src: &str, #[case] imports: bool) {
-    let file: syn::File = syn::parse_str(src).expect("valid file");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    assert_eq!(collector.imports_serde_json_map(None), imports, "{src}");
+    assert_eq!(collect(src).imports_serde_json_map(None), imports, "{src}");
 }
 
 /// The call-site file's crate aliases are read from the same file (the
@@ -504,7 +490,7 @@ fn bare_json_value_import_follows_the_use_items(#[case] src: &str, #[case] impor
 /// module nested under the binding's module sees it only through `use super::*;`
 /// (a `use` is not inherited by a child module).
 #[test]
-fn resolve_file_aliases_applies_an_alias_only_where_it_is_visible() {
+fn the_stored_text_applies_an_alias_only_where_it_is_visible() {
     let path = std::env::temp_dir().join(format!("vespera-scope-{}.rs", std::process::id()));
     std::fs::write(
         &path,
@@ -519,9 +505,9 @@ fn resolve_file_aliases_applies_an_alias_only_where_it_is_visible() {
     let mut sibling: syn::DeriveInput = syn::parse_str("struct Page { m: Map, t: Top }").unwrap();
     let mut same: syn::DeriveInput = syn::parse_str("struct Shelf { m: Map }").unwrap();
     let mut glob: syn::DeriveInput = syn::parse_str("struct Pantry { t: Top }").unwrap();
-    resolve_file_aliases(&mut sibling, Some(&path));
-    resolve_file_aliases(&mut same, Some(&path));
-    resolve_file_aliases(&mut glob, Some(&path));
+    name_the_files_items(&mut sibling, &path);
+    name_the_files_items(&mut same, &path);
+    name_the_files_items(&mut glob, &path);
     std::fs::remove_file(&path).unwrap();
     let sibling = quote::quote!(#sibling).to_string().replace(' ', "");
     let same = quote::quote!(#same).to_string().replace(' ', "");
@@ -573,9 +559,9 @@ fn a_derive_modules_serde_json_map_import_is_stored_as_the_full_path() {
     .unwrap();
     let mut holder: syn::DeriveInput = syn::parse_str("struct Holder<Map> { m: Map }").unwrap();
     let mut plain: syn::DeriveInput = syn::parse_str("struct Plain { m: Map }").unwrap();
-    resolve_file_aliases(&mut settings, Some(&path));
-    resolve_file_aliases(&mut holder, Some(&path));
-    resolve_file_aliases(&mut plain, Some(&path));
+    name_the_files_items(&mut settings, &path);
+    name_the_files_items(&mut holder, &path);
+    name_the_files_items(&mut plain, &path);
     std::fs::remove_file(&path).unwrap();
     let settings = quote::quote!(#settings).to_string().replace(' ', "");
     let holder = quote::quote!(#holder).to_string().replace(' ', "");
@@ -618,10 +604,10 @@ fn a_glob_or_sea_orm_json_value_import_is_stored_as_the_full_path() {
             .unwrap();
     let mut holder: syn::DeriveInput = syn::parse_str("struct Holder<Map> { m: Map }").unwrap();
     let mut plain: syn::DeriveInput = syn::parse_str("struct Plain { m: Map }").unwrap();
-    resolve_file_aliases(&mut settings, Some(&path));
-    resolve_file_aliases(&mut row, Some(&path));
-    resolve_file_aliases(&mut holder, Some(&path));
-    resolve_file_aliases(&mut plain, Some(&path));
+    name_the_files_items(&mut settings, &path);
+    name_the_files_items(&mut row, &path);
+    name_the_files_items(&mut holder, &path);
+    name_the_files_items(&mut plain, &path);
     std::fs::remove_file(&path).unwrap();
     let settings = quote::quote!(#settings).to_string().replace(' ', "");
     let row = quote::quote!(#row).to_string().replace(' ', "");
@@ -642,39 +628,28 @@ fn a_glob_or_sea_orm_json_value_import_is_stored_as_the_full_path() {
     assert!(!plain.contains("serde_json"), "{plain}");
 }
 
-/// The attribute types a `BareRewriter` reaches (`value_type`) are rewritten like
-/// the field types, and a type parameter of the same name keeps its bare path.
+/// The attribute types a rewrite reaches (`value_type`) are rewritten like the field types;
+/// only a path that is the bare name alone is it, and its generic arguments are kept and
+/// rewritten themselves.
 #[test]
-fn bare_rewriter_rewrites_attribute_types_and_keeps_type_parameters() {
-    let target: syn::Path = syn::parse_quote!(vespera::serde_json::Map);
-    let mut input: syn::DeriveInput =
-        syn::parse_str("#[schema(value_type = Map<u8, u8>)] struct S { m: Map<u8, u8> }").unwrap();
-    bare_map::BareRewriter {
-        params: &[],
-        bare: "Map",
-        target: &target,
+fn a_bare_name_is_rewritten_in_attribute_types_and_arguments() {
+    let mut input: syn::DeriveInput = syn::parse_str(
+        "#[schema(value_type = Map<u8, u8>)] struct S { m: Map<u8, Map>, q: m::Map, c: ::Map, p: <Map as T>::Map }",
+    )
+    .unwrap();
+    let rewritten = PathRewriter {
+        aliases: &[],
+        targets: &aliased(&[("Map", "vespera::serde_json::Map")]),
     }
-    .visit_derive_input_mut(&mut input);
-    let rewritten = quote::quote!(#input).to_string().replace(' ', "");
-    assert!(
-        rewritten.contains("value_type=vespera::serde_json::Map<u8,u8>"),
-        "{rewritten}"
-    );
-    assert!(
-        rewritten.contains("m:vespera::serde_json::Map<u8,u8>"),
-        "{rewritten}"
-    );
-    let mut generic: syn::DeriveInput = syn::parse_str("struct G<Map> { m: Map }").unwrap();
-    bare_map::BareRewriter {
-        params: &["Map".to_owned()],
-        bare: "Map",
-        target: &target,
+    .text(&mut input)
+    .replace(' ', "");
+    let full = "vespera::serde_json::Map";
+    for expected in [
+        format!("value_type={full}<u8,u8>"),
+        format!("m:{full}<u8,{full}>"),
+        "q:m::Map,c:::Map".to_owned(),
+        format!("p:<{full}asT>::Map"),
+    ] {
+        assert!(rewritten.contains(&expected), "{rewritten}: {expected}");
     }
-    .visit_derive_input_mut(&mut generic);
-    assert!(
-        quote::quote!(#generic)
-            .to_string()
-            .replace(' ', "")
-            .contains("m:Map")
-    );
 }

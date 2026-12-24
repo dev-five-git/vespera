@@ -1,4 +1,3 @@
-use super::map_leaf::BareNames;
 use super::*;
 use quote::quote;
 use syn::parse_quote;
@@ -7,11 +6,29 @@ fn parse_ty(src: &str) -> Type {
     syn::parse_str::<Type>(src).expect("valid type")
 }
 
-fn leaves_of(src: &str) -> Vec<String> {
-    collect_leaf_custom_types(&parse_ty(src))
+/// The site of an item about which its file says `facts`.
+pub(super) fn site_with(facts: ScopeFacts) -> ItemSite {
+    let mut site = ItemSite::default();
+    site.facts = std::sync::Arc::new(facts);
+    site
+}
+
+/// The leaves of the field type `ty` a derive asserts in a file that says nothing about it.
+fn leaves_of_type(ty: &Type) -> Vec<String> {
+    let (generics, site) = (HashSet::new(), ItemSite::default());
+    let mut leaves = Leaves::new(&generics, &site);
+    leaves.document(ty, Span::call_site);
+    assert!(leaves.refused.is_empty());
+    leaves
+        .asserted
         .iter()
-        .map(|(ty, _)| quote!(#ty).to_string().replace(' ', ""))
+        .flat_map(|(leaves, _)| leaves)
+        .map(|ty| quote!(#ty).to_string().replace(' ', ""))
         .collect()
+}
+
+fn leaves_of(src: &str) -> Vec<String> {
+    leaves_of_type(&parse_ty(src))
 }
 
 fn empty_path_type() -> Type {
@@ -25,25 +42,22 @@ fn empty_path_type() -> Type {
     })
 }
 
-/// Recompute the per-field `SchemaConstraints` slice the way
-/// `process_derive_schema` does in production code, so tests can
-/// drive `emit_field_assertions` (which now takes the slice as a
-/// parameter) without re-stating the parse pass at every call site.
-fn constraints_for(input: &syn::DeriveInput) -> Vec<SchemaConstraints> {
-    use crate::parser::schema::schema_attrs::try_extract_schema_constraints;
-    if let syn::Data::Struct(d) = &input.data
-        && let syn::Fields::Named(f) = &d.fields
-    {
-        return f
-            .named
-            .iter()
-            .map(|fld| try_extract_schema_constraints(&fld.attrs).unwrap_or_default())
-            .collect();
-    }
-    Vec::new()
+/// What the derive of `input` reads off its attributes.
+pub(super) fn checked(input: &syn::DeriveInput) -> Checked {
+    Checked::read(input).expect("the attributes are well-formed")
 }
 
-// ── collect_leaf_custom_types ──────────────────────────────────
+/// The leaf assertions of `input` in a file that says nothing about its names.
+pub(super) fn assertions(input: &syn::DeriveInput) -> String {
+    emit_field_assertions(input, &checked(input), &ItemSite::default()).to_string()
+}
+
+/// Both supplements of `input` in such a file.
+fn supplements(input: &syn::DeriveInput) -> String {
+    emit_schema_supplements(input, &checked(input), &ItemSite::default()).to_string()
+}
+
+// ── Leaves::walk ───────────────────────────────────────────────
 
 #[test]
 fn leaf_of_plain_path_is_itself() {
@@ -101,26 +115,11 @@ fn leaf_of_smart_pointers_and_collections_unwraps_inner(#[case] src: &str) {
 #[case::path_buf("std::path::PathBuf")]
 #[case::duration("std::time::Duration")]
 fn builtin_wrapped_leaves_need_no_assertion(#[case] src: &str) {
-    let leaves = collect_leaf_custom_types(&parse_ty(src));
-    assert!(!leaves.is_empty(), "{src} has no leaf to check");
-    for (_, ident) in leaves {
-        assert!(is_builtin_openapi_type(&ident), "{src}: {ident}");
-    }
+    assert_eq!(leaves_of(src), Vec::<String>::new());
 }
 
-fn import_yes() -> BareNames {
-    BareNames {
-        map: true,
-        json_value: true,
-    }
-}
-
-fn import_no() -> BareNames {
-    BareNames::default()
-}
-
-/// The `const _` assertion blocks `push_leaf_assertions` emits for `src`
-/// (`import` says whether the file imports a bare `Map` from serde_json).
+/// The `const _` assertion of a field of type `src` (`import` says whether the file
+/// imports a bare `Map` / `JsonValue` from serde_json).
 fn pushed_assertions(src: &str, import: bool) -> String {
     pushed_with_aliases(src, import, &[])
 }
@@ -128,25 +127,19 @@ fn pushed_assertions(src: &str, import: bool) -> String {
 /// [`pushed_assertions`] with the call-site file's crate aliases `aliases`
 /// (`(alias, crate)` pairs, as `use vespera::serde_json as sj;` reads).
 fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> String {
-    let bare: BareImports =
-        std::cell::LazyCell::new(Box::new(if import { import_yes } else { import_no }));
-    let owned: Vec<(String, String)> = aliases
+    let mut facts = ScopeFacts::default();
+    facts.bare = BareNames {
+        map: import,
+        json_value: import,
+    };
+    facts.aliases = aliases
         .iter()
         .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
         .collect();
-    let crate_aliases: CrateAliasImport = std::cell::LazyCell::new(
-        Box::new(move || owned) as Box<dyn FnOnce() -> Vec<(String, String)>>
-    );
-    let mut blocks = Vec::new();
-    push_leaf_assertions(
-        &parse_ty(src),
-        proc_macro2::Span::call_site(),
-        &HashSet::new(),
-        &bare,
-        &crate_aliases,
-        &mut blocks,
-    );
-    blocks.iter().map(ToString::to_string).collect()
+    let (generics, site) = (HashSet::new(), site_with(facts));
+    let mut leaves = Leaves::new(&generics, &site);
+    leaves.document(&parse_ty(src), Span::call_site);
+    leaves.assertion().unwrap_or_default().to_string()
 }
 
 /// MR4-M1: a leaf through a crate alias (`use vespera::serde_json as sj;`,
@@ -263,7 +256,7 @@ fn leaf_of_nested_wrappers() {
 /// are documented through their elements, so their custom leaves are
 /// asserted too.
 #[rstest::rstest]
-#[case::tuple("(MyType, u32)", &["MyType", "u32"])]
+#[case::tuple("(MyType, u32, Vec<Other>)", &["MyType", "Other"])]
 #[case::reference("&'a MyType", &["MyType"])]
 #[case::slice("&[MyType]", &["MyType"])]
 #[case::array("[Vec<MyType>; 2]", &["MyType"])]
@@ -281,64 +274,44 @@ fn leaf_of_macro_type_group() {
         group_token: syn::token::Group::default(),
         elem: Box::new(parse_ty("Option<MyType>")),
     });
-    let leaves: Vec<String> = collect_leaf_custom_types(&group)
-        .into_iter()
-        .map(|(_, ident)| ident)
-        .collect();
-    assert_eq!(leaves, ["MyType"]);
+    assert_eq!(leaves_of_type(&group), ["MyType"]);
 }
 
 #[test]
 fn leaf_of_empty_wrapper_is_empty() {
     // `Vec` with no type args (degenerate) has no leaf.
-    assert_eq!(
-        collect_leaf_custom_types(&parse_ty("Vec")),
-        Vec::<(Type, String)>::new()
-    );
+    assert_eq!(leaves_of("Vec"), Vec::<String>::new());
 }
 
 #[test]
 fn leaf_of_empty_path_is_empty() {
+    assert_eq!(leaves_of_type(&empty_path_type()), Vec::<String>::new());
+}
+
+/// Only the type arguments of a segment count, a missing one is none.
+#[rstest::rstest]
+#[case::lifetime_only("Vec<'a>", 0, None)]
+#[case::after_a_lifetime("Cow<'a, str>", 0, Some("str"))]
+#[case::no_arguments("HashMap", 1, None)]
+#[case::lifetimes_only("HashMap<'a, 'b>", 1, None)]
+#[case::the_second("HashMap<K, V, S>", 1, Some("V"))]
+#[case::only_one("HashMap<K>", 1, None)]
+fn type_argument_counts_types_only(
+    #[case] src: &str,
+    #[case] nth: usize,
+    #[case] expected: Option<&str>,
+) {
+    let segment: syn::PathSegment = syn::parse_str(src).expect("valid segment");
+    let argument = type_argument(&segment, nth).map(|ty| quote!(#ty).to_string());
+    assert_eq!(argument.as_deref(), expected);
+}
+
+#[test]
+fn a_leaf_is_asserted_under_the_path_it_is_written_with() {
     assert_eq!(
-        collect_leaf_custom_types(&empty_path_type()),
-        Vec::<(Type, String)>::new()
+        leaves_of("Vec<Option<crate::models::User>>"),
+        ["crate::models::User"]
     );
-}
-
-#[test]
-fn generic_argument_helpers_ignore_lifetimes_and_missing_arguments() {
-    let vec_lifetime = parse_ty("Vec<'a>");
-    let Type::Path(vec_path) = vec_lifetime else {
-        panic!("fixture must be a path type");
-    };
-    let vec_segment = vec_path.path.segments.last().expect("Vec segment");
-
-    let bare = parse_ty("HashMap");
-    let Type::Path(bare_map_path) = bare else {
-        panic!("fixture must be a path type");
-    };
-    let bare_map_segment = bare_map_path.path.segments.last().expect("HashMap segment");
-
-    let lifetime_map = parse_ty("HashMap<'a, 'b>");
-    let Type::Path(lifetime_map_path) = lifetime_map else {
-        panic!("fixture must be a path type");
-    };
-    let lifetime_map_segment = lifetime_map_path
-        .path
-        .segments
-        .last()
-        .expect("HashMap segment");
-
-    assert_eq!(first_generic_type_arg(vec_segment), None);
-    assert_eq!(second_generic_type_arg(bare_map_segment), None);
-    assert_eq!(second_generic_type_arg(lifetime_map_segment), None);
-}
-
-#[test]
-fn leaf_pairs_carry_the_final_path_ident() {
-    let leaves = collect_leaf_custom_types(&parse_ty("Vec<Option<crate::models::User>>"));
-    assert_eq!(leaves.len(), 1);
-    assert_eq!(leaves[0].1, "User");
 }
 
 // A qualified projection is any value in the schema, so it has no leaf to
@@ -551,7 +524,7 @@ fn no_assertion_for_builtin_only_struct() {
             map: HashMap<String, bool>,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(
         out.is_empty(),
         "builtins-only struct must emit zero assertions, got: {out}"
@@ -565,7 +538,7 @@ fn assertion_for_unknown_custom_leaf() {
             inner: MyUnknown,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(
         out.contains("__vespera_assert_schema") && out.contains("MyUnknown"),
         "expected assertion on MyUnknown, got: {out}"
@@ -581,7 +554,7 @@ fn no_assertion_for_serde_json_value() {
             via: Option<Vec<serde_json::Value>>,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(
         out.is_empty(),
         "Value fields must not emit assertions, got: {out}"
@@ -599,7 +572,7 @@ fn no_assertion_for_phantom_data_of_a_user_type() {
             pub other: std::marker::PhantomData<Account>,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(
         out.is_empty(),
         "PhantomData fields must emit no assertions, got: {out}"
@@ -614,7 +587,7 @@ fn phantom_data_of_a_user_module_path_is_still_asserted() {
             inner: api::PhantomData,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(
         out.contains("__vespera_assert_schema"),
         "expected assertion on api::PhantomData, got: {out}"
@@ -629,7 +602,7 @@ fn no_assertion_for_any_marked_field() {
             opaque: MyUnknown,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(
         out.is_empty(),
         "`#[schema(any)]` must skip the assertion, got: {out}"
@@ -646,7 +619,7 @@ fn no_assertion_for_generic_parameter_leaf() {
             name: String,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(
         out.is_empty(),
         "fields whose leaf is the struct's generic param must not emit assertions, got: {out}"
@@ -666,7 +639,7 @@ fn no_assertion_for_generic_parameter_leaf() {
 #[case::const_param(parse_quote!(struct S<const N: usize> { items: Items<N> }))]
 #[case::self_type(parse_quote!(struct Node { children: Vec<Box<Self>> }))]
 fn no_assertion_for_unnameable_or_skipped_leaf(#[case] input: syn::DeriveInput) {
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(out.is_empty(), "expected no assertion, got: {out}");
 }
 
@@ -675,7 +648,7 @@ fn one_sided_skip_still_asserts() {
     let input: syn::DeriveInput = parse_quote! {
         struct S<'a> { #[serde(skip_serializing)] pool: PgPool, other: Name<'static> }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
+    let out = assertions(&input);
     assert!(out.contains("PgPool") && out.contains("Name"), "{out}");
 }
 
@@ -691,17 +664,11 @@ fn assertion_per_unknown_field_individually() {
             e: WhateverType,
         }
     };
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
-    // Three assertions (a, b, c) for the three non-exempt leaves.
+    // One bound (a, b, c) per non-exempt leaf.
     assert_eq!(
-        out.matches("let _ = __vespera_assert_schema").count(),
-        3,
-        "expected one assertion per non-exempt field: {out}"
+        asserted(assertions(&input)),
+        ["AlphaType", "BetaType", "GammaType"]
     );
-    assert!(out.contains("AlphaType"));
-    assert!(out.contains("BetaType"));
-    assert!(out.contains("GammaType"));
-    assert!(!out.contains("WhateverType"));
 }
 
 #[test]
@@ -712,36 +679,81 @@ fn no_assertion_for_non_struct_kinds() {
     let input: syn::DeriveInput = parse_quote! {
         pub enum E { A(MyUnknown) }
     };
-    assert_eq!(
-        emit_field_assertions(&input, &constraints_for(&input)).to_string(),
-        ""
-    );
+    assert_eq!(assertions(&input), "");
 
     let input: syn::DeriveInput = parse_quote! {
         pub struct Tuple(MyUnknown);
     };
-    assert_eq!(
-        emit_field_assertions(&input, &constraints_for(&input)).to_string(),
-        ""
-    );
+    assert_eq!(assertions(&input), "");
 
     let input: syn::DeriveInput = parse_quote! {
         pub struct Unit;
     };
-    assert_eq!(
-        emit_field_assertions(&input, &constraints_for(&input)).to_string(),
-        ""
-    );
+    assert_eq!(assertions(&input), "");
+}
+
+/// The types the `const _` item of `emitted` asserts, in emission order: the generic
+/// arguments each of its functions is named with, one per bound the function has. The first
+/// function stands in the item's own block, each other one in a block inside it.
+pub(super) fn asserted(emitted: impl AsRef<str>) -> Vec<String> {
+    let file: syn::File = syn::parse_str(emitted.as_ref()).expect("the emission parses");
+    let item = match file.items.as_slice() {
+        [] => return Vec::new(),
+        [syn::Item::Const(item)] => item,
+        _ => panic!("one constant is emitted"),
+    };
+    let statements = |expr: &syn::Expr| match expr {
+        syn::Expr::Block(block) => block.block.stmts.clone(),
+        _ => panic!("a block"),
+    };
+    let mut own = statements(&item.expr);
+    let blocks = own.split_off(2);
+    let nested = blocks.iter().map(|block| match block {
+        syn::Stmt::Expr(block, None) => statements(block),
+        _ => panic!("a block per further function"),
+    });
+    let mut asserted = Vec::new();
+    for check in std::iter::once(own).chain(nested) {
+        let [
+            syn::Stmt::Item(syn::Item::Fn(assert)),
+            syn::Stmt::Local(call),
+        ] = check.as_slice()
+        else {
+            panic!("a function and its use")
+        };
+        let bounds = &assert
+            .sig
+            .generics
+            .where_clause
+            .as_ref()
+            .unwrap()
+            .predicates;
+        for (param, bound) in assert.sig.generics.type_params().zip(bounds) {
+            let param = &param.ident;
+            assert_eq!(
+                quote!(#bound).to_string(),
+                format!("{param} : :: vespera :: Schema")
+            );
+        }
+        let syn::Expr::Path(named) = &*call.init.as_ref().unwrap().expr else {
+            panic!("a path")
+        };
+        let segment = &named.path.segments[0];
+        assert_eq!(segment.ident, assert.sig.ident);
+        let leaves: Vec<String> = (0..)
+            .map_while(|nth| type_argument(segment, nth))
+            .map(|leaf| quote!(#leaf).to_string().replace(' ', ""))
+            .collect();
+        assert_eq!(leaves.len(), bounds.len());
+        asserted.extend(leaves);
+    }
+    asserted
 }
 
 /// The leaf types asserted by `emit_field_assertions`, in emission order.
 fn asserted_leaves(src: &str) -> Vec<String> {
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
-    out.split("let _ = __vespera_assert_schema :: < ")
-        .skip(1)
-        .map(|rest| rest.split(" > ;").next().unwrap().replace(' ', ""))
-        .collect()
+    asserted(assertions(&input))
 }
 
 #[rstest::rstest]
@@ -835,6 +847,10 @@ const LINKED_CRATES: [&str; 9] = [
 #[case::user_json_value_alias("struct S { a: models::JsonValue }", &["models::JsonValue"])]
 #[case::external_json_value_aliases("struct S { a: sea_orm::JsonValue, b: serde_json::Value }", &[])]
 #[case::wrapped_linked_url("struct S { a: Option<url::Url> }", &[])]
+#[case::chrono_durations(
+    "struct S { a: chrono::TimeDelta, b: vespera::chrono::TimeDelta, c: TimeDelta }",
+    &["TimeDelta"]
+)]
 fn builtin_named_leaves_follow_their_path(#[case] src: &str, #[case] expected: &[&str]) {
     let _externs = with_externs(&LINKED_CRATES);
     assert_eq!(asserted_leaves(src), expected);
@@ -867,7 +883,7 @@ fn user_module_path_is_decided_by_origin(#[case] src: &str, #[case] user: bool) 
 #[case::enum_variant("enum Wrap<T: Iterator + IntoIterator> { A(T::Item) }")]
 fn ambiguous_projection_is_a_compile_error(#[case] src: &str) {
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
-    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    let out = supplements(&input);
     assert!(
         out.contains("compile_error") && out.contains("`T::Item` is ambiguous"),
         "{out}"
@@ -891,7 +907,7 @@ fn ambiguous_projection_is_a_compile_error(#[case] src: &str) {
 )]
 fn ambiguous_projection_in_an_attribute_is_a_compile_error(#[case] src: &str) {
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
-    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    let out = supplements(&input);
     assert!(
         out.contains("compile_error") && out.contains("`T::Item` is ambiguous"),
         "{out}"
@@ -904,14 +920,14 @@ fn unambiguous_projection_in_an_attribute_is_no_compile_error() {
         #[schema(value_type = Vec<T::Item>)]
         struct Wrap<T: Iterator> { #[serde(into = "Vec<T::Item>")] x: u8 }
     };
-    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    let out = supplements(&input);
     assert!(!out.contains("compile_error"), "{out}");
 }
 
 #[test]
 fn unambiguous_projection_is_no_compile_error() {
     let input: syn::DeriveInput = parse_quote! { struct Wrap<T: Iterator> { x: T::Item } };
-    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    let out = supplements(&input);
     assert!(!out.contains("compile_error"), "{out}");
 }
 
@@ -919,7 +935,7 @@ fn unambiguous_projection_is_no_compile_error() {
 fn union_projection_is_not_checked_here() {
     let input: syn::DeriveInput =
         parse_quote! { union Wrap<T: Iterator + IntoIterator> { a: u32, b: T::Item } };
-    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    let out = supplements(&input);
     assert!(!out.contains("compile_error"), "{out}");
 }
 
@@ -927,7 +943,7 @@ fn union_projection_is_not_checked_here() {
 fn supertrait_bounds_are_not_an_ambiguous_projection() {
     let input: syn::DeriveInput =
         parse_quote! { struct Wrap<T: Fn() -> u8 + FnOnce() -> u8> { x: T::Output } };
-    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    let out = supplements(&input);
     assert!(!out.contains("compile_error"), "{out}");
 }
 
@@ -942,28 +958,6 @@ fn supertrait_bounds_are_not_an_ambiguous_projection() {
 #[case::enum_variant_shared_root("enum E<I: FusedIterator + ExactSizeIterator> { A(I::Item) }")]
 fn accepted_projection_is_not_refused_by_the_derive(#[case] src: &str) {
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
-    let out = emit_schema_supplements(&input, &constraints_for(&input)).to_string();
+    let out = supplements(&input);
     assert!(!out.contains("compile_error"), "{out}");
-}
-
-/// Every leaf assertion of one type sits in a single `const _` item, each in a
-/// block of its own with its own generic fn (so the "required by a bound" note
-/// stays on its field); a type with no asserted leaf emits no item.
-#[test]
-fn leaf_assertions_of_a_type_share_one_const_item() {
-    let input: syn::DeriveInput =
-        syn::parse_str("struct S { a: Wire, b: Vec<Other>, c: String }").unwrap();
-    let out = emit_field_assertions(&input, &constraints_for(&input)).to_string();
-    assert_eq!(out.matches("const _ : () =").count(), 1, "{out}");
-    assert_eq!(
-        out.matches("const fn __vespera_assert_schema").count(),
-        2,
-        "{out}"
-    );
-    assert!(
-        out.contains("< Wire >") && out.contains("< Other >"),
-        "{out}"
-    );
-    let input: syn::DeriveInput = syn::parse_str("struct S { c: String }").unwrap();
-    assert!(emit_field_assertions(&input, &constraints_for(&input)).is_empty());
 }

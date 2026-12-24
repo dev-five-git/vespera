@@ -32,7 +32,8 @@ fn test_generate_schema_type_code_multipart_with_add_and_custom_name() {
     assert!(output.contains("vespera :: Multipart"));
     assert!(output.contains("extra"));
     assert!(output.contains("UploadFormSchema"));
-    assert_eq!(metadata.unwrap().name, "UploadFormSchema");
+    // Its own derive registers it.
+    assert!(metadata.is_none());
 }
 // ============================================================
 // Tests for multipart mode

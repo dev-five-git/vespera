@@ -23,8 +23,10 @@ fn failed_generation_clears_the_stored_defaults_it_installed() {
         defaulted,
         // Two renames of one Rust ident, used by a route signature: the
         // ambiguity error is raised after the defaults were installed.
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
+        renamed("A", "Foo", "struct Foo { a: i32 }")
+            .with_source_identity("a.rs::Foo@1:1".to_string()),
+        renamed("B", "Foo", "struct Foo { b: i32 }")
+            .with_source_identity("b.rs::Foo@1:1".to_string()),
     ];
     metadata.routes.push(post("/h", "h"));
     let storage = vec![stored_post(

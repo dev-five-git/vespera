@@ -36,6 +36,7 @@ pub(super) fn route(path: &str, fn_name: &str) -> RouteMetadata {
 pub(super) fn stored(fn_name: &str, sig: &str) -> StoredRouteInfo {
     StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: fn_name.to_string(),
         method: Some("get".to_string()),
         custom_path: None,
@@ -302,7 +303,7 @@ fn input_names_skip_unparsable_definitions() {
         .structs
         .push(schema("A", "pub struct A { #[serde(default)] pub x: u8 }"));
     let known = std::collections::HashSet::from(["A", "Broken"]);
-    let names = super::component_schemas::input_names(&metadata, &known, &[]);
+    let names = super::component_schemas::input_names(&metadata, &known, &[], &[true, true]);
     assert_eq!(names.get("A").map(String::as_str), Some("AInput"));
     assert_eq!(names.len(), 1);
 }

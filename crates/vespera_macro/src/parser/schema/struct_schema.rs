@@ -17,25 +17,27 @@ use super::{
     garde_rules::{apply_garde_rules, extract_garde_rules},
     schema_attrs::{SchemaConstraints, SchemaValueType, extract_schema_constraints},
     serde_attrs::{
-        SerdeSide, derives_serialize, extract_aliases, extract_default,
-        extract_deny_unknown_fields, extract_doc_comment, extract_field_codec,
-        extract_field_rename_for, extract_field_rename_owned, extract_flatten, extract_rename_all,
-        extract_rename_all_for, extract_schema_ref_override, extract_serde_rename_all,
-        extract_serde_skip_flags, extract_tag, extract_transparent, rename_field,
-        skips_none_on_output, strip_raw_prefix_owned,
+        FieldCodec, SerdeKeys, SerdeSide, derives_serialize, extract_default, extract_doc_comment,
+        extract_field_codec, extract_schema_ref_override, extract_serde_skip_flags, rename_field,
+        strip_raw_prefix_owned,
     },
     type_schema::parse_type_to_schema_ref,
-    wire_override::{current_container_override, field_schema_ref},
+    wire_override::{codec_field_schema_ref, current_container_override},
 };
 use crate::parser::type_groups::strip_type_groups;
-use crate::schema_macro::type_utils::{is_option_type, option_inner};
+use crate::schema_macro::type_utils::option_inner;
 
 mod flatten;
+mod missing_key;
 
 use flatten::{FlatPart, flatten_part};
+pub(in crate::parser) use flatten::{flattened_member, peel};
 pub(super) use flatten::{
-    flattened_member, flattened_unit_variants, peel, resolve_reference, resolve_type,
+    flattened_unit_variants, forget_resolutions, resolve_reference, resolve_type, resolved_apart,
+    written_into_parent,
 };
+pub(in crate::parser) use missing_key::absent_is_none;
+pub(super) use missing_key::{read_in_place, reads_missing_as_none};
 
 /// Parses a Rust struct into an `OpenAPI` Schema.
 ///
@@ -109,21 +111,22 @@ fn parse_struct_body(
 
     // `#[schema(value_type = T)]`, or serde `into` (response view) /
     // `from` / `try_from` (request view): the wire shape is `T`'s.
-    if let Some(ty) = current_container_override(&struct_item.attrs) {
-        let schema_ref = parse_type_to_schema_ref(&ty, known_schemas, struct_definitions);
+    let side = super::request_view::current_side();
+    let keys = SerdeKeys::of(&struct_item.attrs);
+    let constraints = extract_schema_constraints(&struct_item.attrs);
+    if let Some(ty) = current_container_override(&keys, &constraints) {
+        let schema_ref = parse_type_to_schema_ref(ty, known_schemas, struct_definitions);
         return with_description(schema_ref, struct_description);
     }
 
     // Transparent wrappers (serde requires exactly one non-skipped field) and
     // newtype tuple structs (serde decides "newtype" by the DECLARED field
     // count) serialize as their inner value, so they use the inner schema.
-    let transparent = extract_transparent(&struct_item.attrs);
-    let side = super::request_view::current_side();
     let inner_field = match &struct_item.fields {
-        Fields::Named(fields_named) if transparent => {
+        Fields::Named(fields_named) if keys.transparent => {
             single_emitted_field(fields_named.named.iter(), side)
         }
-        Fields::Unnamed(fields_unnamed) if transparent => {
+        Fields::Unnamed(fields_unnamed) if keys.transparent => {
             single_emitted_field(fields_unnamed.unnamed.iter(), side)
         }
         Fields::Unnamed(fields_unnamed) if fields_unnamed.unnamed.len() == 1 => {
@@ -143,17 +146,15 @@ fn parse_struct_body(
             // The response view of an owner that derives `Serialize` documents
             // serde's own `rename_all`: a `try_from_multipart` rule names the
             // form fields and never reaches serde's output.
-            let rename_all = if request {
-                extract_rename_all_for(&struct_item.attrs, SerdeSide::Deserialize)
-            } else if serializes {
-                extract_serde_rename_all(&struct_item.attrs)
+            let rename_all = if serializes && !request {
+                keys.serde_rename_all(side)
             } else {
-                extract_rename_all(&struct_item.attrs)
+                keys.rename_all(side)
             };
-            let container_default = request && extract_default(&struct_item.attrs).is_some();
+            let container_default = request && keys.default.is_some();
             let mut fields = collect_named_fields(
                 fields_named,
-                rename_all.as_deref(),
+                rename_all,
                 container_default,
                 serializes,
                 known_schemas,
@@ -166,19 +167,19 @@ fn parse_struct_body(
             // is accepted and a present one is just an unknown key (rejected
             // under `deny_unknown_fields`), so the request view (`{Name}Input`,
             // see `request_view::struct_differs`) leaves it out.
-            if !request && let Some(tag) = extract_tag(&struct_item.attrs) {
-                let serde_name = extract_field_rename_for(&struct_item.attrs, SerdeSide::Serialize)
-                    .unwrap_or_else(|| {
-                        strip_raw_prefix_owned(struct_item.ident.unraw().to_string())
-                    });
-                insert_tag_key(&mut fields, tag, &serde_name);
+            if !request && let Some(tag) = &keys.tag {
+                let rust_name = struct_item.ident.unraw().to_string();
+                let serde_name = keys
+                    .field_rename(SerdeSide::Serialize, false)
+                    .unwrap_or(&rust_name);
+                insert_tag_key(&mut fields, tag.clone(), serde_name);
             }
 
             // `deny_unknown_fields` (or a strict Multipart derive) → closed
             // object (see `into_object_schema` for how it combines with `flatten`).
             fields.into_object_schema(
                 struct_description,
-                extract_deny_unknown_fields(&struct_item.attrs)
+                keys.deny_unknown_fields
                     || crate::multipart_impl::rejects_unknown_parts(&struct_item.attrs),
             )
         }
@@ -188,7 +189,7 @@ fn parse_struct_body(
             description: struct_description,
             ..tuple_fields_schema(
                 fields_unnamed,
-                extract_default(&struct_item.attrs).is_some(),
+                keys.default.is_some(),
                 known_schemas,
                 struct_definitions,
             )
@@ -220,50 +221,49 @@ pub(super) fn tuple_fields_schema(
     let side = super::request_view::current_side();
     // serde_derive leaves out a position whose `skip_serializing_if`
     // predicate holds (and counts it out of the tuple length), so every
-    // later element moves one slot to the left. (One skip-flag read per field.)
-    let (emitted, omittable): (Vec<&syn::Field>, Vec<bool>) = fields
+    // later element moves one slot to the left. (One read of a field's serde
+    // attributes for everything below.)
+    let emitted: Vec<(&syn::Field, SerdeKeys)> = fields
         .unnamed
         .iter()
-        .filter_map(|field| {
-            let flags = extract_serde_skip_flags(&field.attrs);
-            let skipped = flags.skip
-                || match side {
-                    SerdeSide::Serialize => flags.skip_serializing,
-                    SerdeSide::Deserialize => flags.skip_deserializing,
-                };
-            (!skipped).then_some((
-                field,
-                side == SerdeSide::Serialize && flags.skip_serializing_if,
-            ))
-        })
-        .unzip();
+        .map(|field| (field, SerdeKeys::of(&field.attrs)))
+        .filter(|(_, keys)| !keys.skip.skipped_on(side))
+        .collect();
+    let omittable: Vec<bool> = emitted
+        .iter()
+        .map(|(_, keys)| side == SerdeSide::Serialize && keys.skip.skip_serializing_if)
+        .collect();
     let len = emitted.len();
     let min_items = match side {
         SerdeSide::Serialize => omittable.iter().filter(|omittable| !**omittable).count(),
         SerdeSide::Deserialize if container_default => 0,
         SerdeSide::Deserialize => emitted
             .iter()
-            .rposition(|field| extract_default(&field.attrs).is_none())
+            .rposition(|(_, keys)| keys.default.is_none())
             .map_or(0, |last| last + 1),
     };
     let schemas: Vec<SchemaRef> = emitted
         .into_iter()
-        .map(|field| {
+        .map(|(field, keys)| {
+            let constraints = extract_schema_constraints(&field.attrs);
             // The response view of an `Option` serde skips when `None` only
             // ever writes its `Some` value (see `collect_named_fields`).
-            let some_only = (side == SerdeSide::Serialize && skips_none_on_output(&field.attrs))
-                .then(|| some_value(field, &extract_schema_constraints(&field.attrs)))
+            let some_only = (side == SerdeSide::Serialize && keys.skips_none)
+                .then(|| some_value(field, &constraints))
                 .flatten();
-            let schema_ref = match &some_only {
-                Some((field, constraints)) => positional_schema_with(
-                    field,
-                    constraints,
-                    side,
-                    known_schemas,
-                    struct_definitions,
-                ),
-                None => positional_field_schema(field, side, known_schemas, struct_definitions),
-            };
+            let (documented, constraints) = some_only
+                .as_ref()
+                .map_or((field, &constraints), |(field, constraints)| {
+                    (&**field, constraints)
+                });
+            let schema_ref = positional_schema_with(
+                documented,
+                keys.codec,
+                constraints,
+                side,
+                known_schemas,
+                struct_definitions,
+            );
             annotate_field(schema_ref, field, false)
         })
         .collect();
@@ -276,7 +276,8 @@ pub(super) fn tuple_fields_schema(
         schemas
     };
     Schema {
-        prefix_items: Some(prefix_items),
+        // (JSON Schema refuses an empty `prefixItems`.)
+        prefix_items: (!prefix_items.is_empty()).then_some(prefix_items),
         min_items: Some(min_items),
         max_items: Some(len),
         ..Schema::new(SchemaType::Array)
@@ -560,20 +561,19 @@ pub(super) fn collect_named_fields(
         SerdeSide::Serialize
     };
     for field in &fields_named.named {
-        let skip_flags = extract_serde_skip_flags(&field.attrs);
-        if skip_flags.fully_skipped()
-            || (request && skip_flags.skip_deserializing)
-            || (!request && skip_flags.skip_serializing)
-        {
+        let mut keys = SerdeKeys::of(&field.attrs);
+        let skip_flags = keys.skip;
+        if skip_flags.skipped_on(side) {
             continue;
         }
 
-        if extract_flatten(&field.attrs) {
+        if keys.flatten {
             // Response view: a `skip_serializing_if` member may be left out
             // of the output entirely, so its keys are never required.
             let omittable = !request && skip_flags.skip_serializing_if;
             out.flattened.push(flatten_part(
                 field,
+                keys.codec,
                 side,
                 omittable,
                 known_schemas,
@@ -582,19 +582,23 @@ pub(super) fn collect_named_fields(
             continue;
         }
 
-        let rust_field_name = field.ident.as_ref().map_or_else(
-            || "unknown".to_string(),
-            |i| strip_raw_prefix_owned(i.to_string()),
+        let field_name = keys.field_rename(side, owner_serializes).map_or_else(
+            || {
+                let rust_name = field.ident.as_ref().map_or_else(
+                    || "unknown".to_string(),
+                    |i| strip_raw_prefix_owned(i.to_string()),
+                );
+                rename_field(&rust_name, rename_all)
+            },
+            ToString::to_string,
         );
-        let field_name = extract_field_rename_owned(&field.attrs, side, owner_serializes)
-            .unwrap_or_else(|| rename_field(&rust_field_name, rename_all));
 
         // `#[schema(any)]` / `#[schema(value_type = T)]` / serde `with`
         // replace the Rust type's schema (see `wire_override`).
         let constraints = extract_schema_constraints(&field.attrs);
         // Response view of an `Option` serde skips when `None`: only a
         // `Some` is ever written, so its value is documented (no `null`).
-        let some_only = (!request && skips_none_on_output(&field.attrs))
+        let some_only = (!request && keys.skips_none)
             .then(|| some_value(field, &constraints))
             .flatten();
         let (field, constraints) = some_only
@@ -602,8 +606,14 @@ pub(super) fn collect_named_fields(
             .map_or((field, &constraints), |(field, constraints)| {
                 (&**field, constraints)
             });
-        let mut schema_ref =
-            field_schema_ref(field, constraints, side, known_schemas, struct_definitions);
+        let mut schema_ref = codec_field_schema_ref(
+            field,
+            keys.codec,
+            constraints,
+            side,
+            known_schemas,
+            struct_definitions,
+        );
 
         // Doc comment → description; Rust `#[deprecated]` → `deprecated`;
         // `skip_deserializing` (output only) → `readOnly` in the response
@@ -625,20 +635,11 @@ pub(super) fn collect_named_fields(
         // it, which makes it mandatory.
         let optional = if request {
             container_default
-                || extract_default(&field.attrs).is_some()
+                || keys.default.is_some()
                 || crate::multipart_impl::has_form_data_default(&field.attrs)
         } else {
             skip_flags.skip_serializing_if
         };
-        // Syntactic: only a written `Option<..>` (or a path ending in it) counts.
-        // A type alias of `Option` (`type Nick = Option<String>`) is not
-        // resolved, so its field stays listed as required although serde
-        // accepts it missing (a documented limit, not a spec-accuracy promise).
-        // A `$t:ty` fragment or `(T)` is the same `Option`, so it is looked
-        // through first.
-        let absent_is_none = request
-            && is_option_type(strip_type_groups(&field.ty))
-            && !extract_field_codec(&field.attrs).deserialize;
 
         // `#[serde(alias = "..")]`: serde's Deserialize also accepts each
         // alias as the key (a second key for the same field is a "duplicate
@@ -648,7 +649,7 @@ pub(super) fn collect_named_fields(
         // serde_derive keeps a field's accepted names in a set: an alias equal
         // to the wire name, or repeated, is that one name.
         let mut aliases = if request {
-            extract_aliases(&field.attrs)
+            std::mem::take(&mut keys.aliases)
         } else {
             Vec::new()
         };
@@ -661,9 +662,16 @@ pub(super) fn collect_named_fields(
                 .entry(alias.clone())
                 .or_insert_with(|| schema_ref.clone());
         }
-        let required = !absent_is_none && !optional;
+        let may_be_absent = optional
+            || (request
+                && !keys.codec.deserialize
+                && absent_is_none(&field.ty, known_schemas, struct_definitions));
+        let required = !may_be_absent;
+        // Two fields of one wire name: serde writes both entries, of which a
+        // reader keeps the last, and reads the key into the first field.
+        let repeated = out.properties.contains_key(&field_name);
         if aliases.is_empty() {
-            if required {
+            if required && !(repeated && out.required.contains(&field_name)) {
                 out.required.push(field_name.clone());
             }
         } else {
@@ -672,7 +680,9 @@ pub(super) fn collect_named_fields(
             out.alias_groups.push((names, required));
         }
 
-        out.properties.insert(field_name, schema_ref);
+        if !(repeated && request) {
+            out.properties.insert(field_name, schema_ref);
+        }
     }
     out
 }
@@ -742,20 +752,35 @@ pub(super) fn positional_field_schema(
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> SchemaRef {
     let constraints = extract_schema_constraints(&field.attrs);
-    positional_schema_with(field, &constraints, side, known_schemas, struct_definitions)
+    let codec = extract_field_codec(&field.attrs);
+    positional_schema_with(
+        field,
+        codec,
+        &constraints,
+        side,
+        known_schemas,
+        struct_definitions,
+    )
 }
 
-/// [`positional_field_schema`] with the field's `constraints` given (a
-/// response view may document the `Some` value of a skipped `Option`).
+/// [`positional_field_schema`] with the field's `codec` and `constraints` given
+/// (a response view may document the `Some` value of a skipped `Option`).
 fn positional_schema_with(
     field: &syn::Field,
+    codec: FieldCodec,
     constraints: &SchemaConstraints,
     side: SerdeSide,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> SchemaRef {
-    let mut schema_ref =
-        field_schema_ref(field, constraints, side, known_schemas, struct_definitions);
+    let mut schema_ref = codec_field_schema_ref(
+        field,
+        codec,
+        constraints,
+        side,
+        known_schemas,
+        struct_definitions,
+    );
     if !constraints.any_decides() {
         apply_garde_rules(
             &mut schema_ref,
@@ -903,3 +928,6 @@ mod tests_self;
 
 #[cfg(test)]
 mod tests_option_output;
+
+#[cfg(test)]
+mod tests_empty_tuple;

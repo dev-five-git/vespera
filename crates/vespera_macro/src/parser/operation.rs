@@ -506,13 +506,10 @@ fn typed_response(
         _ => None,
     }
     // No known match: a dangling `$ref` to the last segment, never one with
-    // `::` in it (an invalid component key).
+    // `::` in it (an invalid component key) or the space after one.
     .unwrap_or_else(|| {
-        schema_name
-            .rsplit("::")
-            .next()
-            .unwrap_or(schema_name)
-            .to_owned()
+        let ident = schema_name.rsplit("::").next().unwrap_or(schema_name);
+        ident.trim().to_owned()
     });
     let schema = match ty {
         Some(ty) if known_schemas.contains(key.as_str()) => {

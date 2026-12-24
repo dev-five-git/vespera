@@ -31,6 +31,7 @@ use std::{
 };
 
 use crate::metadata::StructMetadata;
+use crate::parser::strip_raw_prefix_owned;
 use crate::schema_macro::cfg_eval::{compiled_out, expr_compiled_out};
 use crate::schema_macro::file_cache::{
     FileFingerprint, get_file_content, get_file_fingerprint, with_fallback_parse,
@@ -92,15 +93,31 @@ fn module_chain(file: &Path, line: usize) -> Vec<String> {
     crate::schema_macro::module_scope::inline_chain_at(file, line)
 }
 
+/// The items of the inline module `name` among `items`. A `#[cfg]`-disabled twin of it is
+/// skipped (R25-SM0-M1); two active ones are no one module (R27-SM0-L1).
+fn inline_items<'i>(items: &'i [syn::Item], name: &str) -> Option<&'i [syn::Item]> {
+    let mut active = items.iter().filter_map(|item| match item {
+        syn::Item::Mod(module)
+            if strip_raw_prefix_owned(module.ident.to_string()) == name
+                && !compiled_out(&module.attrs) =>
+        {
+            Some(module)
+        }
+        _ => None,
+    });
+    let module = active.next().filter(|_| active.next().is_none())?;
+    module.content.as_ref().map(|(_, items)| items.as_slice())
+}
+
 /// The items the inline module `chain` declares directly (child inline modules
 /// are other modules and are left out); empty when `chain` is not in `items`.
 fn module_own_items(items: &[syn::Item], chain: &[String]) -> Vec<syn::Item> {
-    super::default_fns::inline_module_items(items.to_vec(), chain).map_or_else(Vec::new, |module| {
-        module
-            .into_iter()
-            .filter(|item| !matches!(item, syn::Item::Mod(_)))
-            .collect()
-    })
+    let mut chain = chain.iter();
+    let module = chain.try_fold(items, |items, name| inline_items(items, name));
+    let own = module.into_iter().flatten();
+    own.filter(|item| !matches!(item, syn::Item::Mod(_)))
+        .cloned()
+        .collect()
 }
 
 /// How many `ident` items `items` declares directly in the inline module
@@ -468,6 +485,30 @@ mod tests {
     #[case::no_file("User@1:7", None)]
     fn identity_parts(#[case] identity: &str, #[case] expected: Option<(&str, &str)>) {
         assert_eq!(file_and_ident(identity), expected);
+    }
+
+    /// The items a module declares itself, of the one active module of its name.
+    #[rstest::rstest]
+    #[case::the_file_itself(&[], 2)]
+    #[case::one_down(&["inner"], 1)]
+    #[case::raw(&["inner", "type"], 3)]
+    #[case::one_active_twin(&["kept"], 1)]
+    #[case::undecided_twins(&["dup"], 0)]
+    #[case::of_another_file(&["other"], 0)]
+    #[case::absent(&["inner", "absent"], 0)]
+    fn a_module_declares_its_own_items(#[case] chain: &[&str], #[case] expected: usize) {
+        let file = syn::parse_file(
+            "struct A; struct B;
+            mod inner { struct A; mod r#type { struct A; struct B; struct C; } }
+            #[cfg(any())] mod kept { struct A; struct B; }
+            mod kept { struct A; }
+            #[cfg(unix)] mod dup { struct A; }
+            #[cfg(windows)] mod dup { struct A; }
+            mod other;",
+        )
+        .unwrap();
+        let chain: Vec<String> = chain.iter().map(ToString::to_string).collect();
+        assert_eq!(module_own_items(&file.items, &chain).len(), expected);
     }
 
     /// R35-SM-M1: the chain comes from the braces of the parsed file, so two

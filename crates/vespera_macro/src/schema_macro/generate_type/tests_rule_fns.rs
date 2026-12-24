@@ -148,15 +148,13 @@ fn a_source_the_crate_root_cannot_name_leaves_the_dto_its_functions() {
     }
 }
 
-/// Cycle 2 round 10: `partial` moves the rules of a field under `inner(..)`,
-/// where the DTO's derive writes a function for a closure that says the
-/// element's type and for nothing else. A DTO that keeps functions of its
-/// own (its source is one the crate root cannot name) therefore writes such
-/// a closure around the source's function; one that keeps none names the
-/// function as before. The rule of a field `partial` leaves alone (an
-/// `Option` already) stays a path.
+/// `partial` moves the rules of a field under `inner(..)`. The path of the
+/// source's function stands there too: a DTO that keeps functions of its own
+/// (its source is one the crate root cannot name) has a derive that writes
+/// one for it, as the field shows what the rule takes. (Cycle 2 round 10
+/// wrote a closure around the function: the derive wrote none for a path.)
 #[test]
-fn a_partial_dto_that_keeps_its_functions_writes_closures() {
+fn a_partial_dto_that_keeps_its_functions_names_the_source_s() {
     let source = "#[derive(vespera::Schema)] pub struct Hid { \
                   #[garde(custom(check))] pub n: usize, \
                   #[garde(custom(present))] pub m: Option<usize> }";
@@ -169,29 +167,35 @@ fn a_partial_dto_that_keeps_its_functions_writes_closures() {
     let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
     crate::schema_macro::file_cache::bump_epoch();
     let _call_site = set_test_call_site_module("crate::first");
-    let closure = "inner (custom (| __vespera_value : & usize , __vespera_context | \
-                   { (< crate :: first :: hidden :: Hid > :: __vespera_garde_n_0) \
-                   (__vespera_value , __vespera_context) }))";
-    for (dsl, forwards) in [
+    for (dsl, keeps) in [
         ("Kept from crate::first::hidden::Hid, partial", true),
         ("Told from crate::open::Hid, partial", false),
-        (
-            "Bare from crate::first::hidden::Hid, partial, ignore",
-            false,
-        ),
     ] {
         let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
         let (tokens, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
         let dto = tokens.to_string();
-        assert_eq!(dto.contains(closure), forwards, "{dto}");
-        assert_eq!(dto.contains("inner (custom (<"), !forwards, "{dto}");
+        assert!(
+            dto.contains("inner (custom (<") && dto.contains(":: __vespera_garde_n_0))"),
+            "{dto}"
+        );
         assert!(
             dto.contains("custom (<") && dto.contains(":: __vespera_garde_m_0)"),
             "{dto}"
         );
         // The derive writes the functions, not `schema_type!`.
         assert!(!dto.contains("__vespera_rule_fn"), "{dto}");
+        assert_eq!(!derive_writes(tokens).is_empty(), keeps, "{dto}");
     }
+}
+
+/// The functions the derive of the struct among `tokens` writes.
+fn derive_writes(tokens: TokenStream) -> Vec<String> {
+    let file: syn::File = syn::parse2(tokens).unwrap();
+    let structs = file.items.into_iter().filter_map(|item| match item {
+        syn::Item::Struct(item) => Some(rule_fns(&item.attrs, &item.fields)),
+        _ => None,
+    });
+    structs.flatten().map(|rule| rule.name).collect()
 }
 
 /// Cycle 2 round 10: an `ignore`d DTO registered under a `name` derives
@@ -231,7 +235,8 @@ fn a_named_dto_without_a_derive_gets_its_functions_from_schema_type() {
         let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
         let (tokens, metadata) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
         let dto = tokens.to_string();
-        assert_eq!(metadata.unwrap().rule_fns, written, "{dsl}");
+        let recorded = metadata.map(|metadata| metadata.rule_fns);
+        assert_eq!(recorded.unwrap_or_default(), written, "{dsl}");
         assert_eq!(
             dto.contains("__vespera_rule_fn !"),
             !written.is_empty(),
@@ -241,18 +246,22 @@ fn a_named_dto_without_a_derive_gets_its_functions_from_schema_type() {
     }
 }
 
-/// Cycle 2 round 13: the closure a forwarding DTO writes for a rule outside
-/// `inner(..)` takes the DTO's own field, and no pass between the marker and
-/// the call reads its type. Rounds 10 to 12 wrote the type into the closure
-/// first (the source's text, then a placeholder), a name the crate does not
-/// name: the walker then repeated the source module's glob imports of other
-/// crates around the closure, the DTO's derive writes no function for a
-/// block, and a DTO of the DTO was refused ("names an item private to its
-/// module") whenever the source module had such a glob import.
+/// A forwarding DTO's derive writes a function for each rule it carries, so
+/// none may come with imports around it: a DTO of the DTO was refused ("names
+/// an item private to its module") whenever the source module had a glob
+/// import of another crate. Rounds 10 to 12 wrote the type of the value into
+/// a closure before the walker had run, and a type of the prelude or a
+/// primitive is a name the crate does not name; round 13 left it to a rule
+/// under `inner(..)`. A path needs no type, and the one type still carried
+/// (what a closure calls the elements of an alias' type) is re-rooted like a
+/// field's type; where a name of it cannot be placed, the rule is the path.
 #[test]
-fn a_forwarding_closure_reads_no_glob_import_of_the_source_module() {
+fn a_forwarded_rule_reads_no_glob_import_of_the_source_module() {
     let source = "#[derive(vespera::Schema)] pub struct Hid<T> { \
                   #[garde(custom(check))] pub items: Vec<T>, \
+                  #[garde(inner(custom(|v: &Tag, _: &()| check(v))))] pub tags: Tags, \
+                  #[garde(inner(custom(|v: &Vec<u8>, _: &()| check(v))))] pub texts: Texts, \
+                  #[garde(inner(custom(|v: &u8, _: &()| check(v))))] pub bytes: Vec<u8>, \
                   #[garde(custom(check))] pub n: usize }";
     let dir = tempfile::TempDir::new().unwrap();
     let src = dir.path().join("src");
@@ -263,7 +272,9 @@ fn a_forwarding_closure_reads_no_glob_import_of_the_source_module() {
     let copied = "pub struct Copied { \
                   #[garde(custom(|v: &Vec<u8>, _: &()| peer(v, n)))] pub items: Vec<u8>, \
                   #[garde(skip)] pub n: usize }";
-    let hidden = format!("mod hidden {{ use other_crate::prelude::*; {source} {copied} }}");
+    let types = "pub struct Tag; pub type Tags = Vec<Tag>; pub type Texts = Vec<Vec<u8>>;";
+    let globs = "use other_crate::prelude::*; use another_crate::*;";
+    let hidden = format!("mod hidden {{ {globs} {types} {source} {copied} }}");
     std::fs::write(src.join("first.rs"), hidden).unwrap();
     let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
     crate::schema_macro::file_cache::bump_epoch();
@@ -280,23 +291,59 @@ fn a_forwarding_closure_reads_no_glob_import_of_the_source_module() {
     let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
     let (tokens, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
     let dto = tokens.to_string();
-    for (field, ty) in [("items", "Vec < u8 >"), ("n", "usize")] {
-        let closure = format!(
-            "inner (custom (| __vespera_value : & {ty} , __vespera_context | \
-             {{ (< crate :: first :: hidden :: Hid < u8 > > :: __vespera_garde_{field}_0) \
-             (__vespera_value , __vespera_context) }}))"
-        );
-        assert!(dto.contains(&closure), "{dto}");
+    let path = |field: &str| {
+        format!("< crate :: first :: hidden :: Hid < u8 > > :: __vespera_garde_{field}_0")
+    };
+    let closure = |field: &str, ty: &str| {
+        format!(
+            "| __vespera_value : & {ty} , __vespera_context | \
+             {{ ({}) (__vespera_value , __vespera_context) }}",
+            path(field)
+        )
+    };
+    for (field, rule) in [
+        ("items", path("items")),
+        ("n", path("n")),
+        ("bytes", format!("inner (custom ({}))", path("bytes"))),
+        (
+            "tags",
+            format!(
+                "inner (custom ({}))",
+                closure("tags", "crate :: first :: hidden :: Tag")
+            ),
+        ),
+        (
+            "texts",
+            format!("inner (custom ({}))", closure("texts", "Vec < u8 >")),
+        ),
+    ] {
+        let rule = if rule.starts_with("inner") {
+            rule
+        } else {
+            format!("custom ({rule})")
+        };
+        assert!(dto.contains(&format!("inner ({rule})")), "{field}: {dto}");
     }
     assert!(!dto.contains("other_crate"), "{dto}");
-    // The derive of the DTO writes a function for each: what a DTO of it names.
-    let emitted: syn::File = syn::parse2(tokens).unwrap();
-    let kept = emitted.items.iter().find_map(|item| match item {
-        syn::Item::Struct(item) if item.ident == "Kept" => Some(item),
-        _ => None,
-    });
-    let kept = kept.unwrap();
-    let functions = rule_fns(&kept.attrs, &kept.fields);
-    let names: Vec<&str> = functions.iter().map(|rule| rule.name.as_str()).collect();
-    assert_eq!(names, ["__vespera_garde_items_0", "__vespera_garde_n_0"]);
+    // What a DTO of the DTO names.
+    let names = ["items", "tags", "texts", "bytes", "n"];
+    assert_eq!(
+        derive_writes(tokens),
+        names.map(|field| format!("__vespera_garde_{field}_0"))
+    );
+
+    // A name nobody can place (two glob imports may supply `Wire`): the path.
+    let unplaced = "#[derive(vespera::Schema)] pub struct Open { \
+                    #[garde(inner(custom(|v: &Wire, _: &()| check(v))))] pub wires: Wires }";
+    let hidden = format!("mod hidden {{ {globs} pub type Wires = Vec<Wire>; {unplaced} }}");
+    std::fs::write(src.join("first.rs"), hidden).unwrap();
+    crate::schema_macro::file_cache::bump_epoch();
+    let input: SchemaTypeInput = syn::parse_str("Path from crate::first::hidden::Open").unwrap();
+    let (tokens, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
+    let dto = tokens.to_string();
+    let function = "< crate :: first :: hidden :: Open > :: __vespera_garde_wires_0";
+    assert!(
+        dto.contains(&format!("inner (custom ({function}))")),
+        "{dto}"
+    );
 }

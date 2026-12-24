@@ -206,19 +206,15 @@ fn process_default_functions_omits_a_cfg_twin_default() {
 #[test]
 fn extract_default_value_from_function_direct_expr() {
     let func = parse_fn("fn default_value() -> i32 { 42 }");
-    assert_eq!(
-        extract_default_value_from_function(&func),
-        Some(Value::Number(42.into()))
-    );
+    let value = extract_default_value_from_function(&func.block);
+    assert_eq!(value, Some(Value::Number(42.into())));
 }
 
 #[test]
 fn extract_default_value_from_function_explicit_return() {
     let func = parse_fn(r#"fn default_value() -> String { return "hello".to_string() }"#);
-    assert_eq!(
-        extract_default_value_from_function(&func),
-        Some(Value::String("hello".to_string()))
-    );
+    let value = extract_default_value_from_function(&func.block);
+    assert_eq!(value, Some(Value::String("hello".to_string())));
 }
 
 #[test]
@@ -290,7 +286,7 @@ fn process_default_functions_preserves_lexical_string_default() {
 #[test]
 fn extract_default_value_from_function_no_value() {
     let func = parse_fn("fn default_value() { let x = 1; }");
-    assert!(extract_default_value_from_function(&func).is_none());
+    assert!(extract_default_value_from_function(&func.block).is_none());
 }
 
 /// Only the last statement is the function's value. A literal statement
@@ -305,8 +301,8 @@ fn extract_default_value_from_function_no_value() {
 #[case::macro_statement_may_return("fn d() -> u32 { bail_early!(flag); 3 }")]
 #[case::macro_expression_may_return("fn d() -> u32 { let _x = early!(flag); 3 }")]
 fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str) {
-    let func = parse_fn(src);
-    assert_eq!(extract_default_value_from_function(&func), None, "{src}");
+    let value = extract_default_value_from_function(&parse_fn(src).block);
+    assert_eq!(value, None, "{src}");
 }
 
 #[rstest]
@@ -319,8 +315,8 @@ fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str
     Value::Number(12_345_678_901_234_567_890_u64.into())
 )]
 fn extract_default_value_from_function_reads_the_tail(#[case] src: &str, #[case] expected: Value) {
-    let func = parse_fn(src);
-    assert_eq!(extract_default_value_from_function(&func), Some(expected));
+    let value = extract_default_value_from_function(&parse_fn(src).block);
+    assert_eq!(value, Some(expected));
 }
 
 // ---------- extract_schema_default_attr ----------
@@ -543,213 +539,13 @@ fn process_default_functions_applies_default_into_flatten_allof_member() {
     assert_inline_default(inline.properties.as_ref().unwrap(), "sort", &json!("asc"));
 }
 
-#[test]
-fn process_default_functions_demotes_unresolvable_fn_default_from_required() {
-    // `#[serde(default = "fn")]` whose body is not a simple literal: no value
-    // can be extracted at compile time, so the field must drop out of
-    // `required` (a required field with no default is unsatisfiable).
-    let file_ast: syn::File =
-        syn::parse_str("fn complex() -> Vec<String> { compute_tags() }").unwrap();
-    let struct_item: syn::ItemStruct = syn::parse_str(
-        r#"
-        pub struct Req {
-            pub name: String,
-            #[serde(default = "complex")]
-            pub tags: Vec<String>,
-        }
-        "#,
-    )
-    .unwrap();
-    let mut schema = Schema::object();
-    let props = schema.properties.get_or_insert_with(BTreeMap::new);
-    props.insert(
-        "name".to_string(),
-        SchemaRef::Inline(Box::new(Schema::string())),
-    );
-    props.insert(
-        "tags".to_string(),
-        SchemaRef::Inline(Box::new(Schema::object())),
-    );
-    schema.required = Some(vec!["name".to_string(), "tags".to_string()]);
-
-    request_view_defaults(&struct_item, Some(&file_ast), &mut schema);
-
-    let required = schema.required.as_ref().expect("required present");
-    assert!(
-        required.contains(&"name".to_string()),
-        "name stays required"
-    );
-    assert!(
-        !required.contains(&"tags".to_string()),
-        "tags must be demoted: its serde default cannot be expressed"
-    );
-}
-
-#[test]
-fn process_default_functions_demotes_simple_default_of_a_collection() {
-    // `#[serde(default)]` on `Vec<T>`: the field is demoted from `required`
-    // and documents serde's empty-array default.
-    let struct_item: syn::ItemStruct = syn::parse_str(
-        r"
-        pub struct Req {
-            pub name: String,
-            #[serde(default)]
-            pub tags: Vec<String>,
-        }
-        ",
-    )
-    .unwrap();
-    let mut schema = Schema::object();
-    let props = schema.properties.get_or_insert_with(BTreeMap::new);
-    props.insert(
-        "name".to_string(),
-        SchemaRef::Inline(Box::new(Schema::string())),
-    );
-    props.insert(
-        "tags".to_string(),
-        SchemaRef::Inline(Box::new(Schema::object())),
-    );
-    schema.required = Some(vec!["name".to_string(), "tags".to_string()]);
-
-    request_view_defaults(&struct_item, None, &mut schema);
-
-    let required = schema.required.as_ref().expect("required present");
-    assert!(required.contains(&"name".to_string()));
-    assert!(
-        !required.contains(&"tags".to_string()),
-        "Vec serde default demoted"
-    );
-    let SchemaRef::Inline(tags) = schema.properties.as_ref().unwrap().get("tags").unwrap() else {
-        panic!("expected inline");
-    };
-    assert_eq!(tags.default, Some(serde_json::json!([])));
-}
-
-#[test]
-fn process_default_functions_demotes_required_when_default_resolvable() {
-    // A resolvable default still means the field is wire-optional: serde
-    // accepts the payload with the key omitted and fills the value locally.
-    let file_ast: syn::File =
-        syn::parse_str(r#"fn default_sort() -> String { "asc".to_string() }"#).unwrap();
-    let struct_item: syn::ItemStruct =
-        syn::parse_str(r#"pub struct Req { #[serde(default = "default_sort")] pub sort: String }"#)
-            .unwrap();
-    let mut schema = Schema::object();
-    schema.properties.get_or_insert_with(BTreeMap::new).insert(
-        "sort".to_string(),
-        SchemaRef::Inline(Box::new(Schema::string())),
-    );
-    schema.required = Some(vec!["sort".to_string()]);
-
-    request_view_defaults(&struct_item, Some(&file_ast), &mut schema);
-
-    assert!(schema.required.is_none(), "serde-default field is optional");
-    assert_inline_default(schema.properties.as_ref().unwrap(), "sort", &json!("asc"));
-}
-
-/// [`process_default_functions_for`] building the request (`{Name}Input`) view.
-fn request_view_defaults(
-    struct_item: &syn::ItemStruct,
-    file_ast: Option<&syn::File>,
-    schema: &mut Schema,
-) {
-    process_default_functions_for(
-        struct_item,
-        file_ast,
-        schema,
-        &BTreeMap::new(),
-        SerdeSide::Deserialize,
-        &[],
-    );
-}
-
-#[rstest]
-#[case::simple_default(r"pub struct R { #[serde(default)] pub on: bool, pub name: String }")]
-#[case::fn_default(r#"pub struct R { #[serde(default = "d")] pub on: bool, pub name: String }"#)]
-fn process_default_functions_keeps_required_in_response_view(#[case] src: &str) {
-    // serde always WRITES a `#[serde(default)]` field: the response
-    // (serialize) view keeps it required; only the request view demotes it.
-    let file_ast: syn::File = syn::parse_str("fn d() -> bool { true }").unwrap();
-    let struct_item: syn::ItemStruct = syn::parse_str(src).unwrap();
-    let mut schema = Schema::object();
-    let props = schema.properties.get_or_insert_with(BTreeMap::new);
-    props.insert(
-        "on".to_string(),
-        SchemaRef::Inline(Box::new(Schema::boolean())),
-    );
-    props.insert(
-        "name".to_string(),
-        SchemaRef::Inline(Box::new(Schema::string())),
-    );
-    schema.required = Some(vec!["on".to_string(), "name".to_string()]);
-    let required_before = schema.required.clone();
-
-    process_default_functions_for(
-        &struct_item,
-        Some(&file_ast),
-        &mut schema,
-        &BTreeMap::new(),
-        SerdeSide::Serialize,
-        &[],
-    );
-    assert_eq!(
-        schema.required, required_before,
-        "response view keeps required"
-    );
-
-    process_default_functions_for(
-        &struct_item,
-        Some(&file_ast),
-        &mut schema,
-        &BTreeMap::new(),
-        SerdeSide::Deserialize,
-        &[],
-    );
-    assert_eq!(
-        schema.required,
-        Some(vec!["name".to_string()]),
-        "request view demotes"
-    );
-}
-
-// ---------- any_field_carries_default_relevant_attr ----------
-
-#[rstest]
-// No fields / no attrs: nothing to do, helper returns false.
-#[case::no_fields("pub struct Empty;", false)]
-#[case::tuple_struct("pub struct T(i32, String);", false)]
-#[case::unit_struct("pub struct U;", false)]
-#[case::plain_fields("pub struct P { pub a: i32, pub b: String }", false)]
-// Non-serde/non-schema attrs: helper returns false, early-return fires.
-#[case::doc_only("pub struct D { /// docs\n pub a: i32 }", false)]
-#[case::garde_only(r"pub struct G { #[garde(length(min = 1))] pub a: String }", false)]
-// Serde attrs of ANY kind (rename, default, skip, ...): return true.
-#[case::serde_rename(r#"pub struct S { #[serde(rename = "a")] pub field: String }"#, true)]
-#[case::serde_default_bare("pub struct S { #[serde(default)] pub field: String }", true)]
-#[case::serde_default_fn(r#"pub struct S { #[serde(default = "f")] pub field: String }"#, true)]
-// Schema attrs of ANY kind: return true.
-#[case::schema_default(r#"pub struct S { #[schema(default = "1")] pub field: i32 }"#, true)]
-// Mixed attr lists: any one match is enough.
-#[case::serde_on_second_field(
-    r#"pub struct M { pub a: i32, #[serde(rename = "x")] pub b: String }"#,
-    true
-)]
-fn any_field_carries_default_relevant_attr_cases(#[case] src: &str, #[case] expected: bool) {
-    let struct_item: syn::ItemStruct = syn::parse_str(src).expect("struct parses");
-    assert_eq!(
-        any_field_carries_default_relevant_attr(&struct_item),
-        expected
-    );
-}
-
 // ---------- early-return short-circuit ----------
 
 #[test]
 fn process_default_functions_early_returns_when_no_defaults_possible() {
     // The bench-fixture pattern: empty `stored_defaults`, no serde/schema
     // attrs anywhere. Every priority path is provably a no-op, so the
-    // function must early-return WITHOUT mutating the schema and WITHOUT
-    // demoting the field from `required`.
+    // function must early-return WITHOUT mutating the schema.
     let struct_item: syn::ItemStruct =
         syn::parse_str("pub struct Plain { pub id: i32, pub name: String }").unwrap();
     let mut schema = Schema::object();
@@ -784,13 +580,8 @@ fn process_default_functions_early_returns_when_no_defaults_possible() {
 
 #[test]
 fn process_default_functions_falls_through_for_serde_rename_only() {
-    // `#[serde(rename = ...)]` is not a default attribute, but the helper
-    // intentionally treats ANY `serde` attr as relevant — so the full walk
-    // must still run (no early-return). The OUTCOME is the same as the
-    // early-return path (no defaults set, `required` unchanged) because
-    // `rename` is not a default, but we lock that behaviour here so a
-    // future change to the helper (e.g. narrowing to `default`-only attrs)
-    // does not silently flip semantics.
+    // `#[serde(rename = ...)]` is not a default attribute: no default is set
+    // and `required` is unchanged.
     let struct_item: syn::ItemStruct = syn::parse_str(
         r#"
         pub struct R {
@@ -838,33 +629,6 @@ fn process_default_functions_falls_through_when_stored_defaults_present() {
     process_default_functions(&struct_item, None, &mut schema, &stored);
 
     assert_inline_default(schema.properties.as_ref().unwrap(), "count", &json!(7));
-}
-
-#[test]
-fn stored_default_still_demotes_a_serde_default_field_from_required() {
-    // The stored default (Priority 0) takes the field, but `#[serde(default)]`
-    // still makes the request key optional.
-    let struct_item: syn::ItemStruct =
-        syn::parse_str(r#"pub struct R { #[serde(default = "d")] pub on: bool }"#).unwrap();
-    let mut schema = Schema::object();
-    schema.properties.get_or_insert_with(BTreeMap::new).insert(
-        "on".to_string(),
-        SchemaRef::Inline(Box::new(Schema::boolean())),
-    );
-    schema.required = Some(vec!["on".to_string()]);
-    let stored: BTreeMap<String, Value> = BTreeMap::from([("on".to_string(), json!(true))]);
-
-    process_default_functions_for(
-        &struct_item,
-        None,
-        &mut schema,
-        &stored,
-        SerdeSide::Deserialize,
-        &[],
-    );
-
-    assert_inline_default(schema.properties.as_ref().unwrap(), "on", &json!(true));
-    assert_eq!(schema.required, None);
 }
 
 #[test]

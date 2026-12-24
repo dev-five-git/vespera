@@ -141,7 +141,7 @@ fn conjoined_not_test_gate_is_not_documented() {
 #[case::empty_any("any()", false)]
 #[case::unparsable("not(", false)]
 fn production_only_predicates(#[case] predicate: &str, #[case] expected: bool) {
-    assert_eq!(is_production_only(predicate), expected);
+    assert_eq!(gates::is_production_only(predicate), expected);
 }
 
 /// A route whose gate is an `all(..)` / `any(..)` of `not(test)` is documented

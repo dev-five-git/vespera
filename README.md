@@ -148,7 +148,10 @@ accepted and normalized at compile time (`:id` → `{id}`, `*rest` →
 after a parameter in its segment such as `{name}.png`, which axum's router
 cannot match) is a compile error on the path literal. A static prefix is fine
 (`/report-{year}` documents `year`); escaped literal braces `{{` / `}}` are not
-parameters and are documented percent-encoded (`%7B` / `%7D`).
+parameters and are documented percent-encoded (`%7B` / `%7D`). axum matches the
+path of a request as it was sent, and browsers percent-encode a brace, a space
+or a character outside ASCII first, so a route with one is served under both
+spellings (`path = "/한글"` also as `/%ED%95%9C%EA%B8%80`).
 
 A route file is normally a module of the route folder (`mod users;` in
 `routes/mod.rs`). One that a `#[path]` declaration outside the folder loads
@@ -163,7 +166,11 @@ not matter whether the module is declared before or after `vespera!`. A gate
 the macro cannot evaluate (`unix`, `target_os = ".."`, a custom `--cfg`) is
 left to the compiler: the route is served when it is compiled in, and the
 OpenAPI document leaves it out. `#[cfg(test)]` / `#[cfg(not(test))]` routes
-follow the rules under [Multiple OpenAPI Files](#multiple-openapi-files) instead.
+follow the rules under [Multiple OpenAPI Files](#multiple-openapi-files) instead,
+and so does a gate that mixes `test` with features: with `mock` off,
+`any(test, feature = "mock")` is a test-only gate, and
+`not(any(test, feature = "mock"))` one whose route `cargo build` and
+`cargo test` both document.
 
 ### Route Handlers
 
@@ -688,15 +695,21 @@ Use `responses = [(status, Type)]` to document typed error bodies. `Type` may be
 a bare type name or a path such as `crate::errors::NotFoundError`; the path is
 resolved like any other type reference, so a `#[schema(name = "...")]` rename is
 honoured and a module qualifier picks between same-named types. When two
-documented types share a Rust name and one keeps it as its schema name
-(`a::Page`, and `b::Page` renamed with `#[schema(name = "RowPage")]`), a bare
+documented types share a Rust name (`a::Page`, and `b::Page` renamed with
+`#[schema(name = "RowPage")]`, or both renamed), a bare
 `Page` means the one the module writing it imports, in a handler signature, a
 `responses` entry and a struct field alike. A documented type imported under
 another name (`use crate::models::User as UserModel;`) is documented as that
 type wherever the new name is written; the rename must be written in a route
 file or in a file that declares a documented type (a rename made only in some
-other module and imported from there is documented as any value, `{}`). A bare name that two renamed types
-share is a compile error: write the module-qualified path. A JSON `$ref` to that schema is emitted
+other module and imported from there is documented as any value, `{}`). So is a
+type nothing documents (another crate's, or one without `#[derive(Schema)]`)
+that goes by the name of a documented one: `shared::Page` is not `models::Page`,
+unless it comes in through a glob import, which does not tell. An axum
+extractor or a standard type imported under another name (`use
+axum::extract::Path as AxumPath;`) is documented as what it is. A bare name that two renamed types
+share is a compile error where the imports do not tell which one it means (an
+import a macro writes): write the module-qualified path. A JSON `$ref` to that schema is emitted
 under that status; a type defined elsewhere (a merged child app) is referenced by
 its last path segment. `error_status = [400, 404]` remains available for schema-less extra
 error statuses; when both are present, a typed `responses` entry wins for the
@@ -810,12 +823,14 @@ with `/` and they must not share a path (both are compile errors).
 - All three answer with a strong `ETag` (`If-None-Match` → `304`) and, when
   the request's `Accept-Encoding` prefers gzip (q-values honoured, `gzip;q=0`
   refuses it), with `Content-Encoding: gzip` and a tag of its own; every
-  response carries `Vary: accept-encoding`. `vespera!` compresses the
-  documents **at compile time** (deterministic gzip embedded next to the spec,
-  so the binary compresses nothing at runtime; a 96 KB spec, such as
-  `axum-example`'s, adds about 14 KB of read-only data). With `merge = [...]`
-  the spec is only known at runtime and each document is compressed once, on its first gzip request. A
-  request without `Accept-Encoding` — such as the in-process JNI / C ABI
+  response carries `Vary: accept-encoding`. In an optimised build
+  (`--release`, any `opt-level` but `0`) `vespera!` compresses the documents
+  **at compile time** (deterministic gzip embedded next to the spec, so the
+  binary compresses nothing at runtime; a 96 KB spec, such as
+  `axum-example`'s, adds about 14 KB of read-only data). An unoptimised build
+  does not spend its compile time on that, and with `merge = [...]` the spec is
+  only known at runtime: there each document is compressed once, on its first
+  gzip request, to the same bytes. A request without `Accept-Encoding` — such as the in-process JNI / C ABI
   dispatch, or springdoc's in-process spec fetch — gets the plain document.
 
 ## `#[vespera::route]` Macro Reference
@@ -1155,8 +1170,8 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 
 When `multipart` is enabled:
 - Derives `Multipart` instead of `Serialize`/`Deserialize`
-- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` and the container's `default`; `#[serde(rename_all = "...")]` is emitted with the macro's `rename_all` or the source's (with neither the fields keep their raw names, not `camelCase`)
-- Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`, so the schema does not require them)
+- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` / `alias` and the container's `default` / `deny_unknown_fields`; `#[serde(rename_all = "...")]` is emitted with the macro's `rename_all` or the source's (with neither the fields keep their raw names, not `camelCase`)
+- Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`, so the schema does not require them); `partial` leaves them as they are
 - Preserves `#[form_data(...)]` attributes from source struct
 - Skips SeaORM relation fields (nested objects can't be represented in multipart forms)
 - Does not generate `From` impl
@@ -1165,7 +1180,7 @@ When `multipart` is enabled:
 
 `schema_type!` carries the source's `#[garde(...)]` rules onto the fields it keeps (under `partial` they move into `inner(..)`), and the generated type then derives `garde::Validate`. When the source derives `Schema`, a field's `custom(..)` rule runs in the source's module: the derive writes a hidden associated function for it (`__vespera_garde_<field>_<n>`, `#[doc(hidden)]`, as visible as the field and `pub(crate)` at most) and the generated type calls that function, so the rule may name private items, macros, traits and imports of its own module. The names starting with `__vespera_garde_` are reserved for these functions.
 
-A rule is copied instead, with the paths it names re-rooted at the source module, when the source does not derive `Schema` (or derives it under a `cfg_attr`, under a name that reaches the module through a glob import or a re-export, or below an attribute macro such as `#[sea_orm::model]` while the generated type is expanded before the source: the macro may rewrite the struct before its derive sees it), when the rule reads what only garde's own function gives it (a sibling field, the name of `context(Ctx as name)`, `self`, `Self::Context` or `<Self>::Context`, a `return` outside a closure), when it sits under `inner(..)` and is not a closure that types its first parameter, when the field or the struct has a `garde` attribute under a `cfg_attr`, when the generated type's module cannot read the field, and for the container's own rules and the expression arguments of `length` / `range` / `pattern` / `contains` / `prefix` / `suffix` / `if(cond = ..)`. A type generated from a generated type goes through the first type's functions when the crate root cannot name the first type's source (a private module on its path); with `ignore` on the first type it has none, and the source must then be nameable from the second type's module. A rule that is not an expression is reported twice, by garde and by rustc where the function is written. A copied rule must name items the generated type's module can read (a private one is a compile error that names it), and what the source text does not show is not resolved for it: an item a macro generates, a trait only the source module imports, a name the generated type's module defines again.
+A rule is copied instead, with the paths it names re-rooted at the source module, when the source does not derive `Schema` (or derives it under a `cfg_attr`, under a name that reaches the module through a glob import or a re-export, or below an attribute macro such as `#[sea_orm::model]` while the generated type is expanded before the source: the macro may rewrite the struct before its derive sees it; `serde_with`'s `#[serde_as]` and `#[skip_serializing_none]` and `#[typeshare]` are known not to), when the rule reads what only garde's own function gives it (a sibling field, the name of `context(Ctx as name)`, `self`, `Self::Context` or `<Self>::Context`, a `return` outside a closure), when it sits under `inner(..)` and neither the field's type (`Vec`, `Option`, an array, a slice) nor the first parameter of its closure says what it checks, when the field or the struct has a `garde` attribute under a `cfg_attr`, when the generated type's module cannot read the field, and for the container's own rules and the expression arguments of `length` / `range` / `pattern` / `contains` / `prefix` / `suffix` / `if(cond = ..)`. A type generated from a generated type goes through the first type's functions when the crate root cannot name the first type's source (a private module on its path); with `ignore` on the first type it has none, and the source must then be nameable from the second type's module. A rule that is not an expression is reported twice, by garde and by rustc where the function is written. A copied rule must name items the generated type's module can read (a private one is a compile error that names it), and what the source text does not show is not resolved for it: an item a macro generates, a trait only the source module imports, a name the generated type's module defines again.
 
 ### Parameters
 
@@ -1183,6 +1198,7 @@ A rule is copied instead, with the paths it names re-rooted at the source module
 | `ignore` | Skip Schema derive (bare keyword, no value) |
 | `multipart` | Derive `Multipart` instead of serde (bare keyword) |
 | `omit_default` | Auto-omit fields with DB defaults: `primary_key`, `default_value`, `default_expr` (bare keyword) |
+| `relation_adapters` | Replace a `HasOne` / `BelongsTo` relation by an adapter DTO: `relation_adapters = [("user", UserInArticle)]` |
 
 ---
 
@@ -1386,6 +1402,23 @@ VESPERA_CACHE_VERIFY=content cargo build
 
 and every cache entry is verified by content hash on every build (each route, schema and module file is read once per build; nothing is trusted by metadata). Deleting `target/vespera` resets the cache at any time.
 
+#### Faster builds of your crate
+
+Two settings only your own workspace can make:
+
+- **Edits in a crate of several hundred routes.** A dev build runs macros unoptimised, and most of their time is spent in the parser crates below them. Optimising those makes a build after an edit about 3 seconds faster in a crate of 500 routes (26.6 s to 23.4 s) and 1 second in one of 200, for about 4 seconds more in a clean build:
+
+  ```toml
+  [profile.dev.package]
+  syn = { opt-level = 1 }
+  quote = { opt-level = 1 }
+  proc-macro2 = { opt-level = 1 }
+  serde_derive = { opt-level = 1 }
+  ```
+
+  Optimising `vespera_macro` too, or every macro and build script (`[profile.dev.build-override]`), gains nothing more and adds 40 seconds or more to a clean build.
+- **Clean builds.** The `url` rule of garde brings the ICU4X Unicode tables. `cargo update -p idna_adapter --precise 1.1.0` picks the `unicode-rs` ones instead, a choice the `idna` crate offers: 16 crates and about 2 seconds less.
+
 ### Custom Route Folder
 
 ```rust
@@ -1397,6 +1430,10 @@ let app = vespera!(dir = "api");
 ```
 
 Only files under that folder are discovered. A `#[vespera::route]` function in any other file (e.g. `src/handlers.rs`) is a plain handler: it is neither mounted nor in the spec, so mount it yourself.
+
+A binary of the package can have route files of its own: `vespera!(dir = "bin/server/routes")` in `src/bin/server/main.rs` serves `src/bin/server/routes/`.
+
+A handler may be written by a `macro_rules!` of another file, under a name of its own too (`crud!(User);` in `src/routes/users.rs`): it is a route of the file that calls the macro. What the call hands to the macro (a name, a path, a type) tells `vespera!` which file that is. A macro that is given nothing cannot write a route, and the build says so in a warning.
 
 ### Merging Multiple Vespera Apps
 
@@ -1474,7 +1511,7 @@ Request / response bodies follow what axum actually sends:
 |--------------|---------|
 | `Path<Struct>` | one path parameter per `{name}`, typed by the field with that serde name |
 | `Path<(A, B, ..)>` longer than the route's own `{params}` | the route's parameters are typed by the LAST elements (leading ones come from a `Router::nest("/{tenant}", ..)` prefix) |
-| `Query<Struct>` | one query parameter per field; `#[serde(skip)]` / `skip_deserializing` fields are omitted, `#[serde(flatten)]` structs are expanded; `Vec<T>` fields use `style: form, explode: true` (repeated keys need `axum_extra::extract::Query`) |
+| `Query<Struct>` | one query parameter per field; `#[serde(skip)]` / `skip_deserializing` fields are omitted, `#[serde(flatten)]` structs are expanded and a flattened enum is one object parameter (its properties are the query keys); `Vec<T>` fields use `style: form, explode: true` (repeated keys need `axum_extra::extract::Query`) |
 | `Option<Json<T>>` | `requestBody.required: false` |
 | `Bytes` / `BytesMut` / `Body` argument | `application/octet-stream` binary request body |
 | `impl IntoResponse`, `Response`, `Redirect` | description-only response (no `content`) |

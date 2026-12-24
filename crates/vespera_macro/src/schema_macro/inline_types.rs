@@ -3,23 +3,31 @@
 //! When schemas have circular references, we generate inline types that
 //! exclude the circular fields to prevent infinite recursion.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use proc_macro2::TokenStream;
 use quote::{ToTokens as _, quote};
 
 use super::{
+    circular::analyze_related_fields,
+    crate_layout::{CrateLayout, crate_layout},
     default_checks::default_check,
-    field_attrs::{carried_field_attrs, reroot_schema_attr},
-    file_cache::{get_circular_analysis, get_module_path_from_schema_path},
+    field_attrs::{carried_field_attrs, hoist_cfg_attr_cfgs, name_of, reroot_schema_attr},
+    file_cache::{Tracked, TrackedMemo, get_module_path_from_schema_path, parse_struct_cached},
     file_lookup::{call_site_module, find_model_from_schema_path},
+    from_model::single_primary_key,
     module_scope::readable_from,
     seaorm::{RelationFieldInfo, convert_type_with_chrono},
-    transformation::{RenameAll, reroot_serde_paths, serde_only_attrs, unreadable_serde_path},
-    type_utils::{is_seaorm_relation_type, snake_to_pascal_case},
+    transformation::{
+        RenameAll, camel_case_pin, dto_renaming, reroot_serde_paths, unreadable_serde_path,
+    },
+    type_utils::{ModuleTypes, is_seaorm_relation_type, snake_to_pascal_case},
 };
-use crate::parser::{extract_rename_all, extract_skip};
+use crate::parser::extract_skip;
+use crate::parser::schema::SerdeSide;
 
 /// Information about an inline relation type to generate
 pub struct InlineRelationType {
@@ -43,9 +51,31 @@ impl InlineRelationType {
         self.serde_path_error.clone().map_or(Ok(()), Err)
     }
 
-    /// The names of the kept fields (the circular-field list the parent keeps).
-    pub fn field_names(&self) -> Vec<String> {
-        self.fields.iter().map(|f| f.name.to_string()).collect()
+    /// The type's value in `from_model`, built from the loaded row `r` of the
+    /// related model (each assignment keeps the field's `#[cfg(..)]`s, a
+    /// hoisted `cfg_attr(p, cfg(q))` too: the type has no such field where they
+    /// are false, E0560).
+    ///
+    /// ```ignore
+    /// MemoResponseRel_User {
+    ///     id: r.id,
+    ///     name: r.name,
+    ///     email: r.email,
+    ///     // the circular `memos` is NOT included: the type excludes it
+    /// }
+    /// ```
+    pub fn construction(&self) -> TokenStream {
+        let type_name = &self.type_name;
+        let names: Vec<&syn::Ident> = self.fields.iter().map(|field| &field.name).collect();
+        let cfgs: Vec<Vec<&syn::Attribute>> = self
+            .fields
+            .iter()
+            .map(|field| {
+                let cfg = |attr: &&syn::Attribute| attr.path().is_ident("cfg");
+                field.attrs.iter().filter(cfg).collect()
+            })
+            .collect();
+        quote! { #type_name { #(#(#cfgs)* #names: r.#names),* } }
     }
 }
 
@@ -133,6 +163,80 @@ pub struct InlineField {
     pub attrs: Vec<syn::Attribute>,
 }
 
+/// How a relation to a model is emitted, read off that model.
+pub struct Related {
+    /// Its fields that lead back to the source ([`analyze_related_fields`]).
+    circular_fields: Vec<String>,
+    /// Its primary key column, when it is one column.
+    pub primary_key: Option<String>,
+}
+
+/// A related model: the struct, and the definition it was parsed from.
+type RelatedModel = (syn::ItemStruct, String);
+
+impl Related {
+    fn read(model: &syn::ItemStruct, source_module: &[String], module: &[String]) -> Self {
+        Self {
+            circular_fields: analyze_related_fields(source_module, module, &model.fields)
+                .circular_fields,
+            primary_key: single_primary_key(&model.fields),
+        }
+    }
+
+    /// Whether `rel_info` needs an inline type, its `fk_to` settled.
+    fn settle(&self, rel_info: &mut RelationFieldInfo) -> bool {
+        if rel_info.fk_to.is_some() && rel_info.fk_to == self.primary_key {
+            rel_info.fk_to = None;
+        }
+        !self.circular_fields.is_empty()
+    }
+
+    /// What the model behind `rel_info` says of the relation, and the model where
+    /// it had to be read for that; `None` when the crate holds no such model.
+    ///
+    /// Every DTO of a source asks this of each relation it keeps, so the answer is
+    /// kept while the files it was read from are unchanged (`Tracked`): the target
+    /// model is parsed once per source, and again only for an inline type.
+    fn of(
+        rel_info: &RelationFieldInfo,
+        source_module_path: &[String],
+    ) -> (Option<Rc<Self>>, Option<RelatedModel>) {
+        type Key = (Option<CrateLayout>, Vec<String>, String);
+        thread_local! {
+            static RELATED: RefCell<TrackedMemo<Key, Option<Rc<Related>>>> =
+                RefCell::new(TrackedMemo::new());
+        }
+        let schema_path = rel_info.schema_path.to_string();
+        let key = (crate_layout(), source_module_path.to_vec(), schema_path);
+        if let Some(related) = RELATED.with(|memo| memo.borrow_mut().get(&key)) {
+            return (related, None);
+        }
+        let mut parsed = None;
+        let entry = Tracked::compute(|| {
+            parsed = related_model(&key.2);
+            let (model, _) = parsed.as_ref()?;
+            let module = get_module_path_from_schema_path(&rel_info.schema_path);
+            Some(Rc::new(Self::read(model, source_module_path, &module)))
+        });
+        let related = entry.peek().clone();
+        RELATED.with(|memo| memo.borrow_mut().insert(key, entry));
+        (related, parsed)
+    }
+}
+
+/// What the model behind the relation `rel_info` of a source in
+/// `source_module_path` says of it ([`Related::of`]).
+pub fn related(rel_info: &RelationFieldInfo, source_module_path: &[String]) -> Option<Rc<Related>> {
+    Related::of(rel_info, source_module_path).0
+}
+
+/// The `Model` beside the relation target `schema_path` names.
+fn related_model(schema_path: &str) -> Option<RelatedModel> {
+    let found = find_model_from_schema_path(schema_path)?;
+    let model = parse_struct_cached(&found.definition).ok()?;
+    Some((model, found.definition))
+}
+
 /// Generate inline relation type definition for circular references.
 ///
 /// When `MemoSchema.user` (a `BelongsTo<user::Entity>`) would embed the user
@@ -142,43 +246,66 @@ pub struct InlineField {
 /// holding the user's plain columns: the circular field AND every other
 /// relation field are left out. `None` when no field is circular.
 ///
+/// The target model also settles `rel_info.fk_to`: a `to` naming its whole
+/// primary key is dropped, which is how `from_model` loads a relation without
+/// `to` (`find_by_id`).
+///
 /// The `schema_name_override` parameter allows using a custom schema name (e.g., "`MemoSchema`")
 /// instead of the Rust struct name (e.g., "Schema") for the inline type name.
 pub fn generate_inline_relation_type(
     parent_type_name: &syn::Ident,
-    rel_info: &RelationFieldInfo,
+    rel_info: &mut RelationFieldInfo,
     source_module_path: &[String],
     schema_name_override: Option<&str>,
 ) -> Option<InlineRelationType> {
-    // Find the target model definition
-    let schema_path_str = rel_info.schema_path.to_string();
-    let model_metadata = find_model_from_schema_path(&schema_path_str)?;
-    let model_def = &model_metadata.definition;
-
-    generate_inline_relation_type_from_def(
+    let (related, parsed) = Related::of(rel_info, source_module_path);
+    let related = related?;
+    if !related.settle(rel_info) {
+        return None;
+    }
+    let read = || related_model(&rel_info.schema_path.to_string());
+    let (model, model_def) = parsed.or_else(read)?;
+    let module = get_module_path_from_schema_path(&rel_info.schema_path);
+    generate_inline_type_core(
         parent_type_name,
         rel_info,
-        source_module_path,
         schema_name_override,
-        model_def,
+        (model, &model_def),
+        if module.is_empty() {
+            source_module_path
+        } else {
+            &module
+        },
+        &related.circular_fields,
     )
 }
 
-/// Internal version that accepts model definition directly (for testing)
+/// [`generate_inline_relation_type`] of the model `model_def`.
+#[cfg(test)]
 pub fn generate_inline_relation_type_from_def(
     parent_type_name: &syn::Ident,
-    rel_info: &RelationFieldInfo,
+    rel_info: &mut RelationFieldInfo,
     source_module_path: &[String],
     schema_name_override: Option<&str>,
     model_def: &str,
 ) -> Option<InlineRelationType> {
+    let model = parse_struct_cached(model_def).ok()?;
+    let target_module_path = get_module_path_from_schema_path(&rel_info.schema_path);
+    let related = Related::read(&model, source_module_path, &target_module_path);
+    if !related.settle(rel_info) {
+        return None;
+    }
     generate_inline_type_core(
         parent_type_name,
         rel_info,
-        source_module_path,
         schema_name_override,
-        model_def,
-        true, // check circular fields
+        (model, model_def),
+        if target_module_path.is_empty() {
+            source_module_path
+        } else {
+            &target_module_path
+        },
+        &related.circular_fields,
     )
 }
 
@@ -218,73 +345,53 @@ pub fn generate_inline_relation_type_no_relations_from_def(
     schema_name_override: Option<&str>,
     model_def: &str,
 ) -> Option<InlineRelationType> {
+    let model = parse_struct_cached(model_def).ok()?;
+    let target_module_path = get_module_path_from_schema_path(&rel_info.schema_path);
     generate_inline_type_core(
         parent_type_name,
         rel_info,
-        source_module_path,
         schema_name_override,
-        model_def,
-        false, // skip all relations without circular check
+        (model, model_def),
+        if target_module_path.is_empty() {
+            source_module_path
+        } else {
+            &target_module_path
+        },
+        &[], // all relations are skipped, circular or not
     )
 }
 
-/// Core implementation shared by both circular-reference and no-relations variants.
+/// The inline type of the related model `parsed_model` (parsed from
+/// `model_def`), without its relations and its `circular_fields`.
 ///
-/// When `check_circular` is `true`:
-///   - Detects circular fields via `get_circular_analysis`
-///   - Returns `None` if no circular fields exist (no inline type needed)
-///   - Excludes circular fields from the generated type
-///
-/// When `check_circular` is `false`:
-///   - Skips ALL relation types unconditionally
-///   - Always proceeds (no early return)
+/// IMPORTANT: `effective_module_path` is the TARGET model's module, not the
+/// parent's: its field types (enums) and serde paths resolve there.
 fn generate_inline_type_core(
     parent_type_name: &syn::Ident,
     rel_info: &RelationFieldInfo,
-    source_module_path: &[String],
     schema_name_override: Option<&str>,
-    model_def: &str,
-    check_circular: bool,
+    (mut parsed_model, model_def): (syn::ItemStruct, &str),
+    effective_module_path: &[String],
+    circular_fields: &[String],
 ) -> Option<InlineRelationType> {
-    // Parse the model struct
-    let mut parsed_model: syn::ItemStruct =
-        super::file_cache::parse_struct_cached(model_def).ok()?;
-    super::instantiate::name_self_in_types(&mut parsed_model);
-    let self_path = parsed_model.ident.clone().into();
-    super::transformation::name_self_in_paths(&mut parsed_model, &self_path);
-    super::field_attrs::hoist_cfg_attr_cfgs(&mut parsed_model);
-
-    // IMPORTANT: Use the TARGET model's module path for type resolution, not the parent's.
-    // This ensures enum types are resolved to the correct module path
-    // instead of incorrectly using the parent module path.
-    let target_module_path = get_module_path_from_schema_path(&rel_info.schema_path);
-    let effective_module_path = if target_module_path.is_empty() {
-        source_module_path
-    } else {
-        &target_module_path
-    };
-
-    // Detect circular fields only when requested
-    let circular_fields: Vec<String> = if check_circular {
-        let fields = get_circular_analysis(source_module_path, &target_module_path, model_def)
-            .circular_fields;
-        // If no circular fields, no need for inline type
-        if fields.is_empty() {
-            return None;
-        }
-        fields
-    } else {
-        Vec::new()
-    };
+    if model_def.contains("Self") {
+        super::instantiate::name_self_in_types(&mut parsed_model);
+        let self_path = parsed_model.ident.clone().into();
+        super::transformation::name_self_in_paths(&mut parsed_model, &self_path);
+    }
+    // Without the word no field has a `cfg_attr`.
+    let has_cfg_attr = model_def.contains("cfg_attr");
+    if has_cfg_attr {
+        hoist_cfg_attr_cfgs(&mut parsed_model);
+    }
 
     // The model's rename_all (or camelCase), both sides: a split
     // `rename_all(serialize = .., deserialize = ..)` used to collapse to the
     // serialize side, so the inline type read the wrong keys.
     // The inline type derives serde, which never reads the model's
     // `try_from_multipart(rename_all)` fallback (R24-SM4-M1): serde's own rule.
-    let serde_attrs = serde_only_attrs(&parsed_model.attrs);
-    let effective = extract_rename_all(&serde_attrs).unwrap_or_else(|| "camelCase".to_string());
-    let rename_all = RenameAll::new(None, &serde_attrs, &effective);
+    let renaming = dto_renaming(None, false, &parsed_model.attrs, SerdeSide::Serialize);
+    let rename_all = renaming.rename_all;
 
     // Generate inline type name: {SchemaName}_{Field}
     // Use custom schema name if provided, otherwise use the Rust struct name
@@ -303,21 +410,19 @@ fn generate_inline_type_core(
     // Collect fields, excluding circular ones and/or relation types
     let mut fields = Vec::with_capacity(8);
     let call_site = call_site_module();
+    let model_types = ModuleTypes::of(effective_module_path, call_site.as_deref());
     let mut serde_path_error: Option<syn::Error> = None;
     if let syn::Fields::Named(fields_named) = &parsed_model.fields {
         for field in &fields_named.named {
             let field_ident = field.ident.as_ref()?;
 
-            // Skip circular fields (only when check_circular is true)
-            if check_circular {
-                let field_name_str = field_ident.to_string();
-                if circular_fields.contains(&field_name_str) {
-                    continue;
-                }
-            }
-
             // Skip relation types (HasOne, HasMany, BelongsTo)
             if is_seaorm_relation_type(&field.ty) {
+                continue;
+            }
+
+            // Skip circular fields
+            if !circular_fields.is_empty() && circular_fields.contains(&field_ident.to_string()) {
                 continue;
             }
 
@@ -340,38 +445,36 @@ fn generate_inline_type_core(
             // and cfg attributes (the construction repeats the cfg), plus the
             // `serde` / `schema` items of a `cfg_attr` (its `rename` keeps
             // the wire name the target's own Schema has).
-            let mut kept_attrs: Vec<syn::Attribute> =
-                reroot_serde_paths(&field.attrs, effective_module_path)
-                    .into_iter()
-                    .map(|attr| {
-                        if attr.path().is_ident("schema") {
-                            reroot_schema_attr(&attr, effective_module_path)
-                        } else {
-                            attr
-                        }
-                    })
-                    .filter(|attr| {
-                        let path = attr.path();
-                        ["serde", "schema", "doc", "cfg"]
-                            .iter()
-                            .any(|key| path.is_ident(key))
-                    })
-                    .collect();
+            let kept = field.attrs.iter().filter(|attr| {
+                matches!(name_of(attr).as_str(), "serde" | "schema" | "doc" | "cfg")
+            });
+            let mut kept_attrs = reroot_serde_paths(kept, effective_module_path);
+            for attr in &mut kept_attrs {
+                if attr.path().is_ident("schema") {
+                    *attr = reroot_schema_attr(attr, effective_module_path);
+                }
+            }
             serde_path_error = serde_path_error.or_else(|| {
                 unreadable_serde_path(&field.attrs, effective_module_path, call_site.as_deref())
             });
-            let scope = (effective_module_path, [].as_slice());
-            let carried = carried_field_attrs(&field.attrs, true, scope, false);
-            let cfg_attrs = carried.cfg_serde_attrs().into_iter();
-            kept_attrs.extend(
-                cfg_attrs
-                    .chain(carried.cfg_schema_attrs())
-                    .map(|tokens| syn::parse_quote!(#tokens)),
-            );
+            if has_cfg_attr {
+                let scope = (effective_module_path, [].as_slice());
+                let carried = carried_field_attrs(&field.attrs, true, scope, false);
+                let cfg_attrs = carried.cfg_serde_attrs().into_iter();
+                kept_attrs.extend(
+                    cfg_attrs
+                        .chain(carried.cfg_schema_attrs())
+                        .map(|tokens| syn::parse_quote!(#tokens)),
+                );
+            }
+
+            let name = crate::parser::strip_raw_prefix_owned(field_ident.to_string());
+            let pin = camel_case_pin(&name, &field.attrs, &rename_all);
+            kept_attrs.extend(pin.map(|tokens| syn::parse_quote!(#tokens)));
 
             // Convert SeaORM datetime types to chrono equivalents
             // Use the target model's module path to correctly resolve enum types
-            let converted_ty = convert_type_with_chrono(&field.ty, effective_module_path);
+            let converted_ty = convert_type_with_chrono(&field.ty, &model_types);
             fields.push(InlineField {
                 name: field_ident.clone(),
                 ty: converted_ty,
@@ -386,6 +489,12 @@ fn generate_inline_type_core(
         rename_all,
         serde_path_error,
     })
+}
+
+/// What the name of every inline relation type of the DTO `owner` (its custom
+/// `name`, else its Rust one) starts with.
+pub(in crate::schema_macro) fn inline_type_prefix(owner: &str) -> String {
+    ident_safe(&format!("{owner}_"))
 }
 
 /// `name` as a valid Rust identifier: a `name = "..."` schema override may

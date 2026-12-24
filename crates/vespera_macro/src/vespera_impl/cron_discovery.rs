@@ -712,7 +712,6 @@ mod marks;
 mod module_index;
 mod persist;
 mod summary;
-mod summary_parse;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

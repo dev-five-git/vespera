@@ -96,23 +96,20 @@ pub(super) fn inert_on_module(meta: &syn::Meta) -> bool {
 /// module that is not found declares nothing.
 ///
 /// Read off the `mod` index of the files around it (`declared::ModEntry`,
-/// the index the lookup of the module has read to place it). Cycle 2 round
-/// 12: round 11 read the scopes of the modules around it, and the scope of
-/// the crate root is asked for by nothing else: one full parse of the root
-/// file per process, 22 -> 23 parses for 300 DTOs of sources declared first.
+/// the index the lookup of the module has read to place it): no file is
+/// parsed for it.
 pub(in crate::schema_macro) fn under_attribute_macro(module_path: &[String]) -> bool {
     let rooted = module_path.first().is_some_and(|root| root == "crate");
-    let layout = super::super::crate_layout::crate_layout().filter(|_| rooted);
-    let (Some(layout), Some(segments)) = (layout, super::crate_relative(module_path)) else {
+    if !rooted || super::crate_relative(module_path).is_none() {
         return false;
-    };
-    (0..segments.len()).any(|at| {
+    }
+    (1..module_path.len()).any(|at| {
         // Every twin of the name the build keeps: the text does not say which one it is.
         let rewrites = |module: &super::declared::ModEntry| {
-            module.name == segments[at] && !module.compiled_out && module.macro_attr
+            module.name == module_path[at] && !module.compiled_out && module.macro_attr
         };
-        super::declared::module_mods(&layout, &segments[..at])
-            .is_some_and(|mods| mods.iter().any(rewrites))
+        super::declared::located(&module_path[..at])
+            .is_some_and(|around| around.index.mods.iter().any(rewrites))
     })
 }
 

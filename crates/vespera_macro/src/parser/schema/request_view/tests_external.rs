@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use rstest::rstest;
 
-use super::tests::{kinds_by_ident, scoped_names};
+use super::test_support::{flat_kinds, item_differs, item_idents, kinds_by_ident, sources_of};
+use super::tests::scoped_names;
 use super::*;
 
 /// Round 37: an external-crate path (`serde_json::Value`) names no crate-local
@@ -83,7 +84,7 @@ fn external_flattened_type_is_not_a_local_item() {
 #[case::anchored_path("struct A { x: crate::models::User }", &["crate::models::User"])]
 fn module_segments_are_not_referenced_idents(#[case] src: &str, #[case] expected: &[&str]) {
     let item: syn::Item = syn::parse_str(src).unwrap();
-    let found = referenced_idents(&item, &BTreeSet::new());
+    let found = item_idents(&item, &BTreeSet::new());
     assert_eq!(
         found.iter().map(String::as_str).collect::<Vec<_>>(),
         expected
@@ -141,8 +142,6 @@ fn registered_scoped_key_decides_before_the_bare_ident() {
 /// view, and a local `struct Value` is no part of that.
 #[test]
 fn flattened_serde_json_value_differs_under_deny() {
-    use super::tests::{kinds_by_ident, sources_of};
-
     let items: Vec<syn::Item> = vec![
         syn::parse_quote!(
             #[serde(deny_unknown_fields)]
@@ -168,9 +167,9 @@ fn flattened_serde_json_value_differs_under_deny() {
             struct Wrapped(serde_json::Value);
         ),
     ];
-    let flat = FlatKinds::of(&sources_of(&items));
-    assert!(directly_differs(&items[0], &flat));
-    assert!(!directly_differs(&items[1], &flat));
+    let flat = flat_kinds(&sources_of(&items));
+    assert!(item_differs(&items[0], &flat));
+    assert!(!item_differs(&items[1], &flat));
     let kinds = kinds_by_ident(&items);
     assert_eq!(
         kinds.get("Wrapped"),

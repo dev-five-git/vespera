@@ -91,6 +91,22 @@ pub fn collect_files(folder_path: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// The `.rs` files below `folder`, build folders left out: what a test that reads the sources
+/// of the repository reads.
+#[cfg(test)]
+pub fn rust_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.ends_with("target") {
+            files.extend(rust_files(&path));
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
 /// Recursively collect files together with their mtime fingerprints
 /// (nanoseconds since `UNIX_EPOCH`; `0` when unavailable).
 ///
@@ -190,9 +206,9 @@ pub fn file_fingerprint(meta: &std::fs::Metadata) -> u64 {
 
 /// [`file_fingerprint`] without the change stamp: mtime and length alone. For
 /// a fingerprint that no content hash backs (the macro's own sources, see
-/// `vespera_impl::cache::compute_macro_dev_fingerprint`): there a rewrite of
-/// identical bytes with the mtime restored (a CI cache restoring a git
-/// checkout) must stay a hit, and nothing could verify it by content.
+/// `vespera_impl::macro_dev`): there a rewrite of identical bytes with the
+/// mtime restored (a CI cache restoring a git checkout) must stay a hit, and
+/// nothing could verify it by content.
 pub fn metadata_fingerprint(meta: &std::fs::Metadata) -> u64 {
     combine_fingerprint(mtime_fingerprint(meta.modified().ok()), meta.len())
 }

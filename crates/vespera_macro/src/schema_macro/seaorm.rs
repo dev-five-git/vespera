@@ -8,7 +8,7 @@ mod tests_round68;
 
 pub(super) use attrs::default_literal_text;
 pub use attrs::{
-    extract_belongs_to_from_field, extract_belongs_to_to_raw, extract_relation_enum,
+    SeaOrmAttrs, extract_belongs_to_from_field, extract_belongs_to_to_raw, extract_relation_enum,
     extract_sea_orm_default_expr_sql, extract_sea_orm_default_value, has_sea_orm_database_default,
     has_sea_orm_primary_key, is_composite_columns, is_sea_orm_primary_key, is_sql_function_default,
     normalize_columns, primary_key_count,
@@ -223,7 +223,7 @@ pub struct Model {
         // Test the convert_relation_type_to_schema_with_info function directly
         // to verify is_optional = false when FK is required
         use crate::schema_macro::seaorm::{
-            convert_relation_type_to_schema_with_info, extract_belongs_to_from_field,
+            SeaOrmAttrs, convert_relation_type_to_schema_with_info, extract_belongs_to_from_field,
             is_field_optional_in_struct,
         };
 
@@ -251,7 +251,8 @@ pub struct Model {
             .expect("user field not found");
 
         // Debug: Check if extract_belongs_to_from_field works
-        let fk_field = extract_belongs_to_from_field(&user_field.attrs, &syn::Fields::Unit);
+        let sea_orm = SeaOrmAttrs::read(&user_field.attrs);
+        let fk_field = extract_belongs_to_from_field(&sea_orm, &syn::Fields::Unit);
         assert_eq!(
             fk_field,
             Some("user_id".to_string()),
@@ -287,13 +288,14 @@ pub struct Model {
     #[test]
     fn test_extract_belongs_to_from_field_with_equals_value() {
         // Test that extract_belongs_to_from_field works with belongs_to = "..." format
-        use crate::schema_macro::seaorm::extract_belongs_to_from_field;
+        use crate::schema_macro::seaorm::{SeaOrmAttrs, extract_belongs_to_from_field};
 
         // Format 1: belongs_to (flag style) - known to work
         let attrs1: Vec<syn::Attribute> = vec![syn::parse_quote!(
             #[sea_orm(belongs_to, from = "user_id", to = "id")]
         )];
-        let result1 = extract_belongs_to_from_field(&attrs1, &syn::Fields::Unit);
+        let sea_orm = SeaOrmAttrs::read(&attrs1);
+        let result1 = extract_belongs_to_from_field(&sea_orm, &syn::Fields::Unit);
         assert_eq!(
             result1,
             Some("user_id".to_string()),
@@ -304,7 +306,8 @@ pub struct Model {
         let attrs2: Vec<syn::Attribute> = vec![syn::parse_quote!(
             #[sea_orm(belongs_to = "super::user::Entity", from = "user_id", to = "id")]
         )];
-        let result2 = extract_belongs_to_from_field(&attrs2, &syn::Fields::Unit);
+        let sea_orm = SeaOrmAttrs::read(&attrs2);
+        let result2 = extract_belongs_to_from_field(&sea_orm, &syn::Fields::Unit);
         assert_eq!(
             result2,
             Some("user_id".to_string()),

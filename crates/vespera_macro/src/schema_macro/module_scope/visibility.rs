@@ -3,8 +3,6 @@
 //! from its module and that module's descendants, `pub(super)` / `pub(in path)`
 //! from the module they name.
 
-use crate::parser::strip_raw_prefix_owned;
-
 use super::{ModuleScope, module_scope};
 
 /// The namespace a path segment is named in. A type path's last segment is a
@@ -17,28 +15,55 @@ pub(in crate::schema_macro) enum Namespace {
     Value,
 }
 
-/// The module path an item of visibility `vis` declared in `source_module` can
-/// be named from (its descendants included): `None` when it is `pub`.
-pub(super) fn read_scope(vis: &syn::Visibility, source_module: &[String]) -> Option<Vec<String>> {
-    let scope: Vec<String> = match vis {
-        syn::Visibility::Public(_) => return None,
-        syn::Visibility::Inherited => source_module.to_vec(),
-        syn::Visibility::Restricted(restricted) => {
-            let mut scope = source_module.to_vec();
-            for segment in &restricted.path.segments {
-                match strip_raw_prefix_owned(segment.ident.to_string()).as_str() {
-                    "crate" => scope = vec!["crate".to_string()],
-                    "self" => {}
-                    "super" => {
-                        scope.pop();
-                    }
-                    name => scope.push(name.to_string()),
-                }
+/// A visibility as written: which modules can name an item depends on the one
+/// that declares it ([`Self::admits`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Vis {
+    Public,
+    /// No visibility: the module and its descendants.
+    Private,
+    /// `pub(in path)` and its short forms, as the path's segments.
+    In(Vec<String>),
+}
+
+impl Vis {
+    pub(super) fn of(vis: &syn::Visibility) -> Self {
+        match vis {
+            syn::Visibility::Public(_) => Self::Public,
+            syn::Visibility::Inherited => Self::Private,
+            syn::Visibility::Restricted(restricted) => {
+                let segments = restricted.path.segments.iter();
+                let names = segments.map(|segment| super::ident_name(&segment.ident));
+                Self::In(names.collect())
             }
-            scope
         }
-    };
-    Some(scope)
+    }
+
+    /// Whether an item of this visibility, declared in the module at `module`,
+    /// can be named from `call_site` (`None`: unknown, as in unit tests — taken
+    /// as readable).
+    pub(super) fn admits(&self, module: &[String], call_site: Option<&[String]>) -> bool {
+        let Some(call_site) = call_site else {
+            return true;
+        };
+        let path = match self {
+            Self::Public => return true,
+            Self::Private => return call_site.starts_with(module),
+            Self::In(path) => path,
+        };
+        let mut scope = module.to_vec();
+        for segment in path {
+            match segment.as_str() {
+                "crate" => scope = vec!["crate".to_string()],
+                "self" => {}
+                "super" => {
+                    scope.pop();
+                }
+                name => scope.push(name.to_string()),
+            }
+        }
+        call_site.starts_with(&scope)
+    }
 }
 
 /// Whether an item of visibility `vis` declared in `source_module` can be
@@ -49,19 +74,7 @@ pub(in crate::schema_macro) fn readable_from(
     source_module: &[String],
     call_site: Option<&[String]>,
 ) -> bool {
-    match (call_site, read_scope(vis, source_module)) {
-        (Some(call_site), Some(scope)) => call_site.starts_with(&scope),
-        _ => true,
-    }
-}
-
-/// Whether an item whose readable scope is `scope` (`None`: `pub`) can be named
-/// from `call_site` (`None`: unknown, taken as readable).
-fn scope_admits(scope: Option<&Vec<String>>, call_site: Option<&[String]>) -> bool {
-    match (call_site, scope) {
-        (Some(call_site), Some(scope)) => call_site.starts_with(scope),
-        _ => true,
-    }
+    Vis::of(vis).admits(source_module, call_site)
 }
 
 impl ModuleScope {
@@ -69,16 +82,15 @@ impl ModuleScope {
     /// `call_site`: a private `use base::*;` re-exports nothing to a module
     /// outside its scope (R87-SM3-B3-L1).
     pub(super) fn glob_admits(&self, index: usize, call_site: &[String]) -> bool {
-        let scope = self.glob_read_scopes.get(index).and_then(Option::as_ref);
-        scope_admits(scope, Some(call_site))
+        let glob = self.names().globs.get(index);
+        glob.is_none_or(|glob| glob.vis.admits(&self.path, Some(call_site)))
     }
 
     /// Whether the type, module or import `name` this module defines is readable
     /// from `call_site` (the type namespace). Names it does not define (prelude)
     /// are taken as readable: their own module decides.
     pub fn item_readable_from(&self, name: &str, call_site: Option<&[String]>) -> bool {
-        self.read_scope_in(name, Namespace::Type)
-            .is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
+        self.item_readable_in(name, Namespace::Type, call_site)
     }
 
     /// Whether `name`, named in `ns`, is readable from `call_site`. The value
@@ -93,34 +105,28 @@ impl ModuleScope {
         ns: Namespace,
         call_site: Option<&[String]>,
     ) -> bool {
-        self.read_scope_in(name, ns)
-            .is_none_or(|scope| scope_admits(scope.as_ref(), call_site))
+        self.vis_in(name, ns)
+            .is_none_or(|vis| vis.admits(&self.path, call_site))
     }
 
-    /// The readable scope `name` has in `ns` (`None` inside: `pub`), or
-    /// `None` outside when the module does not define or import it there. A
-    /// local item of the namespace wins; otherwise the import `ns` selects
-    /// (`import_namespace.rs`) decides, read at its own visibility (R98-SM3-L1).
-    /// A value name that is only a type here (a tuple struct's constructor)
-    /// takes that type's scope.
-    fn read_scope_in(&self, name: &str, ns: Namespace) -> Option<&Option<Vec<String>>> {
-        match ns {
-            Namespace::Type => self
-                .read_scopes
-                .get(name)
-                .or_else(|| self.import_scope_in(name, ns)),
-            Namespace::Value => self
-                .value_read_scopes
-                .get(name)
-                .or_else(|| self.import_scope_in(name, ns))
-                .or_else(|| self.read_scopes.get(name)),
-        }
+    /// The visibility `name` has in `ns`, or `None` when the module does not
+    /// define or import it there. A local item of the namespace wins; otherwise
+    /// the import `ns` selects (`import_namespace.rs`) decides, read at its own
+    /// visibility (R98-SM3-L1). A value name that is only a type here (a tuple
+    /// struct's constructor) takes that type's.
+    fn vis_in(&self, name: &str, ns: Namespace) -> Option<&Vis> {
+        let own = |ns| self.names().items(ns).get(name);
+        own(ns)
+            .or_else(|| self.import_vis_in(name, ns))
+            .or_else(|| own(Namespace::Type))
     }
 
-    /// The readable scope of the import `ns` selects for `name`.
-    fn import_scope_in(&self, name: &str, ns: Namespace) -> Option<&Option<Vec<String>>> {
+    /// The visibility of the import `ns` selects for `name`.
+    fn import_vis_in(&self, name: &str, ns: Namespace) -> Option<&Vis> {
         let index = self.import_index_in(name, ns)?;
-        self.import_read_scopes.get(name)?.get(index)
+        let imports = self.names().imports.iter();
+        let mut named = imports.filter(|import| import.name == name);
+        named.nth(index).map(|import| &import.vis)
     }
 }
 
@@ -136,7 +142,17 @@ pub fn first_unreadable_segment(
     ns: Namespace,
     call_site: Option<&[String]>,
 ) -> Option<usize> {
-    (1..path.len()).find(|&end| {
+    first_unreadable_from(1, path, ns, call_site)
+}
+
+/// [`first_unreadable_segment`] of the segments from `start` (at least 1) on.
+pub(super) fn first_unreadable_from(
+    start: usize,
+    path: &[String],
+    ns: Namespace,
+    call_site: Option<&[String]>,
+) -> Option<usize> {
+    (start..path.len()).find(|&end| {
         module_scope(&path[..end]).is_some_and(|scope| {
             if end + 1 == path.len() {
                 !scope.item_readable_in(&path[end], ns, call_site)

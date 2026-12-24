@@ -1,40 +1,37 @@
 //! Build `PathItem`s from collected route metadata.
 //!
-//! This module owns the parallel fan-out infrastructure used during
-//! OpenAPI generation:
-//!
-//! * [`PARALLEL_THRESHOLD`] / [`parallel_filter_map`] — `filter_map`
-//!   across worker threads, with a sequential fast-path below
-//!   `PARALLEL_THRESHOLD`.
-//! * [`FallbackGuard`] — forces proc-macro2's thread-safe fallback
-//!   implementation while workers parse `syn` source strings.
-//! * [`run_route_jobs_parallel`] — convenience wrapper around
-//!   `parallel_filter_map` for [`RouteJob`] → [`BuiltOperation`].
-//!
-//! Both `build_path_items` (route signatures) and
-//! `parse_component_schemas` (struct definitions) drive worker pools
-//! through `parallel_filter_map`.
+//! [`run_route_jobs_parallel`] builds the operations of the routes `#[route]`
+//! stored ([`RouteJob`] → [`BuiltOperation`]) on worker threads
+//! (`workers::parallel_filter_map`); a route read off its file's AST is built on
+//! the calling thread.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    rc::Rc,
+};
 
 use vespera_core::route::{HttpMethod, PathItem};
 
-use super::route_claims::spelling;
+use super::{
+    component_schemas::shared_idents::SharedIdents, path_keys::PathKeys, route_claims::spelling,
+    workers::parallel_filter_map_on,
+};
 use crate::{
-    file_utils::normalize_path_key,
     metadata::CollectedMetadata,
     parser::{
         OperationRouteConfig, build_operation_from_function, check_declared_success_status,
-        openapi_path_template,
-        schema::{generic_instances, request_view},
+        openapi_path_template, schema::generic_instances,
     },
     route_impl::StoredRouteInfo,
 };
 
-/// Per route file (normalized path): its top-level functions by name, where a
-/// name declared more than once is `None` (ambiguous, see `function_index_by_name`).
-type FnIndex<'a> = HashMap<String, HashMap<String, Option<&'a syn::ItemFn>>>;
-type StorageFnSigs<'a> = HashMap<(Option<String>, &'a str), Option<&'a str>>;
+/// Per route file (its path key): its top-level functions by name, where a
+/// name declared more than once is `None` (ambiguous, see `route_fn_index`).
+type FnIndex<'a> = HashMap<Rc<str>, HashMap<String, Option<&'a syn::ItemFn>>>;
+type StorageFnSigs<'a> = HashMap<(Option<Rc<str>>, &'a str), Option<&'a str>>;
+
+/// Per route file (its path key): the handler names of its test-only routes.
+type TestOnlyNames<'a> = HashMap<Rc<str>, HashSet<&'a str>>;
 
 /// An AST-backed route job: route index, metadata, signature, and the AST of
 /// the file that declares it (for same-file alias lookup).
@@ -58,9 +55,15 @@ fn expanded_signature<'a>(
     if !crate::parser::needs_alias_expansion(sig) {
         return std::borrow::Cow::Borrowed(sig);
     }
-    let mut expanded = sig.clone();
     let file_path =
         Some(std::path::Path::new(file_path)).filter(|path| !path.as_os_str().is_empty());
+    // Nor one of the names in it: the expansion reads the whole file for each of its
+    // handlers.
+    if file_path.is_some_and(|path| !crate::parser::return_type_may_name_alias(sig, path, src_dir))
+    {
+        return std::borrow::Cow::Borrowed(sig);
+    }
+    let mut expanded = sig.clone();
     // The route's stored signature is already expanded from the handler's own
     // module by `#[route]`; a signature still naming an alias is looked up here.
     if crate::parser::expand_return_type_alias(&mut expanded, file_path, file_ast, src_dir) {
@@ -70,53 +73,52 @@ fn expanded_signature<'a>(
     }
 }
 
-/// The per-file function index of the route fns (see `build_path_items`). In a
-/// file that declares a test-only route (`test_only_files`, normalized), a
-/// test-only fn of the same name is not the route's handler: the document
-/// describes the production twin, so the index resolves that one instead of
-/// calling the name ambiguous (R96-MR0-M2). Every other file keeps the
-/// ambiguity rule.
+/// The per-file function index of the route fns (see `build_path_items`),
+/// without the fns no document describes, so that the twin of one is not
+/// ambiguous: a test-only fn (the document describes its production twin,
+/// R96-MR0-M2) and one whose `cfg` is known to be false. Any other name
+/// declared twice is.
 fn route_fn_index<'a>(
     file_cache: &'a HashMap<String, syn::File>,
-    test_only_files: &HashSet<String>,
-    cwd: &std::path::Path,
+    keys: &mut PathKeys<'a>,
 ) -> FnIndex<'a> {
+    let described = |fn_item: &syn::ItemFn| {
+        !crate::collector::test_scope::fn_test_only(&fn_item.attrs)
+            && !crate::schema_macro::cfg_eval::compiled_out(&fn_item.attrs)
+    };
     file_cache
         .iter()
         .map(|(path, ast)| {
-            let key = normalize_path_key(path, cwd);
-            let index = if test_only_files.contains(&key) {
-                super::defaults::function_index_where(ast, |fn_item| {
-                    !crate::collector::test_scope::fn_test_only(&fn_item.attrs)
-                })
-            } else {
-                super::defaults::function_index_by_name(ast)
-            };
-            (key, index)
+            let index = super::defaults::function_index_where(ast, described);
+            (keys.of(path), index)
         })
         .collect()
 }
+
+/// The path items of a document and every tag its operations carry.
+pub(super) type BuiltPaths = (BTreeMap<String, PathItem>, BTreeSet<String>);
 
 /// Build path items and collect tags from route metadata.
 ///
 /// Uses `route_storage` (from `#[route]` macro) as the primary source for function
 /// signatures. Falls back to pre-built `file_cache` when ROUTE_STORAGE doesn't
 /// have an entry (e.g., during tests or for routes added without the attribute).
+/// `shared` holds the type names a handler's module has to resolve.
 pub(super) fn build_path_items(
     metadata: &CollectedMetadata,
     known_schema_names: &HashSet<&str>,
     struct_definitions: &HashMap<&str, &str>,
     file_cache: &HashMap<String, syn::File>,
     route_storage: &[StoredRouteInfo],
-) -> syn::Result<(BTreeMap<String, PathItem>, BTreeSet<String>)> {
+    shared: &SharedIdents,
+) -> syn::Result<BuiltPaths> {
     let mut paths = BTreeMap::new();
     let mut all_tags = BTreeSet::new();
 
-    // Compute once: `cwd` anchors every path normalization below so the
-    // three path sources — `file_cache` keys (collector), route metadata
-    // spans, and ROUTE_STORAGE `#[route]` spans — compare in one canonical
-    // space (separator/relativity/case can differ, especially on Windows).
-    let cwd = std::env::current_dir().unwrap_or_default();
+    // The three path sources — `file_cache` keys (collector), route metadata
+    // spans, and ROUTE_STORAGE `#[route]` spans — compare by one key each
+    // (separator/relativity/case can differ, especially on Windows).
+    let mut keys = PathKeys::new();
 
     // Build the file-AST function index FIRST so the storage path below can
     // leave a production twin to its file's AST (see `build_storage_fn_sigs`).
@@ -125,22 +127,23 @@ pub(super) fn build_path_items(
     // and the main-loop AST lookup match regardless of path format — a raw
     // key misses when the `#[route]` span path differs from the collector's
     // `file_cache` key, needlessly re-parsing the signature on a worker.
-    let test_only_files: HashSet<String> = metadata
-        .test_only_routes
+    let mut test_only_names = TestOnlyNames::new();
+    for test_only in &metadata.test_only_routes {
+        let names = test_only_names.entry(keys.of(&test_only.file_path));
+        names.or_default().insert(&test_only.function_name);
+    }
+    let fn_index = route_fn_index(file_cache, &mut keys);
+    let file_by_key: HashMap<Rc<str>, &syn::File> = file_cache
         .iter()
-        .map(|test_only| normalize_path_key(&test_only.file_path, &cwd))
-        .collect();
-    let fn_index = route_fn_index(file_cache, &test_only_files, &cwd);
-    let file_by_key: HashMap<String, &syn::File> = file_cache
-        .iter()
-        .map(|(path, ast)| (normalize_path_key(path, &cwd), ast))
+        .map(|(path, ast)| (keys.of(path), ast))
         .collect();
 
     // ROUTE_STORAGE-backed function signatures.  These are plain *strings*,
     // so the expensive `syn::parse_str` + operation build runs on worker
     // threads below; `syn` ASTs are not `Send`, which is also why
     // fn_index-backed routes stay on this thread.
-    let storage_fn_sigs = build_storage_fn_sigs(route_storage, &fn_index, &test_only_files, &cwd);
+    let storage_fn_sigs =
+        build_storage_fn_sigs(route_storage, &fn_index, &test_only_names, &mut keys);
 
     // Split routes by signature source. `idx` preserves the original
     // route order so PathItem operations are applied deterministically
@@ -153,37 +156,26 @@ pub(super) fn build_path_items(
     for (idx, route_meta) in metadata.routes.iter().enumerate() {
         // ROUTE_STORAGE first (avoids file_cache dependency for known
         // routes) — same priority order as the previous sequential code.
-        //
-        // `normalize_path_key` canonicalises the path (allocates + folds
-        // `.`/`..` components + display-renders + Windows case-folds), so
-        // compute it ONCE per route and reuse the owned key: the storage
-        // lookup takes it by reference, and on a storage miss the `fn_index`
-        // fallback MOVES the same `String` out of `storage_key.0` instead of
-        // recomputing it.  The prior code ran the full normalization twice
-        // per route.
+        let file_key = keys.of(&route_meta.file_path);
         let storage_key = (
-            Some(normalize_path_key(&route_meta.file_path, &cwd)),
+            Some(Rc::clone(&file_key)),
             route_meta.function_name.as_str(),
         );
         let legacy_storage_key = (None, route_meta.function_name.as_str());
         // The route's own file (stored, then parsed) wins over a stored
         // entry without a file path: that `(None, name)` entry may be a
         // same-named handler of another file (`users::list` vs `posts::list`).
-        let own_ast = storage_key
-            .0
-            .as_ref()
-            .and_then(|norm_key| fn_index.get(norm_key))
+        let own_ast = fn_index
+            .get(&file_key)
             .and_then(|fns| fns.get(&route_meta.function_name).copied().flatten());
         if let Some(fn_sig_str) = storage_fn_sigs.get(&storage_key).copied().flatten() {
             parallel_jobs.push((idx, route_meta, fn_sig_str));
-        } else if let Some(fn_item) = own_ast
-            && let Some(norm_key) = storage_key.0
-        {
+        } else if let Some(fn_item) = own_ast {
             ast_jobs.push((
                 idx,
                 route_meta,
                 &fn_item.sig,
-                file_by_key.get(&norm_key).copied(),
+                file_by_key.get(&file_key).copied(),
             ));
         } else if routes_per_name.get(route_meta.function_name.as_str()) == Some(&1)
             && let Some(fn_sig_str) = storage_fn_sigs.get(&legacy_storage_key).copied().flatten()
@@ -192,7 +184,6 @@ pub(super) fn build_path_items(
         }
     }
 
-    let shared = super::component_schemas::shared_idents::SharedIdents::of_metadata(metadata);
     let build_one = |route_meta: &crate::metadata::RouteMetadata,
                      fn_sig: &syn::Signature|
      -> syn::Result<Option<(HttpMethod, vespera_core::route::Operation)>> {
@@ -202,7 +193,7 @@ pub(super) fn build_path_items(
                 crate::method::unsupported_method_message(&route_meta.path, &route_meta.method),
             ));
         };
-        let (fn_sig, typed_responses) = &shared_names(&shared, route_meta, fn_sig);
+        let (fn_sig, typed_responses) = &shared_names(shared, route_meta, fn_sig)?;
         check_route_status(route_meta, fn_sig, known_schema_names, struct_definitions)?;
         let mut operation = build_operation_from_function(
             fn_sig,
@@ -245,7 +236,10 @@ pub(super) fn build_path_items(
         for (idx, route_meta, fn_sig, file_ast) in ast_jobs {
             let fn_sig =
                 expanded_signature(fn_sig, &route_meta.file_path, file_ast, src_dir.as_deref());
-            if let Some((method, operation)) = build_one(route_meta, &fn_sig)? {
+            let built = with_own_instances(|| build_one(route_meta, &fn_sig));
+            if let Some((method, operation)) =
+                built.map_err(|error| handler_error(&error, route_meta))?
+            {
                 results.push((idx, method, operation));
             }
         }
@@ -280,33 +274,34 @@ type NamedRoute<'a> = (
 
 /// The signature and the `responses = [..]` types of `route_meta` with every
 /// type name several documented types declare resolved through the imports of
-/// the handler's module (`shared_idents`). Borrowed as they are in the usual
-/// crate, where no name is shared.
+/// the handler's module (`shared_idents`), or the error for one that could be
+/// any of them. Borrowed as they are in the usual crate, where no name is
+/// shared.
 fn shared_names<'a>(
-    shared: &super::component_schemas::shared_idents::SharedIdents,
+    shared: &SharedIdents,
     route_meta: &'a crate::metadata::RouteMetadata,
     fn_sig: &'a syn::Signature,
-) -> NamedRoute<'a> {
+) -> syn::Result<NamedRoute<'a>> {
     use std::borrow::Cow;
     let declared = route_meta.typed_responses.as_deref().map(Cow::Borrowed);
     if shared.is_empty() {
-        return (Cow::Borrowed(fn_sig), declared);
+        return Ok((Cow::Borrowed(fn_sig), declared));
     }
     let module: Vec<String> = std::iter::once("crate")
         .chain(route_meta.module_path.split("::"))
         .filter(|segment| !segment.is_empty())
         .map(str::to_string)
         .collect();
-    let responses = declared.map(|responses| {
-        let mut named = Vec::with_capacity(responses.len());
-        for (status, ty) in responses.iter() {
-            let resolved = shared.qualify_type(ty, &module);
-            named.push((*status, resolved.unwrap_or_else(|| ty.clone())));
+    let mut responses = declared;
+    for (index, (_, ty)) in route_meta.typed_responses.iter().flatten().enumerate() {
+        if let Some(resolved) = shared.qualify_type(ty, &module)?
+            && let Some(responses) = &mut responses
+        {
+            responses.to_mut()[index].1 = resolved;
         }
-        Cow::Owned(named)
-    });
-    let sig = shared.qualify_signature(fn_sig, &module);
-    (sig.map_or(Cow::Borrowed(fn_sig), Cow::Owned), responses)
+    }
+    let sig = shared.qualify_signature(fn_sig, &module)?;
+    Ok((sig.map_or(Cow::Borrowed(fn_sig), Cow::Owned), responses))
 }
 
 /// Apply built operations to their `PathItem`s in route order, rejecting a
@@ -345,7 +340,7 @@ fn assemble_path_items(
             .entry(template.clone())
             .or_insert((current, path));
         let path_item = paths.entry(template.clone()).or_default();
-        let other_spelling = spelling(first.1) != spelling(path);
+        let other_spelling = first.1 != path && spelling(first.1) != spelling(path);
         if other_spelling || path_item.try_set_operation(method, operation).is_some() {
             let (previous, previous_path) = if other_spelling {
                 first
@@ -578,52 +573,42 @@ pub fn find_duplicate_operation_id(
 /// The stored signature of each `#[route]` handler, by file and fn name
 /// (`None` for a name stored twice).
 ///
-/// A handler of a file that declares a test-only route (`test_only_files`) is
-/// left to the file's AST when `fn_index` resolves its name: the stored entry
+/// A handler with the name of a test-only route of its file (`test_only_names`) is
+/// left to the file's AST when `fn_index` resolves the name: the stored entry
 /// may be the test-only twin, and the document describes the production one
-/// (R96-MR0-M1). In every other file the stored entry is the fn the AST shows
+/// (R96-MR0-M1). Any other stored entry is the fn the AST shows
 /// under that name, so its signature is used even when the collector kept the
-/// AST (a file with a handler behind a `#[cfg(..)]` the build cannot count on
-/// is read whole): it is alias-expanded already and its operation is built on
-/// a worker. Building those from the AST instead ran every route of such a
-/// file on the calling thread, alias lookup included (500 routes: 66 ms
-/// against 11 ms).
+/// AST (a file with a test-only route, or with a handler behind a `#[cfg(..)]`
+/// the build cannot count on, is read whole): it is alias-expanded already and
+/// its operation is built on a worker. Building those from the AST instead ran
+/// every route of such a file on the calling thread, alias lookup included (500
+/// routes: 66 ms against 11 ms).
 fn build_storage_fn_sigs<'a>(
     route_storage: &'a [StoredRouteInfo],
     fn_index: &FnIndex<'_>,
-    test_only_files: &HashSet<String>,
-    cwd: &std::path::Path,
+    test_only_names: &TestOnlyNames<'_>,
+    keys: &mut PathKeys<'a>,
 ) -> StorageFnSigs<'a> {
     let mut storage = HashMap::with_capacity(route_storage.len());
     for s in route_storage {
-        // Canonicalise the stored path ONCE per route (it allocates + folds
-        // path components + display-renders) and reuse it for both the
-        // `already_in_ast` skip check (by reference) and the storage key (by
-        // move) — the prior code ran the full normalization twice per route.
-        let norm_fp = s.file_path.as_deref().map(|fp| normalize_path_key(fp, cwd));
-        let already_in_ast = norm_fp
-            .as_ref()
-            .filter(|fp| test_only_files.contains(*fp))
-            .and_then(|fp| fn_index.get(fp))
-            .is_some_and(|fns| fns.get(&s.fn_name).is_some_and(Option::is_some));
-        if already_in_ast {
+        let file_key = s.file_path.as_deref().map(|path| keys.of(path));
+        let twin_in_ast = file_key.as_ref().is_some_and(|fp| {
+            let names = test_only_names.get(fp);
+            names.is_some_and(|names| names.contains(s.fn_name.as_str()))
+                && fn_index
+                    .get(fp)
+                    .is_some_and(|fns| fns.get(&s.fn_name).is_some_and(Option::is_some))
+        });
+        if twin_in_ast {
             continue;
         }
-        let key = (norm_fp, s.fn_name.as_str());
         storage
-            .entry(key)
+            .entry((file_key, s.fn_name.as_str()))
             .and_modify(|slot| *slot = None)
             .or_insert(Some(s.fn_sig_str.as_str()));
     }
     storage
 }
-
-/// Run string-backed route-operation builds across worker threads.
-///
-/// Sequential below [`PARALLEL_THRESHOLD`] jobs — thread spawn overhead
-/// dominates tiny projects.  Chunked `std::thread::scope` otherwise
-/// (zero new dependencies).
-pub(super) const PARALLEL_THRESHOLD: usize = 16;
 
 /// `(original route index, route metadata, fn signature source)` job input.
 pub(super) type RouteJob<'a> = (usize, &'a crate::metadata::RouteMetadata, &'a str);
@@ -639,40 +624,7 @@ pub(super) type OperationBuilder<'a> = dyn Fn(
     + Sync
     + 'a;
 
-/// RAII hold on proc-macro2's fallback mode for a parallel section. The hold
-/// is counted process-wide (`file_cache::force_fallback`), so a worker's own
-/// nested hold never releases the force this section still needs; the force
-/// is released even when a worker panics.
-struct FallbackGuard {
-    _hold: crate::schema_macro::file_cache::Forced,
-}
-
-#[cfg(test)]
-thread_local! {
-    static FALLBACK_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-impl FallbackGuard {
-    fn force() -> Self {
-        let hold = crate::schema_macro::file_cache::force_fallback();
-        #[cfg(test)]
-        FALLBACK_FORCED.with(|forced| forced.set(true));
-        Self { _hold: hold }
-    }
-
-    #[cfg(test)]
-    fn is_forced() -> bool {
-        FALLBACK_FORCED.with(std::cell::Cell::get)
-    }
-}
-
-#[cfg(test)]
-impl Drop for FallbackGuard {
-    fn drop(&mut self) {
-        FALLBACK_FORCED.with(|forced| forced.set(false));
-    }
-}
-
+/// Run string-backed route-operation builds across worker threads.
 fn run_route_jobs_parallel(
     jobs: &[RouteJob<'_>],
     build_one: &OperationBuilder<'_>,
@@ -700,190 +652,41 @@ fn run_route_jobs_parallel_on(
                     ),
                 )
             })?;
-            let built = build_one(route_meta, &fn_sig).map_err(|error| {
-                // A worker's error loses its span when `parallel_filter_map`
-                // rebuilds it, so the message names the handler it came from.
-                syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    format!(
-                        "{error} (in handler `{}` of `{}`)",
-                        route_meta.function_name, route_meta.file_path
-                    ),
-                )
-            })?;
+            let built = with_own_instances(|| build_one(route_meta, &fn_sig))
+                .map_err(|error| handler_error(&error, route_meta))?;
             Ok(built.map(|(m, op)| (idx, m, op)))
         },
         cores,
     )
 }
 
-/// `filter_map` across worker threads for compile-time job fan-out.
-///
-/// Sequential below [`PARALLEL_THRESHOLD`] jobs (thread spawn overhead
-/// dominates tiny projects); chunked `std::thread::scope` otherwise —
-/// zero new dependencies.  `f` typically parses source *strings* with
-/// `syn` and must return only plain `Send` data: proc-macro2 caches
-/// "the compiler bridge works" in a global once it has been used on
-/// the macro thread, and worker threads would then take the
-/// real-bridge path and panic ("procedural macro API is used outside
-/// of a procedural macro") — so the thread-safe fallback
-/// implementation is forced for the duration of the parallel section.
-/// Workers only ever create fallback tokens, so no compiler/fallback
-/// token mixing can occur; the guard restores normal mode even if a
-/// worker panics.
-pub(super) fn parallel_filter_map<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &(dyn Fn(&T) -> syn::Result<Option<R>> + Sync),
-) -> syn::Result<Vec<R>> {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    parallel_filter_map_on(jobs, f, cores)
+/// Runs `build` (one operation, one view of a type) with no recursive generic
+/// instance of an earlier one in sight. An instance another job materialised
+/// is referenced where this one would inline or name another, so a document
+/// depended on which jobs shared a thread: on the number of cores.
+pub(super) fn with_own_instances<R>(build: impl FnOnce() -> R) -> R {
+    let earlier = generic_instances::take_materialized();
+    let result = build();
+    let own = generic_instances::take_materialized();
+    // The first instance of a name is kept, whichever thread built it: the
+    // threads' sets are merged in job order.
+    generic_instances::merge_materialized(earlier);
+    generic_instances::merge_materialized(own);
+    result
 }
 
-/// [`parallel_filter_map`] on `cores` available threads (tests pass a fixed
-/// count, so a 1-vCPU runner still covers the parallel path).
-fn parallel_filter_map_on<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &(dyn Fn(&T) -> syn::Result<Option<R>> + Sync),
-    cores: usize,
-) -> syn::Result<Vec<R>> {
-    let workers = cores.min(jobs.len().div_ceil(PARALLEL_THRESHOLD));
-    if workers <= 1 || jobs.len() < PARALLEL_THRESHOLD {
-        return jobs.iter().filter_map(|job| f(job).transpose()).collect();
-    }
-
-    // The panic error is built only once the guard has restored normal
-    // mode: a `syn::Error` created on this thread keeps its span, and a
-    // fallback span would make `to_compile_error()` (run in compiler mode)
-    // panic with "compiler/fallback mismatch", hiding the worker's message.
-    // `run_parallel` drops its guard on return, before this error is built.
-    match run_parallel(jobs, f, workers) {
-        Ok(Ok(results)) => Ok(results),
-        // A worker's error was built under the forced fallback, so its span is
-        // a fallback span. `run_parallel` has dropped its guard by now: rebuild
-        // it on a call-site span that `to_compile_error()` accepts.
-        Ok(Err(error)) => Err(worker_error(&error)),
-        Err(message) => Err(worker_panic_error(&message)),
-    }
-}
-
-/// The parallel section of [`parallel_filter_map`]; runs with the fallback
-/// forced until it returns. `Err` carries a worker's panic message (no span
-/// is created here); `Ok(Err)` a worker's own error, still carrying the
-/// fallback span its worker created, for the caller to rebuild after the
-/// guard has dropped.
-fn run_parallel<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &(dyn Fn(&T) -> syn::Result<Option<R>> + Sync),
-    workers: usize,
-) -> Result<syn::Result<Vec<R>>, String> {
-    // The call-site module is read on the caller's thread BEFORE the fallback
-    // is forced: once forced, `Span::call_site()` is a fallback span with no
-    // file, so a snapshot taken afterwards is always `None` and every worker
-    // would resolve types at the crate root.
-    let call_site = crate::schema_macro::call_site_module_snapshot();
-    // So is the call-site FILE the crate layout is derived from: without it a
-    // worker resolved every `crate::` path in the `src/lib.rs` layout, whatever
-    // target the macro was invoked from.
-    let call_site_file = crate::schema_macro::crate_layout::call_site_file();
-    let _guard = FallbackGuard::force();
-    let chunk_size = jobs.len().div_ceil(workers);
-    // Workers do not inherit the caller's thread-locals.
-    let input_names = request_view::snapshot();
-    let test_env = crate::env_access::test_env::snapshot();
-    let stored_defaults = super::snapshot_stored_defaults();
-    // The caller's current-epoch file reads (contents, fingerprints, listings).
-    let files = crate::schema_macro::file_cache::share::snapshot();
-    // The line index of each file, derived once for the whole fan-out (the
-    // workers share it; the table is dropped with this call).
-    let lines = std::sync::Arc::new(crate::schema_macro::file_cache::SharedLines::default());
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in jobs.chunks(chunk_size) {
-            let input_names = std::sync::Arc::clone(&input_names);
-            let test_env = std::sync::Arc::clone(&test_env);
-            let stored_defaults = std::sync::Arc::clone(&stored_defaults);
-            let files = std::sync::Arc::clone(&files);
-            let lines = std::sync::Arc::clone(&lines);
-            let call_site = call_site.clone();
-            let call_site_file = call_site_file.clone();
-            handles.push(scope.spawn(move || {
-                request_view::install(input_names);
-                crate::env_access::test_env::install(test_env);
-                super::install_stored_defaults(stored_defaults);
-                crate::schema_macro::install_call_site_module(call_site);
-                crate::schema_macro::crate_layout::install_call_site(call_site_file);
-                crate::schema_macro::file_cache::share::install(&files);
-                crate::schema_macro::file_cache::install_shared(Some(lines));
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let results: syn::Result<Vec<R>> =
-                        chunk.iter().filter_map(|job| f(job).transpose()).collect();
-                    // Recursive generic components built on this worker
-                    // travel back to the calling thread, and so do the
-                    // types its conversions stopped at.
-                    (
-                        results,
-                        generic_instances::take_materialized(),
-                        crate::parser::schema::take_stopped(),
-                    )
-                }))
-            }));
-        }
-        let mut results: Vec<R> = Vec::with_capacity(jobs.len());
-        for handle in handles {
-            let worker_result = handle
-                .join()
-                .map_err(|panic| panic_message(panic.as_ref()))?;
-            let (chunk_results, materialized, stopped) =
-                worker_result.map_err(|panic| panic_message(panic.as_ref()))?;
-            generic_instances::merge_materialized(materialized);
-            crate::parser::schema::merge_stopped(stopped);
-            match chunk_results {
-                Ok(chunk_results) => results.extend(chunk_results),
-                Err(error) => return Ok(Err(error)),
-            }
-        }
-        Ok(Ok(results))
-    })
-}
-
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    panic.downcast_ref::<&str>().map_or_else(
-        || {
-            panic.downcast_ref::<String>().map_or_else(
-                || "parallel macro worker panicked".to_string(),
-                std::clone::Clone::clone,
-            )
-        },
-        |message| (*message).to_string(),
-    )
-}
-
-/// Must run with the fallback no longer forced (see [`parallel_filter_map`]).
-fn worker_panic_error(message: &str) -> syn::Error {
-    #[cfg(test)]
-    assert!(
-        !FallbackGuard::is_forced(),
-        "worker panic error built while the fallback is forced"
-    );
+/// The `error` of building the operation of `route_meta`, naming its handler:
+/// it has no span of its own (a worker's loses it when `parallel_filter_map`
+/// rebuilds the error).
+fn handler_error(error: &syn::Error, route_meta: &crate::metadata::RouteMetadata) -> syn::Error {
     syn::Error::new(
         proc_macro2::Span::call_site(),
-        format!("vespera: parallel OpenAPI worker failed: {message}"),
+        format!(
+            "{error} (in handler `{}` of `{}`)",
+            route_meta.function_name, route_meta.file_path
+        ),
     )
-}
-
-/// Rebuilds a worker's own error on a call-site span. Must run with the
-/// fallback no longer forced: the worker built `error` under the forced
-/// fallback, so its span is a fallback span.
-fn worker_error(error: &syn::Error) -> syn::Error {
-    #[cfg(test)]
-    assert!(
-        !FallbackGuard::is_forced(),
-        "worker error rebuilt while the fallback is forced"
-    );
-    syn::Error::new(proc_macro2::Span::call_site(), error.to_string())
 }
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_call_site;

@@ -6,9 +6,9 @@
 //! non-`Schema` type that a handler actually uses.
 
 use std::collections::{HashMap, HashSet};
-use syn::ext::IdentExt;
 
-use syn::{Meta, Token, punctuated::Punctuated};
+use proc_macro2::TokenTree;
+use syn::{Meta, Token, ext::IdentExt, punctuated::Punctuated};
 
 /// Whether `attrs` derive `Schema` (`Schema` or `vespera::Schema`), directly or
 /// under a `cfg_attr`. A conditional derive counts as `Schema`: a false
@@ -20,31 +20,33 @@ pub(super) fn declares_schema(attrs: &[syn::Attribute]) -> bool {
         };
         if list.path.is_ident("derive") {
             derive_names_schema(list)
-        } else if list.path.is_ident("cfg_attr") {
-            list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                .is_ok_and(|parts| {
-                    parts.iter().any(|part| {
-                        part.require_list().is_ok_and(|inner| {
-                            inner.path.is_ident("derive") && derive_names_schema(inner)
+        } else {
+            list.path.is_ident("cfg_attr")
+                && list
+                    .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                    .is_ok_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.require_list().is_ok_and(|inner| {
+                                inner.path.is_ident("derive") && derive_names_schema(inner)
+                            })
                         })
                     })
-                })
-        } else {
-            false
         }
     })
 }
 
-/// Whether the `derive(..)` list names a `Schema` derive.
+/// Whether the `derive(..)` list names a `Schema` derive: a path of it ends in
+/// that name. The list is read off its tokens (every type of a file is asked).
 fn derive_names_schema(list: &syn::MetaList) -> bool {
-    list.parse_args_with(Punctuated::<syn::Path, Token![,]>::parse_terminated)
-        .is_ok_and(|paths| {
-            paths.iter().any(|path| {
-                path.segments
-                    .last()
-                    .is_some_and(|segment| segment.ident.unraw() == "Schema")
-            })
-        })
+    let mut schema = false;
+    for token in list.tokens.clone() {
+        match token {
+            TokenTree::Punct(punct) if punct.as_char() == ',' && schema => return true,
+            TokenTree::Ident(ident) => schema = ident.unraw() == "Schema",
+            _ => {}
+        }
+    }
+    schema
 }
 
 /// The names of the structs and enums `ast` declares that do not derive

@@ -296,3 +296,37 @@ fn reexports_decide_the_nominal_lookup(
 ) {
     assert_eq!(expands_in_crate(files, handler, ret), expands);
 }
+
+/// A DTO a `schema_type!` item writes (no file shows its `struct`) is the return
+/// type itself: the alias another module declares under the same name is
+/// unrelated, whether the handler's module writes the DTO or imports it. It was
+/// documented as that alias.
+#[rstest]
+#[case::in_the_handlers_module(
+    "vespera::schema_type!(UserDto from crate::User); pub fn h() {}",
+    "Json<UserDto>",
+    false
+)]
+#[case::imported("use crate::dto::UserDto; pub fn h() {}", "Json<UserDto>", false)]
+#[case::renamed("use crate::dto::UserDto as Dto; pub fn h() {}", "Json<Dto>", false)]
+#[case::glob("use crate::dto::*; pub fn h() {}", "Json<Vec<UserDto>>", false)]
+#[case::by_path("pub fn h() {}", "Json<crate::dto::UserDto>", false)]
+#[case::reexported("pub fn h() {}", "Json<crate::UserDto>", false)]
+#[case::the_alias("use crate::legacy::UserDto; pub fn h() {}", "Json<UserDto>", true)]
+#[case::written_for_tests_only(
+    "#[cfg(test)] schema_type!(UserDto from crate::User); pub fn h() {}",
+    "Json<UserDto>",
+    true
+)]
+#[case::another_macro("dto!(UserDto from crate::User); pub fn h() {}", "Json<UserDto>", true)]
+fn a_schema_type_dto_is_nominal(#[case] handler: &str, #[case] ret: &str, #[case] expands: bool) {
+    let files = [
+        ("lib.rs", "mod dto; mod legacy; pub use dto::UserDto;"),
+        (
+            "dto.rs",
+            "use vespera::schema_type; schema_type!(UserDto from crate::User, omit = [\"id\"]);",
+        ),
+        ("legacy.rs", "pub type UserDto = std::sync::Arc<u8>;"),
+    ];
+    assert_eq!(expands_in_crate(&files, handler, ret), expands);
+}

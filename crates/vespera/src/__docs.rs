@@ -8,11 +8,14 @@
 //! * **identity** — the Swagger UI / ReDoc page rendered from the spec, or the
 //!   spec itself, built on the first request that wants it;
 //! * **gzip** (`Content-Encoding: gzip`) — chosen when the request's
-//!   `Accept-Encoding` allows it ([`accepts_gzip`](crate::__docs::accepts_gzip)). `vespera!` compresses the
-//!   document at compile time ([`Gzip::Static`](crate::__docs::Gzip::Static), a
+//!   `Accept-Encoding` allows it ([`accepts_gzip`](crate::__docs::accepts_gzip)). In an optimised build
+//!   `vespera!` compresses the document at compile time
+//!   ([`Gzip::Static`](crate::__docs::Gzip::Static), a
 //!   [`Precompressed`](crate::__docs::Precompressed) bundle:
-//!   the binary compresses nothing); a `merge = [...]` spec, only known at
-//!   runtime, is compressed once on its first gzip request ([`Gzip::Lazy`](crate::__docs::Gzip::Lazy)).
+//!   the binary compresses nothing). An unoptimised build does not wait for
+//!   that at every edit, and a `merge = [...]` spec is only known at runtime:
+//!   those are compressed once, on the first gzip request
+//!   ([`Gzip::Lazy`](crate::__docs::Gzip::Lazy)).
 //!
 //! # Cost of a runtime-merged document ([`Gzip::Lazy`](crate::__docs::Gzip::Lazy))
 //!
@@ -169,7 +172,8 @@ pub enum Gzip {
     /// Compressed by `vespera!` at compile time (a [`Precompressed`] slot).
     Static(&'static [u8]),
     /// Compressed from the identity document by this function on the first
-    /// gzip request (the runtime-merged spec and its pages).
+    /// gzip request (the runtime-merged spec and its pages, and every document
+    /// of an unoptimised build).
     Lazy(fn(&[u8]) -> Vec<u8>),
 }
 

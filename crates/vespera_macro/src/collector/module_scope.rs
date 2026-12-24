@@ -28,8 +28,8 @@
 //!   (`tests_inline_cfg`).
 //! - A route file gated by a module declaration's `#[cfg(..)]` or an inner
 //!   `#![cfg(..)]` takes the slow path, which records only its top-level
-//!   handlers and never runs this check (`collector.rs`, the
-//!   `!module_cfg.is_empty()` branch). An inline module there is skipped, not
+//!   handlers and never runs this check (`collect_file`,
+//!   `gates::production_gated_route_file`). An inline module there is skipped, not
 //!   rejected: the gate may compile the whole file out, and rustc never reads
 //!   a compiled-out file. The fast path (a `#[route]` storage entry for the
 //!   file) still rejects a stored handler whose inline module is recorded
@@ -41,12 +41,11 @@ use std::path::Path;
 use quote::ToTokens;
 use syn::{Item, punctuated::Punctuated};
 
-use super::test_scope::is_test_only_predicate;
+use super::{file_facts, test_scope::is_test_only_predicate};
 use crate::{
-    route::extract_route_info,
-    schema_macro::{
-        cfg_eval::{Predicate, statically_active, statically_false},
-        file_cache,
+    route::{check_route_by_meta, extract_route_info},
+    schema_macro::cfg_eval::{
+        Predicate, statically_active, statically_false, without_and_with_test,
     },
 };
 
@@ -61,13 +60,11 @@ pub(super) fn is_cfg_gated(attrs: &[syn::Attribute]) -> bool {
 /// see `cfg_eval`) gates nothing in this build and is dropped: the item is
 /// compiled in, so it is collected like an ungated one whether or not
 /// `#[route]` registered it before `vespera!` ran. A predicate that is known to
-/// be false or cannot be decided (`unix`, `test`, a custom cfg, any feature
-/// outside rustc) stays, and the compiler decides under the same `#[cfg(..)]`.
+/// be false, that only one of a production and a test build satisfies, or that
+/// cannot be decided (`unix`, a custom cfg, any feature outside rustc) stays,
+/// and the compiler decides under the same `#[cfg(..)]`.
 pub(super) fn undecided_cfgs(mut cfgs: Vec<String>) -> Vec<String> {
-    use crate::schema_macro::cfg_eval::{Predicate, statically_active};
-    cfgs.retain(|cfg| {
-        !syn::parse_str::<Predicate>(cfg).is_ok_and(|predicate| statically_active(&predicate))
-    });
+    cfgs.retain(|cfg| without_and_with_test(cfg) != [Some(true); 2]);
     cfgs
 }
 
@@ -75,7 +72,9 @@ pub(super) fn undecided_cfgs(mut cfgs: Vec<String>) -> Vec<String> {
 /// compiled: its `#[cfg(..)]`s, and the `cfg(q)`s of its `cfg_attr(p, ..)`s
 /// as `any(not(p), q)` (the compiler keeps the item under that; a statically
 /// true `p` leaves `q`, a statically false one contributes nothing). A
-/// `cfg_attr` without a `cfg` (`cfg_attr(p, derive(..))`) gates nothing.
+/// `cfg_attr(p, route(..))` gates the handler by `p`: without the attribute
+/// the fn is no handler. Any other `cfg_attr` (`cfg_attr(p, derive(..))`)
+/// gates nothing.
 pub(super) fn cfg_predicates(attrs: &[syn::Attribute]) -> Vec<String> {
     let mut predicates = Vec::new();
     for attr in attrs {
@@ -214,8 +213,8 @@ fn cfg_attr_paths(attrs: &[syn::Attribute], decided: bool) -> Vec<(Predicate, St
 }
 
 /// Pushes the `cfg(q)` predicates of `cfg_attr(predicate, metas..)` into
-/// `out`, nested `cfg_attr(inner, ..)`s included (under `all(predicate,
-/// inner)`).
+/// `out`, and `predicate` itself for a `route(..)` among `metas`; nested
+/// `cfg_attr(inner, ..)`s included (under `all(predicate, inner)`).
 fn cfg_attr_predicates(
     predicate: &Predicate,
     metas: &Punctuated<syn::Meta, syn::Token![,]>,
@@ -225,6 +224,10 @@ fn cfg_attr_predicates(
         return;
     }
     for meta in metas {
+        if check_route_by_meta(meta) {
+            out.push(predicate.to_token_stream().to_string());
+            continue;
+        }
         let syn::Meta::List(list) = meta else {
             continue;
         };
@@ -261,48 +264,8 @@ pub(super) fn sibling_rs_file(dir: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
-/// `(module, handler)` of the first `#[route]` handler declared inside an
-/// inline `mod { .. }` block of `items` (nested blocks included). Gated
-/// blocks (`#[cfg(test)] mod tests { .. }`) are skipped unless `include`
-/// says the handler was compiled (it is in `ROUTE_STORAGE`).
-pub(super) fn inline_mod_route(
-    items: &[Item],
-    include: &dyn Fn(&str) -> bool,
-) -> Option<(String, String)> {
-    inline_mod_route_where(items, false, include, &|_| true)
-}
-
-/// [`inline_mod_route`] restricted to handlers `accept` admits — every hit is
-/// considered, so a rejected first hit never hides a later one.  `gated`:
-/// `items` sit inside a `#[cfg]`-gated module already (a nested
-/// `mod tests { mod fixtures { .. } }` is as gated as `tests`).
-fn inline_mod_route_where(
-    items: &[Item],
-    gated: bool,
-    include: &dyn Fn(&str) -> bool,
-    accept: &dyn Fn(&str) -> bool,
-) -> Option<(String, String)> {
-    items.iter().find_map(|item| {
-        let Item::Mod(module) = item else {
-            return None;
-        };
-        let (_, content) = module.content.as_ref()?;
-        let gated = gated || is_cfg_gated(&module.attrs);
-        content
-            .iter()
-            .find_map(|inner| match inner {
-                Item::Fn(handler) if extract_route_info(&handler.attrs).is_some() => {
-                    let name = handler.sig.ident.to_string();
-                    ((!gated || include(&name)) && accept(&name))
-                        .then(|| (syn::ext::IdentExt::unraw(&module.ident).to_string(), name))
-                }
-                _ => None,
-            })
-            .or_else(|| inline_mod_route_where(content, gated, include, accept))
-    })
-}
-
-/// The compile error for a handler found by [`inline_mod_route`].
+/// The compile error for a `handler` inside the inline module `module` (see the
+/// module docs).
 pub(super) fn inline_mod_route_error(file: &Path, (module, handler): &(String, String)) -> String {
     format!(
         "vespera! macro: `#[route]` handler `{handler}` is declared inside the inline module `mod {module} {{ .. }}` in '{}'. Route handlers must be top-level functions of a route file — move `{handler}` out of `mod {module}` to the top level of this file, which keeps its route path. (Moving it into its own file `{module}.rs` instead would change the route to `/{module}`.)",
@@ -332,7 +295,7 @@ pub(super) fn stored_routes_inline_module(
         if module_gated {
             None
         } else {
-            own_cfg_inline_module(file)
+            file_facts::of(file)?.routes.as_ref()?.own_cfg().cloned()
         }
     })
 }
@@ -381,7 +344,7 @@ fn stored_inline_module(
 }
 
 /// Whether the fast-path `file` declares one of its stored handlers inside an
-/// inline module. Only files whose text contains an inline `mod` are parsed.
+/// inline module.
 ///
 /// A name is an inline handler when a stored entry records an inline module
 /// for it (`inline_stored`); otherwise a top-level handler of the same name
@@ -391,126 +354,93 @@ pub(super) fn stored_inline_mod_route(
     stored_names: &[&str],
     inline_stored: &[&str],
 ) -> Option<(String, String)> {
-    let content = file_cache::get_file_content(file)?;
-    if !content.contains("mod") || !content.contains('#') {
-        return None;
-    }
-    // [`inline_mod_route_where`] with `include` = `accept` = stored: a gated
-    // block's handler counts exactly when it is stored, like any other.
-    let facts = file_routes(file)?;
-    let routes = facts.routes.as_ref()?;
-    routes
-        .inline
-        .iter()
+    // A gated block's handler counts exactly when it is stored, like any other.
+    let facts = file_facts::of(file)?;
+    let is_top_level = |name: &str| facts.route_fns.iter().any(|route| route.name == name);
+    let inline = facts.routes.as_ref()?.inline.iter();
+    let mut names = inline.map(|handler| &handler.place);
+    names
         .find(|(_, name)| {
-            stored_names.contains(&name.as_str())
-                && (inline_stored.contains(&name.as_str()) || !routes.top_level.contains(name))
+            let name = name.as_str();
+            stored_names.contains(&name) && (inline_stored.contains(&name) || !is_top_level(name))
         })
         .cloned()
 }
 
-/// The `#[route]` handlers of one file, read off its `file_facts` (one parse,
-/// kept while the file is unchanged): every `vespera!` asks for each
-/// fast-path file.
-pub(super) struct FileRoutes {
-    /// Top-level handler names.
-    top_level: std::collections::HashSet<String>,
-    /// `(module, handler)` of every handler inside an inline module, in
-    /// [`inline_mod_route_where`]'s search order.
-    inline: Vec<(String, String)>,
-    /// The first handler [`own_cfg_inline`] finds.
-    own_cfg: Option<(String, String)>,
+/// A `#[route]` handler inside an inline module.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct InlineHandler {
+    /// The module it is written in, and its name.
+    place: (String, String),
+    /// Whether a `#[cfg(..)]` gates a module around it.
+    gated: bool,
+    /// Whether it carries a `#[cfg(..)]` / `cfg_attr` gate itself.
+    own_cfg: bool,
 }
 
-/// The first handler inside an ungated inline module that carries its own
-/// `#[cfg(..)]` / `cfg_attr`, from the source shape alone. Such a handler is
-/// rejected in every build (see the module docs), whether or not this build
-/// compiled it, so the fast path (which only sees stored entries) checks it
-/// too. A gated module is skipped, as [`inline_mod_route_where`] skips it.
-fn own_cfg_inline(items: &[Item]) -> Option<(String, String)> {
-    items.iter().find_map(|item| {
-        let Item::Mod(module) = item else {
-            return None;
+/// The `#[route]` handlers inside the inline modules of one file, in source
+/// order but for those of a module, which come before the ones of the modules
+/// nested in it.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) struct InlineRoutes {
+    inline: Vec<InlineHandler>,
+}
+
+impl InlineRoutes {
+    /// Those of a file's `items`.
+    pub(super) fn of(items: &[Item]) -> Self {
+        let mut inline = Vec::new();
+        add_inline_handlers(items, false, &mut inline);
+        Self { inline }
+    }
+
+    /// `(module, handler)` of the first one no module gate can compile out
+    /// (`#[cfg(test)] mod tests { .. }` can).
+    pub(super) fn ungated(&self) -> Option<&(String, String)> {
+        let found = self.inline.iter().find(|handler| !handler.gated)?;
+        Some(&found.place)
+    }
+
+    /// The first of those that carries its own `#[cfg(..)]` / `cfg_attr`, from
+    /// the source shape alone. Such a handler is rejected in every build (see
+    /// the module docs), whether or not this build compiled it, so the fast
+    /// path (which only sees stored entries) checks it too.
+    fn own_cfg(&self) -> Option<&(String, String)> {
+        let mut gated = self.inline.iter();
+        let found = gated.find(|handler| handler.own_cfg && !handler.gated)?;
+        Some(&found.place)
+    }
+}
+
+/// Adds the `#[route]` handlers in the inline modules of `items`, which sit in a
+/// `#[cfg]`-gated module when `gated` (a nested `mod tests { mod fixtures { .. } }`
+/// is as gated as `tests`).
+fn add_inline_handlers(items: &[Item], gated: bool, out: &mut Vec<InlineHandler>) {
+    for item in items {
+        let Item::Mod(syn::ItemMod {
+            attrs,
+            ident,
+            content: Some((_, content)),
+            ..
+        }) = item
+        else {
+            continue;
         };
-        let (_, content) = module.content.as_ref()?;
-        if is_cfg_gated(&module.attrs) {
-            return None;
-        }
-        content
-            .iter()
-            .find_map(|inner| match inner {
-                Item::Fn(handler)
-                    if extract_route_info(&handler.attrs).is_some()
-                        && is_cfg_gated(&handler.attrs) =>
-                {
-                    Some((
-                        syn::ext::IdentExt::unraw(&module.ident).to_string(),
-                        handler.sig.ident.to_string(),
-                    ))
-                }
-                _ => None,
-            })
-            .or_else(|| own_cfg_inline(content))
-    })
-}
-
-/// [`own_cfg_inline`] of a fast-path `file`, read off the cached parse; the
-/// same source-text guard as [`stored_inline_mod_route`] skips the parse for a
-/// file with no inline module.
-fn own_cfg_inline_module(file: &Path) -> Option<(String, String)> {
-    let content = file_cache::get_file_content(file)?;
-    if !content.contains("mod") || !content.contains('#') {
-        return None;
-    }
-    file_routes(file)?.routes.as_ref()?.own_cfg.clone()
-}
-
-/// The facts holding `file`'s [`FileRoutes`] (`routes` is `None` when the
-/// file does not parse).
-fn file_routes(file: &Path) -> Option<std::rc::Rc<super::file_facts::FileFacts>> {
-    super::file_facts::of(file)
-}
-
-/// The [`FileRoutes`] of a file's `items`.
-pub(super) fn file_routes_of(items: &[Item]) -> FileRoutes {
-    fn inline(items: &[Item], out: &mut Vec<(String, String)>) {
-        let inline_mods = items.iter().filter_map(|item| match item {
-            Item::Mod(syn::ItemMod {
-                ident,
-                content: Some((_, content)),
-                ..
-            }) => Some((ident, content)),
-            _ => None,
-        });
-        for (ident, content) in inline_mods {
-            for inner in content {
-                if let Item::Fn(handler) = inner
-                    && extract_route_info(&handler.attrs).is_some()
-                {
-                    out.push((
-                        syn::ext::IdentExt::unraw(ident).to_string(),
-                        handler.sig.ident.to_string(),
-                    ));
-                }
+        let gated = gated || is_cfg_gated(attrs);
+        for inner in content {
+            if let Item::Fn(handler) = inner
+                && extract_route_info(&handler.attrs).is_some()
+            {
+                let module = syn::ext::IdentExt::unraw(ident).to_string();
+                out.push(InlineHandler {
+                    place: (module, handler.sig.ident.to_string()),
+                    gated,
+                    own_cfg: is_cfg_gated(&handler.attrs),
+                });
             }
-            inline(content, out);
         }
+        add_inline_handlers(content, gated, out);
     }
-    let mut routes = FileRoutes {
-        top_level: items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Fn(handler) if extract_route_info(&handler.attrs).is_some() => {
-                    Some(handler.sig.ident.to_string())
-                }
-                _ => None,
-            })
-            .collect(),
-        inline: Vec::new(),
-        own_cfg: own_cfg_inline(items),
-    };
-    inline(items, &mut routes.inline);
-    routes
 }
 
 #[cfg(test)]
@@ -518,6 +448,7 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+    use crate::schema_macro::file_cache;
 
     #[rstest]
     #[case::top_level_only("#[route(get)] pub async fn a() {}", None)]
@@ -539,11 +470,9 @@ mod tests {
     )]
     fn finds_inline_module_routes(#[case] src: &str, #[case] expected: Option<(&str, &str)>) {
         let file: syn::File = syn::parse_str(src).unwrap();
-        let found = inline_mod_route(&file.items, &|_| false);
-        assert_eq!(
-            found.as_ref().map(|(m, f)| (m.as_str(), f.as_str())),
-            expected
-        );
+        let routes = InlineRoutes::of(&file.items);
+        let found = routes.ungated();
+        assert_eq!(found.map(|(m, f)| (m.as_str(), f.as_str())), expected);
     }
 
     #[test]

@@ -105,14 +105,15 @@ fn path_item_operations_iterates_present_methods_in_order() {
 #[case("trace", HttpMethod::Trace)]
 #[case("Trace", HttpMethod::Trace)]
 fn test_http_method_from_str(#[case] input: &str, #[case] expected: HttpMethod) {
-    let result = HttpMethod::try_from(input).unwrap();
-    assert_eq!(result, expected);
+    assert_eq!(HttpMethod::try_from(input), Ok(expected));
+    assert_eq!(input.parse(), Ok(expected));
 }
 
 #[test]
 fn test_http_method_from_invalid_str() {
-    let result = HttpMethod::try_from("INVALID");
-    assert!(result.is_err());
+    let refused = Err("unknown HTTP method: INVALID".to_owned());
+    assert_eq!(HttpMethod::try_from("invalid"), refused);
+    assert_eq!("Invalid".parse::<HttpMethod>(), refused);
 }
 
 #[test]
@@ -143,7 +144,7 @@ fn test_http_method_deserialization() {
     let method: HttpMethod = serde_json::from_str("\"DELETE\"").unwrap();
     assert_eq!(method, HttpMethod::Delete);
 
-    // Case-insensitive like `TryFrom<&str>`; unknown names are rejected.
+    // Case-insensitive like `FromStr`; unknown names are rejected.
     let method: HttpMethod = serde_json::from_str("\"get\"").unwrap();
     assert_eq!(method, HttpMethod::Get);
     let method: HttpMethod = serde_json::from_str("\"Trace\"").unwrap();

@@ -105,7 +105,7 @@ fn cache_key() -> u64 {
     let mut hasher = super::super::stable_hash::StableHasher::new();
     hasher.write_u32(FORMAT);
     feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
-    hasher.write_u64(super::super::cache::compute_macro_dev_fingerprint());
+    hasher.write_u64(super::super::macro_dev::fingerprint());
     hasher.write_u8(u8::from(cfg!(feature = "cron-tz")));
     let args = crate::env_access::compiler_args();
     hasher.write_u8(u8::from(args.iter().any(|arg| arg == "--test")));
@@ -137,9 +137,9 @@ pub(super) fn begin(src_dir: &Path) {
             super::super::path_utils::current_crate_tag()
         ));
     let key = cache_key();
-    let loaded = std::fs::read(&path)
+    let loaded = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
+        .and_then(|text| serde_json::from_str::<CacheFile>(&text).ok())
         .filter(|file| file.format == FORMAT && file.key == key)
         .map(|file| {
             file.entries
@@ -226,7 +226,7 @@ pub(super) fn finish() {
             })
             .collect(),
     };
-    if let Ok(json) = serde_json::to_string(&file) {
+    if let Ok(json) = super::super::json::to_string(&file) {
         if let Some(parent) = session.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

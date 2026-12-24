@@ -3,22 +3,7 @@
 //! shadows a module's std alias, and a module's own glob does not hide an inherited
 //! crate name that the exempt glob would otherwise decide.
 
-use syn::visit::Visit;
-
-use super::{DeriveSite, UseCollector};
-
-fn collect(src: &str) -> UseCollector {
-    let file = syn::parse_str::<syn::File>(src).expect("the source parses");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
-}
-
-fn page_scopes(collector: &UseCollector) -> Vec<Vec<String>> {
-    collector
-        .scopes_of(&DeriveSite::named("Page"))
-        .expect("the derive is declared")
-}
+use super::test_support::{collect, page_scopes};
 
 #[rstest::rstest]
 #[case::serde_rename_gated_in_either_order_pair_refuses(

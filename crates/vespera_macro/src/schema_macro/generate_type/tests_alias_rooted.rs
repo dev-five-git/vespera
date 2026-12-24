@@ -65,6 +65,36 @@ fn aliased_serde_json_dto_snapshot() {
     );
 }
 
+/// `Self` in a source is the source, not the DTO it is copied to: it is named
+/// and rooted at the source's module in the field types and the attribute
+/// paths, a generic source with the call's type arguments.
+#[rstest::rstest]
+#[case::plain(
+    "Node",
+    "Node { #[serde(default = \"Self::top\")] pub up: Option<Box<Self>> }",
+    "# [serde (default = \"crate::models::model::Node::top\")] \
+     pub up : Option < Box < crate :: models :: model :: Node > >"
+)]
+#[case::generic(
+    "Page<u8>",
+    "Page<T> { #[serde(default = \"Self::none\")] pub up: Option<Box<Self>>, pub item: T }",
+    "# [serde (default = \"crate::models::model::Page::< u8 >::none\")] \
+     pub up : Option < Box < crate :: models :: model :: Page < u8 > > >"
+)]
+fn self_names_the_source(#[case] source: &str, #[case] definition: &str, #[case] expected: &str) {
+    let dir = alias_crate();
+    let model = dir.path().join("src").join("models").join("model.rs");
+    std::fs::write(model, format!("pub struct {definition}")).unwrap();
+    let _env = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    let _call_site = set_test_call_site_module("crate::routes");
+    let input: SchemaTypeInput =
+        syn::parse_str(&format!("Dto from crate::models::model::{source}")).unwrap();
+    let (tokens, _) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
+    let code = tokens.to_string();
+    assert!(code.contains(expected), "{code}");
+}
+
 /// R84-SM3-L1 end to end: two circular relation fields whose names differ
 /// only by a `_` before a digit (`user_1` / `user1`) would both emit
 /// `MemoDto_User1`; the DTO is refused with an error naming both fields.

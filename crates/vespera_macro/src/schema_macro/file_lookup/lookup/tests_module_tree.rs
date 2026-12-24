@@ -8,7 +8,8 @@ use rstest::rstest;
 use tempfile::TempDir;
 
 use super::*;
-use crate::schema_macro::file_cache::bump_epoch;
+use crate::schema_macro::crate_layout::test_call_site;
+use crate::schema_macro::file_cache::{bump_epoch, facet_parses};
 
 const TREE: &str = r#"
 pub struct RootModel { pub id: i32 }
@@ -83,6 +84,7 @@ fn qualified_lookup_walks_module_tree(
 )]
 #[case::super_sibling("super::user::User", "models/user.rs", "crate::models::user")]
 #[case::super_past_root("super::super::RootModel", "models/mod.rs", "crate")]
+#[case::self_super("self::super::RootModel", "models/mod.rs", "crate")]
 #[case::self_from_root("self::inline::InlineModel", "lib.rs", "crate::inline")]
 fn relative_lookup_uses_call_site_module(
     #[case] path: &str,
@@ -388,6 +390,28 @@ fn storage_module_path_follows_inline_modules(
     assert_eq!(storage_module_path(&stored).unwrap().join("::"), expected);
 }
 
+/// The files that load the file of a stored type are parsed for its module, the
+/// file itself never.
+#[rstest]
+#[case::at_the_top("pub struct User;", "1:11", "crate::models::user")]
+#[case::in_a_module("mod a { struct User; }", "1:15", "crate::models::user::a")]
+#[case::in_a_body("mod a { fn f() { struct User; } }", "1:24", "crate::models::user::a")]
+fn the_file_of_a_stored_type_is_not_parsed_for_its_module(
+    #[case] content: &str,
+    #[case] at: &str,
+    #[case] expected: &str,
+) {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let file = dir.path().join("src/models/user.rs");
+    std::fs::write(&file, content).unwrap();
+    bump_epoch();
+    let stored = StructMetadata::new("User".to_string(), String::new())
+        .with_source_identity(format!("{}::User@{at}", file.display()));
+    let parsed = facet_parses();
+    assert_eq!(storage_module_path(&stored).unwrap().join("::"), expected);
+    assert_eq!(facet_parses() - parsed, 2);
+}
+
 #[rstest]
 #[case::bare("User", None)]
 #[case::qualified("models::user::User", Some("crate::models::user"))]
@@ -404,7 +428,7 @@ fn requested_module_path_absolutizes(#[case] path: &str, #[case] expected: Optio
             .is_none()
     );
     // Unit tests have no call-site file.
-    assert!(call_site_module().is_none());
+    assert!(shared_call_site_module().is_none());
 }
 
 /// M4 (round 13): a source path through an import of another crate
@@ -751,12 +775,17 @@ fn call_site_definition_checks_the_inline_module_of_an_own_entry() {
         ..StructMetadata::new("User".to_string(), String::new())
     };
     let ty: syn::Type = syn::parse_str("User").unwrap();
-    let (found, module) =
-        call_site_definition_in(&stored, &ty, &models, 6).expect("`User` in `mod b` is `b::User`");
+    let invoked_on = |line: usize| {
+        let _site = test_call_site::expand_at(models.clone(), line);
+        call_site_definition(&stored, &ty, None)
+    };
+    let (found, module) = invoked_on(6).expect("`User` in `mod b` is `b::User`");
     assert!(found.definition.contains('y'), "{}", found.definition);
     assert_eq!(module.join("::"), "crate::models::b");
     // Called inside `mod a`, the name is the stored entry itself.
-    assert!(call_site_definition_in(&stored, &ty, &models, 2).is_none());
+    assert!(invoked_on(2).is_none());
+    // Nothing is beside a call site the compiler does not name.
+    assert!(call_site_definition(&stored, &ty, None).is_none());
 }
 
 /// L6 (round 14): a bare source name follows a `use` import at a file's top

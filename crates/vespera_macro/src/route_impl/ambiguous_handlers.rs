@@ -16,8 +16,7 @@ use crate::schema_macro::file_cache;
 
 /// The names of the `#[route]` fns of one file that more than one module of it
 /// declares (the top level counts as a module): one of the file's
-/// `file_cache::facet`s, so it comes with the parse `#[route]` already needs
-/// to place the handler, not with a parse of its own.
+/// `file_cache::facet`s, so it comes with the parse any other of them needs.
 #[derive(Debug, Default)]
 pub struct AmbiguousHandlers(HashSet<String>);
 
@@ -29,9 +28,11 @@ impl AmbiguousHandlers {
 }
 
 /// Whether more than one module of the file at `file` declares a `#[route]`
-/// fn named `name`. `false` when the file cannot be read or parsed.
+/// fn named `name`. `false` when the file cannot be read or parsed. The file
+/// is parsed only when two of its modules declare any fn of that name.
 pub fn is_ambiguous(file: &Path, name: &str) -> bool {
-    file_cache::facet::<AmbiguousHandlers>(file).is_some_and(|names| names.0.contains(name))
+    super::module_fns::may_repeat(file, name)
+        && file_cache::facet::<AmbiguousHandlers>(file).is_some_and(|names| names.0.contains(name))
 }
 
 /// [`ambiguous_names`] over parsed `items`.
@@ -91,17 +92,21 @@ fn has_route_attr(attrs: &[syn::Attribute]) -> bool {
 /// is unknown) of `source_file`. A handler whose name another module of the
 /// file declares too is expanded from its own module, not served from the
 /// file's signature cache (keyed by the tokens, which both share); every other
-/// handler takes the cache.
+/// handler takes the cache. A return type that names no alias of the file or
+/// the crate is stored as written, with nothing parsed.
 pub(super) fn stored_signature_for_handler(
     sig: &syn::Signature,
     source_file: Option<&std::path::Path>,
     inline_module: Option<&str>,
 ) -> String {
-    let ambiguous = source_file.is_some_and(|file| {
+    let aliased = source_file.filter(|file| {
         crate::parser::needs_alias_expansion(sig)
-            && is_ambiguous(file, &crate::parser::ident_text(&sig.ident))
+            && crate::parser::return_type_may_name_alias(sig, file, super::src_dir().as_deref())
     });
-    if !ambiguous {
+    let Some(file) = aliased else {
+        return crate::source_tokens::text_of(sig);
+    };
+    if !is_ambiguous(file, &ident_text(&sig.ident)) {
         return super::signatures::stored_signature_string(sig, source_file);
     }
     let module: Option<Vec<String>> = inline_module.map(|path| {
@@ -111,7 +116,7 @@ pub(super) fn stored_signature_for_handler(
             .collect()
     });
     let stored = super::stored_signature_at(sig, source_file, None, module.as_deref());
-    quote::quote!(#stored).to_string()
+    crate::source_tokens::text_of(&stored)
 }
 
 #[cfg(test)]
@@ -138,6 +143,24 @@ mod tests {
         let mut names: Vec<String> = ambiguous(&file.items).into_iter().collect();
         names.sort();
         assert_eq!(names, expected);
+    }
+
+    /// A handler whose name no other module declares takes the file's aliases.
+    #[test]
+    fn a_handler_of_a_unique_name_is_expanded() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("routes.rs");
+        let handler = "#[route(get)] pub async fn list() -> Api<User> { todo!() }";
+        std::fs::write(
+            &path,
+            format!("type Api<T> = Result<Json<T>, ApiErr>;\n{handler}\n"),
+        )
+        .unwrap();
+        let handler: syn::ItemFn = syn::parse_str(handler).unwrap();
+        assert_eq!(
+            stored_signature_for_handler(&handler.sig, Some(&path), Some("")),
+            "async fn list () -> Result < Json < User > , ApiErr >"
+        );
     }
 
     /// The stored signature of each `list` takes its own module's alias, and the

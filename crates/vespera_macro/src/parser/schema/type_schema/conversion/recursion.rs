@@ -1,14 +1,13 @@
 //! The two bounds of one type-to-schema conversion (a sidecar of `conversion`):
 //! how deep it may nest, and how many stored definitions it may resolve.
 //!
-//! Neither is reached by a schema a person writes. Measured on a debug build
-//! (the profile proc macros run in): a chain of structs that each
-//! `#[serde(flatten)]` the next resolves every link twice per level, so its
-//! cost doubles with each link (10 links: 25 ms, 14 links: 0.4 s);
-//! [`MAX_DEFINITION_RESOLUTIONS`] is reached by a chain of
-//! eleven links, or by a flatten graph with more than a thousand paths, after
-//! about 50 ms. A flatten graph of distinct types costs one resolution per
-//! member, and a real one has a handful.
+//! Neither is reached by a schema a person writes. A definition reached again
+//! in one conversion is not resolved again (`struct_schema::flatten::resolve`),
+//! so a flatten graph costs one resolution per definition, and
+//! [`MAX_DEFINITION_RESOLUTIONS`] is reached by a type that flattens (or holds
+//! as tagged payloads) more than a thousand definitions, or by structs that
+//! flatten each other in cycles: what a cycle builds depends on where it was
+//! entered, so it is resolved once per path.
 //!
 //! A conversion that does reach a bound documents the type it stopped at as
 //! any value, with a description saying so, and records it
@@ -17,6 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::fmt;
 
 use vespera_core::schema::Schema;
 
@@ -27,16 +27,34 @@ pub const MAX_SCHEMA_RECURSION_DEPTH: usize = 32;
 /// Definition resolutions one top-level conversion may make
 /// ([`resolve_definition`]).
 ///
-/// A definition reached through several flatten paths is resolved once per
-/// path, so the work of a flatten graph grows exponentially with its depth
-/// (see the module docs for the measurements; the depth limit alone does not
-/// bound it). Past the budget a resolution answers the documented fallback
-/// instead.
+/// The definitions of a cyclic flatten graph are resolved once per path, so the
+/// work grows exponentially with the size of the cycle (see the module docs;
+/// the depth limit alone does not bound it). Past the budget a resolution
+/// answers the documented fallback instead.
 pub const MAX_DEFINITION_RESOLUTIONS: usize = 1_024;
 
 /// Both bounds, for the warning that names them: the recursion depth and the
 /// resolution budget.
 pub const LIMITS: (usize, usize) = (MAX_SCHEMA_RECURSION_DEPTH, MAX_DEFINITION_RESOLUTIONS);
+
+/// The bound a conversion stopped at, as the description of what it left out
+/// names it.
+#[derive(Clone, Copy)]
+pub enum Bound {
+    /// [`MAX_SCHEMA_RECURSION_DEPTH`].
+    Depth,
+    /// So many definitions resolved for flattened members and tagged payloads.
+    Resolutions(usize),
+}
+
+impl fmt::Display for Bound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Depth => write!(f, "recursion depth limit ({MAX_SCHEMA_RECURSION_DEPTH})"),
+            Self::Resolutions(limit) => write!(f, "flatten resolution limit ({limit})"),
+        }
+    }
+}
 
 /// The types [`take_stopped`] keeps at most: the warning names a few, not
 /// every field of a pathological crate.
@@ -45,18 +63,18 @@ const MAX_STOPPED: usize = 16;
 thread_local! {
     pub static SCHEMA_RECURSION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static DEFINITION_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
+    /// See [`limited_answers`].
+    static LIMITED: Cell<usize> = const { Cell::new(0) };
     /// The types this thread's conversions stopped at.
     static STOPPED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-/// The schema a type or definition a bound stops documents as: any value
+/// The schema a type or definition `bound` stops documents as: any value
 /// (`{}`), since the type may be a string or a number. The stop is recorded
 /// for [`take_stopped`].
-pub fn recursion_limit_schema(what: impl std::fmt::Display) -> Schema {
+pub fn stopped_schema(what: impl fmt::Display, bound: Bound) -> Schema {
     let what = what.to_string();
-    let description = format!(
-        "Schema generation stopped after reaching recursion depth limit ({MAX_SCHEMA_RECURSION_DEPTH}) for `{what}`"
-    );
+    let description = format!("Schema generation stopped after reaching {bound} for `{what}`");
     STOPPED.with(|stopped| {
         let mut stopped = stopped.borrow_mut();
         if stopped.len() < MAX_STOPPED {
@@ -67,6 +85,19 @@ pub fn recursion_limit_schema(what: impl std::fmt::Display) -> Schema {
         description: Some(description),
         ..Schema::default()
     }
+}
+
+/// How many answers this thread gave in place of a conversion: a bound stopped
+/// it, or its definition was already being resolved. A schema built while the
+/// number stands still is what its definition always builds, whatever is open
+/// around it.
+pub fn limited_answers() -> usize {
+    LIMITED.with(Cell::get)
+}
+
+/// Counts one of the [`limited_answers`].
+pub fn note_limited_answer() {
+    LIMITED.with(|count| count.set(count.get().wrapping_add(1)));
 }
 
 /// The types this thread's conversions stopped at since the last call (see
@@ -91,7 +122,7 @@ pub fn merge_stopped(stopped: BTreeSet<String>) {
 /// Runs `body` as the resolution of one stored definition inside the current
 /// conversion. Counted against [`MAX_DEFINITION_RESOLUTIONS`] and against the
 /// recursion limit ([`one_level_deeper`]); past either `stopped` answers
-/// instead.
+/// instead, told which.
 ///
 /// The count belongs to ONE top-level conversion: it starts over whenever the
 /// recursion is entered from depth 0, here or in [`one_level_deeper`] (a type
@@ -101,7 +132,7 @@ pub fn merge_stopped(stopped: BTreeSet<String>) {
 /// outside any conversion reset ran out after 1024 uses on one thread, after
 /// which every further instance on that thread (which one depends on how the
 /// routes are spread over the workers) lost its member.
-pub fn resolve_definition<T>(body: impl FnOnce() -> T, stopped: impl FnOnce() -> T) -> T {
+pub fn resolve_definition<T>(body: impl FnOnce() -> T, stopped: impl FnOnce(Bound) -> T) -> T {
     start_over_at_top_level();
     let spent = DEFINITION_RESOLUTIONS.with(|count| {
         let spent = count.get();
@@ -109,9 +140,16 @@ pub fn resolve_definition<T>(body: impl FnOnce() -> T, stopped: impl FnOnce() ->
         spent
     });
     if spent >= MAX_DEFINITION_RESOLUTIONS {
-        return stopped();
+        note_limited_answer();
+        return stopped(Bound::Resolutions(MAX_DEFINITION_RESOLUTIONS));
     }
     one_level_deeper(body, stopped)
+}
+
+/// Whether the conversion in progress has used up half of one of its bounds.
+pub fn halfway_to_a_bound() -> bool {
+    SCHEMA_RECURSION_DEPTH.get() >= MAX_SCHEMA_RECURSION_DEPTH / 2
+        || DEFINITION_RESOLUTIONS.get() >= MAX_DEFINITION_RESOLUTIONS / 2
 }
 
 /// Starts the resolution count of [`resolve_definition`] over when no
@@ -130,11 +168,12 @@ fn start_over_at_top_level() {
 /// flatten resolution of a definition, which re-enters struct parsing for
 /// each distinct struct it reaches) goes through this, so a chain of distinct
 /// types cannot overflow the macro's stack.
-pub fn one_level_deeper<T>(body: impl FnOnce() -> T, stopped: impl FnOnce() -> T) -> T {
+pub fn one_level_deeper<T>(body: impl FnOnce() -> T, stopped: impl FnOnce(Bound) -> T) -> T {
     start_over_at_top_level();
     let current = SCHEMA_RECURSION_DEPTH.with(Cell::get);
     if current >= MAX_SCHEMA_RECURSION_DEPTH {
-        return stopped();
+        note_limited_answer();
+        return stopped(Bound::Depth);
     }
     SCHEMA_RECURSION_DEPTH.with(|depth| depth.set(current + 1));
     // Restored on unwind too: a conversion that panics (caught by the worker
@@ -162,14 +201,17 @@ mod tests {
     #[test]
     fn stops_are_recorded_bounded_and_taken_once() {
         let _ = take_stopped();
-        let schema = recursion_limit_schema("Deep");
-        assert!(schema.description.unwrap().contains("for `Deep`"));
-        let _ = recursion_limit_schema("Deep");
+        let schema = stopped_schema("Deep", Bound::Depth);
+        assert_eq!(
+            schema.description.unwrap(),
+            "Schema generation stopped after reaching recursion depth limit (32) for `Deep`"
+        );
+        let _ = stopped_schema("Deep", Bound::Resolutions(3));
         assert_eq!(take_stopped(), BTreeSet::from(["Deep".to_string()]));
         assert!(take_stopped().is_empty());
 
         for index in 0..(MAX_STOPPED + 5) {
-            let _ = recursion_limit_schema(format!("T{index:02}"));
+            let _ = stopped_schema(format!("T{index:02}"), Bound::Depth);
         }
         assert_eq!(take_stopped().len(), MAX_STOPPED);
 
@@ -194,14 +236,14 @@ mod tests {
         let depth = || SCHEMA_RECURSION_DEPTH.with(Cell::get);
         let before = depth();
         let caught = std::panic::catch_unwind(|| {
-            one_level_deeper(|| one_level_deeper::<()>(|| panic!("boom"), || ()), || ());
+            one_level_deeper(|| one_level_deeper::<()>(|| panic!("boom"), |_| ()), |_| ());
         });
         assert!(caught.is_err());
         assert_eq!(depth(), before);
 
         SCHEMA_RECURSION_DEPTH.with(|depth| depth.set(MAX_SCHEMA_RECURSION_DEPTH));
-        assert_eq!(one_level_deeper(|| "ran", || "stopped"), "stopped");
-        assert_eq!(resolve_definition(|| "ran", || "stopped"), "stopped");
+        assert_eq!(one_level_deeper(|| "ran", |_| "stopped"), "stopped");
+        assert_eq!(resolve_definition(|| "ran", |_| "stopped"), "stopped");
         SCHEMA_RECURSION_DEPTH.with(|depth| depth.set(before));
     }
 
@@ -214,10 +256,10 @@ mod tests {
             one_level_deeper(
                 || {
                     (0..levels)
-                        .filter(|_| resolve_definition(|| true, || false))
+                        .filter(|_| resolve_definition(|| true, |_| false))
                         .count()
                 },
-                || 0,
+                |_| 0,
             )
         }
         assert_eq!(

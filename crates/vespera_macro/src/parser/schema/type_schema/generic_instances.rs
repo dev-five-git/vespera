@@ -25,6 +25,14 @@
 //! of fields and stays bounded. Past the cap an instance is documented as any
 //! value (`{}`), like an unknown type.
 //!
+//! A `#[serde(flatten)]` member is written into its object, and the payload of
+//! an internally tagged variant stands beside the tag, so the `$ref` of an
+//! instance that is still being inlined is not enough there: an enum refuses
+//! every key but its variant's, a closed struct every key but its own. The
+//! member is then built as a copy of the open instance ([`copy_of_open`]), but
+//! never inside an object the instance is part of already: types flattening
+//! each other would double the schema at every level.
+//!
 //! The state is thread-local. `parallel_filter_map` workers hand their
 //! materialised components back to the calling thread
 //! ([`take_materialized`] / [`merge_materialized`]), and the document
@@ -46,8 +54,11 @@ use crate::parser::{
 };
 
 thread_local! {
-    /// Instantiation names currently being inlined (outermost first).
-    static IN_PROGRESS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Instantiation names currently being inlined (outermost first), and how
+    /// each is reached from the one before it.
+    static IN_PROGRESS: RefCell<Vec<(String, Reached)>> = const { RefCell::new(Vec::new()) };
+    /// How the instantiation asked for next is reached.
+    static REACHED: Cell<Reached> = const { Cell::new(Reached::Apart) };
     /// Instantiations that were reached from inside themselves.
     static CYCLIC: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// Generic definitions whose bodies are being built, innermost last.
@@ -69,6 +80,19 @@ struct Frame {
     instances: Vec<String>,
     component: String,
     literals: BTreeSet<String>,
+}
+
+/// How an instantiation is reached from the one around it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Reached {
+    /// As the type of a field, an element or a variant: an object of its own.
+    #[default]
+    Apart,
+    /// As a `#[serde(flatten)]` member or the payload of an internally tagged
+    /// variant ([`flattened`]): its keys are written into the object around it.
+    Flattened,
+    /// The same, for one that is open further out ([`copy_of_open`]).
+    Copied,
 }
 
 /// How many generic instances one top-level instance may build inline before
@@ -260,6 +284,13 @@ fn push_array_len(name: &mut String, len: &syn::Expr) {
     }
 }
 
+/// Whether no generic definition or instance is being built on this thread:
+/// what a type is documented as then depends on nothing around it
+/// ([`inline_or_reference`] reads both).
+pub fn none_open() -> bool {
+    DEFINITIONS.with_borrow(Vec::is_empty) && IN_PROGRESS.with_borrow(Vec::is_empty)
+}
+
 /// Inline the generic instantiation `name`, built by `build`, unless that
 /// would recurse forever — then a `$ref` to the materialised component.
 /// `args` are the identifiers the instance's arguments spell
@@ -271,6 +302,7 @@ pub fn inline_or_reference(
     literals: BTreeSet<String>,
     build: impl FnOnce() -> Schema,
 ) -> SchemaRef {
+    let reached = REACHED.take();
     // In the request view the instantiation carries a `.Input` suffix when
     // the definition has an input view; it then refers to that input.
     let request = super::super::request_view::in_request_view();
@@ -298,7 +330,25 @@ pub fn inline_or_reference(
     if MATERIALIZED.with(|map| map.borrow().contains_key(name)) {
         return SchemaRef::Ref(Reference::schema(name));
     }
-    let recursive = IN_PROGRESS.with(|stack| stack.borrow().iter().any(|open| open == name));
+    let copied = reached == Reached::Copied;
+    if copied && IN_PROGRESS.with_borrow(|stack| stack.last().is_some_and(|(open, _)| open == name))
+    {
+        // A type flattening itself: its keys are those of the object being built.
+        return SchemaRef::Inline(Box::new(Schema::object_empty()));
+    }
+    let recursive = IN_PROGRESS.with_borrow(|stack| {
+        // A copy may stand inside its instance, but not in an object that one
+        // is part of: the innermost with an object of its own and all after it.
+        let object = if copied {
+            stack
+                .iter()
+                .rposition(|(_, open)| *open == Reached::Apart)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        stack[object..].iter().any(|(open, _)| open == name)
+    });
     if recursive {
         CYCLIC.with(|cyclic| cyclic.borrow_mut().insert(name.to_string()));
         return SchemaRef::Ref(Reference::schema(name));
@@ -310,18 +360,69 @@ pub fn inline_or_reference(
     if earlier >= MAX_INSTANCES_PER_ROOT {
         return SchemaRef::Inline(Box::default());
     }
-    IN_PROGRESS.with(|stack| stack.borrow_mut().push(name.to_string()));
+    IN_PROGRESS.with(|stack| stack.borrow_mut().push((name.to_string(), reached)));
     // The definition `build` inlines takes these in `with_definition`.
     PENDING_LITERALS.with(|pending| *pending.borrow_mut() = Some(literals));
-    let schema = build();
+    let schema = if reached == Reached::Apart {
+        super::super::struct_schema::resolved_apart(build)
+    } else {
+        build()
+    };
     PENDING_LITERALS.with(|pending| *pending.borrow_mut() = None);
     IN_PROGRESS.with(|stack| stack.borrow_mut().pop());
-    if CYCLIC.with(|cyclic| cyclic.borrow_mut().remove(name)) {
+    // A copy is never the component: its instance, open further out, is.
+    if !copied && CYCLIC.with(|cyclic| cyclic.borrow_mut().remove(name)) {
         MATERIALIZED.with(|map| map.borrow_mut().insert(name.to_string(), schema));
         SchemaRef::Ref(Reference::schema(name))
     } else {
         SchemaRef::Inline(Box::new(schema))
     }
+}
+
+/// Runs `convert`, the conversion of a `#[serde(flatten)]` member (or the
+/// payload of an internally tagged variant) whose type is itself a generic
+/// instance.
+pub fn flattened(convert: impl FnOnce() -> SchemaRef) -> SchemaRef {
+    reached_as(Reached::Flattened, convert)
+}
+
+/// The schema of an instance that is still being inlined further out, so that no
+/// component holds it yet: `convert` (the conversion of the flattened member
+/// that names it) builds it once more. `None` when `convert` gives a `$ref`
+/// again: the instance is part of the object it would be written into (two types
+/// flattening each other), or the member names something else.
+pub fn copy_of_open(convert: impl FnOnce() -> SchemaRef) -> Option<Schema> {
+    match reached_as(Reached::Copied, convert) {
+        SchemaRef::Inline(schema) => Some(*schema),
+        SchemaRef::Ref(_) => None,
+    }
+}
+
+/// What `attempt` builds. When it builds nothing, the components and the
+/// instances reached from inside themselves that it met inside another instance
+/// or generic definition are forgotten: no schema refers to them. (Outside of
+/// any, the conversion keeps the definitions it resolved, `$ref`s and all.)
+pub fn undone_unless_some<R>(attempt: impl FnOnce() -> Option<R>) -> Option<R> {
+    if none_open() {
+        return attempt();
+    }
+    let cyclic = CYCLIC.with_borrow(Clone::clone);
+    let materialized: BTreeSet<String> =
+        MATERIALIZED.with_borrow(|components| components.keys().cloned().collect());
+    let built = attempt();
+    if built.is_none() {
+        CYCLIC.set(cyclic);
+        MATERIALIZED
+            .with_borrow_mut(|components| components.retain(|name, _| materialized.contains(name)));
+    }
+    built
+}
+
+fn reached_as(reached: Reached, convert: impl FnOnce() -> SchemaRef) -> SchemaRef {
+    REACHED.set(reached);
+    let converted = convert();
+    REACHED.set(Reached::Apart);
+    converted
 }
 
 /// Run `build` (the schema of the struct / enum definition `ident` with
@@ -561,10 +662,15 @@ pub fn drain_materialized_into(schemas: &mut BTreeMap<String, Schema>) -> syn::R
     Ok(())
 }
 
-/// Add components materialised on another thread to this thread's set.
+/// Add components materialised on another thread, or set aside on this one, to
+/// this thread's set, which takes them whole when it is empty.
 pub fn merge_materialized(components: BTreeMap<String, Schema>) {
     MATERIALIZED.with(|map| {
         let mut map = map.borrow_mut();
+        if map.is_empty() {
+            *map = components;
+            return;
+        }
         for (name, schema) in components {
             map.entry(name).or_insert(schema);
         }
@@ -739,5 +845,25 @@ mod tests {
         merge_materialized(drained.clone());
         merge_materialized(drained);
         assert_eq!(take_materialized().len(), 1);
+    }
+
+    /// Setting the instances aside and giving them back (once per route and per
+    /// type view of a document) moves the set, not each of its schemas. An
+    /// instance already there is kept.
+    #[test]
+    fn a_set_given_back_is_taken_whole() {
+        take_materialized();
+        let schema = Schema::new;
+        let earlier = BTreeMap::from([("Tree_i32".to_string(), schema(SchemaType::Object))]);
+        let place = std::ptr::from_ref(&earlier["Tree_i32"]);
+        merge_materialized(earlier);
+        merge_materialized(BTreeMap::from([
+            ("Tree_i32".to_string(), schema(SchemaType::String)),
+            ("Tree_u8".to_string(), schema(SchemaType::Array)),
+        ]));
+        let merged = take_materialized();
+        assert_eq!(merged.keys().collect::<Vec<_>>(), ["Tree_i32", "Tree_u8"]);
+        assert_eq!(merged["Tree_i32"].schema_type, Some(SchemaType::Object));
+        assert_eq!(place, std::ptr::from_ref(&merged["Tree_i32"]));
     }
 }

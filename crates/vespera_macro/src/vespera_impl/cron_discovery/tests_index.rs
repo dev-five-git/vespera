@@ -13,6 +13,7 @@ fn stored_at(fn_name: &str, file: &std::path::Path, expression: &str) -> StoredC
         expression: expression.to_owned(),
         file_path: Some(file.display().to_string()),
         inline_module: None,
+        macro_call: None,
         options: CronOptions::default(),
     }
 }

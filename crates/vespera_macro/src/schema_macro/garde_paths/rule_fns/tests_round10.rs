@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use proc_macro2::Group;
 use rstest::rstest;
 
 use super::tests::{item, names, with_field};
@@ -21,6 +22,11 @@ fn custom_rules(tokens: TokenStream, rules: &mut BTreeSet<String>) {
         }
         custom = matches!(&tree, TokenTree::Ident(ident) if ident == "custom");
     }
+}
+
+/// What the parse answers for the rule `args` on a field of type `ty`.
+pub(super) fn value(args: &TokenStream, ty: &syn::Type, bound: &Bound) -> Option<String> {
+    parsed(args, Some(ty), bound).map(|(value, _)| value.to_string())
 }
 
 /// Every identifier of `tokens`, at any depth.
@@ -173,7 +179,7 @@ fn the_scan_never_answers_what_the_parse_refuses() {
                 checked += 1;
                 if plain_closure(&args, &bound) {
                     scanned += 1;
-                    let value = parsed(&args, 0, &ty, &bound).map(|value| value.to_string());
+                    let value = value(&args, &ty, &bound);
                     assert_eq!(
                         value.as_deref(),
                         Some("& usize"),
@@ -216,7 +222,7 @@ fn rules_from_macro_fragments(
     let item = item(&with_field(""));
     let bound = Bound::of(&item.attrs, &item.fields).unwrap();
     let ty: syn::Type = syn::parse_quote!(usize);
-    let answer = parsed(&args, 0, &ty, &bound).is_some();
+    let answer = value(&args, &ty, &bound).is_some();
     assert_eq!(answer, has_fn, "{args}");
     assert!(!plain_closure(&args, &bound) || answer, "{args}");
     let field: syn::Field = syn::parse_quote!(#[garde(custom(#args))] pub n: usize);
@@ -241,7 +247,7 @@ fn the_scan_trusts_the_body(#[case] rule: &str) {
     let args: TokenStream = rule.parse().unwrap();
     assert!(plain_closure(&args, &bound), "{rule}");
     let ty: syn::Type = syn::parse_quote!(usize);
-    assert!(parsed(&args, 0, &ty, &bound).is_none(), "{rule}");
+    assert!(value(&args, &ty, &bound).is_none(), "{rule}");
 }
 
 /// What only garde's function gives a rule, beyond the round 9 shapes:
@@ -356,69 +362,89 @@ pub(super) fn marked_as(text: &str, take: Take) -> String {
     garde.collect::<Vec<_>>().join(" ")
 }
 
-/// A DTO that forwards (its derive writes functions a DTO of this DTO
-/// names) writes a rule as a closure wherever its derive writes no function
-/// for a path: under an `inner(..)`, where the rule stands in the source or
-/// where `partial` moves it. The closure says the element's type, which is
-/// the source closure's annotation under an `inner(..)` and the DTO's own
-/// field's outside one: that marker asks for the closure (`" &"`), which the
-/// call writes once it knows the field (cycle 2 round 13; the source's text
-/// for the type sent the walker to the module's glob imports).
+/// A DTO that forwards (its derive writes functions a DTO of this DTO names)
+/// names the source's functions by their paths like any other: its derive
+/// writes a function for a path wherever the field shows what the rule takes.
+/// Only where the closure of the source alone says so (a field of an alias'
+/// type) does its marker carry that annotation, for a closure the derive can
+/// read it off again.
 #[test]
-fn a_forwarding_dto_writes_closures_under_inner() {
+fn a_forwarding_dto_repeats_an_annotation_only() {
     let text = r#"#[derive(vespera::Schema)] struct S {
         #[garde(custom(check), length(max = 3), pattern("__vespera_garde_n_9"))]
-        pub n: String,
+        #[garde(inner(custom(|v: &Vec<u8>, _: &()| check(v)), inner(custom(each))))]
+        pub n: Vec<Vec<u8>>,
     }"#;
-    let name = r#"# [garde (custom ("__vespera_garde_n_0") , length (max = 3) , pattern ("__vespera_garde_n_9"))]"#;
-    let closure = r#"# [garde (custom ("__vespera_garde_n_0 &") , length (max = 3) , pattern ("__vespera_garde_n_9"))]"#;
-    assert_eq!(marked_as(text, Take::Named), name);
-    assert_eq!(marked_as(text, Take::Forwarded { wrapped: false }), name);
-    assert_eq!(marked_as(text, Take::Forwarded { wrapped: true }), closure);
+    let named = concat!(
+        r#"# [garde (custom ("__vespera_garde_n_0") , length (max = 3) , pattern ("__vespera_garde_n_9"))] "#,
+        r#"# [garde (inner (custom ("__vespera_garde_n_1") , inner (custom ("__vespera_garde_n_2"))))]"#
+    );
+    assert_eq!(marked_as(text, Take::Named), named);
+    assert_eq!(marked_as(text, Take::Forwarded), named);
 
-    let nested = r"#[derive(vespera::Schema)] struct S {
-        #[garde(inner(custom(|v: &u8, _: &()| check(*v, 1))), custom(all))]
-        pub n: Vec<u8>,
+    let alias = r"#[derive(vespera::Schema)] struct S<T> {
+        #[garde(inner(custom(|v: &u8, _: &()| check(*v, 1)), custom(each)), custom(all))]
+        #[garde(inner(custom(|v: &T, _: &()| check(v))))]
+        pub n: Bytes<T>,
     }";
-    assert_eq!(
-        marked_as(nested, Take::Named),
-        r#"# [garde (inner (custom ("__vespera_garde_n_0")) , custom ("__vespera_garde_n_1"))]"#
-    );
-    assert_eq!(
-        marked_as(nested, Take::Forwarded { wrapped: false }),
-        r#"# [garde (inner (custom (| __vespera_value : & u8 , __vespera_context | { ("__vespera_garde_n_0") (__vespera_value , __vespera_context) })) , custom ("__vespera_garde_n_1 &"))]"#
-    );
-
-    // A generic source's field is the DTO's own field like any other
-    // (round 12; round 11 wrote no closure for it).
-    let generic = "#[derive(vespera::Schema)] struct S<T> { #[garde(custom(check))] pub n: T }";
-    assert_eq!(
-        marked_as(generic, Take::Forwarded { wrapped: true }),
-        r#"# [garde (custom ("__vespera_garde_n_0 &"))]"#
-    );
+    let marked = |value: &str| {
+        format!(
+            "# [garde (inner (custom (\"__vespera_garde_n_0{value}\") , custom (each)) , custom (\"__vespera_garde_n_2\"))] \
+             # [garde (inner (custom (\"__vespera_garde_n_3\")))]"
+        )
+    };
+    assert_eq!(marked_as(alias, Take::Named), marked(""));
+    assert_eq!(marked_as(alias, Take::Forwarded), marked(" & u8"));
 }
 
-/// The closure of a forwarding DTO is a rule its own derive writes a
-/// function for, at any depth, and the marker in it is named like any other.
-#[test]
-fn the_closure_of_a_forwarding_dto_has_a_function() {
-    let text = "#[derive(vespera::Schema)] struct S { #[garde(custom(check))] pub n: String }";
-    let mut source = item(text);
-    assert!(mark_rule_fns(&mut source, text, &[], &[], &|_| {
-        Take::Forwarded { wrapped: true }
+/// Both rules a forwarding DTO writes are ones its own derive writes a
+/// function for, where `partial` moves them too: the path of the source's
+/// function, and the closure over an annotation.
+#[rstest]
+#[case::a_path(
+    "custom(check)",
+    "String",
+    "inner(RULE)",
+    "Option<String>",
+    "& String",
+    false
+)]
+#[case::a_closure(
+    "inner(custom(|v: &u8, _: &()| check(v)))",
+    "Bytes",
+    "RULE",
+    "crate::Bytes",
+    "& u8",
+    true
+)]
+fn the_rules_of_a_forwarding_dto_have_functions(
+    #[case] rule: &str,
+    #[case] ty: &str,
+    #[case] around: &str,
+    #[case] dto_ty: &str,
+    #[case] value: &str,
+    #[case] annotated: bool,
+) {
+    let text = format!("#[derive(vespera::Schema)] struct S {{ #[garde({rule})] pub n: {ty} }}");
+    let mut source = item(&text);
+    assert!(mark_rule_fns(&mut source, &text, &[], &[], &|_| {
+        Take::Forwarded
     }));
     let field = source.fields.iter_mut().next().unwrap();
     let (hidden, n): (syn::Type, syn::Ident) = (syn::parse_quote!(hidden::S), syn::parse_quote!(n));
-    name_rule_fns(&mut field.attrs, &hidden, &n, &quote!(String));
+    name_rule_fns(&mut field.attrs, &hidden, &n);
     let rules = &field.attrs[0].meta.require_list().unwrap().tokens;
-    let dto = format!("struct Dto {{ #[garde(inner({rules}))] pub n: Option<String> }}");
+    let rules = around.replace("RULE", &rules.to_string());
+    let dto = format!("struct Dto {{ #[garde({rules})] pub n: {dto_ty} }}");
     assert!(
-        dto.contains("(< hidden :: S > :: __vespera_garde_n_0)"),
+        dto.contains("< hidden :: S > :: __vespera_garde_n_0"),
         "{dto}"
     );
     let item = item(&dto);
     let fns = rule_fns(&item.attrs, &item.fields);
     assert_eq!(fns.len(), 1, "{dto}");
-    assert!(fns[0].nested);
-    assert_eq!(fns[0].value.to_string(), "& String");
+    assert_eq!(
+        (&*fns[0].value.to_string(), fns[0].annotated),
+        (value, annotated)
+    );
 }

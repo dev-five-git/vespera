@@ -17,8 +17,8 @@ pub(super) enum Counter {
     MergeParse,
     /// An OpenAPI document (or cache) serialised to text.
     SpecSerialize,
-    /// A full FNV content-hash pass over a spec text.
-    FnvPass,
+    /// A full content-hash pass over a spec text.
+    SpecHash,
     /// A whole file read into memory.
     FileRead,
     /// A file compared with content about to be written.
@@ -42,7 +42,7 @@ const NAMES: [&str; 12] = [
     "merge_resolve",
     "merge_parse",
     "spec_serialize",
-    "fnv_pass",
+    "spec_hash",
     "file_read",
     "file_compare",
     "file_write",

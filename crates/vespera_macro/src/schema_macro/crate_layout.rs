@@ -12,16 +12,23 @@
 use std::path::{Path, PathBuf};
 
 use super::file_cache;
-use lib_mod::lib_declares_mod;
+use super::module_scope::declares_sibling_file as lib_declares_mod;
 /// The call-site file, pinned while the compiler cannot be asked.
 mod call_site;
 #[cfg(test)]
 pub use call_site::test_call_site;
-pub use call_site::{CallSitePin, call_site_file, install_call_site, pin_call_site};
-/// The memoised `mod` declarations of the library root.
-mod lib_mod;
+pub use call_site::{
+    CallSite, CallSitePin, Told, call_site_file, expansion_site, install_call_site, item_position,
+    name_in_macro, pin_call_site, place_at, place_of_call, written_elsewhere,
+};
+/// The layout of the current macro invocation, kept with its call site.
+mod current;
+pub use current::{crate_layout, install_layout};
+/// The module of each file, kept per layout.
+mod placed;
+use crate::cargo_bins::is_built_bin_entry;
 pub(super) use crate::cargo_bins::path_key;
-use crate::cargo_bins::{is_built_bin_entry, same_path};
+pub use crate::cargo_bins::same_path;
 
 /// [`CrateLayout`]: a shared, pre-hashed handle.
 mod handle;
@@ -35,14 +42,8 @@ impl CrateLayout {
             || relative_to(file, &self.module_dir).is_some()
     }
 
-    /// The absolute module path (`["crate", ..]`) of the source `file`:
-    /// a crate root is `crate`; a file the module tree loads through a
-    /// `#[path = ".."]` declaration is the module declaring it
-    /// ([`super::module_scope::declared_module_of`]); any other file is
-    /// named by its path below [`Self::module_dir`] (`a/b.rs` / `a/b/mod.rs`
-    /// -> `crate::a::b`). A file outside the module directory the tree does
-    /// not load maps to `crate`.
-    pub fn module_path_of(&self, file: &Path) -> Vec<String> {
+    /// [`Self::module_path_of`], worked out (its caller keeps the answer).
+    fn find_module_of(&self, file: &Path) -> Vec<String> {
         if self.roots.iter().any(|root| same_path(root, file)) {
             return vec!["crate".to_string()];
         }
@@ -50,7 +51,7 @@ impl CrateLayout {
         super::module_scope::declared_module_of(self, file, &disk).unwrap_or(disk)
     }
 
-    /// [`Self::module_path_of`] from the file's place on disk alone.
+    /// [`Self::find_module_of`] from the file's place on disk alone.
     fn disk_module_path_of(&self, file: &Path) -> Vec<String> {
         let mut segments = vec!["crate".to_string()];
         let Some(relative) = relative_to(file, &self.module_dir) else {
@@ -75,8 +76,7 @@ impl CrateLayout {
         // A `src/bin/` file is a binary's root only in the build of that binary
         // (`CARGO_BIN_NAME`): in a library it is a module when `mod bin;`
         // declares it, so its module path is `crate::bin::..` (R27-SM1-L3).
-        let bin_target = crate_var("CARGO_BIN_NAME");
-        let is_bin = |target: &str| bin_target.as_deref() == Some(target);
+        let is_bin = |target: &str| self.bin.as_deref() == Some(target);
         let is_root = root_rules
             && match names.as_slice() {
                 // `src/main.rs` is a root unless the library declares it as a
@@ -84,7 +84,7 @@ impl CrateLayout {
                 [file] => {
                     *file == "lib.rs"
                         || (*file == "main.rs"
-                            && (bin_target.is_some()
+                            && (self.bin.is_some()
                                 || !lib_declares_mod(&self.module_dir.join("lib.rs"), "main")))
                 }
                 [bin, file] => {
@@ -111,51 +111,6 @@ impl CrateLayout {
         }
         segments
     }
-}
-
-/// The layout of the crate the current macro invocation compiles.
-///
-/// Memoised (one `schema_type!` asks ~100 times; each computation reads the
-/// current directory and probes target roots), keyed by every input of
-/// [`layout_for`]: per macro invocation (epoch), or for the whole process
-/// when the sources cannot change (`file_cache::sources_stable`: inside rustc
-/// the files it probes, the compiler arguments and the environment are fixed).
-/// Every call-site file of the crate has its own entry.
-pub fn crate_layout() -> Option<CrateLayout> {
-    type Key = (String, Option<PathBuf>, Option<String>, Option<String>);
-    type Memo = (u64, std::collections::HashMap<Key, CrateLayout>);
-    thread_local! {
-        static MEMO: std::cell::RefCell<Memo> =
-            std::cell::RefCell::new((0, std::collections::HashMap::new()));
-    }
-    file_cache::profile::bump(file_cache::profile::Counter::CrateLayout);
-    let manifest_dir = file_cache::get_manifest_dir()?;
-    let call_site = call_site_file();
-    let key: Key = (
-        manifest_dir,
-        call_site,
-        crate_var("CARGO_BIN_NAME"),
-        crate_var("CARGO_CRATE_NAME"),
-    );
-    // `u64::MAX` is no epoch: a stable process keeps one generation.
-    let generation = if file_cache::sources_stable() {
-        u64::MAX
-    } else {
-        file_cache::current_epoch()
-    };
-    let hit = MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        if memo.0 != generation {
-            *memo = (generation, std::collections::HashMap::new());
-        }
-        memo.1.get(&key).cloned()
-    });
-    if let Some(layout) = hit {
-        return Some(layout);
-    }
-    let layout = layout_for(Path::new(&key.0), key.1.as_deref());
-    MEMO.with(|memo| memo.borrow_mut().1.insert(key, layout.clone()));
-    Some(layout)
 }
 
 /// The layout for a crate in `manifest_dir` whose macro call site is
@@ -234,12 +189,13 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
 /// input), when that root's directory holds the call site: the same rule
 /// `vespera_impl::cron_discovery` uses for `vespera!` call sites.
 fn compiler_root_layout(call_site: &Path) -> Option<CrateLayout> {
-    let root = crate::env_access::compiler_args()
-        .iter()
-        .map(PathBuf::from)
+    let args = crate::env_access::compiler_args();
+    let mut inputs = args.iter().map(Path::new);
+    let root = inputs
         .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && file_cache::is_file(arg))?;
-    let module_dir = root.parent()?.to_path_buf();
-    relative_to(call_site, &module_dir)?;
+    let module_dir = root.parent()?;
+    relative_to(call_site, module_dir)?;
+    let (module_dir, root) = (module_dir.to_path_buf(), root.to_path_buf());
     Some(CrateLayout::new(module_dir, vec![root]))
 }
 
@@ -362,30 +318,6 @@ mod tests {
         "examples/demo.rs",
         "benches/speed.rs",
     ];
-
-    /// The layout memo lives for one invocation, or for the whole process
-    /// when the sources are stable (inside rustc nothing it probes changes).
-    #[test]
-    fn layout_memo_lives_per_epoch_or_per_stable_process() {
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
-        let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
-        let roots = || {
-            file_cache::bump_epoch();
-            crate_layout().unwrap().roots.len()
-        };
-        assert_eq!(roots(), 2, "lib.rs and main.rs");
-        std::fs::write(dir.path().join("src/lib.rs"), "mod main;").unwrap();
-        assert_eq!(roots(), 1, "a new invocation probes again");
-        let _args = crate::env_access::test_env::set_var(
-            crate::env_access::COMPILER_ARGS_KEY,
-            "rustc\n--crate-name\napp",
-        );
-        assert_eq!(roots(), 1);
-        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
-        assert_eq!(roots(), 1, "stable sources: the process keeps it");
-    }
 
     fn temp_crate() -> TempDir {
         let dir = TempDir::new().unwrap();
@@ -915,6 +847,7 @@ mod tests {
     #[case::inline_body("pub mod main { pub struct X; }", "crate")]
     #[case::other_path("#[path = \"other.rs\"] pub mod main;", "crate")]
     #[case::own_path("#[path = \"main.rs\"] pub mod main;", "crate::main")]
+    #[case::other_cfg_attr_path("#[cfg_attr(all(), path = \"other.rs\")] pub mod main;", "crate")]
     fn library_declared_main_module(#[case] lib: &str, #[case] module: &str) {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();

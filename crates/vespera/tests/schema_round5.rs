@@ -50,6 +50,28 @@ pub struct Tree {
     pub children: Vec<Self>,
 }
 
+/// Names a type by its `$crate` path, which no text of the crate can spell.
+macro_rules! shelf {
+    ($name:ident) => {
+        #[derive(Serialize, Deserialize, Clone, Schema)]
+        pub struct $name {
+            pub items: Vec<$crate::Item>,
+        }
+    };
+}
+shelf!(Shelf);
+
+#[test]
+fn a_dollar_crate_path_is_documented() {
+    let shelf = Shelf {
+        items: vec![Item { id: 1 }],
+    };
+    assert_eq!(shelf.items.len(), 1);
+    let schema = vespera::serde_json::to_value(vespera::schema!(Shelf)).expect("serializes");
+    let item = &schema["properties"]["items"]["items"];
+    assert_eq!(item["$ref"], "#/components/schemas/Item", "{schema}");
+}
+
 #[test]
 fn derived_schemas_compile_and_document_their_fields() {
     let skipped = WithSkipped {

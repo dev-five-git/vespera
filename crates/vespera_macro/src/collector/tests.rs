@@ -826,6 +826,7 @@ fn stored_inline_module_route_is_a_compile_error() {
     crate::schema_macro::file_cache::bump_epoch();
     let storage = [StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: "list".to_string(),
         method: Some("get".to_string()),
         custom_path: None,
@@ -976,7 +977,7 @@ fn cfg_gated_path_loaded_route_file_in_subdirectory_is_called_through_its_declar
     );
 }
 
-/// [`stored_test_only_routes`] with the verdicts `record_test_only_routes`
+/// [`twins::stored_test_only_routes`] with the verdicts `record_stored_test_only_routes`
 /// takes for the stored routes of a file (`file_test_only` for the whole file).
 fn test_only_of(
     file_path: &str,
@@ -986,7 +987,7 @@ fn test_only_of(
 ) -> Vec<crate::metadata::TestOnlyRoute> {
     let verdicts: Vec<bool> = stored_routes
         .iter()
-        .map(|stored| file_test_only || stored_is_test_only(defs, stored))
+        .map(|stored| file_test_only || twins::stored_is_test_only(defs, stored))
         .collect();
-    stored_test_only_routes(file_path, stored_routes, &verdicts)
+    twins::stored_test_only_routes(file_path, stored_routes, &verdicts)
 }

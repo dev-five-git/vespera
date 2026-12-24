@@ -9,11 +9,10 @@ use super::inline_modules::module_items;
 use super::names::AliasNames;
 use super::{
     DefinitionKey, FileRef, Import, MAX_ALIAS_DEPTH, NextScope, Path, ReturnType, Scope, Type,
-    alias_candidate, alias_qualifier, definition_key, find_alias, fn_module, glob_parents,
-    import_kind, is_external_path, source_key,
+    alias_candidate, alias_qualifier, declares_fn, definition_key, find_alias, fn_module,
+    glob_parents, import_kind, is_external_path, source_key,
 };
 use crate::{
-    collector::test_scope::attrs_test_only,
     parser::schema::{
         const_argument_exprs, is_builtin_openapi_type, substitute_const_type, substitute_type,
     },
@@ -262,18 +261,11 @@ pub fn expand_return_type_alias_in(
 /// module declares a non-test fn of that name, else the module [`fn_module`]
 /// finds by name.
 fn handler_module(items: &[syn::Item], handler: &str, at: Option<&[String]>) -> Vec<String> {
-    at.filter(|path| {
-        module_items(items, path).is_some_and(|inner| {
-            inner.iter().any(|item| {
-                matches!(item, syn::Item::Fn(function)
-                    if !attrs_test_only(&function.attrs) && ident_is(&function.sig.ident, handler))
-            })
-        })
-    })
-    .map_or_else(
-        || fn_module(items, handler).unwrap_or_default(),
-        <[String]>::to_vec,
-    )
+    at.filter(|path| module_items(items, path).is_some_and(|inner| declares_fn(inner, handler)))
+        .map_or_else(
+            || fn_module(items, handler).unwrap_or_default(),
+            <[String]>::to_vec,
+        )
 }
 
 /// Renames the bare type paths `from[i]` (one segment, no arguments) in `ty`

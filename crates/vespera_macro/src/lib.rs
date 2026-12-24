@@ -71,6 +71,7 @@ mod schema_assertions;
 mod schema_impl;
 mod schema_macro;
 mod security;
+mod source_tokens;
 mod trust;
 mod vespera_impl;
 
@@ -154,7 +155,9 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
     schema_macro::file_cache::bump_epoch();
 
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
-    let (metadata, expanded) = schema_impl::process_derive_schema(&input);
+    let span = input.ident.span();
+    schema_macro::crate_layout::place_at(span, || quote::ToTokens::to_token_stream(&input));
+    let (metadata, expanded) = schema_impl::derive_schema(input);
     let Some(metadata) = metadata else {
         return TokenStream::from(expanded);
     };
@@ -166,7 +169,6 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
     // silent last-write-wins overwrite that would hide a schema from the
     // generated `openapi.json`.
     if schema_impl::register_schema(name.clone(), metadata).is_err() {
-        let span = input.ident.span();
         // The derive's other output (the `garde::Validate` impl, the
         // `Schema` marker, the leaf assertions) stays: without it every
         // later `Validated<T>` / `T: Schema` use adds a cascade of
@@ -281,7 +283,9 @@ pub fn schema(input: TokenStream) -> TokenStream {
         schema_macro::file_cache::profile::time(schema_macro::file_cache::profile::Macro::Schema);
     schema_macro::file_cache::bump_epoch();
 
+    let tokens = input.clone();
     let input = syn::parse_macro_input!(input as schema_macro::SchemaInput);
+    schema_macro::crate_layout::place_at(input.first_span(), || tokens.into());
 
     let storage = schema_impl::current_crate_schemas();
 
@@ -360,7 +364,14 @@ pub fn schema_type(input: TokenStream) -> TokenStream {
     );
     schema_macro::file_cache::bump_epoch();
 
-    let input = syn::parse_macro_input!(input as schema_macro::SchemaTypeInput);
+    let tokens = input.clone();
+    let mut input = syn::parse_macro_input!(input as schema_macro::SchemaTypeInput);
+    let name = input.new_type.span();
+    let told = schema_macro::crate_layout::place_at(name, || tokens.into());
+    if let schema_macro::crate_layout::Told::Token(given) = told {
+        // The derive on the type asks where its name stands.
+        input.new_type.set_span(name.located_at(given));
+    }
     let ignore_schema = input.ignore_schema;
 
     let (tokens, generated_metadata) = {

@@ -10,15 +10,18 @@ use vespera_core::{
 };
 
 use super::*;
-use crate::parser::parameters::parse_function_parameter;
+use crate::parser::{
+    parameters::parse_function_parameter, schema::request_view::with_request_view,
+};
 
 /// `(name, required, style, explode)` of every query parameter.
 type ParamShape = (String, Option<bool>, Option<ParameterStyle>, Option<bool>);
 
 fn query_shapes(ty: &str, defs: &[(&'static str, &'static str)]) -> Vec<ParamShape> {
     let struct_definitions: HashMap<&str, &str> = defs.iter().copied().collect();
+    let known_schemas: HashSet<&str> = struct_definitions.keys().copied().collect();
     let ty: Type = syn::parse_str(ty).unwrap();
-    parse_query_struct_to_parameters(&ty, &HashSet::new(), &struct_definitions)
+    parse_query_struct_to_parameters(&ty, &known_schemas, &struct_definitions)
         .unwrap_or_default()
         .into_iter()
         .map(|p| (p.name, p.required, p.style, p.explode))
@@ -94,6 +97,51 @@ fn array_shape(name: &str, required: bool) -> ParamShape {
         ("Page", r"pub struct Page { pub page: u32 }"),
     ],
     vec![shape("page", false)]
+)]
+// serde reads through the pointers, to the members of a flattened one too.
+#[case::flatten_reads_through_pointers(
+    "Box<Q>",
+    vec![
+        ("Q", r"pub struct Q { #[serde(flatten)] pub page: Box<Page>, #[serde(flatten)] pub sort: Box<Option<Sort>> }"),
+        ("Page", r"pub struct Page { pub page: u32 }"),
+        ("Sort", r"pub struct Sort { pub by: String }"),
+    ],
+    vec![shape("page", true), shape("by", false)]
+)]
+#[case::flatten_reads_as_its_value_type(
+    "Q",
+    vec![
+        ("Q", r"pub struct Q { #[serde(flatten)] #[schema(value_type = Option<Page>)] pub page: Any }"),
+        ("Page", r"pub struct Page { pub page: u32 }"),
+    ],
+    vec![shape("page", false)]
+)]
+// An absent key is `None` for whatever serde reads as an `Option`: behind a
+// pointer, as the field of a transparent struct, as the type another is read
+// from. A plain newtype asks for its value first, a custom function for the key.
+#[case::absent_is_none_for_what_reads_as_an_option(
+    "Q",
+    vec![
+        ("Q", r#"pub struct Q {
+            pub boxed: Box<Option<u32>>, pub shown: Shown, pub read: Read, pub plain: Plain,
+            #[serde(deserialize_with = "f")] pub custom: Box<Option<u32>>,
+        }"#),
+        ("Shown", r"#[serde(transparent)] pub struct Shown { pub text: Option<String> }"),
+        ("Read", r#"#[serde(from = "Option<u8>")] pub struct Read { pub value: u8 }"#),
+        ("Plain", r"pub struct Plain(Option<String>);"),
+    ],
+    vec![
+        shape("boxed", false), shape("shown", false), shape("read", false),
+        shape("plain", true), shape("custom", true),
+    ]
+)]
+#[case::transparent_reads_its_value_type(
+    "Q",
+    vec![
+        ("Q", r"#[serde(transparent)] pub struct Q { #[schema(value_type = Page)] pub page: Any }"),
+        ("Page", r"pub struct Page { pub page: u32 }"),
+    ],
+    vec![shape("page", true)]
 )]
 #[case::flatten_unknown_type_is_left_out(
     "Q",
@@ -653,4 +701,90 @@ fn nested_field_inlines_its_own_struct_beside_a_colliding_component_name(#[case]
     let schema = serde_json::to_value(&parameters[0].schema).unwrap();
     assert!(schema.pointer("/properties/page").is_some(), "{schema}");
     assert!(schema.pointer("/properties/title").is_none(), "{schema}");
+}
+
+/// Which keys a flattened enum reads depends on its variant: one parameter named
+/// after the field holds them, as for a `Query<Enum>` (the properties of an
+/// exploded object are keys of the query string). Without it a request made of
+/// the documented parameters was always refused. A map has no key to name, and
+/// a struct whose keys the own fields shadow adds none.
+#[rstest::rstest]
+#[case::tagged("sel: Sel", &[("sel", true)])]
+#[case::may_be_absent("sel: Box<Option<Sel>>", &[("sel", false)])]
+#[case::read_from_another("sel: Read", &[("sel", true)])]
+#[case::inside_a_struct("by: By", &[("by", true), ("limit", false)])]
+#[case::inside_an_absent_struct("by: Option<By>", &[("by", false), ("limit", false)])]
+#[case::a_map("rest: HashMap<String, String>", &[])]
+#[case::a_shadowed_struct("own: Shadowed", &[])]
+fn a_flattened_enum_is_one_parameter(#[case] member: &str, #[case] expected: &[(&str, bool)]) {
+    let query = format!("struct Q {{ q: Option<String>, #[serde(flatten)] {member} }}");
+    let definitions = HashMap::from([
+        ("Q", query.as_str()),
+        (
+            "Sel",
+            r#"#[serde(tag = "kind")] enum Sel { Id { id: String }, All }"#,
+        ),
+        ("Read", r#"#[serde(from = "Sel")] struct Read(String);"#),
+        (
+            "By",
+            "struct By { #[serde(flatten)] by: Sel, limit: Option<String> }",
+        ),
+        ("Shadowed", "struct Shadowed { q: String }"),
+    ]);
+    let known_schemas: HashSet<&str> = definitions.keys().copied().collect();
+    let ty: Type = syn::parse_str("Q").unwrap();
+    let parameters =
+        parse_query_struct_to_parameters(&ty, &known_schemas, &definitions).unwrap_or_default();
+    let found: Vec<(&str, bool)> = parameters
+        .iter()
+        .skip(1)
+        .map(|parameter| (parameter.name.as_str(), parameter.required.unwrap()))
+        .collect();
+    assert_eq!((parameters[0].name.as_str(), &*found), ("q", expected));
+    for parameter in &parameters {
+        let of_the_enum = ["sel", "by"].contains(&parameter.name.as_str());
+        let schema = serde_json::to_value(&parameter.schema).unwrap();
+        assert_eq!(schema["$ref"] == "#/components/schemas/Sel", of_the_enum);
+    }
+}
+
+/// serde hands the values of a flattened struct over as strings, so a field it
+/// reads from one keeps its own schema: an enum of the crate whose values are
+/// strings too, whose values the document lost. Any other field is a string.
+#[rstest::rstest]
+#[case::string("Option<String>", true)]
+#[case::string_enum("Sort", true)]
+#[case::optional_enum("Option<Sort>", true)]
+#[case::boxed_enum("Box<Sort>", true)]
+#[case::many("Vec<Sort>", false)]
+#[case::number_enum("Level", false)]
+#[case::tagged_enum("Tagged", false)]
+#[case::number("u32", false)]
+#[case::pair("(u8, u8)", false)]
+fn a_flattened_field_read_from_a_string_keeps_its_schema(#[case] ty: &str, #[case] kept: bool) {
+    let page = format!("struct Page {{ sort: {ty} }}");
+    let definitions = HashMap::from([
+        ("Q", "struct Q { #[serde(flatten)] page: Page }"),
+        ("Page", page.as_str()),
+        ("Sort", "enum Sort { Asc, Desc }"),
+        (
+            "Level",
+            r#"#[serde(try_from = "u8")] enum Level { Low, High }"#,
+        ),
+        ("Tagged", r#"#[serde(tag = "t")] enum Tagged { A, B }"#),
+    ]);
+    let known_schemas: HashSet<&str> = definitions.keys().copied().collect();
+    // In the request view, as `operation.rs` reads the arguments of a handler.
+    let schema_of = |root: &str| {
+        let ty: Type = syn::parse_str(root).unwrap();
+        let parameters = with_request_view(|| {
+            parse_query_struct_to_parameters(&ty, &known_schemas, &definitions).unwrap()
+        });
+        assert_eq!((parameters.len(), parameters[0].name.as_str()), (1, "sort"));
+        serde_json::to_value(&parameters[0].schema).unwrap()
+    };
+    let (own, flattened) = (schema_of("Page"), schema_of("Q"));
+    let string = serde_json::json!({ "type": "string" });
+    assert_eq!(flattened, if kept { own.clone() } else { string });
+    assert_eq!(flattened == own, kept);
 }

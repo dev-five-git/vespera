@@ -7,10 +7,10 @@ expression: rendered
 ---
 #[doc(hidden)]
 #[allow(non_snake_case, clippy::ref_option)]
-fn __vespera_Dto_x_ser<__S: serde::Serializer>(
+pub(crate) fn __vespera_Dto_x_ser<__S: serde::Serializer>(
     value: &Option<T>,
     serializer: __S,
-) -> Result<__S::Ok, __S::Error> {
+) -> ::core::result::Result<__S::Ok, __S::Error> {
     match value {
         Some(inner) => s(inner, serializer),
         None => serializer.serialize_none(),
@@ -18,8 +18,8 @@ fn __vespera_Dto_x_ser<__S: serde::Serializer>(
 }
 #[doc(hidden)]
 #[allow(non_snake_case)]
-fn __vespera_Dto_x_de<'de, __D: serde::Deserializer<'de>>(
+pub(crate) fn __vespera_Dto_x_de<'de, __D: serde::Deserializer<'de>>(
     deserializer: __D,
-) -> Result<Option<T>, __D::Error> {
+) -> ::core::result::Result<Option<T>, __D::Error> {
     d(deserializer).map(Some)
 }

@@ -2,59 +2,30 @@
 //! `schema_assertions`).
 
 use std::borrow::Cow;
-use std::cell::{LazyCell, RefCell};
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use proc_macro2::LineColumn;
 use syn::Type;
 use syn::visit::Visit;
-use syn::visit_mut::{self, VisitMut};
 
-use crate::parser::schema::rewrite_attribute_types;
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
-#[cfg(test)]
-use crate::schema_macro::file_cache;
 use crate::schema_macro::is_crate_local_root;
-use use_tree::{chain, crate_rooted, derives_schema, flatten_use_tree, module_of};
+use crate::schema_macro::module_scope::Alias;
+use use_tree::{crate_rooted, derives_schema, flatten_use_tree};
 
 /// The derived item the call-site file is read for: its name and, when the
 /// compiler gives one, the position of its name in the file. The position tells
 /// it apart from a same-named item of another module (R99-S-1); without one, a
 /// name declared in two modules is ambiguous and applies no alias.
-#[derive(Clone)]
-pub(super) struct DeriveSite {
+struct DeriveSite {
     name: String,
     at: Option<LineColumn>,
 }
 
-impl DeriveSite {
-    /// The site of the derive input `ident`, at its position in its file.
-    pub(super) fn of(ident: &syn::Ident) -> Self {
-        Self {
-            name: ident.to_string(),
-            at: Some(ident.span().start()),
-        }
-    }
-
-    /// A site known by its name alone (no position). Only the tests name a
-    /// derive without its position: the expansion always has one.
-    #[cfg(test)]
-    pub(super) fn named(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-            at: None,
-        }
-    }
-}
-
-/// The bare names the call-site file imports from serde_json / SeaORM (see
-/// [`BareNames`]), read on first use (a derive without a bare leaf reads no file).
-pub(super) type BareImports = LazyCell<BareNames, Box<dyn FnOnce() -> BareNames>>;
-
 /// Which bare leaf names the call-site file binds to serde_json / SeaORM items.
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct BareNames {
     /// `Map` (serde_json's object map).
     pub(super) map: bool,
@@ -62,59 +33,24 @@ pub(super) struct BareNames {
     pub(super) json_value: bool,
 }
 
-/// The lazy [`BareImports`] of the derive of `ident`: only the bindings visible
-/// in the module that declares it count (see [`UseCollector::visible_bindings`]).
-pub(super) fn bare_imports(site: DeriveSite) -> BareImports {
-    LazyCell::new(Box::new(move || call_site_bare_names(&site)))
-}
-
-/// The call-site file's crate aliases: `(alias, crate)` for every
-/// `use x::crate_name as alias;` / `extern crate crate_name as alias;` that
-/// binds a serde_json or an `--extern` crate (read on first use, like
-/// [`BareImports`]).
-pub(super) type CrateAliasImport = LazyCell<Vec<(String, String)>, AliasReader>;
-
-/// How a [`CrateAliasImport`] reads the call-site file (boxed: the tests hand it a captured list).
-type AliasReader = Box<dyn FnOnce() -> Vec<(String, String)>>;
-
-/// The lazy [`CrateAliasImport`] of the derive of `ident`. A generic parameter of the derived
-/// item named like an alias shadows it (`struct Holder<Text> { t: Text }` with
-/// `use std::ffi::OsString as Text;`), so that alias is left out (R96-M4-L1). The
-/// aliases are those visible in the module declaring `ident` (R97-MR4-M1).
-pub(super) fn crate_alias_import(generics: &HashSet<String>, site: DeriveSite) -> CrateAliasImport {
-    let generics = generics.clone();
-    LazyCell::new(Box::new(move || {
-        drop_generic_aliases(call_site_crate_aliases(Some(&site)), &generics)
-    }) as AliasReader)
-}
-
-/// `aliases` without the ones named like one of the `generics`.
-fn drop_generic_aliases(
-    mut aliases: Vec<(String, String)>,
-    generics: &HashSet<String>,
-) -> Vec<(String, String)> {
-    aliases.retain(|(alias, _)| !generics.contains(alias));
-    aliases
-}
-
 /// `leaf` with its root segment replaced by the crate it aliases in the
 /// call-site file (`sj::Map` with `use vespera::serde_json as sj;` becomes
 /// `vespera::serde_json::Map`), so the leaf classifiers see the crate. A bare
 /// crate alias, an unaliased root and a non-path type come back unchanged; a
 /// bare `std` / `core` item alias expands (see [`resolve_root`]).
-pub(super) fn through_crate_alias(leaf: &Type, aliases: &[(String, String)]) -> Type {
+pub(super) fn through_crate_alias<'t>(
+    leaf: &'t Type,
+    aliases: &[(String, String)],
+) -> Cow<'t, Type> {
     let Type::Path(type_path) = leaf else {
-        return leaf.clone();
+        return Cow::Borrowed(leaf);
     };
-    resolve_root(&type_path.path, aliases).map_or_else(
-        || leaf.clone(),
-        |path| {
-            Type::Path(syn::TypePath {
-                path,
-                ..type_path.clone()
-            })
-        },
-    )
+    resolve_root(&type_path.path, aliases).map_or(Cow::Borrowed(leaf), |path| {
+        Cow::Owned(Type::Path(syn::TypePath {
+            path,
+            ..type_path.clone()
+        }))
+    })
 }
 
 /// `path` with its root segment replaced by the crate `aliases` names for it;
@@ -122,11 +58,11 @@ pub(super) fn through_crate_alias(leaf: &Type, aliases: &[(String, String)]) -> 
 /// the alias names a `std` / `core` item (`use std::collections::HashMap as
 /// Map;` makes a bare `Map` the item); a bare crate alias (`sj`) stays.
 pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Option<syn::Path> {
+    // Most files have no alias at all: the root is not even spelled then.
     let segments = &path.segments;
-    let root = segments.first()?;
-    let (_, target) = aliases
-        .iter()
-        .find(|(alias, _)| root.ident == alias.as_str())?;
+    let root = segments.first().filter(|_| !aliases.is_empty())?;
+    let name = root.ident.to_string();
+    let (_, target) = aliases.iter().find(|(alias, _)| *alias == name)?;
     if segments.len() < 2 && !is_std_item_path(target) {
         return None;
     }
@@ -152,21 +88,6 @@ pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Op
 /// not a bare crate name such as `std` or `serde_json`).
 fn is_std_item_path(target: &str) -> bool {
     target.contains("::") && (target.starts_with("std::") || target.starts_with("core::"))
-}
-
-/// `ty` with every root that aliases a `std` / `core` item rewritten to that
-/// item's path, so the leaf walker and the builtin / phantom checks read the
-/// std type (`Map<String, u8>` with `use std::collections::HashMap as Map;`
-/// is walked as `HashMap<String, u8>`). Crate aliases stay as written.
-pub(super) fn expand_std_aliases(ty: &Type, aliases: &[(String, String)]) -> Type {
-    let std_items: Vec<(String, String)> = aliases
-        .iter()
-        .filter(|(_, target)| is_std_item_path(target))
-        .cloned()
-        .collect();
-    let mut expanded = ty.clone();
-    AliasRewriter(&std_items).visit_type_mut(&mut expanded);
-    expanded
 }
 
 /// The identifier of one `::`-separated part of an alias target. A raw use
@@ -232,206 +153,13 @@ fn call_site_path_with(
     aliases: impl FnOnce() -> Rc<[(String, String)]>,
 ) -> Cow<'_, syn::Path> {
     // The text of a stored derive item was resolved in its own module when it
-    // derived (`resolve_file_aliases`), wherever the `vespera!` call sits, so no
+    // derived (`ItemSite::name_the_files_items`), wherever the `vespera!` call sits, so no
     // call-site alias applies to it. Matching the item by its name instead would
     // lend a same-named item's aliases to another file's text (R100-SCOPE-3).
     if DECLARING_ITEM.with(|current| current.borrow().is_some()) {
         return Cow::Borrowed(path);
     }
     resolve_path_with(path, &aliases())
-}
-
-/// `input` with every type path whose root the file at `file` aliases rewritten
-/// to the crate (or `std` item) it names. The derive stores the item's text and
-/// the `vespera!` expansion parses it in whichever file that is, so its paths
-/// must already name what the declaring file meant (R82-P4-L1).
-pub fn resolve_file_aliases(input: &mut syn::DeriveInput, file: Option<&Path>) {
-    // A type parameter of the derived item shadows a file alias of its name
-    // (`struct Holder<Map> { m: Map }`), so that `Map` is not rewritten (R95-MR4-L1).
-    let params: Vec<String> = input
-        .generics
-        .type_params()
-        .map(|param| param.ident.to_string())
-        .collect();
-    // Only the aliases visible where the derived item is declared apply (R97-MR4-M1).
-    let collector = memoized_collector(file);
-    let scopes = collector.scopes_of(&DeriveSite::of(&input.ident));
-    let mut aliases = collector.crate_aliases(scopes.as_deref());
-    aliases.retain(|(alias, _)| !params.contains(alias));
-    let mut rewriter = AliasRewriter(&aliases);
-    rewriter.visit_derive_input_mut(input);
-    // A bare `Map` that the derive's own module imports from serde_json is stored
-    // as the full `vespera::serde_json::Map`, so the conversion reads an object
-    // whatever crate-wide component is named `Map` (R100-SCOPE-1). A bare
-    // `JsonValue` is stored as the path its module imports it from (R101-SCOPE-3).
-    if let Some(scopes) = scopes.as_deref() {
-        for (bare, target) in bare_targets(&collector, scopes) {
-            let mut rewriter = bare_map::BareRewriter {
-                params: &params,
-                bare: &bare,
-                target: &target,
-            };
-            rewriter.visit_derive_input_mut(input);
-        }
-    }
-}
-
-/// The bare names the derive's `scopes` read as an exempt serde_json / SeaORM item,
-/// each with the full path it stands for: the bare `Map` (`binds_bare_map`), the bare
-/// `JsonValue` (`bare_json_value_target`), and the renamed spellings of those items
-/// (`use serde_json::Map as M;`, see `UseCollector::renamed_exempt_leaves`). The derive's
-/// text is rewritten with them ([`resolve_file_aliases`]), so the leaf classifiers see
-/// the full path whatever the module's binding is called.
-fn bare_targets(collector: &UseCollector, scopes: &[Vec<String>]) -> Vec<(String, syn::Path)> {
-    // A refused name keeps its spelling: the rewritten path would no longer name the
-    // inherited or undecided item the refusal is about.
-    let refused = unrewritten_names(collector, scopes);
-    let mut targets = Vec::new();
-    if collector.binds_bare_map(scopes) {
-        targets.push((
-            "Map".to_owned(),
-            syn::parse_quote!(vespera::serde_json::Map),
-        ));
-    }
-    if let Some(json_value) = collector.bare_json_value_target(scopes) {
-        targets.push(("JsonValue".to_owned(), json_value));
-    }
-    targets.extend(collector.renamed_exempt_leaves(scopes));
-    targets.retain(|(name, _)| !refused.contains(name));
-    targets
-}
-
-/// The names [`bare_targets`] leaves as written: the names the derive's `scopes` refuse
-/// (an ancestor's glob inherits them, `inherited_aliases`, or a `#[cfg]` leaves them
-/// undecided, `undecided_glob_names`, as `inherited_names` reads them), and the renamed
-/// names a `#[cfg]` leaves undecided (`undecided_renamed_names`).
-fn unrewritten_names(collector: &UseCollector, scopes: &[Vec<String>]) -> Rc<HashSet<String>> {
-    collector
-        .memo
-        .unrewritten(scopes, || unrewritten_names_uncached(collector, scopes))
-}
-
-/// [`unrewritten_names`] without the memo.
-fn unrewritten_names_uncached(collector: &UseCollector, scopes: &[Vec<String>]) -> HashSet<String> {
-    let mut names: HashSet<String> = collector
-        .undecided_glob_names(scopes)
-        .into_iter()
-        .map(|inherited| inherited.name)
-        .collect();
-    names.extend(collector.undecided_renamed_names(scopes));
-    let inherited = scopes.last().map_or_else(Vec::new, |deepest| {
-        collector.inherited_aliases(module_of(deepest))
-    });
-    names.extend(inherited.into_iter().map(|found| found.name));
-    names
-}
-
-/// `ty` with the bare names of the derive `site` in the file at `file` rewritten to the
-/// paths [`resolve_file_aliases`] gives them, the type parameters `params` shadowing a name
-/// of their own. The derive classifies a field by this type, as the stored derive text
-/// reads it.
-#[cfg(test)]
-pub(super) fn resolve_bare_leaf(
-    ty: &Type,
-    file: Option<&Path>,
-    params: &[String],
-    site: &DeriveSite,
-) -> Type {
-    FieldResolver::new(file.map(Path::to_path_buf), params.to_vec(), site.clone()).resolve(ty)
-}
-
-/// The bare-name rewrites of one derive ([`bare_targets`] of its scopes in its file),
-/// applied to each field type it classifies. They depend only on the file and the
-/// derive's site, so they are worked out once per derive (on the first field that
-/// asks), not once per field.
-pub(super) struct FieldResolver {
-    file: Option<PathBuf>,
-    params: Vec<String>,
-    site: DeriveSite,
-    targets: std::cell::OnceCell<Vec<(String, syn::Path)>>,
-}
-
-impl FieldResolver {
-    fn new(file: Option<PathBuf>, params: Vec<String>, site: DeriveSite) -> Self {
-        Self {
-            file,
-            params,
-            site,
-            targets: std::cell::OnceCell::new(),
-        }
-    }
-
-    /// The resolver of the derive `site`, read from the call-site file and with the
-    /// derive's type parameters `generics` (the derive's own assertions use it).
-    pub(super) fn for_derive(generics: &HashSet<String>, site: &DeriveSite) -> Self {
-        Self::new(
-            crate::schema_macro::crate_layout::call_site_file(),
-            generics.iter().cloned().collect(),
-            site.clone(),
-        )
-    }
-
-    /// `ty` with the derive's bare names rewritten (see [`resolve_bare_leaf`]).
-    pub(super) fn resolve(&self, ty: &Type) -> Type {
-        let targets = self.targets.get_or_init(|| {
-            let collector = memoized_collector(self.file.as_deref());
-            collector
-                .scopes_of(&self.site)
-                .map_or_else(Vec::new, |scopes| bare_targets(&collector, &scopes))
-        });
-        let mut resolved = ty.clone();
-        for (bare, target) in targets {
-            let mut rewriter = bare_map::BareRewriter {
-                params: &self.params,
-                bare,
-                target,
-            };
-            rewriter.visit_type_mut(&mut resolved);
-        }
-        resolved
-    }
-}
-
-/// Replaces the aliased root of every type path (see [`resolve_file_aliases`]).
-struct AliasRewriter<'a>(&'a [(String, String)]);
-
-impl VisitMut for AliasRewriter<'_> {
-    fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
-        if let Some(resolved) = resolve_root(&type_path.path, self.0) {
-            // `<T as sj::Tr>::X`: `position` counts the trait path's segments, so
-            // a root that grew into more segments moves it along (never shrinks:
-            // a target has at least one segment).
-            let grown = resolved.segments.len() - type_path.path.segments.len();
-            if let Some(qself) = type_path.qself.as_mut() {
-                qself.position += grown;
-            }
-            type_path.path = resolved;
-        }
-        visit_mut::visit_type_path_mut(self, type_path);
-    }
-
-    /// A trait bound's path (`T: sj::Trait`, `dyn sj::Trait`, `impl sj::Trait`)
-    /// is not a `TypePath`, so it is resolved here; its generic arguments are
-    /// visited by the default walk, and each type there goes through
-    /// `visit_type_path_mut` once.
-    fn visit_trait_bound_mut(&mut self, bound: &mut syn::TraitBound) {
-        if let Some(resolved) = resolve_root(&bound.path, self.0) {
-            bound.path = resolved;
-        }
-        visit_mut::visit_trait_bound_mut(self, bound);
-    }
-
-    /// The types a `#[schema(..)]` / `#[serde(..)]` list carries
-    /// (`value_type = sj::Value`, `into = "sj::Dto"`) are stored as tokens the
-    /// `vespera!` expansion re-parses, so they are rewritten like the type tree.
-    fn visit_attribute_mut(&mut self, attr: &mut syn::Attribute) {
-        let aliases = self.0;
-        rewrite_attribute_types(std::slice::from_mut(attr), &|ty: &Type| {
-            let mut ty = ty.clone();
-            AliasRewriter(aliases).visit_type_mut(&mut ty);
-            ty
-        });
-    }
 }
 
 /// [`call_site_path`] with the crate `aliases` given: borrowed when `path`
@@ -458,7 +186,7 @@ pub(super) fn resolve_path_with<'a>(
 /// otherwise it is a user type of that name
 /// and keeps its `Schema` assertion (a forgotten derive is a build break, not a
 /// silent `{"type": "object"}`).
-pub(super) fn is_serde_json_map_leaf(ty: &Type, bare: &BareImports) -> bool {
+pub(super) fn is_serde_json_map_leaf(ty: &Type, bare: BareNames) -> bool {
     let Type::Path(type_path) = ty else {
         return false;
     };
@@ -506,59 +234,8 @@ pub fn with_declaring_item<T>(ident: &str, convert: impl FnOnce() -> T) -> T {
     convert()
 }
 
-/// The call-site file's crate aliases (see [`CrateAliasImport`]): the ones
-/// visible in the module declaring the derive `site`, or all of the file's when
-/// `site` is `None` (a `schema_type!` path has no derive scope).
-fn call_site_crate_aliases(site: Option<&DeriveSite>) -> Vec<(String, String)> {
-    let file = crate::schema_macro::crate_layout::call_site_file();
-    let collector = memoized_collector(file.as_deref());
-    let scopes = site.and_then(|site| collector.scopes_of(site));
-    collector.crate_aliases(scopes.as_deref())
-}
-
-/// The enum / struct declarations of the file at `path` (see
-/// `serde_repr::declarations_of`), from the same memoized parse as its bindings
-/// (`None`: the file cannot be read or does not parse).
-pub fn file_declarations(
-    path: &Path,
-) -> Option<Rc<Vec<crate::schema_impl::serde_repr::Declaration>>> {
-    memoized_collector(Some(path)).declarations.clone()
-}
-
-/// The file-wide crate aliases of the file at `path` (`None`: no file is known).
-#[cfg(test)]
-pub(super) fn memoized_crate_aliases(path: Option<&Path>) -> Vec<(String, String)> {
-    memoized_collector(path).crate_aliases(None)
-}
-
-/// [`memoized_crate_aliases`] without the memo, for the file at `path`.
-#[cfg(test)]
-pub(super) fn crate_aliases_at(path: Option<&Path>) -> Vec<(String, String)> {
-    path.map(collector_at)
-        .unwrap_or_default()
-        .crate_aliases(None)
-}
-
-/// The bare names the file the derive `site` is expanded in imports from
-/// serde_json / SeaORM.
-fn call_site_bare_names(site: &DeriveSite) -> BareNames {
-    let file = crate::schema_macro::crate_layout::call_site_file();
-    bare_names_at(file.as_deref(), Some(site))
-}
-
-/// [`call_site_bare_names`] for the file at `path` (`None`: no file is known,
-/// as in a unit test, so nothing is imported). The bindings count only in the
-/// module declaring the derive `site` (all of the file's when `None`).
-pub(super) fn bare_names_at(path: Option<&Path>, site: Option<&DeriveSite>) -> BareNames {
-    let collector = memoized_collector(path);
-    let scopes = site.and_then(|site| collector.scopes_of(site));
-    BareNames {
-        map: collector.imports_serde_json_map(scopes.as_deref()),
-        json_value: collector.imports_json_value(scopes.as_deref()),
-    }
-}
-
 /// What one `use` / `extern crate` binding brings into scope.
+#[cfg_attr(test, derive(Debug))]
 enum Binding {
     /// `a::b` binds `b`.
     Name(String),
@@ -569,6 +246,7 @@ enum Binding {
 }
 
 /// A type, trait or module item the file declares (`struct Map`, `mod Map`, ...).
+#[cfg_attr(test, derive(Debug))]
 struct Declared {
     /// The module it sits in (`["db"]` inside `mod db { .. }`, empty at the top).
     scope: Vec<String>,
@@ -579,8 +257,18 @@ struct Declared {
     derives: bool,
 }
 
+/// A `type` alias the file declares.
+#[cfg_attr(test, derive(Debug))]
+struct DeclaredAlias {
+    /// The scope it sits in, as in [`Declared`].
+    scope: Vec<String>,
+    name: String,
+    alias: Alias,
+}
+
 /// A name a `#[cfg]` whose value is not decided here binds (an import or an item
 /// of the same name), see [`UseCollector::undecided_shadow`].
+#[cfg_attr(test, derive(Debug))]
 struct GatedName {
     /// The scope it is written in.
     scope: Vec<String>,
@@ -603,69 +291,38 @@ struct GatedName {
 const GLOB_NAME: &str = "*";
 
 /// Every binding of a file, with the path segments above it and the inline
-/// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top).
+/// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top), kept by
+/// `file_cache::bindings`.
 #[derive(Default)]
-struct UseCollector {
+#[cfg_attr(test, derive(Debug))]
+pub struct UseCollector {
     /// The inline modules enclosing the item being visited, then the block
     /// markers (`{block 3}`) of the fn / const / static bodies it sits in: rustc
     /// scopes a block's items to that block (see [`Self::visit_block`]).
     scope: Vec<String>,
-    /// How many blocks the file has been visited through (the block markers' counter).
+    /// How many blocks have been visited (the block markers' counter).
     blocks: usize,
+    /// Where the parsed text being visited starts in the file, when not where the file does.
+    origin: Option<LineColumn>,
     bindings: Vec<(Vec<String>, Binding, Vec<String>)>,
-    /// The type, trait and module items the file declares, at any depth.
+    /// The type, trait and module items the file declares, at any depth, in source order.
     declared: Vec<Declared>,
+    /// Those of them that are `type` aliases.
+    aliases: Vec<DeclaredAlias>,
     /// The names bound under an undecided `#[cfg]` (see [`GatedName`]).
     gated: Vec<GatedName>,
     /// The inline modules (`mod m { .. }`, at any depth) whose body this file holds: a
     /// glob of one is followed (see `UseCollector::followed`); an out-of-line `mod m;` is
     /// not, its body lives in another file.
     inline_modules: Vec<Vec<String>>,
-    /// The per-scopes answers already worked out for this file (see [`ScopeMemo`]).
+    /// The answers already worked out for the places of this file (see [`ScopeMemo`]).
     memo: ScopeMemo,
-    /// The file's enum / struct declarations, read off the same parse (`None` when
-    /// the file was not parsed, see [`file_declarations`]).
-    declarations: Option<Rc<Vec<crate::schema_impl::serde_repr::Declaration>>>,
+    /// The file's enum / struct declarations (none when the file does not parse), see
+    /// [`ItemSite::declarations`].
+    declarations: Vec<crate::schema_impl::serde_repr::Declaration>,
 }
 
 impl UseCollector {
-    /// The module scopes the derive `site` is declared in, `None` when the file
-    /// declares no item of that name (a derive expanded from a macro body). An
-    /// item at the site's position is the derived item outright. Otherwise the
-    /// modules whose item of that name carries `#[derive(Schema)]` are preferred
-    /// (a sibling module's same-named struct without the derive is not the derived
-    /// item, R98-M4-H1). A name declared in two or more modules with no position
-    /// to tell them apart is ambiguous: `Some` of no scope, so no alias or bare
-    /// import applies (R99-S-1, R99-S-2) rather than the union of their bindings.
-    fn scopes_of(&self, site: &DeriveSite) -> Option<Vec<Vec<String>>> {
-        if let Some(at) = site.at
-            && let Some(item) = self
-                .declared
-                .iter()
-                .find(|item| item.name == site.name && item.at == at)
-        {
-            return Some(chain(&item.scope));
-        }
-        let named: Vec<&Declared> = self
-            .declared
-            .iter()
-            .filter(|item| item.name == site.name)
-            .collect();
-        let derived: Vec<&Declared> = named.iter().copied().filter(|item| item.derives).collect();
-        let candidates = if derived.is_empty() { named } else { derived };
-        if candidates.is_empty() {
-            return None;
-        }
-        let mut scopes: Vec<Vec<String>> =
-            candidates.iter().map(|item| item.scope.clone()).collect();
-        scopes.sort();
-        scopes.dedup();
-        Some(match scopes.as_slice() {
-            [scope] => chain(scope),
-            _ => Vec::new(),
-        })
-    }
-
     /// The bindings a derive declared in `scopes` sees: only those written in the
     /// module the derive sits in (`binding_scope == derive_scope`). A `use` is
     /// private to its module and a child module does not get it, and a glob of an
@@ -738,23 +395,14 @@ impl<'ast> Visit<'ast> for UseCollector {
         if compiled_out(attrs) {
             return;
         }
-        let derives = derives_schema(attrs);
-        if let Some(ident) = declared.filter(|_| undecided_cfg(attrs)) {
-            self.gated.push(GatedName {
-                scope: self.scope.clone(),
-                name: ident.to_string(),
-                external: false,
-                target: String::new(),
-                written: format!("item `{ident}`"),
-                path: Vec::new(),
-            });
+        if let Some(ident) = declared {
+            let at = self.placed(ident.span().start());
+            let (derives, gated) = (derives_schema(attrs), undecided_cfg(attrs));
+            self.declare(&ident.to_string(), at, derives, gated);
         }
-        self.declared.extend(declared.map(|ident| Declared {
-            scope: self.scope.clone(),
-            name: ident.to_string(),
-            at: ident.span().start(),
-            derives,
-        }));
+        if let syn::Item::Type(item) = item {
+            self.alias(&item.ident.to_string(), Alias::read(item));
+        }
         // An inline module's items are visited inside its own scope: a `use`
         // there binds in that module only.
         let outer = self.scope.len();
@@ -790,23 +438,13 @@ impl<'ast> Visit<'ast> for UseCollector {
         let mut found = Vec::new();
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut found);
         for (path, binding) in found {
-            if gated {
-                self.gate_use(&path, &binding);
-            }
-            self.bindings.push((path, binding, self.scope.clone()));
+            self.bind(path, binding, gated);
         }
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
         if let Some((_, alias)) = &item.rename {
-            self.bindings.push((
-                Vec::new(),
-                Binding::Rename {
-                    name: item.ident.to_string(),
-                    alias: alias.to_string(),
-                },
-                self.scope.clone(),
-            ));
+            self.rename_crate(&item.ident.to_string(), &alias.to_string());
         }
     }
 }
@@ -862,20 +500,25 @@ impl UseCollector {
     }
 }
 
-mod bare_map;
+mod aliases;
 mod collector_memo;
 mod inherited;
+mod read;
+mod rewrite;
 mod scoped;
+mod site;
+#[cfg(test)]
+mod test_support;
 mod use_tree;
-use collector_memo::memoized_collector;
+pub(super) use aliases::Named;
+pub(super) use inherited::{InheritedName, inherited_errors};
+use rewrite::PathRewriter;
+pub(super) use rewrite::{named_by_the_file, std_aliases};
+pub use site::ItemSite;
+use site::ScopeMemo;
+pub(super) use site::{ScopeFacts, unshadowed};
 #[cfg(test)]
-use collector_memo::{COLLECTOR_MEMO, COLLECTOR_MEMO_FILES, collector_at};
-use inherited::ScopeMemo;
-#[cfg(test)]
-pub(super) use inherited::inherited_names_of;
-#[cfg(test)]
-use inherited::scopes_inherited;
-pub(super) use inherited::{InheritedNames, inherited_errors, inherited_names};
+pub(super) use test_support::inherited_names_of;
 
 #[cfg(test)]
 mod tests;
@@ -889,6 +532,8 @@ mod tests_glob_order;
 mod tests_memo;
 #[cfg(test)]
 mod tests_oracle;
+#[cfg(test)]
+mod tests_read;
 #[cfg(test)]
 mod tests_refusal;
 #[cfg(test)]

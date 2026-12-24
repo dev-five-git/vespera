@@ -4,6 +4,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
+use super::super::field_attrs::field_cfgs;
 use super::super::from_model::FieldMapping;
 
 /// The `new_field: source.field` initialisers building the DTO from a
@@ -36,10 +37,14 @@ pub(super) fn source_field_assignments(
         .collect()
 }
 
-/// The field's conditions ([`super::super::field_attrs::field_cfgs`]).
-pub(super) fn field_cfg(attrs: &[syn::Attribute]) -> TokenStream {
-    let cfgs = super::super::field_attrs::field_cfgs(attrs);
-    quote! { #(#cfgs)* }
+/// The field's conditions ([`field_cfgs`]). `has_cfg`: whether the source's text
+/// has a `cfg` at all; without one the attributes are not read.
+pub(super) fn conditions(attrs: &[syn::Attribute], has_cfg: bool) -> Vec<syn::Attribute> {
+    if has_cfg {
+        field_cfgs(attrs)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Every item of `items` under the field's `cfg` (unchanged without one):

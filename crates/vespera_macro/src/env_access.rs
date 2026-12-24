@@ -114,6 +114,28 @@ pub fn compiler_args() -> Cow<'static, [String]> {
     }))
 }
 
+/// Whether the crate is compiled with optimisation: `-O`, or an `opt-level`
+/// other than `0` (cargo passes none for the `dev` profile's default). The last
+/// one given counts, as for rustc.
+pub fn optimised_build() -> bool {
+    let args = compiler_args();
+    let mut args = args.iter().map(String::as_str);
+    let mut optimised = false;
+    while let Some(arg) = args.next() {
+        let option = match arg {
+            "-O" => Some("opt-level=3"),
+            "-C" | "--codegen" => args.next(),
+            _ => arg
+                .strip_prefix("-C")
+                .or_else(|| arg.strip_prefix("--codegen=")),
+        };
+        if let Some(level) = option.and_then(|option| option.strip_prefix("opt-level=")) {
+            optimised = level != "0";
+        }
+    }
+    optimised
+}
+
 /// This process's argv as the kernel keeps it (Linux only).
 const PROC_CMDLINE: &str = "/proc/self/cmdline";
 
@@ -310,6 +332,22 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[rstest]
+    #[case::dev_profile("rustc\n--crate-name\ndemo\n-C\ndebuginfo=2", false)]
+    #[case::release_profile("rustc\n-C\nopt-level=3\n-C\nembed-bitcode=no", true)]
+    #[case::for_size("rustc\n-Copt-level=z", true)]
+    #[case::long_option("rustc\n--codegen=opt-level=1", true)]
+    #[case::long_option_in_two("rustc\n--codegen\nopt-level=2", true)]
+    #[case::short_flag("rustc\n-O", true)]
+    #[case::written_out("rustc\n-C\nopt-level=0", false)]
+    #[case::the_last_one_counts("rustc\n-C\nopt-level=3\n-C\nopt-level=0", false)]
+    #[case::another_options_value("rustc\n--cfg\nopt-level=3", false)]
+    #[case::cut_short("rustc\n-C", false)]
+    fn an_optimised_build_is_told_by_its_opt_level(#[case] args: &str, #[case] optimised: bool) {
+        let _args = set_var(COMPILER_ARGS_KEY, args);
+        assert_eq!(optimised_build(), optimised);
     }
 
     #[test]

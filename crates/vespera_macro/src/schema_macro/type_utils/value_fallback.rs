@@ -11,7 +11,7 @@ use super::super::module_scope::{
 };
 use super::std_names::{is_std_root, is_std_type_constructor};
 use super::strip_raw;
-use super::{TypeResolver, refuse_unreadable};
+use super::{TypeResolver, readable_path};
 
 /// Where a path that names a generic type starts, as far as the std
 /// type-only constructors (`Option`, `Vec`, ...) are concerned.
@@ -105,10 +105,13 @@ impl TypeResolver<'_> {
         let Resolved::Path(path) = resolve_value_name(&[name.to_string()], self.module) else {
             return None;
         };
-        let refusal = refuse_unreadable(ident, &path, Namespace::Value, self.call_site.as_deref());
-        Some(refusal.unwrap_or_else(|| {
-            let path = path_tokens(&path);
-            quote! { #path #args }
-        }))
+        let readable = readable_path(ident, path, Namespace::Value, self.call_site);
+        Some(readable.map_or_else(
+            |refusal| refusal,
+            |path| {
+                let path = path_tokens(&path);
+                quote! { #path #args }
+            },
+        ))
     }
 }

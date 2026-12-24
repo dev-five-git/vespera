@@ -20,15 +20,9 @@ fn build_error(routes: &[(&str, &str, &str)]) -> String {
             .push(route_meta(method, path, fn_name, &route_file_path));
     }
 
-    super::super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect_err("the routes must be rejected")
-    .to_string()
+    build(&metadata, &file_cache)
+        .expect_err("the routes must be rejected")
+        .to_string()
 }
 
 /// `{{x}}` and `%7Bx%7D` both document as `/a/%7Bx%7D`: the second route names

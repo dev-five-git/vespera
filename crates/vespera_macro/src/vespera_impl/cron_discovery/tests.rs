@@ -308,6 +308,7 @@ fn stored(fn_name: &str, file_path: Option<String>) -> StoredCronInfo {
         expression: "0 0 0 * * *".to_owned(),
         file_path,
         inline_module: None,
+        macro_call: None,
         options: CronOptions::default(),
     }
 }

@@ -7,40 +7,38 @@ use super::range_unsatisfiable::f32_bound;
 use super::*;
 
 fn emit(src: &str) -> String {
-    let input: DeriveInput = syn::parse_str(src).unwrap();
-    let Data::Struct(data) = &input.data else {
-        unreachable!()
-    };
-    let constraints: Vec<SchemaConstraints> = data
-        .fields
-        .iter()
-        .map(|field| {
-            crate::parser::schema::schema_attrs::try_extract_schema_constraints(&field.attrs)
-                .unwrap()
-        })
-        .collect();
-    emit_garde_validate(&input, &constraints).to_string()
+    super::tests::emit(&syn::parse_str(src).unwrap()).to_string()
 }
 
-/// A skipped field gets no block (serde fills its default); a flattened one
-/// keeps the parent's path (no `nested_path!` of its own).
+/// A skipped field gets no check (serde fills its default); a flattened one
+/// keeps the parent's path (no segment of its own).
 #[test]
 fn skipped_fields_are_not_validated_and_flatten_keeps_the_path() {
     let out = emit(
         "struct S { #[serde(skip)] #[schema(min_length = 1)] a: String, \
          #[serde(skip_deserializing)] #[schema(minimum = 1)] b: u32, \
          #[serde(flatten)] #[schema(dive)] c: Page, \
-         #[schema(min_length = 1)] d: String }",
+         #[schema(min_length = 1)] d: String, #[schema(dive)] e: Page }",
     );
-    assert_eq!(out.matches("nested_path").count(), 1, "{out}");
-    assert!(out.contains("\"d\""), "{out}");
+    assert_eq!(out.matches("apply").count(), 1, "{out}");
+    assert!(
+        out.contains("__validation :: field (__garde_report , __garde_path , \"d\" ,"),
+        "{out}"
+    );
     assert!(
         !out.contains("\"a\"") && !out.contains("\"b\"") && !out.contains("\"c\""),
         "{out}"
     );
-    assert_eq!(
-        out.matches("validate_into (& * __garde_binding").count(),
-        1,
+    assert!(
+        out.contains(
+            "validate_into (& self . c , __garde_user_ctx , __garde_path , __garde_report"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "validate_into (& self . e , __garde_user_ctx , & mut :: vespera :: __validation :: nested (__garde_path , \"e\") , __garde_report"
+        ),
         "{out}"
     );
 }
@@ -163,14 +161,11 @@ fn f32_bound_rounds_inward_when_the_decimal_does_not_round_trip(
 #[test]
 fn f32_bounds_round_inward_and_f64_bounds_do_not() {
     let min = emit("struct S { #[schema(minimum = 16777217)] f: f32 }");
-    assert!(min.contains("next_up"), "{min}");
-    assert!(!min.contains("next_down"), "{min}");
+    assert!(min.contains("Some (16777218f32)"), "{min}");
     let max = emit("struct S { #[schema(maximum = 16777217)] f: f32 }");
-    assert!(max.contains("next_down"), "{max}");
-    assert!(!max.contains("next_up"), "{max}");
-    let f64_min = emit("struct S { #[schema(minimum = 1.5)] f: f64 }");
-    assert!(!f64_min.contains("next_up"), "{f64_min}");
-    assert!(f64_min.contains("1.5f64 as f64"), "{f64_min}");
+    assert!(max.contains("Some (16777216f32)"), "{max}");
+    let f64_min = emit("struct S { #[schema(minimum = 16777217)] f: f64 }");
+    assert!(f64_min.contains("Some (16777217f64)"), "{f64_min}");
 }
 
 /// A direct `f32` bound whose shortest decimal is the written value keeps the
@@ -179,9 +174,7 @@ fn f32_bounds_round_inward_and_f64_bounds_do_not() {
 #[test]
 fn f32_bound_with_a_round_tripping_decimal_is_kept_exactly() {
     let max = emit("struct S { #[schema(maximum = 0.1)] f: f32 }");
-    assert!(max.contains("0.1f32"), "{max}");
-    assert!(!max.contains("next_down"), "{max}");
-    assert!(!max.contains("as f32"), "{max}");
+    assert!(max.contains("Some (0.1f32)"), "{max}");
 }
 
 /// Maximum and minimum bounds that round to `u64::MAX` / `i64::MAX`'s float
@@ -277,8 +270,12 @@ fn struct_without_runtime_rules_emits_no_impl() {
 #[test]
 fn nested_option_peels_every_layer_before_the_rule() {
     let out = emit("struct S { #[schema(minimum = 0.5)] f: Option<Option<i32>> }");
-    assert_eq!(out.matches("= __garde_binding {").count(), 1, "{out}");
-    assert!(out.contains("Some (1i32)"), "{out}");
+    assert_eq!(out.matches("= & self . f {").count(), 1, "{out}");
+    assert_eq!(out.matches("= __garde_value {").count(), 1, "{out}");
+    assert!(
+        out.contains("apply (__garde_value , (:: std :: option :: Option :: Some (1i32)"),
+        "{out}"
+    );
 }
 
 /// A `#[serde(transparent)]` struct's field is the struct itself on the
@@ -287,7 +284,11 @@ fn nested_option_peels_every_layer_before_the_rule() {
 fn transparent_struct_field_keeps_the_parent_path() {
     let out =
         emit("#[serde(transparent)] struct Email { #[schema(format = \"email\")] value: String }");
-    assert_eq!(out.matches("nested_path").count(), 0, "{out}");
+    assert_eq!(
+        out.matches("__validation :: flattened (").count(),
+        1,
+        "{out}"
+    );
     assert!(!out.contains("\"value\""), "{out}");
 }
 
@@ -304,7 +305,7 @@ fn transparent_struct_field_keeps_the_parent_path() {
 )]
 #[case::alias_unreachable_guard(
     "#[schema(minimum = 300.5, maximum = 3)] f: Small",
-    "range_unsatisfiable (__garde_binding , :: std :: option :: Option :: Some (300.5f64) , :: std :: option :: Option :: None)"
+    "range_unsatisfiable (& self . f , :: std :: option :: Option :: Some (300.5f64) , :: std :: option :: Option :: None)"
 )]
 #[case::alias_fraction(
     "#[schema(maximum = 2.5)] f: Count",
@@ -437,4 +438,90 @@ fn only_the_f64_path_bound_is_range_checked(#[case] field: &str, #[case] checks:
 fn inverted_guard_only_for_an_aliased_pair(#[case] field: &str, #[case] checks: usize) {
     let out = emit(&format!("struct S {{ {field} }}"));
     assert_eq!(out.matches("range_inverted").count(), checks, "{out}");
+}
+
+/// The checks before an alias field's range rule, in the order their errors have: a value
+/// that is not finite, a bound no value of the type reaches, a pair that crosses once
+/// rounded. A known float has the first one, a known integer none.
+#[rstest]
+#[case::alias("Count", &["non_finite", "range_unsatisfiable", "range_inverted", "range :: apply"])]
+#[case::float("f64", &["non_finite", "range :: apply"])]
+#[case::integer("i32", &["range :: apply"])]
+fn what_is_refused_before_the_range_rule(#[case] ty: &str, #[case] order: &[&str]) {
+    let out = emit(&format!(
+        "struct S {{ #[schema(minimum = 2.5, maximum = 3.5)] f: {ty} }}"
+    ));
+    let mut found: Vec<(usize, &str)> = [
+        "non_finite",
+        "range_unsatisfiable",
+        "range_inverted",
+        "range :: apply",
+    ]
+    .into_iter()
+    .filter_map(|check| Some((out.find(check)?, check)))
+    .collect();
+    found.sort_unstable();
+    let found: Vec<&str> = found.into_iter().map(|(_, check)| check).collect();
+    assert_eq!(found, order, "{out}");
+    assert_eq!(
+        out.matches("refused_first").count(),
+        order.len() - 1,
+        "{out}"
+    );
+    assert_eq!(out.matches("__validation :: field (").count(), 1, "{out}");
+}
+
+/// A field without a check is borrowed once, so the impl reads the whole value (no
+/// `dead_code` warning for a field the crate reads nowhere else); a checked one is not.
+#[rstest]
+#[case::all_checked("#[schema(minimum = 1)] a: u8", "")]
+#[case::no_rule(
+    "#[schema(minimum = 1)] a: u8, r#type: u8, #[schema(unique_items)] c: Vec<u8>",
+    "let _ = (& self . r#type , & self . c ,) ;"
+)]
+#[case::skipped_by_serde(
+    "a: u8, #[serde(skip)] #[schema(minimum = 1)] b: u8",
+    "let _ = (& self . a , & self . b ,) ;"
+)]
+fn an_unchecked_field_is_read(#[case] fields: &str, #[case] reads: &str) {
+    let out = emit(&format!("struct S {{ {fields} }}"));
+    let (_, body) = out.split_once("garde :: Report ,) {").unwrap();
+    assert_eq!(body.contains("let _"), !reads.is_empty(), "{out}");
+    assert!(body.trim_start().starts_with(reads), "{out}");
+}
+
+/// Every token of the body is the derive's own: a lint of the user's crate has no span to
+/// report, so the impl needs no `allow` (E0453 in a crate that forbids the lint), and no
+/// field is bound to a name of its own (a constant of that name would be the pattern).
+#[test]
+fn no_token_of_the_body_is_the_users() {
+    fn positions(tokens: TokenStream, found: &mut Vec<(String, usize, usize)>) {
+        for token in tokens {
+            let start = token.span().start();
+            match token {
+                proc_macro2::TokenTree::Group(group) => positions(group.stream(), found),
+                other => found.push((other.to_string(), start.line, start.column)),
+            }
+        }
+    }
+    let src = "struct S {\n #[schema(min_length = 1, pattern = \"^a\", format = \"email\")]\n a: String,\n #[schema(minimum = 1, maximum = 9.5)]\n b: Option<Option<Count>>,\n #[schema(dive, min_items = 1)]\n r#type: Vec<Page>,\n max: u8\n}";
+    let emitted = super::tests::emit(&syn::parse_str(src).unwrap());
+    let text = emitted.to_string();
+    assert!(
+        !text.contains("allow") && !text.contains("let Self"),
+        "{text}"
+    );
+    let item: syn::ItemImpl = syn::parse2(emitted).unwrap();
+    let mut found = Vec::new();
+    positions(quote::ToTokens::to_token_stream(&item.items[1]), &mut found);
+    assert!(found.len() > 100, "{found:?}");
+    let own = {
+        let start = Span::call_site().start();
+        (start.line, start.column)
+    };
+    let users: Vec<_> = found
+        .iter()
+        .filter(|(_, line, column)| (*line, *column) != own)
+        .collect();
+    assert!(users.is_empty(), "{users:?}");
 }

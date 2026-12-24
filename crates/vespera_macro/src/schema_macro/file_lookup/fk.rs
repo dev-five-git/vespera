@@ -31,7 +31,8 @@ pub fn find_fk_column_from_target_entity(
     via_rel: &str,
 ) -> Option<(String, Option<String>)> {
     use crate::schema_macro::seaorm::{
-        extract_belongs_to_from_field, extract_belongs_to_to_raw, extract_relation_enum,
+        SeaOrmAttrs, extract_belongs_to_from_field, extract_belongs_to_to_raw,
+        extract_relation_enum,
     };
 
     if names_other_crate(target_schema_path) {
@@ -57,12 +58,14 @@ pub fn find_fk_column_from_target_entity(
     let syn::Fields::Named(fields_named) = &model.fields else {
         return None;
     };
-    let field = fields_named.named.iter().find(|field| {
-        !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
-            && extract_relation_enum(&field.attrs).as_deref() == Some(via_rel)
-    })?;
-    let from = extract_belongs_to_from_field(&field.attrs, &model.fields)?;
-    Some((from, extract_belongs_to_to_raw(&field.attrs)))
+    let sea_orm = fields_named
+        .named
+        .iter()
+        .filter(|field| !crate::schema_macro::cfg_eval::compiled_out(&field.attrs))
+        .map(|field| SeaOrmAttrs::read(&field.attrs))
+        .find(|sea_orm| extract_relation_enum(sea_orm).as_deref() == Some(via_rel))?;
+    let from = extract_belongs_to_from_field(&sea_orm, &model.fields)?;
+    Some((from, extract_belongs_to_to_raw(&sea_orm)))
 }
 
 #[cfg(test)]
@@ -409,43 +412,6 @@ pub struct Model {
         assert!(
             metadata.definition.contains("email"),
             "Should find the correct Model with email field"
-        );
-    }
-    /// The model file HAS the relation: only the injected unparseable cached
-    /// definition makes the lookup fail. The twin module in the same crate
-    /// (same text, no injection) resolves the column first, so the `None`
-    /// cannot come from a missing file (R21-SM1-01, round 21).
-    #[test]
-    fn test_find_fk_column_parse_struct_cached_failure() {
-        const MODEL: &str = "pub struct Model { pub id: i32, pub user_id: i32, \
-            #[sea_orm(belongs_to, relation_enum = \"SomeRelation\", from = \"user_id\", to = \"id\")] \
-            pub user: HasOne<super::user::Entity> }";
-        let temp_dir = TempDir::new().unwrap();
-        let models_dir = temp_dir.path().join("src").join("models");
-        std::fs::create_dir_all(&models_dir).unwrap();
-        // Distinct module names: the FK lookup caches per target path.
-        let model_file = models_dir.join("item.rs");
-        std::fs::write(&model_file, MODEL).unwrap();
-        std::fs::write(models_dir.join("item_twin.rs"), MODEL).unwrap();
-        // The manifest dir is cached per epoch: each lookup starts a new one.
-        let lookup = |module: &str| {
-            let _env_guard =
-                crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
-            crate::schema_macro::file_cache::bump_epoch();
-            let path = format!("crate::models::{module}::Schema");
-            find_fk_column_from_target_entity(&path, "SomeRelation")
-        };
-
-        assert_eq!(lookup("item_twin").as_deref(), Some("user_id"));
-
-        crate::schema_macro::file_cache::inject_struct_definition_for_test(
-            &model_file,
-            "Model",
-            "not valid rust {{ struct }}",
-        );
-        assert!(
-            lookup("item").is_none(),
-            "Should return None when struct definition fails to parse"
         );
     }
 }

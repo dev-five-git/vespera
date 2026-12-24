@@ -1,4 +1,8 @@
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 use rstest::rstest;
 use tempfile::TempDir;
@@ -17,6 +21,16 @@ fn create_temp_file(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
     let file_path = dir.path().join(filename);
     fs::write(&file_path, content).expect("Failed to write temp file");
     file_path
+}
+
+/// `build_path_items` for a crate without schemas or stored routes.
+fn build(
+    metadata: &CollectedMetadata,
+    files: &HashMap<String, syn::File>,
+) -> syn::Result<super::BuiltPaths> {
+    let (known, definitions) = (HashSet::new(), HashMap::new());
+    let shared = super::SharedIdents::default();
+    super::build_path_items(metadata, &known, &definitions, files, &[], &shared)
 }
 
 /// Build a `RouteMetadata` with the boilerplate-heavy fields defaulted.
@@ -118,14 +132,7 @@ fn duplicate_method_and_path_is_a_compile_error() {
         .routes
         .push(route_meta("GET", "/dup", "second", &route_file_path));
 
-    let err = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect_err("duplicate (GET, /dup) must be rejected");
+    let err = build(&metadata, &file_cache).expect_err("duplicate (GET, /dup) must be rejected");
     let msg = err.to_string();
     assert!(msg.contains("duplicate route"), "unexpected message: {msg}");
     assert!(
@@ -169,14 +176,7 @@ fn duplicate_operation_id_is_a_compile_error(
         ("routes::users", "/users", first_override),
         ("routes::posts", "/posts", second_override),
     ]);
-    let err = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect_err("colliding operationIds must be rejected");
+    let err = build(&metadata, &file_cache).expect_err("colliding operationIds must be rejected");
     insta::assert_snapshot!(format!("duplicate_operation_id_{name}"), err.to_string());
 }
 
@@ -209,14 +209,8 @@ fn colliding_default_operation_ids_are_qualified(
     #[case] expected: &[(&str, &str)],
 ) {
     let (metadata, file_cache) = list_routes(routes);
-    let (paths, _) = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect("colliding default operationIds are qualified, not rejected");
+    let (paths, _) = build(&metadata, &file_cache)
+        .expect("colliding default operationIds are qualified, not rejected");
     let ids: Vec<(&str, &str)> = paths
         .iter()
         .map(|(path, item)| {
@@ -240,14 +234,8 @@ fn qualified_operation_id_collision_is_a_compile_error() {
         ("routes::posts", "/posts", None),
     ]);
     metadata.routes[1].module_path = "routes::users".to_string();
-    let err = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect_err("qualified ids that still collide must be rejected");
+    let err = build(&metadata, &file_cache)
+        .expect_err("qualified ids that still collide must be rejected");
     insta::assert_snapshot!(
         "duplicate_operation_id_after_qualification",
         err.to_string()
@@ -272,14 +260,7 @@ fn distinct_operation_id_override_resolves_collision() {
     let mut posts = route_meta("GET", "/posts", "list", &posts_path);
     posts.operation_id = Some("listPosts".to_string());
     metadata.routes.push(posts);
-    let (paths, _) = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect("distinct operationIds are accepted");
+    let (paths, _) = build(&metadata, &file_cache).expect("distinct operationIds are accepted");
     assert_eq!(paths.len(), 2);
 }
 
@@ -317,14 +298,19 @@ fn find_duplicate_operation_id_reports_both_locations() {
 
 // A route with both a stored signature and its file's AST (the stored one
 // returns `i32`, the file's `String`, so the response schema tells which was
-// read). In a file that declares a test-only route the AST decides: the stored
-// entry may be the test-only twin (R96-MR0-M1). In any other file the stored
+// read). When a test-only route of the file has its name the AST decides: the
+// stored entry may be the test-only twin (R96-MR0-M1). Any other stored
 // signature is the handler's own and is built on a worker, whatever AST the
-// collector kept (a gated handler makes it read the file whole).
+// collector kept (a gated handler, or a test-only one, makes it read the file
+// whole).
 #[rstest]
-#[case::file_with_a_test_only_route(true, "string")]
-#[case::any_other_file(false, "integer")]
-fn route_storage_and_file_ast_of_one_handler(#[case] test_only_file: bool, #[case] expected: &str) {
+#[case::the_twin_of_a_test_only_route(Some("get_users"), "string")]
+#[case::beside_a_test_only_route(Some("only_in_tests"), "integer")]
+#[case::any_other_file(None, "integer")]
+fn route_storage_and_file_ast_of_one_handler(
+    #[case] test_only: Option<&str>,
+    #[case] expected: &str,
+) {
     let route_file_path = "/virtual/users.rs".to_string();
     let route_src = "pub fn get_users() -> String { \"users\".to_string() }";
     let stored_src = "fn get_users () -> i32";
@@ -336,18 +322,16 @@ fn route_storage_and_file_ast_of_one_handler(#[case] test_only_file: bool, #[cas
     metadata
         .routes
         .push(route_meta("GET", "/users", "get_users", &route_file_path));
-    if test_only_file {
-        metadata
-            .test_only_routes
-            .push(crate::metadata::TestOnlyRoute {
-                file_path: route_file_path.clone(),
-                function_name: "only_in_tests".to_string(),
-                method: "get".to_string(),
-            });
-    }
+    let test_only = test_only.map(|name| crate::metadata::TestOnlyRoute {
+        file_path: route_file_path.clone(),
+        function_name: name.to_string(),
+        method: "get".to_string(),
+    });
+    metadata.test_only_routes.extend(test_only);
 
     let route_storage = vec![StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: "get_users".to_string(),
         method: Some("get".to_string()),
         custom_path: None,
@@ -412,6 +396,7 @@ fn route_storage_fast_path_when_fn_not_in_file_cache() {
     ));
     let route_storage = vec![StoredRouteInfo {
         own_test_only: false,
+        macro_call: None,
         fn_name: "get_users".to_string(),
         method: Some("get".to_string()),
         custom_path: None,
@@ -460,6 +445,7 @@ fn route_storage_fast_path_disambiguates_same_fn_name_by_file_path() {
     let route_storage = vec![
         StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "list".to_string(),
             method: Some("get".to_string()),
             custom_path: None,
@@ -481,6 +467,7 @@ fn route_storage_fast_path_disambiguates_same_fn_name_by_file_path() {
         },
         StoredRouteInfo {
             own_test_only: false,
+            macro_call: None,
             fn_name: "list".to_string(),
             method: Some("get".to_string()),
             custom_path: None,
@@ -933,68 +920,4 @@ fn stored_signature_parse_error_names_route() {
             .to_string()
             .contains("failed to parse stored signature for route '/broken'")
     );
-}
-
-#[test]
-fn parallel_filter_map_collects_values_and_propagates_errors() {
-    let jobs: Vec<usize> = (0..(super::PARALLEL_THRESHOLD * 2)).collect();
-    // Two workers whatever the runner's core count.
-    let values =
-        super::parallel_filter_map_on(&jobs, &|value| Ok((value % 2 == 0).then_some(*value)), 2)
-            .expect("parallel values");
-    assert_eq!(values, jobs.iter().copied().step_by(2).collect::<Vec<_>>());
-    // The public entry agrees, sequential or parallel.
-    let values = super::parallel_filter_map(&jobs, &|value| Ok((value % 2 == 0).then_some(*value)))
-        .expect("parallel values");
-    assert_eq!(values, jobs.iter().copied().step_by(2).collect::<Vec<_>>());
-
-    let error = super::parallel_filter_map_on(
-        &jobs,
-        &|value| {
-            if *value == super::PARALLEL_THRESHOLD + 1 {
-                Err(syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    "worker error",
-                ))
-            } else {
-                Ok(Some(*value))
-            }
-        },
-        2,
-    )
-    .expect_err("worker error must propagate");
-    assert_eq!(error.to_string(), "worker error");
-}
-
-#[test]
-fn parallel_filter_map_converts_worker_panic_to_syn_error() {
-    // A fixed two workers: a 1-vCPU runner must not skip the parallel path.
-    let jobs: Vec<usize> = (0..(super::PARALLEL_THRESHOLD * 2)).collect();
-    let error = super::parallel_filter_map_on(
-        &jobs,
-        &|value| {
-            assert_ne!(*value, super::PARALLEL_THRESHOLD + 1, "worker panic");
-            Ok(Some(*value))
-        },
-        2,
-    )
-    .expect_err("worker panic must become syn error");
-    // Built after the fallback guard dropped (`worker_panic_error` asserts it).
-    assert!(
-        error
-            .to_string()
-            .starts_with("vespera: parallel OpenAPI worker failed: ")
-    );
-    assert!(error.to_string().contains("worker panic"));
-}
-
-#[rstest]
-#[case::borrowed(&"borrowed panic", "borrowed panic")]
-#[case::owned(&String::from("owned panic"), "owned panic")]
-#[case::opaque(&17usize, "parallel macro worker panicked")]
-fn panic_message_extracts_supported_payloads(
-    #[case] panic: &(dyn std::any::Any + Send),
-    #[case] expected: &str,
-) {
-    assert_eq!(super::panic_message(panic), expected);
 }

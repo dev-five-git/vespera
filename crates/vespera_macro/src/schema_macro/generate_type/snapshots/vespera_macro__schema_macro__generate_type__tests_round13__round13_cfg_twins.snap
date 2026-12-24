@@ -1,30 +1,29 @@
 ---
 source: crates/vespera_macro/src/schema_macro/generate_type/tests_round13.rs
-assertion_line: 60
 expression: code
 ---
 #[cfg(feature = "pg")]
 #[allow(non_snake_case)]
-fn default_3_Dto_id_0() -> i64 {
+pub(crate) fn default_3_Dto_id_0() -> i64 {
     Default::default()
 }
 #[cfg(not(feature = "pg"))]
 #[allow(non_snake_case)]
-fn default_3_Dto_id_1() -> i32 {
+pub(crate) fn default_3_Dto_id_1() -> i32 {
     Default::default()
 }
 #[cfg(feature = "x")]
 #[allow(non_snake_case)]
-fn default_3_Dto_seeded() -> i32 {
+pub(crate) fn default_3_Dto_seeded() -> i32 {
     "5".parse().unwrap()
 }
 #[cfg(feature = "pg")]
 #[doc(hidden)]
 #[allow(non_snake_case, clippy::ref_option)]
-fn __vespera_3_Dto_at_3_ser<__S: serde::Serializer>(
+pub(crate) fn __vespera_3_Dto_at_3_ser<__S: serde::Serializer>(
     value: &Option<String>,
     serializer: __S,
-) -> Result<__S::Ok, __S::Error> {
+) -> ::core::result::Result<__S::Ok, __S::Error> {
     match value {
         Some(inner) => codec::serialize(inner, serializer),
         None => serializer.serialize_none(),
@@ -33,18 +32,18 @@ fn __vespera_3_Dto_at_3_ser<__S: serde::Serializer>(
 #[cfg(feature = "pg")]
 #[doc(hidden)]
 #[allow(non_snake_case)]
-fn __vespera_3_Dto_at_3_de<'de, __D: serde::Deserializer<'de>>(
+pub(crate) fn __vespera_3_Dto_at_3_de<'de, __D: serde::Deserializer<'de>>(
     deserializer: __D,
-) -> Result<Option<String>, __D::Error> {
+) -> ::core::result::Result<Option<String>, __D::Error> {
     codec::deserialize(deserializer).map(Some)
 }
 #[cfg(not(feature = "pg"))]
 #[doc(hidden)]
 #[allow(non_snake_case, clippy::ref_option)]
-fn __vespera_3_Dto_at_4_ser<__S: serde::Serializer>(
+pub(crate) fn __vespera_3_Dto_at_4_ser<__S: serde::Serializer>(
     value: &Option<String>,
     serializer: __S,
-) -> Result<__S::Ok, __S::Error> {
+) -> ::core::result::Result<__S::Ok, __S::Error> {
     match value {
         Some(inner) => codec::serialize(inner, serializer),
         None => serializer.serialize_none(),
@@ -53,9 +52,9 @@ fn __vespera_3_Dto_at_4_ser<__S: serde::Serializer>(
 #[cfg(not(feature = "pg"))]
 #[doc(hidden)]
 #[allow(non_snake_case)]
-fn __vespera_3_Dto_at_4_de<'de, __D: serde::Deserializer<'de>>(
+pub(crate) fn __vespera_3_Dto_at_4_de<'de, __D: serde::Deserializer<'de>>(
     deserializer: __D,
-) -> Result<Option<String>, __D::Error> {
+) -> ::core::result::Result<Option<String>, __D::Error> {
     codec::deserialize(deserializer).map(Some)
 }
 #[derive(serde::Serialize, serde::Deserialize, Clone, vespera::Schema)]

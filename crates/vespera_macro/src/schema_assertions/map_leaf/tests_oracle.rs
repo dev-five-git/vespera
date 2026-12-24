@@ -34,7 +34,7 @@
 mod generate;
 mod rustc;
 
-use std::cell::{Cell, LazyCell};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -44,16 +44,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use proc_macro2::Span;
 use syn::Type;
 
-use super::inherited::InheritedNames;
-use super::use_tree::module_of;
 use super::{
-    AliasReader, BareImports, CrateAliasImport, DeriveSite, bare_names_at, drop_generic_aliases,
-    expand_std_aliases, is_serde_json_map_leaf, memoized_collector, resolve_bare_leaf,
-    through_crate_alias,
+    ItemSite, is_serde_json_map_leaf, named_by_the_file, std_aliases, through_crate_alias,
 };
-use crate::schema_assertions::{
-    is_bare_json_value_leaf, is_serde_json_value_leaf, push_inherited_errors, push_leaf_assertions,
-};
+use crate::schema_assertions::{Leaves, is_bare_json_value_leaf, is_serde_json_value_leaf};
 use generate::{Case, CaseLines, Rng};
 use rustc::{ErrorAt, Fakes};
 
@@ -116,63 +110,27 @@ struct Finding {
     silent: bool,
 }
 
-/// vespera's verdict for the field `ty` of the derive `name` in `path`: the same
-/// steps as `emit_field_assertions` / `push_leaf_assertions`, with the file's
-/// bindings read from `path` (the macro reads them from its call-site file).
+/// vespera's verdict for the field `field_ty` of the `index`th derive in `path`: the steps
+/// of `emit_field_assertions`, with what the file says about the derive read from `path`
+/// (the macro reads its call-site file).
 fn vespera_verdict(path: &Path, index: usize, field_ty: &Type, is_map: bool) -> Verdict {
-    let site = DeriveSite::named(&format!("Page_{index}"));
-    // The field type as the derive stores it: its bare names rewritten (`resolve_file_aliases`).
-    let ty = &resolve_bare_leaf(field_ty, Some(path), &[], &site);
-    let generics: HashSet<String> = HashSet::new();
-    let bare: BareImports = {
-        let (file, site) = (path.to_path_buf(), site.clone());
-        LazyCell::new(Box::new(move || bare_names_at(Some(&file), Some(&site))))
-    };
-    let aliases: CrateAliasImport = {
-        let (file, site, generics) = (path.to_path_buf(), site.clone(), generics.clone());
-        LazyCell::new(Box::new(move || {
-            let collector = memoized_collector(Some(&file));
-            let scopes = collector.scopes_of(&site);
-            drop_generic_aliases(collector.crate_aliases(scopes.as_deref()), &generics)
-        }) as AliasReader)
-    };
-    // The derive's inherited names, read as `call_site_inherited` reads them.
-    let inherited: InheritedNames = {
-        let (file, site) = (path.to_path_buf(), site.clone());
-        LazyCell::new(Box::new(move || {
-            let collector = memoized_collector(Some(&file));
-            let scopes = collector.scopes_of(&site).unwrap_or_default();
-            scopes.last().map_or_else(Vec::new, |deepest| {
-                collector
-                    .inherited_aliases(module_of(deepest))
-                    .into_iter()
-                    .chain(collector.undecided_glob_names(&scopes))
-                    .collect()
-            })
-        }))
-    };
-    let mut blocks = Vec::new();
-    if push_inherited_errors(ty, &generics, &inherited, &mut blocks) {
+    let site = ItemSite::of(&format!("Page_{index}"), None, path);
+    let (generics, facts) = (HashSet::new(), &site.facts);
+    let mut leaves = Leaves::new(&generics, &site);
+    leaves.document(field_ty, Span::call_site);
+    if !leaves.refused.is_empty() {
         return Verdict::Refused;
     }
-    push_leaf_assertions(
-        ty,
-        Span::call_site(),
-        &generics,
-        &bare,
-        &aliases,
-        &mut blocks,
-    );
-    let expanded = expand_std_aliases(ty, &aliases);
-    let resolved = through_crate_alias(&expanded, &aliases);
+    let named = named_by_the_file(field_ty, &std_aliases(&facts.aliases), &facts.targets);
+    let resolved = through_crate_alias(&named, &facts.aliases);
     let exempt = if is_map {
-        is_serde_json_map_leaf(&resolved, &bare)
+        is_serde_json_map_leaf(&resolved, facts.bare)
     } else {
-        is_serde_json_value_leaf(&resolved) || is_bare_json_value_leaf(&resolved, &bare)
+        is_serde_json_value_leaf(&resolved) || is_bare_json_value_leaf(&resolved, facts.bare)
     };
     if exempt {
         Verdict::Exempt
-    } else if blocks.is_empty() {
+    } else if leaves.asserted.is_empty() {
         Verdict::Plain
     } else {
         Verdict::Asserted

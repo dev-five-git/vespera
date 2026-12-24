@@ -8,9 +8,9 @@ use std::{
 
 use vespera_core::schema::{Schema, SchemaRef};
 
-use super::serde_attrs::{
-    SerdeEnumRepr, extract_deny_unknown_fields, extract_doc_comment, extract_enum_repr,
-    extract_rename_all_fields_for, extract_rename_all_for, extract_untagged,
+use super::{
+    schema_attrs::extract_schema_constraints,
+    serde_attrs::{SerdeEnumRepr, SerdeKeys, extract_doc_comment},
 };
 
 mod file_shadows;
@@ -24,6 +24,7 @@ pub(super) use unit::derives_serde_repr;
 pub use validate::{internally_tagged_non_object_message, validate_enum_for_schema};
 #[cfg(test)]
 use validate::{is_unambiguous_non_object, validate_enum_with_file};
+use variant::WireVariant;
 pub(super) use variant::is_skipped_newtype;
 
 /// The two serde renaming rules an enum container can carry.
@@ -72,10 +73,15 @@ fn parse_enum_body(
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
     let enum_description = extract_doc_comment(&enum_item.attrs);
+    // Names follow the serde direction of the view being built: the request
+    // (`{Name}Input`) view uses the deserialize-side renames.
+    let side = super::request_view::current_side();
+    let keys = SerdeKeys::of(&enum_item.attrs);
     // `#[schema(value_type)]` / serde `into` / `from` (see `wire_override`).
-    if let Some(ty) = super::wire_override::current_container_override(&enum_item.attrs) {
+    let constraints = extract_schema_constraints(&enum_item.attrs);
+    if let Some(ty) = super::wire_override::current_container_override(&keys, &constraints) {
         let schema_ref =
-            super::type_schema::parse_type_to_schema_ref(&ty, known_schemas, struct_definitions);
+            super::type_schema::parse_type_to_schema_ref(ty, known_schemas, struct_definitions);
         return super::struct_schema::with_description(schema_ref, enum_description);
     }
     // `serde_repr`: the enum is its integer discriminant on this side.
@@ -85,82 +91,94 @@ fn parse_enum_body(
     // No variant takes part on this side (`enum Never {}`, every variant
     // `skip`ped): serde accepts / writes no value at all — `{not: {}}`, never
     // a permissive `{type: string}` or a `discriminator` without `oneOf`.
-    // (Each variant's omission is read once, here.)
-    let emitted: Vec<&syn::Variant> = enum_item
+    let mut has_untagged = false;
+    let variants: Vec<WireVariant<'_>> = enum_item
         .variants
         .iter()
-        .filter(|variant| !variant::is_variant_omitted(variant))
+        .filter_map(|variant| {
+            let keys = SerdeKeys::of(&variant.attrs);
+            has_untagged |= keys.untagged;
+            WireVariant::new(variant, keys)
+        })
         .collect();
-    if emitted.is_empty() {
+    if variants.is_empty() {
         return Schema {
             description: enum_description,
             not: Some(SchemaRef::Inline(Box::default())),
             ..Schema::default()
         };
     }
-    // Names follow the serde direction of the view being built: the request
-    // (`{Name}Input`) view uses the deserialize-side renames.
-    let side = super::request_view::current_side();
-    let rename_all = extract_rename_all_for(&enum_item.attrs, side);
-    let rename_all_fields = extract_rename_all_fields_for(&enum_item.attrs, side);
     // Container `rename_all` renames VARIANTS only; struct-variant fields
     // follow `rename_all_fields` (a variant-level `rename_all` still wins).
     let renames = EnumRenames {
-        variants: rename_all.as_deref(),
-        fields: rename_all_fields.as_deref(),
-        deny_unknown_fields: extract_deny_unknown_fields(&enum_item.attrs),
+        variants: keys.rename_all(side),
+        fields: keys.rename_all_fields.get(side),
+        deny_unknown_fields: keys.deny_unknown_fields,
     };
-    let repr = extract_enum_repr(&enum_item.attrs);
-    if !matches!(repr, SerdeEnumRepr::Untagged)
-        && enum_item
-            .variants
-            .iter()
-            .any(|variant| extract_untagged(&variant.attrs))
-    {
-        return parse_enum_with_untagged_variants(
-            enum_item,
+    let repr = keys.enum_repr();
+    if has_untagged && !matches!(repr, SerdeEnumRepr::Untagged) {
+        return enum_with_untagged_variants(
+            variants,
             enum_description,
             renames,
+            &repr,
             known_schemas,
             struct_definitions,
         );
     }
-    let all_unit = emitted.into_iter().all(variant::is_wire_unit);
+    enum_as(
+        &repr,
+        &variants,
+        enum_description,
+        renames,
+        known_schemas,
+        struct_definitions,
+    )
+}
 
-    if all_unit && matches!(repr, SerdeEnumRepr::ExternallyTagged) {
-        return unit::parse_unit_enum_to_schema(enum_item, enum_description, rename_all.as_deref());
-    }
-
+/// The schema of an enum whose emitted `variants` are all represented as
+/// `repr`.
+fn enum_as(
+    repr: &SerdeEnumRepr,
+    variants: &[WireVariant<'_>],
+    description: Option<String>,
+    renames: EnumRenames<'_>,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> Schema {
     match repr {
+        SerdeEnumRepr::ExternallyTagged if variants.iter().all(WireVariant::is_wire_unit) => {
+            unit::parse_unit_enum_to_schema(variants, description, renames.variants)
+        }
         SerdeEnumRepr::ExternallyTagged => representations::parse_externally_tagged_enum(
-            enum_item,
-            enum_description,
+            variants,
+            description,
             renames,
             known_schemas,
             struct_definitions,
         ),
         SerdeEnumRepr::InternallyTagged { tag } => representations::parse_internally_tagged_enum(
-            enum_item,
-            enum_description,
+            variants,
+            description,
             renames,
-            &tag,
+            tag,
             known_schemas,
             struct_definitions,
         ),
         SerdeEnumRepr::AdjacentlyTagged { tag, content } => {
             representations::parse_adjacently_tagged_enum(
-                enum_item,
-                enum_description,
+                variants,
+                description,
                 renames,
-                &tag,
-                &content,
+                tag,
+                content,
                 known_schemas,
                 struct_definitions,
             )
         }
         SerdeEnumRepr::Untagged => representations::parse_untagged_enum(
-            enum_item,
-            enum_description,
+            variants,
+            description,
             renames,
             known_schemas,
             struct_definitions,
@@ -168,44 +186,32 @@ fn parse_enum_body(
     }
 }
 
-/// A tagged enum with per-variant `#[serde(untagged)]` variants.
+/// A tagged (`repr`) enum with per-variant `#[serde(untagged)]` variants.
 ///
 /// serde tries the tagged variants first and falls back to the untagged ones
 /// (in declaration order), whose payload is written without any tag. The
 /// schema is therefore `anyOf: [<tagged variants>, ...<untagged variants>]` —
 /// `anyOf`, because an untagged payload may also match a tagged branch
 /// (`Custom(String)` next to the unit variants of a string enum).
-fn parse_enum_with_untagged_variants(
-    enum_item: &syn::ItemEnum,
+fn enum_with_untagged_variants(
+    variants: Vec<WireVariant<'_>>,
     description: Option<String>,
     renames: EnumRenames<'_>,
+    repr: &SerdeEnumRepr,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> Schema {
-    let mut tagged = enum_item.clone();
-    let mut untagged = enum_item.clone();
-    tagged.attrs.retain(|attr| !attr.path().is_ident("doc"));
-    tagged.variants = enum_item
-        .variants
-        .iter()
-        .filter(|variant| !extract_untagged(&variant.attrs))
-        .cloned()
-        .collect();
-    untagged.variants = enum_item
-        .variants
-        .iter()
-        .filter(|variant| extract_untagged(&variant.attrs))
-        .cloned()
-        .collect();
+    let (untagged, tagged): (Vec<_>, Vec<_>) = variants
+        .into_iter()
+        .partition(|variant| variant.keys.untagged);
 
     let mut any_of = Vec::new();
-    if tagged
-        .variants
-        .iter()
-        .any(|variant| !variant::is_variant_omitted(variant))
-    {
-        any_of.push(SchemaRef::Inline(Box::new(parse_enum_to_schema(
+    if !tagged.is_empty() {
+        any_of.push(SchemaRef::Inline(Box::new(enum_as(
+            repr,
             &tagged,
+            None,
+            renames,
             known_schemas,
             struct_definitions,
         ))));

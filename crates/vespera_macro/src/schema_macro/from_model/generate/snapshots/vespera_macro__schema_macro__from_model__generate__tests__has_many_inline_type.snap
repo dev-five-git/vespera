@@ -7,13 +7,19 @@ impl UserSchema {
     pub async fn from_model(
         __vespera_model: Model,
         __vespera_db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, sea_orm::DbErr> {
+    ) -> ::core::result::Result<Self, sea_orm::DbErr> {
         let memos = sea_orm::ModelTrait::find_related(&__vespera_model, memo::Entity)
             .all(__vespera_db)
             .await?;
-        Ok(Self {
+        ::core::result::Result::Ok(Self {
             id: __vespera_model.id,
-            memos: memos.into_iter().map(|r| Default::default()).collect(),
+            memos: memos
+                .into_iter()
+                .map(|r| UserSchema_Memos {
+                    id: r.id,
+                    title: r.title,
+                })
+                .collect(),
         })
     }
 }

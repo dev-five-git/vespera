@@ -3,7 +3,7 @@ source: crates/vespera_macro/src/schema_macro/generate_type/tests_field_attrs.rs
 expression: "format!(\"{code}\\n// ---- metadata ----\\n{}\", metadata.unwrap_or_default())"
 ---
 #[allow(non_snake_case)]
-fn default_3_Dto_seeded() -> i32 {
+pub(crate) fn default_3_Dto_seeded() -> i32 {
     "5".parse().unwrap()
 }
 #[allow(deprecated)]

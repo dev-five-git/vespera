@@ -1,97 +1,53 @@
-//! The bounded memo of per-file bindings (`memoized_collector`).
+//! The bindings of a file, shared by its derives, and the call-site file's aliases.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use super::{COLLECTOR_MEMO, COLLECTOR_MEMO_FILES, memoized_collector};
-use crate::schema_macro::file_cache::bump_epoch;
+use super::DeriveSite;
+use super::collector_memo::{call_site_file_aliases, collector_at};
+use crate::schema_macro::file_cache::{bump_epoch, facet_parses};
 use crate::trust::test_support::backdate;
 
-/// Switching between files does not parse either again; an edited file is
-/// parsed again; the least recently used file makes room for a new one.
-///
-/// The files are dated back, so the content cache trusts their metadata.
+/// Every derive of a file shares its bindings and the facts read off them, whatever other
+/// files are asked about in between, on any thread; an edit is read anew. A file that cannot
+/// be read, or none, has no bindings.
 #[test]
-fn keeps_the_last_few_files() {
+fn a_files_bindings_are_shared_until_it_is_edited() {
     let temp = tempfile::TempDir::new().unwrap();
     let file = |index: usize| temp.path().join(format!("m{index}.rs"));
-    for index in 0..=COLLECTOR_MEMO_FILES {
+    for index in 0..20 {
         std::fs::write(file(index), format!("pub struct S{index};")).unwrap();
         backdate(&file(index));
     }
     bump_epoch();
-    let first = memoized_collector(Some(&file(0)));
-    let second = memoized_collector(Some(&file(1)));
-    assert!(
-        Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))),
-        "the last file"
-    );
-    assert!(
-        Rc::ptr_eq(&first, &memoized_collector(Some(&file(0)))),
-        "switching back"
-    );
-    assert!(
-        Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))),
-        "and forth"
-    );
+    let first = collector_at(Some(&file(0)));
+    let facts = first.facts_of(&DeriveSite::named("S0"));
+    let parsed = facet_parses();
+    for index in 1..20 {
+        assert_eq!(collector_at(Some(&file(index))).declarations.len(), 1);
+    }
+    assert_eq!(facet_parses(), parsed, "no parse of a whole file");
+    let again = || {
+        let again = collector_at(Some(&file(0)));
+        let facts = again.facts_of(&DeriveSite::named("S0"));
+        (again, facts)
+    };
+    let elsewhere = std::thread::scope(|scope| scope.spawn(again).join().unwrap());
+    for (bindings, read) in [again(), elsewhere] {
+        assert!(Arc::ptr_eq(&first, &bindings) && Arc::ptr_eq(&facts, &read));
+    }
 
-    // An edit (another length) replaces the file's entry.
-    std::fs::write(file(0), "pub struct Edited;").unwrap();
+    std::fs::write(file(0), "pub struct Edited; pub struct S0;").unwrap();
     backdate(&file(0));
     bump_epoch();
-    assert!(!Rc::ptr_eq(&first, &memoized_collector(Some(&file(0)))));
+    assert_eq!(collector_at(Some(&file(0))).declarations.len(), 2);
 
-    // Filling the memo drops the least recently used file (1), not the rest.
-    let kept = memoized_collector(Some(&file(0)));
-    for index in 2..=COLLECTOR_MEMO_FILES {
-        memoized_collector(Some(&file(index)));
-    }
-    COLLECTOR_MEMO.with(|memo| assert_eq!(memo.borrow().len(), COLLECTOR_MEMO_FILES));
-    assert!(Rc::ptr_eq(&kept, &memoized_collector(Some(&file(0)))));
-    assert!(
-        !Rc::ptr_eq(&second, &memoized_collector(Some(&file(1)))),
-        "evicted"
-    );
-    // No file: no bindings, nothing kept for it.
-    assert!(memoized_collector(None).declarations.is_none());
-}
-
-/// A file written inside the racy window of its read (saved a moment before
-/// the build) is parsed once, not on every ask: its bindings are kept while the
-/// content cache hands out the same text. A rewrite within the same timestamp
-/// tick keeps the fingerprint, not the text: the next invocation reads the
-/// file again and its bindings are parsed anew.
-#[test]
-fn a_racy_file_is_parsed_once_per_content() {
-    let temp = tempfile::TempDir::new().unwrap();
-    let path = temp.path().join("racy.rs");
-    std::fs::write(&path, "pub struct Racy;").unwrap();
-    crate::trust::test_support::make_racy(&path);
-    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-    bump_epoch();
-    let first = memoized_collector(Some(&path));
-    assert!(Rc::ptr_eq(&first, &memoized_collector(Some(&path))));
-    bump_epoch();
-    assert!(
-        Rc::ptr_eq(&first, &memoized_collector(Some(&path))),
-        "unchanged text: kept across invocations"
-    );
-
-    // The same length, the mtime restored: only the text tells.
-    std::fs::write(&path, "pub struct Edit;").unwrap();
-    crate::trust::test_support::set_mtime(&path, modified);
-    bump_epoch();
-    let edited = memoized_collector(Some(&path));
-    assert!(!Rc::ptr_eq(&first, &edited));
-    assert!(Rc::ptr_eq(&edited, &memoized_collector(Some(&path))));
-
-    // A file that cannot be read has no bindings, and that answer is kept.
+    assert!(collector_at(None).declarations.is_empty());
     let gone = temp.path().join("gone.rs");
-    let none = memoized_collector(Some(&gone));
-    assert!(none.declarations.is_none());
-    assert!(Rc::ptr_eq(&none, &memoized_collector(Some(&gone))));
+    assert!(collector_at(Some(&gone)).declarations.is_empty());
     std::fs::write(&gone, "pub struct Now;").unwrap();
     bump_epoch();
-    assert!(memoized_collector(Some(&gone)).declarations.is_some());
+    assert_eq!(collector_at(Some(&gone)).declarations.len(), 1);
 }
 
 /// The call-site aliases are built once per macro invocation and file.
@@ -103,17 +59,14 @@ fn call_site_aliases_are_built_once_per_invocation() {
     backdate(&path);
     let _site = crate::schema_macro::crate_layout::test_call_site::set(path.clone());
     bump_epoch();
-    let first = super::collector_memo::call_site_file_aliases();
+    let first = call_site_file_aliases();
     assert_eq!(
         &*first,
         [("sj".to_string(), "vespera::serde_json".to_string())]
     );
-    assert!(Rc::ptr_eq(
-        &first,
-        &super::collector_memo::call_site_file_aliases()
-    ));
+    assert!(Rc::ptr_eq(&first, &call_site_file_aliases()));
     bump_epoch();
-    let next = super::collector_memo::call_site_file_aliases();
+    let next = call_site_file_aliases();
     assert!(!Rc::ptr_eq(&first, &next), "a new invocation asks again");
     assert_eq!(first, next);
 }

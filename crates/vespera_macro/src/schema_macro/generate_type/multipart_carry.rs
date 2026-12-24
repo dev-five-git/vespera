@@ -8,7 +8,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::punctuated::Punctuated;
 
-use super::super::transformation::reroot_serde_paths;
+use super::super::transformation::reroot_serde_metas;
 
 /// The serde metas of every `#[serde(..)]` in `attrs` (unparseable ones are
 /// skipped: serde's own derive is not involved, the Multipart derive ignores
@@ -35,7 +35,7 @@ pub(super) fn field_attr(
     module_path: &[String],
     wrapped: bool,
 ) -> TokenStream {
-    let kept: Vec<syn::Meta> = serde_metas(&reroot_serde_paths(attrs, module_path))
+    let mut kept: Vec<syn::Meta> = serde_metas(attrs)
         .into_iter()
         .filter(|meta| match meta {
             syn::Meta::Path(path) => ["default", "skip", "skip_deserializing"]
@@ -50,9 +50,14 @@ pub(super) fn field_attr(
     if kept.is_empty() {
         TokenStream::new()
     } else {
+        reroot_serde_metas(&mut kept, module_path);
         quote! { #[serde(#(#kept),*)] }
     }
 }
+
+/// The `field: source.field` initialisers of the DTO, written only for a
+/// source container that has a default.
+pub(super) type Assignments<'a> = &'a dyn Fn() -> Vec<TokenStream>;
 
 /// What a multipart DTO carries from the source container.
 pub(super) struct ContainerCarry {
@@ -69,7 +74,7 @@ pub(super) fn container(
     module_path: &[String],
     source_type: &syn::Type,
     dto: &syn::Ident,
-    assignments: Option<&[TokenStream]>,
+    assignments: Option<Assignments<'_>>,
 ) -> ContainerCarry {
     let strict = source_attrs
         .iter()
@@ -96,28 +101,12 @@ pub(super) fn container_default(
     module_path: &[String],
     source_type: &syn::Type,
     dto: &syn::Ident,
-    assignments: Option<&[TokenStream]>,
+    assignments: Option<Assignments<'_>>,
 ) -> ContainerCarry {
-    let source_default = serde_metas(&reroot_serde_paths(source_attrs, module_path))
-        .into_iter()
-        .find_map(|meta| match meta {
-            syn::Meta::Path(path) if path.is_ident("default") => {
-                Some(quote! { <#source_type as ::core::default::Default>::default() })
-            }
-            syn::Meta::NameValue(nv) if nv.path.is_ident("default") => match nv.value {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(lit),
-                    ..
-                }) => lit
-                    .parse::<syn::ExprPath>()
-                    .ok()
-                    .map(|path| quote! { #path() }),
-                _ => None,
-            },
-            _ => None,
-        });
+    let source_default = source_default(source_attrs, module_path, source_type);
     let (attrs, helper) = match (source_default, assignments) {
         (Some(source_default), Some(assignments)) => {
+            let assignments = assignments();
             let helper_name = format_ident!(
                 "__vespera_{}_default",
                 crate::parser::strip_raw_prefix_owned(dto.to_string())
@@ -128,7 +117,7 @@ pub(super) fn container_default(
                 quote! {
                     #[doc(hidden)]
                     #[allow(non_snake_case, deprecated, unused_variables)]
-                    fn #helper_name() -> #dto {
+                    pub(crate) fn #helper_name() -> #dto {
                         let source: #source_type = #source_default;
                         #dto { #(#assignments),* }
                     }
@@ -138,6 +127,37 @@ pub(super) fn container_default(
         _ => (TokenStream::new(), TokenStream::new()),
     };
     ContainerCarry { attrs, helper }
+}
+
+/// The value the source container's first `#[serde(default ..)]` names (its fn
+/// re-rooted at the source module); no other item's path is looked up.
+fn source_default(
+    source_attrs: &[syn::Attribute],
+    module_path: &[String],
+    source_type: &syn::Type,
+) -> Option<TokenStream> {
+    let mut defaults: Vec<syn::Meta> = serde_metas(source_attrs)
+        .into_iter()
+        .filter(|meta| meta.path().is_ident("default"))
+        .collect();
+    reroot_serde_metas(&mut defaults, module_path);
+    defaults.into_iter().find_map(|meta| match meta {
+        syn::Meta::Path(_) => {
+            Some(quote! { <#source_type as ::core::default::Default>::default() })
+        }
+        syn::Meta::NameValue(syn::MetaNameValue {
+            value:
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit),
+                    ..
+                }),
+            ..
+        }) => lit
+            .parse::<syn::ExprPath>()
+            .ok()
+            .map(|path| quote! { #path() }),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -189,13 +209,13 @@ mod tests {
     ) {
         let source_type: syn::Type = syn::parse_quote!(crate::models::Upload);
         let dto: syn::Ident = syn::parse_quote!(UploadDto);
-        let assignments = [quote! { title: source.title }];
+        let assignments: Assignments<'_> = &|| vec![quote! { title: source.title }];
         let carry = container(
             &attrs(&source),
             &[],
             &source_type,
             &dto,
-            buildable.then_some(&assignments[..]),
+            buildable.then_some(assignments),
         );
         let (attrs, helper) = (carry.attrs, carry.helper);
         insta::assert_snapshot!(name, format!("{attrs}\n{helper}"));

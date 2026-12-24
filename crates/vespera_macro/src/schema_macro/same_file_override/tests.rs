@@ -19,18 +19,12 @@ fn to_storage(items: Vec<StructMetadata>) -> HashMap<String, StructMetadata> {
 }
 
 #[test]
-fn test_find_same_file_struct_metadata_reads_test_fixture_from_current_module() {
-    let storage: HashMap<String, StructMetadata> = HashMap::new();
-    let metadata = find_same_file_struct_metadata("__VesperaSameFileLookupFixture", &storage)
+fn same_file_definition_reads_the_test_fixture_from_the_current_module() {
+    let definition = same_file_definition("__VesperaSameFileLookupFixture")
         .expect("fixture should be found in schema_macro/same_file_override.rs");
 
-    assert_eq!(metadata.name, "__VesperaSameFileLookupFixture");
-    assert!(
-        metadata
-            .definition
-            .contains("__VesperaSameFileLookupFixture")
-    );
-    assert!(metadata.definition.contains("value"));
+    assert!(definition.contains("__VesperaSameFileLookupFixture"));
+    assert!(definition.contains("value"));
 }
 
 /// R20-SM3-01 (round 20) kept the stored `Schema` over a plain struct of
@@ -53,38 +47,67 @@ fn explicit_adapter_rejects_an_underived_file_struct_the_storage_would_replace()
     );
 }
 
-/// The file's `Schema`-derived DTO beats a same-named stored entry, and
-/// a same-named file struct without `Schema` only fills an empty storage.
+/// The file's `Schema`-derived DTO beats a same-named stored entry. A plain
+/// file struct is refused beside one, unless both are one text: the wrapper
+/// names it, and the stored fields could not build it.
 #[rstest::rstest]
 #[case::derived_file_item_wins(
     Some("#[derive(Serialize, vespera::Schema)] struct Dto { id: i32 }"),
-    "struct Dto { value: i32 }",
-    "id"
+    Some("struct Dto { value: i32 }"),
+    "the file's id"
 )]
-#[case::underived_file_item_yields(
+#[case::derived_file_item_alone(
+    Some("#[derive(vespera::Schema)] struct Dto { id: i32 }"),
+    None,
+    "the file's id"
+)]
+#[case::underived_file_item(
     Some("#[derive(Serialize)] struct Dto { id: i32 }"),
-    "struct Dto { value: i32 }",
-    "value"
+    Some("struct Dto { value: i32 }"),
+    "Underived"
 )]
-#[case::unparseable_file_item_yields(Some("struct Dto {"), "struct Dto { value: i32 }", "value")]
+#[case::unparseable_file_item(Some("struct Dto {"), Some("struct Dto { value: i32 }"), "Underived")]
+#[case::one_text(
+    Some("struct Dto { id: i32 }"),
+    Some("struct Dto { id: i32 }"),
+    "the stored id"
+)]
+#[case::stored_only(None, Some("struct Dto { value: i32 }"), "the stored value")]
+#[case::nothing(None, None, "Missing")]
 fn file_definition_beats_storage_only_when_it_is_a_schema(
     #[case] file: Option<&str>,
-    #[case] stored: &str,
-    #[case] expected_field: &str,
+    #[case] stored: Option<&str>,
+    #[case] expected: &str,
 ) {
-    let stored = create_test_struct_metadata("Dto", stored);
-    let chosen = choose_same_file("Dto", file.map(str::to_string), Some(&stored)).unwrap();
-    assert!(
-        chosen.definition.contains(expected_field),
-        "{}",
-        chosen.definition
-    );
+    let stored = stored.map(|definition| create_test_struct_metadata("Dto", definition));
+    let chosen = match choose_same_file(file, stored.as_ref()) {
+        Ok((item, from)) => {
+            let owner = if from.is_some() { "stored" } else { "file's" };
+            let field = item.fields.iter().find_map(|field| field.ident.as_ref());
+            format!("the {owner} {}", field.unwrap())
+        }
+        Err(refused) => format!("{refused:?}"),
+    };
+    assert_eq!(chosen, expected);
 }
 
 #[test]
-fn underived_file_item_fills_an_empty_storage() {
-    let chosen = choose_same_file("Dto", Some("struct Dto { id: i32 }".to_string()), None).unwrap();
-    assert!(chosen.definition.contains("id"));
+fn underived_file_item_is_refused_with_an_empty_storage() {
+    let chosen = choose_same_file(Some("struct Dto { id: i32 }"), None);
+    assert!(matches!(chosen, Err(NoAdapter::Underived)));
+}
+
+/// An adapter named by a keyword is the struct `r#type` of the call-site file.
+#[test]
+fn an_adapter_with_a_raw_name_is_found_in_the_call_site_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("routes.rs");
+    let text = "#[derive(Schema)] pub struct r#type { pub id: i32 }";
+    std::fs::write(&file, text).unwrap();
+    let _site = crate::schema_macro::crate_layout::test_call_site::expand_at(file, 1);
+    let ident = syn::Ident::new_raw("type", proc_macro2::Span::call_site());
+    let (name, _, dto) = explicit_adapter_struct("author", &ident, &HashMap::new()).unwrap();
+    assert_eq!((name.as_str(), dto.fields.len()), ("r#type", 1));
 }
 
 /// A name the call-site file does not define falls back to the storage.
@@ -424,7 +447,8 @@ fn test_generate_schema_type_code_normal_mode_relation_rename_and_custom_name() 
     assert!(output.contains("owner"));
     assert!(output.contains("Clone"));
     assert!(output.contains("CustomArticleSchema"));
-    assert_eq!(metadata.unwrap().name, "CustomArticleSchema");
+    // Its own derive registers it.
+    assert!(metadata.is_none());
 }
 
 #[test]

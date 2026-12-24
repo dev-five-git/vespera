@@ -266,6 +266,59 @@ fn schemas_by_name(
         .collect()
 }
 
+/// serde reads through the pointers around the struct of an extractor and around
+/// its flattened members: the parameters are those of the types themselves.
+#[rstest]
+#[case::path("fn f(p: Path<Box<Boxed>>) {}", "fn f(p: Path<Plain>) {}", &["org", "repo"])]
+#[case::query("fn f(q: Query<Box<Boxed>>) {}", "fn f(q: Query<Plain>) {}", &[])]
+#[case::newtype("fn f(p: Path<Boxes>) {}", "fn f(p: Path<Plain>) {}", &["org", "repo"])]
+fn pointers_are_read_through(
+    #[case] boxed: &str,
+    #[case] plain: &str,
+    #[case] path_params: &[&str],
+) {
+    let definitions = HashMap::from([
+        (
+            "Boxed",
+            "pub struct Boxed { pub org: u64, #[serde(flatten)] pub repo: Box<Repo> }",
+        ),
+        ("Boxes", "pub struct Boxes(pub Box<Boxed>);"),
+        (
+            "Plain",
+            "pub struct Plain { pub org: u64, #[serde(flatten)] pub repo: Repo }",
+        ),
+        ("Repo", "pub struct Repo { pub repo: uuid::Uuid }"),
+    ]);
+    let plain = schemas_by_name(plain, path_params, &definitions);
+    assert_eq!(plain.len(), 2);
+    assert!(plain["org"].contains("uint64"), "{plain:?}");
+    assert!(plain["repo"].contains("uuid"), "{plain:?}");
+    assert_eq!(schemas_by_name(boxed, path_params, &definitions), plain);
+}
+
+/// A segment below a `flatten` is handed over as a string: an enum of the crate
+/// whose values are strings reads it, a number does not (see
+/// `query::tests::a_flattened_field_read_from_a_string_keeps_its_schema`).
+#[rstest]
+#[case::string_enum("Kind", r##"{"$ref":"#/components/schemas/Kind"}"##)]
+#[case::optional_enum("Option<Kind>", r##"{"$ref":"#/components/schemas/Kind"}"##)]
+#[case::number("u32", r#"{"type":"string"}"#)]
+fn a_flattened_segment_is_read_from_a_string(#[case] ty: &str, #[case] expected: &str) {
+    let key = format!("pub struct Key {{ pub kind: {ty} }}");
+    let definitions = HashMap::from([
+        (
+            "Placed",
+            "pub struct Placed { pub id: u64, #[serde(flatten)] pub key: Key }",
+        ),
+        ("Key", key.as_str()),
+        ("Kind", "pub enum Kind { Draft, Live }"),
+    ]);
+    let handler = "fn f(p: Path<Placed>) {}";
+    let schemas = schemas_by_name(handler, &["id", "kind"], &definitions);
+    assert!(schemas["id"].contains("uint64"), "{schemas:?}");
+    assert_eq!(schemas["kind"], expected);
+}
+
 #[test]
 fn generic_container_and_value_type_read_the_instance_arguments() {
     // `from` names the instance's own arguments: `Key<u64>` reads `(u64, String)`.

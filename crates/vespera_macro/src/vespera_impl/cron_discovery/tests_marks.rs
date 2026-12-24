@@ -63,6 +63,61 @@ fn an_unreadable_listed_file_is_skipped_and_the_scan_continues() {
     assert!(has_scan_marker(&src));
 }
 
+/// What `has_scan_marker` answers for each of `dirs` in a later rustc process
+/// (a thread of its own has read nothing), and how many files it reads for it.
+fn later_scan(dirs: &[&Path]) -> (Vec<bool>, usize) {
+    let scan = || {
+        crate::schema_macro::file_cache::bump_epoch();
+        let found = dirs.iter().map(|dir| has_scan_marker(dir)).collect();
+        (found, crate::schema_macro::file_cache::read_attempt_count())
+    };
+    std::thread::scope(|scope| scope.spawn(scan).join().unwrap())
+}
+
+/// A crate whose jobs `vespera!` finds by the scan is recorded like one without
+/// any: its next scan reads none of the files before the marked one.
+#[test]
+fn a_scan_that_finds_a_marker_is_recorded() {
+    let krate = crate_with(&[
+        ("a.rs", "pub fn a() {}\n"),
+        ("b.rs", "pub fn b() {}\n"),
+        (
+            "jobs.rs",
+            "#[cron(\"1 * * * * *\")]\npub async fn tick() {}\n",
+        ),
+        ("later.rs", "pub fn later() {}\n"),
+    ]);
+    let src = krate.path().join("src");
+    crate::trust::test_support::backdate_tree(&src);
+    assert_eq!(later_scan(&[&src]), (vec![true], 3));
+    assert_eq!(later_scan(&[&src]), (vec![true], 0));
+    // Without its marker the scan goes on past it.
+    std::fs::write(src.join("jobs.rs"), "pub async fn tick() {}\n").unwrap();
+    assert_eq!(later_scan(&[&src]), (vec![false], 2));
+}
+
+/// The directory of a call site outside `src/` is scanned after `src/` into the
+/// same record: neither scan drops what the other one recorded.
+#[test]
+fn two_directories_share_the_record() {
+    let krate = crate_with(&[("lib.rs", "pub fn a() {}\n")]);
+    let src = krate.path().join("src");
+    let tests = krate.path().join("tests");
+    std::fs::create_dir(&tests).unwrap();
+    std::fs::write(tests.join("api.rs"), "fn b() {}\n").unwrap();
+    crate::trust::test_support::backdate_tree(krate.path());
+    assert_eq!(later_scan(&[&src, &tests]), (vec![false, false], 2));
+    assert_eq!(later_scan(&[&src, &tests]), (vec![false, false], 0));
+    // What is gone leaves the record.
+    std::fs::remove_dir_all(&tests).unwrap();
+    assert_eq!(later_scan(&[&src]), (vec![false], 0));
+    let record = std::fs::read_to_string(marks::record_path(&src)).unwrap();
+    assert!(
+        record.contains("lib.rs") && !record.contains("api.rs"),
+        "{record}"
+    );
+}
+
 /// A record path without a parent directory is not written, and nothing fails.
 #[test]
 fn a_record_without_a_parent_directory_is_not_written() {

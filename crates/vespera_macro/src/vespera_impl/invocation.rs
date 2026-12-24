@@ -53,7 +53,7 @@ fn invocation_tag_at(
     call_site: Option<&std::path::Path>,
 ) -> String {
     // The tag names the route cache and the spec sidecars, so it is hashed with
-    // the fixed FNV-1a of `stable_hash` (R57-MR6-L1).
+    // the fixed hash of `stable_hash` (R57-MR6-L1).
     let mut hasher = super::stable_hash::StableHasher::new();
     feed_str(&mut hasher, "vespera:invocation:v1");
     match processed.literal_hash {
@@ -169,16 +169,16 @@ mod tests {
 mod pinned_tests {
     use super::*;
 
-    /// The literal-argument tag digest is pinned to the fixed FNV-1a stream
-    /// (R90-MR6-L1): the version tag string, then the literal's `u64`.
+    /// The literal-argument tag digest is pinned (R90-MR6-L1): the version tag
+    /// string, then the literal's `u64`.
     #[test]
-    fn literal_digest_is_pinned_to_the_fixed_fnv1a_stream() {
+    fn literal_digest_is_pinned() {
         let processed = ProcessedVesperaInput {
-            literal_hash: Some(0x1223_e418_d56f_39bd),
+            literal_hash: Some(0x6fcd_acba_295b_a32f),
             ..ProcessedVesperaInput::default()
         };
         assert!(
-            invocation_tag_at(&processed, None).ends_with("-d85a58f8823ead8a"),
+            invocation_tag_at(&processed, None).ends_with("-f836cb4579e0bdcb"),
             "{}",
             invocation_tag_at(&processed, None)
         );

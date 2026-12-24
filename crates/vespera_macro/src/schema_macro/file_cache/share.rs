@@ -7,7 +7,9 @@
 //! [`snapshot`] takes the caller's plain, `Send` data — fingerprints, file
 //! contents (`Arc<String>`, shared, not copied), directory listings, known
 //! missing files and the manifest dir — and [`install`] seeds a worker with
-//! it.
+//! it. The tables are copied as they are: the paths in them are hashed by the
+//! thread that met them, not again for every worker (a crate of 40 models has
+//! 1041 entries and starts 29 workers).
 //!
 //! **Validity.** Only what the caller validated in its CURRENT epoch is taken
 //! (everything, when [`super::sources_stable`]), and the worker runs in that
@@ -16,10 +18,12 @@
 //! read itself for the rest of the epoch. A worker never bumps the epoch, so
 //! nothing installed is ever revalidated against a later state.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{ContentEntry, DirEntry, FILE_CACHE, FileFingerprint};
+use crate::schema_macro::crate_layout::{CrateLayout, crate_layout, install_layout};
 
 /// The caller's current-epoch file data, for [`install`] (see the module
 /// docs).
@@ -28,51 +32,39 @@ pub struct Snapshot {
     sources_stable: bool,
     read_floor: std::time::SystemTime,
     manifest_dir: Option<String>,
-    fingerprints: Vec<(PathBuf, Option<FileFingerprint>)>,
-    contents: Vec<(PathBuf, ContentEntry)>,
-    missing: Vec<(PathBuf, Option<FileFingerprint>)>,
-    lists: Vec<(PathBuf, u64, Arc<[PathBuf]>)>,
+    current_dir: Arc<Path>,
+    fingerprints: HashMap<PathBuf, (u64, Option<FileFingerprint>)>,
+    contents: HashMap<PathBuf, ContentEntry>,
+    missing: HashMap<PathBuf, (u64, Option<FileFingerprint>)>,
+    lists: HashMap<PathBuf, DirEntry>,
     /// The canonical forms asked this epoch (`derived::canonical_snapshot`).
-    canonical: Vec<(PathBuf, Option<PathBuf>)>,
+    canonical: HashMap<PathBuf, Option<PathBuf>>,
+    /// The layout the caller's call site resolves `crate::` paths in.
+    layout: Option<CrateLayout>,
 }
 
 /// Snapshot this thread's file data validated in the current epoch.
 pub fn snapshot() -> Arc<Snapshot> {
     let canonical = super::derived::canonical_snapshot();
+    let layout = crate_layout();
+    let current_dir = super::current_dir();
     FILE_CACHE.with(|cache| {
         let cache = cache.borrow();
         let (epoch, stable) = (cache.epoch, cache.sources_stable);
         let fresh = |at: u64| at == epoch || stable;
-        let fingerprints: Vec<(PathBuf, Option<FileFingerprint>)> = cache
-            .mtime_epoch_cache
-            .iter()
-            .filter(|(_, (at, _))| fresh(*at))
-            .map(|(path, (_, fingerprint))| (path.clone(), *fingerprint))
-            .collect();
+        let mut fingerprints = cache.mtime_epoch_cache.clone();
+        fingerprints.retain(|_, (at, _)| fresh(*at));
         // A content is current when its fingerprint is this epoch's.
-        let contents = cache
-            .file_contents
-            .iter()
-            .filter(|(path, entry)| {
-                cache
-                    .mtime_epoch_cache
-                    .get(*path)
-                    .is_some_and(|(at, current)| fresh(*at) && *current == Some(entry.fingerprint))
-            })
-            .map(|(path, entry)| (path.clone(), entry.clone()))
-            .collect();
-        let missing = cache
-            .missing_file_content_epoch
-            .iter()
-            .filter(|(_, (at, _))| fresh(*at))
-            .map(|(path, (_, fingerprint))| (path.clone(), *fingerprint))
-            .collect();
-        let lists = cache
-            .file_lists
-            .iter()
-            .filter(|(_, entry)| fresh(entry.last_epoch_validated))
-            .map(|(dir, entry)| (dir.clone(), entry.fingerprint, Arc::clone(&entry.files)))
-            .collect();
+        let current = |path: &PathBuf, entry: &ContentEntry| {
+            let read = fingerprints.get(path);
+            read.is_some_and(|(_, now)| *now == Some(entry.fingerprint))
+        };
+        let mut contents = cache.file_contents.clone();
+        contents.retain(|path, entry| stable || current(path, entry));
+        let mut missing = cache.missing_file_content_epoch.clone();
+        missing.retain(|_, (at, _)| fresh(*at));
+        let mut lists = cache.file_lists.clone();
+        lists.retain(|_, entry| fresh(entry.last_epoch_validated));
         let manifest_dir = cache
             .manifest_dir
             .clone()
@@ -82,11 +74,13 @@ pub fn snapshot() -> Arc<Snapshot> {
             sources_stable: stable,
             read_floor: cache.read_floor,
             manifest_dir,
+            current_dir,
             fingerprints,
             contents,
             missing,
             lists,
             canonical,
+            layout,
         })
     })
 }
@@ -104,33 +98,19 @@ pub fn install(snapshot: &Snapshot) {
             cache.manifest_dir = Some(dir.clone());
             cache.manifest_dir_epoch = epoch;
         }
-        for (path, fingerprint) in &snapshot.fingerprints {
-            cache
-                .mtime_epoch_cache
-                .insert(path.clone(), (epoch, *fingerprint));
-        }
+        cache.current_dir = Some((epoch, Arc::clone(&snapshot.current_dir)));
+        cache.mtime_epoch_cache.clone_from(&snapshot.fingerprints);
         // Entries keep their own confirmation epoch: the worker runs in the
         // caller's epoch, so a racy one is re-read here exactly when it would
         // be on the caller.
-        for (path, entry) in &snapshot.contents {
-            cache.file_contents.insert(path.clone(), entry.clone());
-        }
-        for (path, fingerprint) in &snapshot.missing {
-            cache
-                .missing_file_content_epoch
-                .insert(path.clone(), (epoch, *fingerprint));
-        }
-        for (dir, fingerprint, files) in &snapshot.lists {
-            cache.file_lists.insert(
-                dir.clone(),
-                DirEntry {
-                    fingerprint: *fingerprint,
-                    last_epoch_validated: epoch,
-                    files: Arc::clone(files),
-                },
-            );
-        }
+        cache.file_contents.clone_from(&snapshot.contents);
+        cache
+            .missing_file_content_epoch
+            .clone_from(&snapshot.missing);
+        cache.file_lists.clone_from(&snapshot.lists);
     });
+    // Of the epoch installed above, for the call site the worker was given.
+    install_layout(snapshot.epoch, snapshot.layout.clone());
 }
 
 #[cfg(test)]
@@ -199,10 +179,10 @@ mod tests {
         assert!(get_file_content(&temp.path().join("gone.rs")).is_none());
         bump_epoch();
         let snapshot = snapshot();
-        assert!(!snapshot.fingerprints.iter().any(|(p, _)| *p == path));
-        assert!(!snapshot.contents.iter().any(|(p, _)| *p == path));
+        assert!(!snapshot.fingerprints.contains_key(&path));
+        assert!(!snapshot.contents.contains_key(&path));
         // The absent file was recorded in the first epoch: it must not be shared.
         let gone_path = temp.path().join("gone.rs");
-        assert!(!snapshot.missing.iter().any(|(p, _)| *p == gone_path));
+        assert!(!snapshot.missing.contains_key(&gone_path));
     }
 }

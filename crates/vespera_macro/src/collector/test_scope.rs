@@ -11,34 +11,48 @@
 //! (tests call it), the OpenAPI document does not describe it.
 //!
 //! An item is test-only when a `#[cfg(..)]` predicate that can only hold
-//! under `cfg(test)` (`test`, `all(.., test, ..)`, `any` of such) gates it,
+//! under `cfg(test)` (`test`, `all(.., test, ..)`, `any` of such; with the
+//! `mock` feature off also `any(test, feature = "mock")`) gates it,
 //! an enclosing scope (inline module, fn / impl / trait / const / static
 //! body, item or statement macro, or a `#[test]` / `#[tokio::test]` fn, which
 //! only `rustc --test` compiles), or a `mod` declaration on the module chain
-//! from the crate root (`src/lib.rs` / `src/main.rs`) to its file, or a
+//! from the crate root (`src/lib.rs`, `src/main.rs` or the file under `src/`
+//! that rustc compiles, see [`compiled_root`]) to its file, or a
 //! file's own inner `#![cfg(..)]` (it gates the whole file, and every `mod`
 //! a file declares under an inner `#![cfg(..)]` is gated as well).
-//! Predicates over features etc. are not interpreted: every build of one
-//! cargo invocation agrees on them.
+//! A feature counts with the value this build gives it, a platform or a custom
+//! cfg not at all: every build of one cargo invocation agrees on them.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use quote::ToTokens;
 use syn::{Item, punctuated::Punctuated};
 
 use super::module_scope::{cfg_predicates, sibling_rs_file};
-use crate::{metadata::CollectedMetadata, schema_macro::file_cache};
+use crate::{
+    metadata::CollectedMetadata,
+    schema_macro::{cfg_eval::without_and_with_test, file_cache},
+};
 
 pub(super) mod path_tree;
 mod path_variants;
+mod stored;
 
 pub use super::file_facts::{FnDefinition, fn_definitions};
+pub use stored::verdict_hash;
 
 /// Whether the `#[cfg(..)]` predicate `predicate` (token text) can only hold
-/// in a `cfg(test)` build.
+/// in a `cfg(test)` build: by its shape, or because this build's features leave
+/// `test` to decide. One that is false in both builds (a disabled feature)
+/// says nothing about `test`.
 pub fn is_test_only_predicate(predicate: &str) -> bool {
     syn::parse_str::<syn::Meta>(predicate).is_ok_and(|meta| meta_test_only(&meta))
+        || matches!(
+            without_and_with_test(predicate),
+            [Some(false), Some(true) | None]
+        )
 }
 
 fn meta_test_only(meta: &syn::Meta) -> bool {
@@ -50,10 +64,8 @@ fn meta_test_only(meta: &syn::Meta) -> bool {
                 .unwrap_or_default();
             if list.path.is_ident("all") {
                 nested.iter().any(meta_test_only)
-            } else if list.path.is_ident("any") {
-                !nested.is_empty() && nested.iter().all(meta_test_only)
             } else {
-                false
+                list.path.is_ident("any") && !nested.is_empty() && nested.iter().all(meta_test_only)
             }
         }
         syn::Meta::NameValue(_) => false,
@@ -72,7 +84,7 @@ pub fn attrs_test_only(attrs: &[syn::Attribute]) -> bool {
 /// (`#[cfg_attr(test, derive(Schema))]`): the derive, and so the schema, exists
 /// only in `cfg(test)` builds. An unconditional `derive(Schema)` keeps the item
 /// in every build, whatever else the attributes say.
-fn schema_derive_test_only(attrs: &[syn::Attribute]) -> bool {
+pub(super) fn schema_derive_test_only(attrs: &[syn::Attribute]) -> bool {
     let mut gated = false;
     for attr in attrs {
         if attr.path().is_ident("derive") && derive_names_schema(attr.meta.require_list().ok()) {
@@ -90,7 +102,9 @@ fn schema_derive_test_only(attrs: &[syn::Attribute]) -> bool {
             continue;
         };
         let mut parts = parts.iter();
-        let predicate_is_test = parts.next().is_some_and(meta_test_only);
+        let predicate_is_test = parts.next().is_some_and(|predicate| {
+            is_test_only_predicate(&predicate.to_token_stream().to_string())
+        });
         let derives_schema = parts.any(|part| {
             part.path().is_ident("derive") && derive_names_schema(part.require_list().ok())
         });
@@ -147,8 +161,10 @@ pub struct TestScope {
     /// Canonical `<manifest>/src`, the fallback for a file whose logical
     /// path does not lie under `src_dir` (a different spelling of it).
     canonical_src_dir: Option<PathBuf>,
+    /// The [`compiled_root`] of the crate.
+    root: Option<PathBuf>,
     /// Declaring file → its facts (test-gated `mod` declarations).
-    gated_mods: HashMap<PathBuf, std::rc::Rc<super::file_facts::FileFacts>>,
+    gated_mods: HashMap<PathBuf, std::sync::Arc<super::file_facts::FileFacts>>,
     /// The files the `#[path]` modules of `src/` name, found by one scan of
     /// the crate (`None` until a file needs it).
     path_targets: Option<PathTargets>,
@@ -175,6 +191,7 @@ impl TestScope {
         Self {
             src_dir: src_dir.and_then(lexical),
             canonical_src_dir: src_dir.and_then(file_cache::canonicalize_cached),
+            root: src_dir.and_then(compiled_root),
             gated_mods: HashMap::new(),
             path_targets: None,
             path_trees: HashMap::new(),
@@ -218,7 +235,7 @@ impl TestScope {
         }
         let mut parent = src_dir.clone();
         for (depth, segment) in segments.iter().enumerate() {
-            let declarers = declarers_at(&src_dir, &parent, depth);
+            let declarers = self.declarers_at(&src_dir, &parent, depth);
             let rest = &segments[depth..];
             let mut gated_here = false;
             for declarer in &declarers {
@@ -325,7 +342,7 @@ impl TestScope {
     fn open_chain_loads(&mut self, src_dir: &Path, segments: &[String]) -> bool {
         let mut parent = src_dir.to_path_buf();
         for (depth, segment) in segments.iter().enumerate() {
-            let declarers = declarers_at(src_dir, &parent, depth);
+            let declarers = self.declarers_at(src_dir, &parent, depth);
             let rest = &segments[depth..];
             for declarer in &declarers {
                 let open = self
@@ -349,13 +366,13 @@ impl TestScope {
         if self.path_targets.is_none() {
             // Every `#[path]` of the crate's module tree, resolved by the one
             // rustc-rule resolver (`path_tree`), not by a per-file guess.
-            let decls = self
+            let walk = self
                 .src_dir
                 .as_deref()
-                .map(path_tree::path_declarations)
+                .map(|src_dir| path_tree::crate_walk(src_dir, self.root.as_deref()))
                 .unwrap_or_default();
             let mut targets = PathTargets::default();
-            for decl in decls.iter() {
+            for decl in &walk.path_decls {
                 if decl.gated {
                     targets.gated.push(decl.target.clone());
                 } else {
@@ -369,11 +386,25 @@ impl TestScope {
         self.path_targets.get_or_insert_with(PathTargets::default)
     }
 
+    /// The files that may declare the module at `depth` of a chain: the crate
+    /// root at depth 0, else the `mod.rs` / sibling file of its parent
+    /// directory; the [`compiled_root`] for a module beside it.
+    fn declarers_at(&self, src_dir: &Path, parent: &Path, depth: usize) -> Vec<PathBuf> {
+        let mut declarers = if depth == 0 {
+            vec![src_dir.join("lib.rs"), src_dir.join("main.rs")]
+        } else {
+            vec![parent.join("mod.rs"), sibling_rs_file(parent)]
+        };
+        let root = self.root.iter();
+        declarers.extend(root.filter(|root| root.parent() == Some(parent)).cloned());
+        declarers
+    }
+
     /// A declarer's facts (its test-gated `mod`s in `gated`), kept while the
     /// declarer is unchanged. Every declarer's `mod`s load their files in some
     /// build (ungated ones in every build), whatever cfg text the file holds,
     /// so each file that declares any `mod` is read.
-    fn gated_mods_of(&mut self, declarer: &Path) -> std::rc::Rc<super::file_facts::FileFacts> {
+    fn gated_mods_of(&mut self, declarer: &Path) -> std::sync::Arc<super::file_facts::FileFacts> {
         if let Some(gated) = self.gated_mods.get(declarer) {
             return gated.clone();
         }
@@ -391,6 +422,7 @@ impl TestScope {
 /// `#![cfg(..)]` gates every `mod` the file declares, as an outer `cfg` on
 /// each would (`module_tree::DeclaredMod`).
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct GatedMods {
     chains: HashSet<String>,
     /// The ungated `mod`s loaded by their own name (`::`-joined as `chains`).
@@ -437,14 +469,18 @@ pub(super) fn gated_mod_paths(
     }
 }
 
-/// The files that may declare the module at `depth` of a chain: the crate
-/// root at depth 0, else the `mod.rs` / sibling file of its parent directory.
-fn declarers_at(src_dir: &Path, parent: &Path, depth: usize) -> Vec<PathBuf> {
-    if depth == 0 {
-        vec![src_dir.join("lib.rs"), src_dir.join("main.rs")]
-    } else {
-        vec![parent.join("mod.rs"), sibling_rs_file(parent)]
-    }
+/// The crate root rustc compiles, when it is another file below `src_dir` than
+/// `lib.rs` / `main.rs` (a custom `[lib] path`, a binary with modules of its
+/// own): it declares the modules beside it.
+pub fn compiled_root(src_dir: &Path) -> Option<PathBuf> {
+    let src_dir = lexical(src_dir)?;
+    let root = crate::env_access::compiler_args()
+        .iter()
+        .map(Path::new)
+        .find(|arg| arg.extension().is_some_and(|ext| ext == "rs") && file_cache::is_file(arg))
+        .and_then(lexical)?;
+    let usual = [src_dir.join("lib.rs"), src_dir.join("main.rs")].contains(&root);
+    (root.starts_with(&src_dir) && !usual).then_some(root)
 }
 
 /// Whether the module chain `rest` is exactly the `::`-joined `path`: an
@@ -473,7 +509,7 @@ pub(super) fn same_spelling_key(path: &Path) -> Option<PathBuf> {
 /// `path` made absolute (against the current directory) with `.` / `..`
 /// folded lexically — symlinks are not resolved. `None` when there is no
 /// current directory or a `..` climbs above the root.
-fn lexical(path: &Path) -> Option<PathBuf> {
+pub(super) fn lexical(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -516,7 +552,8 @@ fn module_segments(src_dir: &Path, file: &Path) -> Option<Vec<String>> {
 /// apart by method and signature: `#[cfg(test)] #[route(get)] fn list()`
 /// next to `#[route(post)] fn list()` leaves the production `POST` route
 /// documented. `own_test_only` is the entry's own `cfg` verdict
-/// (`StoredRouteInfo::own_test_only`).
+/// (`StoredRouteInfo::own_test_only`), and all there is to go by for a fn the
+/// file does not show (one a macro writes).
 pub fn route_test_only(
     defs: &[FnDefinition],
     name: &str,
@@ -526,7 +563,7 @@ pub fn route_test_only(
 ) -> bool {
     let same_name: Vec<&FnDefinition> = defs.iter().filter(|def| def.name == name).collect();
     if same_name.is_empty() {
-        return false;
+        return own_test_only;
     }
     if same_name.iter().all(|def| def.test_only) {
         return true;
@@ -548,8 +585,8 @@ pub fn route_test_only(
     };
     // Identical-signature twins (`#[cfg(test)]` and `#[cfg(not(test))]` of one
     // fn) cannot be told apart by the stored text. `#[route]` expands only the
-    // twin this build compiles, and it keeps that twin's own `cfg` attributes,
-    // so the entry's own verdict decides. No compiler argument is read: the
+    // twin this build compiles, and it knows which one stands where its handler
+    // does, so the entry's own verdict decides. No compiler argument is read: the
     // document is the same under `cargo build`, `cargo test` and
     // rust-analyzer (which enables `cfg(test)` without the `--test` argv).
     if matching.len() > 1 {
@@ -558,8 +595,9 @@ pub fn route_test_only(
     !matching.is_empty() && matching.iter().all(|def| def.test_only)
 }
 
-/// A `(line, column)` source position, as `proc_macro2` reports it.
-type Position = (usize, usize);
+/// A `(line, column)` source position, as `proc_macro2` reports it: the line
+/// from 1, the column in characters from 0.
+pub(super) type Position = (usize, usize);
 
 /// The test-only items of one file: the `(name, position)` of every struct /
 /// enum gated by a test-only `#[cfg(..)]` on itself or an enclosing scope,
@@ -570,13 +608,14 @@ type Position = (usize, usize);
 /// `schema_type!` inside `mod tests`). Ranges are compared by position, so
 /// an item sharing a line with a gated one is not gated by it.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct GatedItems {
     items: HashSet<(String, Position)>,
     ranges: Vec<(Position, Position)>,
 }
 
 impl GatedItems {
-    fn contains(&self, ident: &str, position: Position) -> bool {
+    pub(super) fn contains(&self, ident: &str, position: Position) -> bool {
         self.items.contains(&(ident.to_owned(), position))
             || self
                 .ranges
@@ -600,11 +639,11 @@ fn end_of(span: proc_macro2::Span) -> Position {
 /// `file`'s [`GatedItems`] (empty for an unreadable file), kept while the
 /// file is unchanged (`file_cache::derived`): `vespera!` asks for every
 /// schema file on every invocation, route-cache hits included.
-fn gated_items(file: &Path) -> std::rc::Rc<GatedItems> {
+fn gated_items(file: &Path) -> std::sync::Arc<GatedItems> {
     // `contains("test")`, not a `cfg` filter: a `#[test]` fn gates its body
     // without any `cfg`. A file without the word gates nothing (no parse).
     if !file_cache::get_file_content(file).is_some_and(|content| content.contains("test")) {
-        return std::rc::Rc::default();
+        return std::sync::Arc::default();
     }
     file_cache::facet::<GatedItems>(file).unwrap_or_default()
 }
@@ -769,70 +808,13 @@ fn parse_identity(identity: &str) -> Option<(&str, &str, Position)> {
     Some((file, ident, (line.parse().ok()?, column.parse().ok()?)))
 }
 
-impl TestScope {
-    /// Whether the schema with `identity` is test-only (its file or the item
-    /// itself).
-    fn schema_test_only(
-        &mut self,
-        identity: &str,
-        items: &mut HashMap<String, std::rc::Rc<GatedItems>>,
-    ) -> bool {
-        let Some((file, ident, position)) = parse_identity(identity) else {
-            return false;
-        };
-        self.file_test_only(Path::new(file))
-            || items
-                .entry(file.to_owned())
-                .or_insert_with(|| gated_items(Path::new(file)))
-                .contains(ident, position)
-    }
-}
-
-/// Hash of every test-only verdict the OpenAPI document depends on: each
-/// documented schema's source identity + verdict and each stored route
-/// file's declarer-chain verdict.  The verdicts come from files outside the
-/// route folder (`src/lib.rs`, `src/routes.rs`, a schema's own file), which
-/// the route-file fingerprints never cover, so the route cache folds this in:
-/// gating `mod fixtures;` on `cfg(test)` must invalidate every build
-/// variant's cache, not only the one whose storage changed.
-pub fn verdict_hash(
-    schemas: &HashMap<String, crate::metadata::StructMetadata>,
-    routes: &[crate::route_impl::StoredRouteInfo],
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut scope = TestScope::current();
-    let mut items = HashMap::new();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut identities: Vec<&str> = schemas
-        .values()
-        .filter(|schema| schema.include_in_openapi)
-        .filter_map(|schema| schema.source_identity.as_deref())
-        .collect();
-    identities.sort_unstable();
-    identities.dedup();
-    for identity in identities {
-        (identity, scope.schema_test_only(identity, &mut items)).hash(&mut hasher);
-    }
-    let mut files: Vec<&str> = routes
-        .iter()
-        .filter_map(|route| route.file_path.as_deref())
-        .collect();
-    files.sort_unstable();
-    files.dedup();
-    for file in files {
-        (file, scope.file_test_only(Path::new(file))).hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 /// `metadata` without its test-only routes and schemas — what the OpenAPI
 /// document describes in every build.  Borrows when there is none.
 /// Documented limit (R66-MR1-L1): a `#[cfg(not(test))]` schema has no twin here.
 /// `cargo test` strips its derive, so the test build lacks that schema, and the
 /// source walk covers routes only; the two builds' documents can then differ.
 pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadata> {
-    let mut scope = TestScope::current();
-    let mut items = HashMap::new();
+    let mut types = stored::StoredTypes::of(TestScope::current());
     let test_structs: Vec<bool> = metadata
         .structs
         .iter()
@@ -841,7 +823,7 @@ pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadat
                 && schema
                     .source_identity
                     .as_deref()
-                    .is_some_and(|identity| scope.schema_test_only(identity, &mut items))
+                    .is_some_and(|identity| types.test_only(identity))
         })
         .collect();
     if metadata.test_only_routes.is_empty()
@@ -852,15 +834,11 @@ pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadat
     }
     let mut view = metadata.clone();
     view.routes.retain(|route| {
-        !metadata.test_only_routes.iter().any(|test_only| {
-            test_only.file_path == route.file_path
-                && test_only.function_name == route.function_name
-                && (test_only.method.is_empty()
-                    || test_only.method.eq_ignore_ascii_case(&route.method))
-        })
+        let mut test_only = metadata.test_only_routes.iter();
+        !test_only.any(|test_only| test_only.is(route))
     });
     // The production twins of stored test-only routes are documented in their
-    // place (see `collector::production_twin_routes`).
+    // place (see `collector::twins`).
     view.routes.append(&mut view.documented_twins);
     let mut test_structs = test_structs.into_iter();
     view.structs
@@ -900,3 +878,6 @@ mod tests_bom;
 
 #[cfg(test)]
 mod tests_path_variants;
+
+#[cfg(test)]
+mod tests_crate_root;

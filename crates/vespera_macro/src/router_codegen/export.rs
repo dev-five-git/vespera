@@ -223,7 +223,7 @@ pub fn namespace_export_schemas(
     // text serializer/reader are already instantiated for the spec, whereas the
     // `Value` (de)serializer would compile a second copy of every OpenAPI type's
     // serde impl into the proc-macro.
-    let mut value = serde_json::to_string(&*openapi)
+    let mut value = crate::vespera_impl::json::to_string(&*openapi)
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text))
         .map_err(|error| {
             syn::Error::new(
@@ -269,7 +269,7 @@ pub fn namespace_export_schemas(
         schemas.insert(new_name.clone(), schema);
     }
     rewrite_document_refs(&mut value, &renames);
-    *openapi = serde_json::to_string(&value)
+    *openapi = crate::vespera_impl::json::to_string(&value)
         .and_then(|text| serde_json::from_str(&text))
         .map_err(|error| {
             syn::Error::new(

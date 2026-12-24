@@ -116,6 +116,21 @@ fn nested_struct(chain: &[&str], name: &str) -> syn::DeriveInput {
         .unwrap()
 }
 
+/// The derive reads the function off the file it stands in, from the module of its struct.
+#[test]
+fn a_derive_documents_what_its_default_function_returns() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp_dir.path());
+    let file_path = temp_dir.path().join("nested.rs");
+    std::fs::write(&file_path, NESTED_DEFAULTS).unwrap();
+    let _site = crate::schema_macro::crate_layout::test_call_site::set(file_path);
+    crate::schema_macro::file_cache::bump_epoch();
+    for (chain, expected) in [("admin", "admin"), ("guest", "guest")] {
+        let (metadata, _) = process_derive_schema(&nested_struct(&[chain], "Account"));
+        assert_eq!(metadata.unwrap().field_defaults["role"], expected);
+    }
+}
+
 /// A default function is looked up from the module declaring the struct:
 /// two same-named structs in different inline modules each find their own,
 /// `self::` / `super::` / `child::f` walk the inline modules, and a leading
@@ -211,6 +226,7 @@ fn default_fn_of_a_struct_in_a_fn_body_is_resolved_from_its_module(
 #[case::missing_module("crate::models::nope::default_role", None)]
 #[case::reexported("crate::models::reexported_role", Some("inner"))]
 #[case::reexport_missing("crate::models::absent_role", None)]
+#[case::glob_reexported("crate::models::glob_role", Some("glob"))]
 fn crate_path_default_fn_is_resolved_through_the_module_tree(
     #[case] fn_path: &str,
     #[case] expected: Option<&str>,
@@ -223,7 +239,9 @@ fn crate_path_default_fn_is_resolved_through_the_module_tree(
         models.join("mod.rs"),
         "pub mod user;
 mod inner;
-pub use inner::role as reexported_role;",
+mod shared { pub fn glob_role() -> String { \"glob\".to_string() } }
+pub use inner::role as reexported_role;
+pub use shared::*;",
     )
     .unwrap();
     std::fs::write(
@@ -436,17 +454,6 @@ fn skipped_field_default_is_not_validated(
     );
 }
 
-/// L2 (round 13): the per-file default-fn cache is keyed by the unrawed
-/// name, as every lookup asks (`default = "r#type"` missed it).
-#[test]
-fn default_function_cache_keys_are_unrawed() {
-    let file = syn::parse_file("fn r#type() -> i32 { 5 } fn plain() -> i32 { 6 }").unwrap();
-    let values = extract_default_functions_from_file(&file);
-    assert_eq!(values.get("type"), Some(&serde_json::json!(5)));
-    assert_eq!(values.get("plain"), Some(&serde_json::json!(6)));
-    assert!(!values.contains_key("r#type"));
-}
-
 /// M1 (round 14): a std default function (`Vec::new`, `String::new`,
 /// `Default::default`, `<T>::default`, ..) is the field type's default
 /// instead of a "cannot statically determine" compile error.
@@ -485,7 +492,12 @@ fn std_default_fn_is_the_type_default(
     #[case] expected: Option<serde_json::Value>,
 ) {
     let ty: syn::Type = syn::parse2(ty).unwrap();
-    assert_eq!(default_fns::std_type_default(fn_path, &ty), expected);
+    let site = ItemSite::default();
+    let types = TypeDefaults::of(&site);
+    assert_eq!(
+        default_fns::std_type_default(fn_path, &ty, &types),
+        expected
+    );
 }
 
 /// M1 (round 14): `#[derive(Schema)] struct S { #[serde(default = "Vec::new")] .. }`

@@ -10,6 +10,10 @@ use crate::{
 
 use super::docs::{DocsPage, generate_docs_route_tokens, generate_spec_route_tokens};
 
+mod spellings;
+
+use spellings::{Spellings, second_spellings};
+
 /// `name` as a path segment: a plain identifier, or the raw `r#name` form
 /// for a keyword (`type.rs` is `mod r#type;`, `fn r#match` is recorded as
 /// `r#match`). `None` when it is neither (`my-file`, `2fa`, `self`).
@@ -17,18 +21,22 @@ use super::docs::{DocsPage, generate_docs_route_tokens, generate_spec_route_toke
 /// A word that `syn` accepts but a newer edition reserves (`gen`, reserved
 /// in 2024) is always raw: the path carries the user's call-site edition,
 /// and `r#gen` names the same item in every edition.
+///
+/// Called for every segment of every route: an ASCII name (all of them in
+/// practice) is decided by its bytes, not by a parse.
 fn segment_ident(name: &str) -> Option<syn::Ident> {
-    const EDITION_RESERVED: &[&str] = &["gen"];
     let name = name.strip_prefix("r#").unwrap_or(name);
-    if EDITION_RESERVED.contains(&name) {
-        return Some(syn::Ident::new_raw(name, Span::call_site()));
+    if name.is_ascii() {
+        let ident = !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !matches!(name, "" | "_" | "crate" | "self" | "super" | "Self");
+        return ident.then(|| crate::schema_macro::module_scope::segment_ident(name));
     }
-    // `parse_str` skips surrounding whitespace, so `users ` would parse as
-    // `users`: keep the ident only when it spells the whole name.
+    // `parse_str` skips surrounding whitespace, so `é ` would parse as `é`:
+    // keep the ident only when it spells the whole name.
     let mut ident = syn::parse_str::<syn::Ident>(name)
-        .or_else(|_| syn::parse_str::<syn::Ident>(&format!("r#{name}")))
         .ok()
-        .filter(|ident| ident.to_string().trim_start_matches("r#") == name)?;
+        .filter(|ident| ident == name)?;
     ident.set_span(Span::call_site());
     Some(ident)
 }
@@ -84,36 +92,45 @@ fn crate_path_to(
     })
 }
 
-/// The `.route(..)` arguments `"/path", get(crate::module::handler)`, or the
-/// `compile_error!` for an unsupported method / unaddressable handler.
+/// The call `.get("/path", crate::module::handler)` that mounts a route on a
+/// `vespera::__router::Routes`, or the `compile_error!` for an unsupported
+/// method / unaddressable handler. A path clients send in another spelling is
+/// mounted under both (see [`second_spellings`]).
 ///
 /// A `deprecated` handler (Rust's `#[deprecated]`, or the route's
 /// `deprecated` flag) is referenced through an `#[allow(deprecated)]`
 /// binding: documenting an operation as deprecated must not make the app's
 /// own `vespera!` warn (and fail `-D warnings`).
-fn route_args(
+fn route_call(
     method: &str,
     path: &str,
     module_path: &str,
     function_name: &str,
     file_path: &str,
     deprecated: bool,
+    spellings: &Spellings<'_>,
 ) -> Result<proc_macro2::TokenStream, proc_macro2::TokenStream> {
     let Ok(http_method) = HttpMethod::try_from(method) else {
         let message = crate::method::unsupported_method_message(path, method);
         return Err(syn::Error::new(Span::call_site(), message).to_compile_error());
     };
-    let method_path = http_method_to_token_stream(http_method);
+    let mount = http_method_to_token_stream(http_method);
     let call_path = crate_path_to(module_path, function_name, file_path)?;
-    if deprecated {
-        return Ok(
-            quote!(#path, #method_path({ #[allow(deprecated)] let __vespera_handler = #call_path; __vespera_handler })),
-        );
+    let call = |path: &str| {
+        if deprecated {
+            quote!(.#mount(#path, { #[allow(deprecated)] let __vespera_handler = #call_path; __vespera_handler }))
+        } else {
+            quote!(.#mount(#path, #call_path))
+        }
+    };
+    let mut calls = call(path);
+    if let Some(sent) = spellings.get(&(method, path)) {
+        calls.extend(call(sent));
     }
-    Ok(quote!(#path, #method_path(#call_path)))
+    Ok(calls)
 }
 
-/// `#[cfg(all(..))] let __vespera_router = __vespera_router.route(..);` per
+/// `#[cfg(all(..))] let __vespera_router = __vespera_router.get(..);` per
 /// [`CfgRoute`]: the compiler keeps the routes whose module was compiled in.
 ///
 /// A gated route overlapping an ungated or documentation route (`ungated`)
@@ -123,6 +140,7 @@ fn route_args(
 fn gated_route_statements(
     cfg_routes: &[CfgRoute],
     ungated: &RouteClaims,
+    spellings: &Spellings<'_>,
 ) -> Vec<proc_macro2::TokenStream> {
     cfg_routes
         .iter()
@@ -139,17 +157,18 @@ fn gated_route_statements(
                 );
                 return quote!(#[cfg(all(#(#predicates),*))] ::core::compile_error!(#message););
             }
-            match route_args(
+            match route_call(
                 &route.method,
                 &route.path,
                 &route.module_path,
                 &route.function_name,
                 &route.file_path,
                 route.deprecated,
+                spellings,
             ) {
-                Ok(args) => quote! {
+                Ok(call) => quote! {
                     #[cfg(all(#(#predicates),*))]
-                    let __vespera_router = __vespera_router.route(#args);
+                    let __vespera_router = __vespera_router #call;
                 },
                 // The error is compiled in only with the route's module.
                 Err(error) => quote!(#[cfg(all(#(#predicates),*))] #error),
@@ -301,8 +320,9 @@ pub struct EmbeddedDocs {
     /// The compact spec (`include_str!` of the embed sidecar).
     pub spec: proc_macro2::TokenStream,
     /// The compile-time gzip bundle (`include_bytes!`, see
-    /// `vespera_impl::docs_gzip`); `None` compresses on the first gzip request
-    /// instead. Ignored with `merge`: the merged spec is only known at runtime.
+    /// `vespera_impl::docs_gzip`); `None` (a build without optimisation)
+    /// compresses on the first gzip request instead. Ignored with `merge`: the
+    /// merged spec is only known at runtime.
     pub gzip: Option<proc_macro2::TokenStream>,
 }
 
@@ -339,21 +359,28 @@ pub fn generate_router_code(
     merge_apps: &[syn::Path],
     cron_jobs: &[CronMetadata],
 ) -> proc_macro2::TokenStream {
+    let doc_routes = [
+        ("docs_url", docs_url),
+        ("redoc_url", redoc_url),
+        ("spec_url", spec_url),
+    ];
+    let spellings = second_spellings(metadata, doc_routes.map(|(_, url)| url));
     let mut router_nests = Vec::new();
     // A route's `compile_error!` is a statement ahead of the chain: spliced
-    // into `.route(..).route(..)` it would be a syntax error hiding it.
+    // into `.get(..).post(..)` it would be a syntax error hiding it.
     let mut route_errors = Vec::new();
 
     for route in &metadata.routes {
-        match route_args(
+        match route_call(
             &route.method,
             &route.path,
             &route.module_path,
             &route.function_name,
             &route.file_path,
             route.deprecated,
+            &spellings,
         ) {
-            Ok(args) => router_nests.push(quote!(.route(#args))),
+            Ok(call) => router_nests.push(call),
             Err(error) => route_errors.push(error),
         }
     }
@@ -367,10 +394,10 @@ pub fn generate_router_code(
         .map(|app_path| {
             quote! {
                 match vespera::serde_json::from_str::<vespera::OpenApi>(#app_path::OPENAPI_SPEC) {
-                    Ok(other) => merged.merge(other),
-                    Err(error) => eprintln!(
+                    ::core::result::Result::Ok(other) => merged.merge(other),
+                    ::core::result::Result::Err(error) => ::std::eprintln!(
                         "vespera: the OpenAPI document of merged app `{}` does not parse ({error}); its routes are left out of the merged spec",
-                        stringify!(#app_path),
+                        ::core::stringify!(#app_path),
                     ),
                 }
             }
@@ -416,25 +443,24 @@ pub fn generate_router_code(
     }
 
     // `#[cfg]`-gated routes need statements: an attribute cannot gate one
-    // `.route(..)` call of a method chain.
+    // call of a method chain.
     let gated = if metadata.cfg_routes.is_empty() {
         Vec::new()
     } else {
-        let doc_routes = [
-            ("docs_url", docs_url),
-            ("redoc_url", redoc_url),
-            ("spec_url", spec_url),
-        ];
-        gated_route_statements(&metadata.cfg_routes, &ungated_claims(metadata, &doc_routes))
+        gated_route_statements(
+            &metadata.cfg_routes,
+            &ungated_claims(metadata, &doc_routes),
+            &spellings,
+        )
     };
     let router_expr = if gated.is_empty() && route_errors.is_empty() {
-        quote!(vespera::axum::Router::new() #( #router_nests )*)
+        quote!(vespera::__router::routes() #( #router_nests )* .into_router())
     } else {
         quote!({
             #( #route_errors )*
-            let __vespera_router = vespera::axum::Router::new() #( #router_nests )*;
+            let __vespera_router = vespera::__router::routes() #( #router_nests )*;
             #( #gated )*
-            __vespera_router
+            __vespera_router.into_router()
         })
     };
 
@@ -464,13 +490,14 @@ pub fn generate_router_code(
                 {
                     const __VESPERA_SPEC: &str = #spec_expr;
                     fn __vespera_merged_spec() -> &'static str {
-                        static MERGED_SPEC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                        static MERGED_SPEC: ::std::sync::OnceLock<::std::string::String> =
+                            ::std::sync::OnceLock::new();
                         MERGED_SPEC.get_or_init(|| {
                             // The base spec is Vespera-generated and expected to parse; on the
                             // unreachable drift where parse or re-serialization fails, fall back
                             // to serving the un-merged base spec instead of panicking inside this
                             // request handler — the docs page still renders.
-                            let Ok(mut merged) =
+                            let ::core::result::Result::Ok(mut merged) =
                                 vespera::serde_json::from_str::<vespera::OpenApi>(__VESPERA_SPEC)
                             else {
                                 return __VESPERA_SPEC.to_string();
@@ -483,7 +510,7 @@ pub fn generate_router_code(
                     #cron_code
                     vespera::VesperaRouter::new(
                         #router_expr,
-                        vec![#( #merge_apps::router ),*]
+                        ::std::vec![#( #merge_apps::router ),*]
                     )
                 }
             }
@@ -509,7 +536,7 @@ pub fn generate_router_code(
             quote! {
                 vespera::VesperaRouter::new(
                     #router_expr,
-                    vec![#( #merge_apps::router ),*]
+                    ::std::vec![#( #merge_apps::router ),*]
                 )
             }
         } else {
@@ -518,7 +545,7 @@ pub fn generate_router_code(
                     #cron_code
                     vespera::VesperaRouter::new(
                         #router_expr,
-                        vec![#( #merge_apps::router ),*]
+                        ::std::vec![#( #merge_apps::router ),*]
                     )
                 }
             }
@@ -531,6 +558,9 @@ mod tests;
 
 #[cfg(test)]
 mod tests_docs;
+
+#[cfg(test)]
+mod tests_emission;
 
 #[cfg(test)]
 mod tests_paths;

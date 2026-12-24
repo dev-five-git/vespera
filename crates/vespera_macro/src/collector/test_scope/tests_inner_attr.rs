@@ -21,10 +21,8 @@ fn file_with_inner_test_cfg_is_test_only() {
     let src = krate.path().join("src");
     let mut scope = TestScope::new(Some(&src));
     assert!(scope.file_test_only(&src.join("fixtures.rs")));
-    assert!(scope.schema_test_only(
-        &format!("{}::Fixture@3:11", src.join("fixtures.rs").display()),
-        &mut HashMap::new(),
-    ));
+    let fixture = format!("{}::Fixture@3:11", src.join("fixtures.rs").display());
+    assert!(stored::StoredTypes::of(scope).test_only(&fixture));
 }
 
 /// An item-level `#[cfg(test)]` schema in a file that is production as a whole:
@@ -43,8 +41,13 @@ fn test_only_item_in_a_production_file_is_test_only() {
     let models = src.join("models.rs").display().to_string();
     let mut scope = TestScope::new(Some(&src));
     assert!(!scope.file_test_only(&src.join("models.rs")));
-    assert!(scope.schema_test_only(&format!("{models}::Fixture@4:11"), &mut HashMap::new()));
-    assert!(!scope.schema_test_only(&format!("{models}::Kept@1:11"), &mut HashMap::new()));
+    let (fixture, kept) = (
+        format!("{models}::Fixture@4:11"),
+        format!("{models}::Kept@1:11"),
+    );
+    let mut types = stored::StoredTypes::of(scope);
+    assert!(types.test_only(&fixture));
+    assert!(!types.test_only(&kept));
 }
 
 /// A file declared by a `mod.rs` whose inner `#![cfg(test)]` gates it: the

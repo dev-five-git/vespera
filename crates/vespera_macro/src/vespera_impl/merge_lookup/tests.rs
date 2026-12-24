@@ -413,7 +413,7 @@ bare",
 }
 
 /// `--extern` names come from the compiler arguments in every form: `name=path`,
-/// `--extern=name=path`, the `noprelude:` modifier and a bare name.
+/// `--extern=name=path`, options before the name and a bare name.
 #[test]
 fn extern_crate_names_read_every_extern_form() {
     let _args = crate::env_access::test_env::set_var(
@@ -425,11 +425,13 @@ child=/t/libchild.rlib
 --extern
 noprelude:dep=/t/libdep.rlib
 --extern
+priv,nounused:own=/t/libown.rlib
+--extern
 bare
 --out-dir
 /t",
     );
-    let expected: HashSet<String> = ["child", "other", "dep", "bare"]
+    let expected: HashSet<String> = ["child", "other", "dep", "own", "bare"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -452,8 +454,8 @@ fn merged_exports_are_checked_at_compile_time() {
     crate::schema_macro::file_cache::bump_epoch();
     let merge: Vec<syn::Path> = vec![syn::parse_quote!(Admin), syn::parse_quote!(child::Missing)];
 
-    let cache = super::super::cache::MergeSpecCache::with_call_site(Some(&call_site));
-    let checks = merged_export_checks(&merge, &cache);
+    let mut cache = super::super::cache::MergeSpecCache::with_call_site(Some(&call_site));
+    let checks = merged_export_checks(&merge, &mut cache);
     assert_eq!(checks.len(), 1);
     let item: syn::Item = syn::parse2(checks[0].clone()).unwrap();
     insta::assert_snapshot!(
@@ -465,8 +467,8 @@ fn merged_exports_are_checked_at_compile_time() {
     );
 
     let _manifest = crate::env_access::test_env::remove_var("CARGO_MANIFEST_DIR");
-    let cache = super::super::cache::MergeSpecCache::with_call_site(None);
-    assert!(merged_export_checks(&merge, &cache).is_empty());
+    let mut cache = super::super::cache::MergeSpecCache::with_call_site(None);
+    assert!(merged_export_checks(&merge, &mut cache).is_empty());
 }
 
 /// `vespera!` rejects an ambiguous merge path before anything is merged;
@@ -480,7 +482,7 @@ fn ambiguous_merge_paths_are_rejected_by_the_cache() {
         let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
         let vespera_dir =
             crate::vespera_impl::path_utils::find_target_dir(temp.path()).join("vespera");
-        let cache = super::super::cache::MergeSpecCache::with_call_site(None);
+        let mut cache = super::super::cache::MergeSpecCache::with_call_site(None);
         cache.check_unambiguous(&merge).unwrap();
         publish(&vespera_dir, "child", "ChildApp");
         publish(&vespera_dir, "stale_child", "ChildApp");
@@ -491,7 +493,7 @@ fn ambiguous_merge_paths_are_rejected_by_the_cache() {
         );
     }
     let _manifest = crate::env_access::test_env::remove_var("CARGO_MANIFEST_DIR");
-    let cache = super::super::cache::MergeSpecCache::with_call_site(None);
+    let mut cache = super::super::cache::MergeSpecCache::with_call_site(None);
     cache.check_unambiguous(&merge).unwrap();
 }
 
@@ -583,7 +585,7 @@ fn ambiguous_alias_merge_path_is_rejected_by_the_cache() {
     )
     .unwrap();
     crate::schema_macro::file_cache::bump_epoch();
-    let cache = super::super::cache::MergeSpecCache::with_call_site(Some(&call_site));
+    let mut cache = super::super::cache::MergeSpecCache::with_call_site(Some(&call_site));
     let merge: Vec<syn::Path> = vec![syn::parse_quote!(App)];
     let error = cache.check_unambiguous(&merge).unwrap_err().to_string();
     assert!(error.contains("bound by `use` items"), "{error}");

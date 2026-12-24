@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use super::tests::{kinds_by_ident, sources_of};
+use super::test_support::{flat_kinds, item_differs, kinds_by_ident, sources_of};
 use super::*;
 
 fn items(sources: &[&str]) -> Vec<syn::Item> {
@@ -30,7 +30,7 @@ fn generic_struct_flattening_a_map_argument_reads_every_key() {
         "struct Page { page: u32 }",
         "struct Outer { #[serde(flatten)] h: Holds<HashMap<String, String>>, #[serde(flatten)] p: Page }",
     ]);
-    let flat = FlatKinds::of(&sources_of(&items));
+    let flat = flat_kinds(&sources_of(&items));
     assert_eq!(
         kind_of(&flat, "Holds<HashMap<String, String>>"),
         Some(FlatKind::Map)
@@ -39,7 +39,7 @@ fn generic_struct_flattening_a_map_argument_reads_every_key() {
         kind_of(&flat, "Holds<Page>"),
         Some(FlatKind::Leaves { known_keys: true })
     );
-    assert!(directly_differs(&items[2], &flat));
+    assert!(item_differs(&items[2], &flat));
 }
 
 /// The argument is the parameter's position among the generic arguments: in
@@ -50,7 +50,7 @@ fn named_parameter_argument_is_taken_by_position() {
         "struct Named<A, T> { a: A, #[serde(flatten)] x: T }",
         "struct Page { page: u32 }",
     ]);
-    let flat = FlatKinds::of(&sources_of(&items));
+    let flat = flat_kinds(&sources_of(&items));
     assert_eq!(
         kind_of(&flat, "Named<u8, HashMap<String, u8>>"),
         Some(FlatKind::Map)
@@ -109,9 +109,9 @@ fn own_parameter_is_not_a_documented_item_of_its_name() {
         Some(&FlatKind::Leaves { known_keys: true })
     );
     assert_eq!(kinds.get("Wrap"), None);
-    let flat = FlatKinds::of(&sources_of(&items));
-    assert!(!directly_differs(&items[5], &flat));
-    assert!(!directly_differs(&items[6], &flat));
+    let flat = flat_kinds(&sources_of(&items));
+    assert!(!item_differs(&items[5], &flat));
+    assert!(!item_differs(&items[6], &flat));
 }
 
 /// `Holds<T>` flattens a `Base` beside its parameter: `Base` takes its own key
@@ -127,12 +127,12 @@ fn flattened_parameter_beside_another_flattened_member_reads_every_key() {
         "struct Page { page: u32 }",
         "struct Outer { #[serde(flatten)] h: Holds<HashMap<String, String>>, #[serde(flatten)] p: Page }",
     ]);
-    let flat = FlatKinds::of(&sources_of(&items));
+    let flat = flat_kinds(&sources_of(&items));
     assert_eq!(
         kind_of(&flat, "Holds<HashMap<String, String>>"),
         Some(FlatKind::Map)
     );
-    assert!(directly_differs(&items[3], &flat));
+    assert!(item_differs(&items[3], &flat));
 }
 
 /// Serde agrees with the classification above: the integer `page` is rejected
@@ -173,7 +173,7 @@ fn serde_rejects_the_key_read_by_a_parameter_beside_another_flattened_member() {
 #[test]
 fn two_flattened_parameters_have_no_single_argument() {
     let items = items(&["struct Two<A, T> { #[serde(flatten)] a: A, #[serde(flatten)] x: T }"]);
-    let flat = FlatKinds::of(&sources_of(&items));
+    let flat = flat_kinds(&sources_of(&items));
     assert_eq!(
         kind_of(&flat, "Two<u8, HashMap<String, u8>>"),
         Some(FlatKind::Leaves { known_keys: true })

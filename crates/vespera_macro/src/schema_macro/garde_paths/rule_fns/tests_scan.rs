@@ -2,9 +2,11 @@
 //! names a macro reads out of a string, and the token scans that answer
 //! without a parse: each of them must answer what the parse answers.
 
+use proc_macro2::Group;
 use rstest::rstest;
 
 use super::tests::{crate_with, item, names, with_field};
+use super::tests_round10::value;
 use super::*;
 
 /// What only the function garde pastes a rule into gives it. A `return`
@@ -99,7 +101,7 @@ fn the_scan_answers_what_the_parse_answers(#[case] rule: &str, #[case] scanned: 
     assert_eq!(plain_closure(&args, &bound), scanned, "{rule}");
     if scanned {
         let ty: syn::Type = syn::parse_quote!(usize);
-        let value = parsed(&args, 0, &ty, &bound).map(|value| value.to_string());
+        let value = value(&args, &ty, &bound);
         assert_eq!(value.as_deref(), Some("& usize"), "{rule}");
     }
 }

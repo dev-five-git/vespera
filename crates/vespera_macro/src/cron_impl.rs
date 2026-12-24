@@ -26,13 +26,15 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use proc_macro2::LineColumn;
 
+use crate::collector::FileScope;
 use crate::macro_storage::{CrateStorage, SourceIdentified};
 use crate::metadata::CronOptions;
+use crate::schema_macro::crate_layout::{call_site_file, item_position, place_at, place_of_call};
+use crate::schema_macro::file_cache;
 
 /// Metadata stored by `#[cron]` for later consumption by `vespera!()`.
 ///
@@ -44,7 +46,7 @@ pub struct StoredCronInfo {
     pub fn_name: String,
     /// Cron expression (e.g., `"0 */5 * * * *"`)
     pub expression: String,
-    /// Source file path from `Span::call_site().local_file()`
+    /// The file the function's name is written in (`Span::local_file()`).
     pub file_path: Option<String>,
     /// Inline `mod` path inside `file_path` that encloses the function
     /// (`""` = file level, `"a::b"` = `mod a { mod b { … } }`), or `None`
@@ -54,6 +56,9 @@ pub struct StoredCronInfo {
     /// key, so same-named jobs in different inline modules of one file do
     /// not replace each other.
     pub inline_module: Option<String>,
+    /// The number of the macro call that writes the job, when nothing told where that
+    /// is: `file_path` is the file of the macro then.
+    pub macro_call: Option<u32>,
     /// Optional `tz` / `overlap` arguments
     pub options: CronOptions,
 }
@@ -162,6 +167,9 @@ impl SourceIdentified for StoredCronInfo {
     fn scope(&self) -> Option<&str> {
         self.inline_module.as_deref()
     }
+    fn macro_call(&self) -> Option<u32> {
+        self.macro_call
+    }
 }
 
 /// The inline-module path (see [`StoredCronInfo::inline_module`]) enclosing
@@ -176,7 +184,7 @@ pub fn inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) -> Op
     // `match` the AST walk sees.
     let fn_name = fn_name.strip_prefix("r#").unwrap_or(fn_name);
     let path = std::path::Path::new(file?);
-    let content = crate::schema_macro::file_cache::get_file_content(path)?;
+    let content = file_cache::get_file_content(path)?;
     let content = without_bom(&content);
     // No `mod` anywhere: every item is top-level — skip the index, but only
     // when the file really names the function at `at` (an IDE buffer that
@@ -212,7 +220,7 @@ fn name_starts_at(content: &str, at: LineColumn, fn_name: &str) -> bool {
 /// numbers; tokens parsed from a string through the compiler bridge all
 /// carry the call-site span).  Only `String`s and lines are kept, so no
 /// fallback token is ever mixed with compiler tokens and the index is reused
-/// across invocations while the file is unchanged (`file_cache::facet`).
+/// across invocations while the file is unchanged (`file_cache::derived`).
 #[derive(Debug, Default)]
 pub struct FnIndex {
     /// Module-level functions (the file's items and its inline modules',
@@ -223,9 +231,18 @@ pub struct FnIndex {
     /// `#[cron]` function that a `macro_rules!` expands takes its name from one
     /// of them, at the invocation's position (see [`collect_macro_idents`]).
     macro_idents: Vec<(String, LineColumn, String)>,
-    /// `(unraw name, name position)` of every function declared anywhere other
-    /// than at module level (see [`nested_fns`]).
-    nested: HashSet<(String, LineColumn)>,
+    /// Every function declared anywhere other than at module level.
+    nested: NestedFns,
+}
+
+/// The functions of a file that stand anywhere other than at module level (see
+/// [`nested_fns`]).
+#[derive(Debug, Default)]
+struct NestedFns {
+    /// `(unraw name, name position)` of each.
+    all: HashSet<(String, LineColumn)>,
+    /// The unraw names of those with a `#[route]`.
+    routes: HashSet<String>,
 }
 
 impl FnIndex {
@@ -257,16 +274,19 @@ pub fn cron_inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) 
     })
 }
 
-/// `file`'s [`FnIndex`] (one of its `file_cache::facet`s; `syn::parse_file`
-/// drops a BOM before it counts columns); `None` when it cannot be read or
-/// parsed.
-fn fn_index(file: &std::path::Path) -> Option<Rc<FnIndex>> {
-    crate::schema_macro::file_cache::facet::<FnIndex>(file)
+/// `file`'s [`FnIndex`] (`syn::parse_file` drops a BOM before it counts
+/// columns); `None` when it cannot be read. From a parse of its own, no
+/// `file_cache::facet`: it reads the fn bodies the parse of the facets leaves
+/// out, and hardly a file has a `#[cron]` function.
+fn fn_index(file: &std::path::Path) -> Option<std::rc::Rc<FnIndex>> {
+    file_cache::derived(file, |content| {
+        file_cache::with_fallback_parse(content, FnIndex::of).unwrap_or_default()
+    })
 }
 
 impl FnIndex {
     /// The [`FnIndex`] of a file parsed with the fallback forced.
-    pub fn of(ast: &syn::File) -> Self {
+    fn of(ast: &syn::File) -> Self {
         let mut module_fns = Vec::new();
         collect_module_fns(&ast.items, "", &mut module_fns);
         let mut macro_idents = Vec::new();
@@ -277,6 +297,16 @@ impl FnIndex {
             nested: nested_fns(&mut ast.items.iter()),
         }
     }
+}
+
+/// Whether `file` writes a `#[route]` handler `fn_name` (unraw) in the body of
+/// another function (a test's own probe) or in an `impl` / `trait` block, where
+/// no path leads `vespera!` to it.
+///
+/// Of the handlers alone: the route-cache key holds no fn body, but it holds
+/// what `#[route]` stored of one written there.
+pub fn writes_nested_route(file: &std::path::Path, fn_name: &str) -> bool {
+    fn_index(file).is_some_and(|index| index.nested.routes.contains(fn_name))
 }
 
 /// Reject a cron function `vespera!` could not call as
@@ -292,7 +322,7 @@ pub fn check_free_function(
     let fn_name = syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string();
     let nested = file
         .and_then(|file| fn_index(std::path::Path::new(file)))
-        .is_some_and(|index| index.nested.contains(&(fn_name, at)));
+        .is_some_and(|index| index.nested.all.contains(&(fn_name, at)));
     if nested {
         return Err(syn::Error::new_spanned(
             &item_fn.sig.ident,
@@ -302,11 +332,11 @@ pub fn check_free_function(
     Ok(())
 }
 
-/// `(unraw name, name position)` of every function `items` declare anywhere
-/// other than at module level: in an `impl` / `trait` block, a function body
-/// (also inside nested blocks, closures and `async` blocks) or a `const` /
-/// `static` initialiser (`const _: () = { .. };`).
-fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, LineColumn)> {
+/// Every function `items` declare anywhere other than at module level: in an
+/// `impl` / `trait` block, a function body (also inside nested blocks, closures
+/// and `async` blocks) or a `const` / `static` initialiser
+/// (`const _: () = { .. };`).
+fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> NestedFns {
     use syn::visit::Visit;
 
     /// Walks every item and expression; `depth` counts the enclosing scopes
@@ -314,12 +344,18 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
     #[derive(Default)]
     struct Finder {
         depth: usize,
-        found: HashSet<(String, LineColumn)>,
+        found: NestedFns,
     }
     impl Finder {
-        fn record(&mut self, sig: &syn::Signature) {
+        fn record(&mut self, attrs: &[syn::Attribute], sig: &syn::Signature) {
             let name = syn::ext::IdentExt::unraw(&sig.ident).to_string();
-            self.found.insert((name, sig.ident.span().start()));
+            if attrs
+                .iter()
+                .any(|attr| crate::route::check_route_by_meta(&attr.meta))
+            {
+                self.found.routes.insert(name.clone());
+            }
+            self.found.all.insert((name, sig.ident.span().start()));
         }
         fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
             self.depth += 1;
@@ -330,16 +366,16 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
     impl<'ast> Visit<'ast> for Finder {
         fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
             if self.depth > 0 {
-                self.record(&function.sig);
+                self.record(&function.attrs, &function.sig);
             }
             self.nested(|this| syn::visit::visit_item_fn(this, function));
         }
         fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
-            self.record(&function.sig);
+            self.record(&function.attrs, &function.sig);
             self.nested(|this| syn::visit::visit_impl_item_fn(this, function));
         }
         fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
-            self.record(&function.sig);
+            self.record(&function.attrs, &function.sig);
             self.nested(|this| syn::visit::visit_trait_item_fn(this, function));
         }
         // An `impl` / `trait` item macro (`impl S { job!(tick); }`) generates
@@ -368,8 +404,8 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
             if self.depth > 0 && !mac.path.is_ident("macro_rules") {
                 let mut idents = Vec::new();
                 push_ident_tokens(mac.tokens.clone(), "", &mut idents);
-                self.found
-                    .extend(idents.into_iter().map(|(name, at, _)| (name, at)));
+                let names = idents.into_iter().map(|(name, at, _)| (name, at));
+                self.found.all.extend(names);
             }
         }
     }
@@ -465,10 +501,29 @@ pub fn register_cron(info: StoredCronInfo) {
     crate::macro_storage::register(&CRON_STORAGE, info);
 }
 
-/// Snapshot of the current crate's registered cron jobs — a cheap `Arc` clone.
+/// Snapshot of the current crate's registered cron jobs — a cheap `Arc` clone. A job
+/// expanded before the item of its macro call that tells where the call is gets its
+/// place here.
 #[must_use]
 pub fn current_crate_crons() -> Arc<Vec<StoredCronInfo>> {
-    crate::macro_storage::current_crate_items(&CRON_STORAGE)
+    let mut jobs = crate::macro_storage::current_crate_items(&CRON_STORAGE);
+    if jobs.iter().any(|job| job.macro_call.is_some()) {
+        let jobs = Arc::make_mut(&mut jobs);
+        for job in &mut *jobs {
+            if let Some((file, at)) = job.macro_call.and_then(place_of_call) {
+                job.file_path = Some(file.display().to_string());
+                job.inline_module = module_of_call(Some(&file), at);
+                job.macro_call = None;
+            }
+        }
+        crate::macro_storage::merge_unplaced(jobs);
+    }
+    jobs
+}
+
+/// The path of the inline module around the macro call `at` is in.
+fn module_of_call(file: Option<&std::path::Path>, at: LineColumn) -> Option<String> {
+    FileScope::of(file?)?.call_module((at.line, at.column))
 }
 
 /// Validate cron function - must be pub, async, take no parameters and
@@ -582,16 +637,28 @@ pub fn process_cron_attribute(
     // Unraw: the module-tree scan and the stored-job dedup key on
     // `r#match` as `match` (the generated call path re-adds the `r#`).
     let fn_name = syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string();
-    let file_path = proc_macro2::Span::call_site()
-        .local_file()
-        .map(|p| p.display().to_string());
-    let at = item_fn.sig.ident.span().start();
+    // Where its name is written, or what else a macro that writes it is given.
+    let rest = || {
+        let expression = quote::ToTokens::to_token_stream(&args.expression);
+        expression.into_iter().chain(item.clone()).collect()
+    };
+    let name = item_fn.sig.ident.span();
+    let told = place_at(name, rest);
+    let file = call_site_file();
+    let file_path = file.as_ref().map(|path| path.display().to_string());
+    let at = item_position(name);
     check_free_function(file_path.as_deref(), &item_fn, at)?;
+    let inline_module = if told.is_a_call() {
+        module_of_call(file.as_deref(), at)
+    } else {
+        cron_inline_module_of(file_path.as_deref(), &fn_name, at)
+    };
     let stored = StoredCronInfo {
-        inline_module: cron_inline_module_of(file_path.as_deref(), &fn_name, at),
+        inline_module,
         fn_name,
         expression: args.expression.value(),
         file_path,
+        macro_call: told.unplaced(),
         options: args.options(),
     };
     register_cron(stored);

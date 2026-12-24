@@ -42,11 +42,18 @@ mod ambiguous_handlers;
 pub use ambiguous_handlers::AmbiguousHandlers;
 mod generic_scope;
 mod item_error;
+mod lists;
+mod module_fns;
 mod path_check;
 mod signatures;
+pub use module_fns::warn_unplaced;
 pub use signatures::{EnvStamp, env_stamp, unstored_signatures};
 
 use item_error::route_item_error;
+#[cfg(test)]
+use lists::collect_string_literal_values;
+use lists::parse_example_string;
+pub use lists::{extract_error_status_codes, extract_tag_strings, extract_typed_responses};
 
 /// Metadata stored by `#[route]` for later consumption by `vespera!()`.
 ///
@@ -91,7 +98,7 @@ pub struct StoredRouteInfo {
     pub deprecated: bool,
     /// Description from `description = "Get user by ID"`.
     pub description: Option<String>,
-    /// Source file path from `Span::call_site().local_file()` (requires Rust 1.88+).
+    /// The file the handler's name is written in (`Span::local_file()`).
     /// `None` on older Rust — collector falls back to full file parsing.
     pub file_path: Option<String>,
     /// Function signature as a string. Re-parsed via `syn::parse_str()` by
@@ -105,13 +112,16 @@ pub struct StoredRouteInfo {
     /// other, and lets the collector reject an inline-module handler without
     /// re-parsing the file.
     pub inline_module: Option<String>,
-    /// Whether the handler's OWN attributes carry a test-only `#[cfg(..)]`
-    /// (`cfg(test)`, `all(test, ..)`, ...). `#[route]` sees the item's `cfg`
-    /// attributes only when they hold in the build that expands it, so this
-    /// tells the collector which twin of an identical-signature
-    /// `#[cfg(test)]` / `#[cfg(not(test))]` pair this build stored, with no
-    /// dependence on the compiler's argv (see `collector::test_scope`).
+    /// Whether only a test build has the handler, by a `#[cfg(..)]` of its OWN
+    /// (`cfg(test)`, `all(test, ..)`, ...) or of the macro call that writes it
+    /// (`module_fns::is_test_only`). This tells the collector which twin of an
+    /// identical-signature `#[cfg(test)]` / `#[cfg(not(test))]` pair this
+    /// build stored, with no dependence on the compiler's argv (see
+    /// `collector::test_scope`).
     pub own_test_only: bool,
+    /// The number of the macro call that writes the handler, when nothing told where
+    /// that is: `file_path` is the file of the macro then ([`warn_unplaced`]).
+    pub macro_call: Option<u32>,
 }
 
 /// Per-crate storage for route metadata collected by `#[route]` attribute
@@ -135,6 +145,9 @@ impl SourceIdentified for StoredRouteInfo {
     fn scope(&self) -> Option<&str> {
         self.inline_module.as_deref()
     }
+    fn macro_call(&self) -> Option<u32> {
+        self.macro_call
+    }
 }
 
 /// Replace-insert a `#[route]` metadata entry in the current crate's bucket.
@@ -144,168 +157,16 @@ pub fn register_route(info: StoredRouteInfo) {
 
 /// Snapshot of the current crate's registered routes — a cheap `Arc` clone, so
 /// consumers never deep-clone every stored function signature string.
+///
+/// A handler expanded before the item of its macro call that tells where the call is
+/// (`crate_layout::place_of_call`) gets its place here.
 #[must_use]
 pub fn current_crate_routes() -> Arc<Vec<StoredRouteInfo>> {
-    crate::macro_storage::current_crate_items(&ROUTE_STORAGE)
-}
-
-/// An HTTP status code literal of `#[route]` (`error_status` / `responses`):
-/// an integer inside `range` (`100..=599` for `responses`, the range an
-/// OpenAPI response key can name; `400..=599` for `error_status`, the range
-/// `args.rs` enforces). Anything else (`0`, `999`, `70_000`) is a compile
-/// error with `message`.
-fn status_code_literal(
-    elem: &syn::Expr,
-    lit_int: &syn::LitInt,
-    range: &std::ops::RangeInclusive<u16>,
-    message: &str,
-) -> syn::Result<u16> {
-    lit_int
-        .base10_parse::<u16>()
-        .ok()
-        .filter(|code| range.contains(code))
-        .ok_or_else(|| syn::Error::new_spanned(elem, message))
-}
-
-/// Extract the `u16` error status codes of `error_status = [...]`.
-///
-/// Every entry must be an integer literal that names an HTTP error status
-/// code (`400..=599`, the same rule `args.rs` enforces on the attribute). A
-/// dropped entry (a named constant, an out-of-range status) would leave its
-/// response undocumented with no diagnostic, so it is a compile error instead.
-pub fn extract_error_status_codes(arr: &syn::ExprArray) -> syn::Result<Option<Vec<u16>>> {
-    let codes = arr
-        .elems
-        .iter()
-        .map(|elem| match elem {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Int(lit_int),
-                ..
-            }) => status_code_literal(
-                elem,
-                lit_int,
-                &(400..=599),
-                "#[route] `error_status` entries must be HTTP error status codes (integer literals in 400..=599)",
-            ),
-            _ => Err(syn::Error::new_spanned(
-                elem,
-                "#[route] `error_status` entries must be integer literals, e.g. `error_status = [400, 404]`",
-            )),
-        })
-        .collect::<syn::Result<Vec<u16>>>()?;
-    Ok((!codes.is_empty()).then_some(codes))
-}
-
-/// Reject any non-string-literal element of a `[...]` attribute array with a
-/// spanned compile error instead of silently dropping it.  A typo such as
-/// `security = [bearerAuth]` (missing quotes) or `tags = [users]` would
-/// otherwise vanish — and for `security` that silently documents a PROTECTED
-/// route as unauthenticated, so this guard is security-relevant.
-fn require_string_literal_elems(arr: &syn::ExprArray, attr_name: &str) -> syn::Result<()> {
-    for elem in &arr.elems {
-        if !matches!(
-            elem,
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(_),
-                ..
-            })
-        ) {
-            return Err(syn::Error::new_spanned(
-                elem,
-                format!(
-                    "#[route] `{attr_name}` entries must be string literals, e.g. `{attr_name} = [\"name\"]`"
-                ),
-            ));
-        }
+    let mut routes = crate::macro_storage::current_crate_items(&ROUTE_STORAGE);
+    if routes.iter().any(|route| route.macro_call.is_some()) {
+        module_fns::place_the_rest(Arc::make_mut(&mut routes));
     }
-    Ok(())
-}
-
-/// Collect every `syn::Lit::Str` value from a validated array.  Call only after
-/// [`require_string_literal_elems`] so non-string elements cannot slip through.
-fn collect_string_literal_values(arr: &syn::ExprArray) -> Vec<String> {
-    arr.elems
-        .iter()
-        .filter_map(|elem| {
-            if let syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(lit_str),
-                ..
-            }) = elem
-            {
-                Some(lit_str.value())
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Extract `String` tags from a `syn::ExprArray`, erroring on any non-string
-/// entry.  An all-empty / no-string array yields `None`.
-pub fn extract_tag_strings(arr: &syn::ExprArray) -> syn::Result<Option<Vec<String>>> {
-    require_string_literal_elems(arr, "tags")?;
-    let tags = collect_string_literal_values(arr);
-    Ok(if tags.is_empty() { None } else { Some(tags) })
-}
-
-fn parse_example_string(lit: &syn::LitStr) -> serde_json::Value {
-    let value = lit.value();
-    serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value))
-}
-
-/// Extract typed response status/schema pairs from `responses = [(404, NotFoundError)]`.
-///
-/// Every entry must be a `(status literal, schema path)` tuple: a malformed
-/// entry is a compile error, not a response the document silently lacks.
-pub fn extract_typed_responses(arr: &syn::ExprArray) -> syn::Result<Option<Vec<(u16, String)>>> {
-    // A status listed twice would keep only the last schema: a compile error,
-    // not a documented response that silently disappears.
-    let mut seen = std::collections::HashSet::new();
-    let responses = arr
-        .elems
-        .iter()
-        .map(|elem| {
-            let (status, schema) = typed_response_entry(elem)?;
-            if !seen.insert(status) {
-                return Err(syn::Error::new_spanned(
-                    elem,
-                    format!("#[route] `responses` lists status {status} more than once"),
-                ));
-            }
-            Ok((status, schema))
-        })
-        .collect::<syn::Result<Vec<(u16, String)>>>()?;
-    Ok((!responses.is_empty()).then_some(responses))
-}
-
-/// One `(status, schema)` entry of `responses = [...]`.
-fn typed_response_entry(elem: &syn::Expr) -> syn::Result<(u16, String)> {
-    const EXPECTED: &str = "#[route] `responses` entries must be `(status, SchemaType)` pairs, e.g. `responses = [(404, NotFoundError)]`";
-    let syn::Expr::Tuple(tuple) = elem else {
-        return Err(syn::Error::new_spanned(elem, EXPECTED));
-    };
-    // The arity is part of the shape: a third element would be dropped.
-    if tuple.elems.len() != 2 {
-        return Err(syn::Error::new_spanned(elem, EXPECTED));
-    }
-    let status = match tuple.elems.first() {
-        Some(syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Int(lit_int),
-            ..
-        })) => status_code_literal(
-            elem,
-            lit_int,
-            &(100..=599),
-            "#[route] `responses` status codes must be integer literals in 100..=599",
-        )?,
-        _ => return Err(syn::Error::new_spanned(elem, EXPECTED)),
-    };
-    let schema_name = match tuple.elems.get(1) {
-        Some(syn::Expr::Path(path)) => crate::route::response_type_path(&path.path),
-        _ => None,
-    }
-    .ok_or_else(|| syn::Error::new_spanned(elem, EXPECTED))?;
-    Ok((status, schema_name))
+    routes
 }
 
 /// The signature stored for `vespera!`: the handler's own signature with a
@@ -350,8 +211,7 @@ pub fn stored_signature_at(
             Some(_) => None,
             None => file_cache::get_shallow_parsed_file(file),
         };
-        let src_dir =
-            file_cache::get_manifest_dir().map(|dir| std::path::PathBuf::from(dir).join("src"));
+        let src_dir = src_dir();
         // The resolution reads the same `src/` files repeatedly: one parse each.
         crate::parser::with_parse_memo(|| {
             crate::parser::expand_return_type_alias_in(
@@ -364,6 +224,12 @@ pub fn stored_signature_at(
         });
     }
     sig
+}
+
+/// The crate's `src/`, whose files a return-type alias is looked up in.
+fn src_dir() -> Option<std::path::PathBuf> {
+    let manifest_dir = crate::schema_macro::file_cache::get_manifest_dir()?;
+    Some(std::path::Path::new(&manifest_dir).join("src"))
 }
 
 /// A `#[route]` handler parsed only as far as route registration needs it:
@@ -465,26 +331,23 @@ pub fn process_route_attribute(
     let item_fn =
         item_error::parse_route_fn(&item).map_err(|error| route_item_error(&item, &error))?;
     validate_route_fn(&item_fn)?;
-    let source_file = proc_macro2::Span::call_site().local_file();
-    // The line is the handler ident's, so the file must be the ident's too: a
-    // handler generated by a `macro_rules!` body in another file has its ident
-    // there, while the call site is the invocation. Equal for ordinary handlers.
-    let ident_span = item_fn.sig.ident.span();
-    let handler_file = ident_span.local_file().or_else(|| source_file.clone());
-    let inline_module = crate::cron_impl::inline_module_of(
-        handler_file.as_deref().and_then(std::path::Path::to_str),
-        &syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string(),
-        ident_span.start(),
-    );
+    let rest = || {
+        let path = quote::ToTokens::to_token_stream(&route_args.path);
+        path.into_iter().chain(item.clone()).collect()
+    };
+    let handler = module_fns::Handler::of(&item_fn.sig.ident, rest);
+    let source_file = handler.file.as_deref();
+    let inline_module = handler.inline_module;
+    let custom_path = route_args.path.as_ref().map(syn::LitStr::value);
     path_check::check_path_extractors(
         &item_fn.sig,
-        route_args.path.as_ref().map(syn::LitStr::value).as_deref(),
-        source_file.as_deref(),
+        custom_path.as_deref(),
+        source_file,
         inline_module.as_deref(),
     )?;
     let fn_sig_str = ambiguous_handlers::stored_signature_for_handler(
         &item_fn.sig,
-        source_file.as_deref(),
+        source_file,
         inline_module.as_deref(),
     );
 
@@ -509,7 +372,7 @@ pub fn process_route_attribute(
     let stored = StoredRouteInfo {
         fn_name: item_fn.sig.ident.to_string(),
         method: route_args.method.as_ref().map(syn::Ident::to_string),
-        custom_path: route_args.path.as_ref().map(syn::LitStr::value),
+        custom_path,
         success_status: route_args.success_status,
         error_status: match route_args.error_status.as_ref() {
             Some(arr) => extract_error_status_codes(arr)?,
@@ -545,10 +408,14 @@ pub fn process_route_attribute(
         description,
         fn_sig_str,
         inline_module,
-        own_test_only: crate::collector::test_scope::attrs_test_only(&item_fn.attrs),
+        own_test_only: crate::collector::test_scope::attrs_test_only(&item_fn.attrs)
+            || handler.test_only,
+        macro_call: handler.macro_call,
         file_path: source_file.map(|p| p.display().to_string()),
     };
-    register_route(stored);
+    if !handler.out_of_reach {
+        register_route(stored);
+    }
 
     let mut output = item;
     output.extend(assertions);
@@ -978,6 +845,8 @@ mod tests_extractors;
 #[cfg(test)]
 mod tests_item;
 
+#[cfg(test)]
+mod tests_macro_calls;
 #[cfg(test)]
 mod tests_responses;
 #[cfg(test)]

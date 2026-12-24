@@ -2,6 +2,7 @@
 //! which signature, and that `#[derive(Schema)]` and `schema_type!` read the
 //! same answer off one struct.
 
+use proc_macro2::Group;
 use rstest::rstest;
 
 use super::*;
@@ -114,7 +115,7 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
     let source_type: syn::Type = syn::parse_quote!(crate::models::Shapes<'static, User, 3>);
     for field in &mut marked.fields {
         let ident = field.ident.clone().unwrap();
-        name_rule_fns(&mut field.attrs, &source_type, &ident, &quote!(Field));
+        name_rule_fns(&mut field.attrs, &source_type, &ident);
     }
     let signatures: Vec<String> = fns
         .iter()
@@ -143,8 +144,9 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
 
 /// The signature is garde's call: `&Field` and `&&&Context` (the default
 /// context is `()`), whatever the closure annotates; under `inner(..)` the
-/// element type is the closure's annotation. The visibility is the field's,
-/// `pub(crate)` for a `pub` one.
+/// element type of a field that does not show it (`usize` here) is the
+/// closure's annotation. The visibility is the field's, `pub(crate)` for a
+/// `pub` one.
 #[rstest]
 #[case::closure("#[garde(custom(|v: &str, _: &()| Ok(())))]", &["pub (crate) fn __vespera_garde_n_0(& usize, & & & ())"])]
 #[case::no_annotation("#[garde(custom(|v, _| Ok(())))]", &["pub (crate) fn __vespera_garde_n_0(& usize, & & & ())"])]
@@ -188,6 +190,66 @@ fn the_derive_and_schema_type_agree_on_one_struct() {
 #[case::no_custom("#[garde(length(max = 3), custom)]", &[])]
 fn signatures(#[case] attrs: &str, #[case] expected: &[&str]) {
     assert_eq!(written(&with_field(attrs)), expected);
+}
+
+/// Under `inner(..)` garde hands a rule the elements of the types it
+/// implements `Inner` for, which the field's type shows: a path and an
+/// unannotated closure have a function there too, and an annotation is not
+/// asked. Any other type leaves it to the annotation.
+#[rstest]
+#[case::vec("Vec<String>", "inner(custom(check))", Some("& String"))]
+#[case::option("Option<Vec<u8>>", "inner(custom(check))", Some("& Vec < u8 >"))]
+#[case::twice(
+    "Option<Vec<u8>>",
+    "inner(inner(custom(|v, _| check(*v, 1))))",
+    Some("& u8")
+)]
+#[case::array("[u8; N]", "inner(custom(check))", Some("& u8"))]
+#[case::slice("&'static [(u8, u8)]", "inner(custom(check))", Some("& (u8 , u8)"))]
+#[case::boxed_slice("Box<[u8]>", "inner(custom(check))", Some("& u8"))]
+#[case::full_path(
+    "std::option::Option<::alloc::vec::Vec<u8>>",
+    "inner(inner(custom(check)))",
+    Some("& u8")
+)]
+#[case::the_annotation_is_another(
+    "Vec<String>",
+    "inner(custom(|v: &str, _| ok(v)))",
+    Some("& String")
+)]
+#[case::a_parameter("Vec<T>", "inner(custom(|v: &T, _| ok(v)))", Some("& T"))]
+#[case::parenthesized(
+    "(Vec<(u8)>)",
+    "inner(inner(custom(|v: &u16, _| ok(v))))",
+    Some("& u16")
+)]
+#[case::beyond_the_elements("Vec<u8>", "inner(inner(custom(check)))", None)]
+#[case::a_reference_to_a_list("&'static Vec<u8>", "inner(custom(check))", None)]
+#[case::boxed("Box<u8>", "inner(custom(check))", None)]
+#[case::an_alias("Tags", "inner(custom(check))", None)]
+#[case::an_alias_annotated("Tags", "inner(custom(|v: &Tag, _| ok(v)))", Some("& Tag"))]
+#[case::another_list("heapless::Vec<u8>", "inner(custom(check))", None)]
+#[case::two_arguments("Vec<u8, Global>", "inner(custom(check))", None)]
+#[case::a_constant_argument("Vec<3>", "inner(custom(check))", None)]
+#[case::a_map("BTreeMap<u8, u8>", "inner(custom(check))", None)]
+#[case::projected("<S as List>::Vec<u8>", "inner(custom(check))", None)]
+#[case::a_tuple("(u8, u8)", "inner(custom(check))", None)]
+fn the_elements_a_type_shows(#[case] ty: &str, #[case] rule: &str, #[case] element: Option<&str>) {
+    let text = format!("struct S {{ #[garde({rule})] n: {ty} }}");
+    let expected = element.map(|ty| format!(" fn __vespera_garde_n_0({ty}, & & & ())"));
+    assert_eq!(written(&text), Vec::from_iter(expected));
+}
+
+/// A type a `macro_rules!` macro was handed is a group without delimiters.
+#[test]
+fn the_elements_of_a_macro_fragment() {
+    let group = |tokens: TokenStream| Group::new(Delimiter::None, tokens);
+    let element = group(quote!(u8));
+    let list = group(quote!(Vec<#element>));
+    let field: syn::Field = syn::parse_quote!(#[garde(inner(custom(check)))] n: #list);
+    let bound = Bound::of(&[], &syn::Fields::Unit).unwrap();
+    let (fns, _) = walk_field(&field, &bound, &|_| true, false).unwrap();
+    assert_eq!(fns[0].value.to_string(), "& u8");
 }
 
 /// A rule that reads what garde binds around it (a field garde destructures
@@ -418,18 +480,18 @@ fn nothing_to_mark(#[case] text: &str) {
     });
 }
 
-/// Markers become paths wherever the rule sits, and whatever is written around
-/// them in the rule's arguments; a literal that is no marker, or one that is
-/// no `custom(..)` argument, stays.
+/// Markers become paths wherever a rule stands: in the list, under an
+/// `inner(..)` or an `if(..)`. What stands anywhere else is the user's.
 #[test]
 fn markers_are_named_as_functions_of_the_source() {
     let item = item(
         r#"struct S {
             #[garde(custom("__vespera_garde_n_0"), inner(custom("__vespera_garde_n_1"), length(max = 3)))]
-            #[cfg_attr(test, garde(custom("__vespera_garde_n_2")))]
-            #[garde(custom("other"), custom["__vespera_garde_n_3"], pattern("__vespera_garde_n_4"), custom(a, "b"))]
-            #[garde(custom({ use limits::MAX; ("__vespera_garde_n_6") }), custom(b"__vespera_garde_n_7", 8))]
-            #[doc = "__vespera_garde_n_5"]
+            #[garde(if(cond = custom("__vespera_garde_n_2"), custom("__vespera_garde_n_3")))]
+            #[garde(custom("other"), custom["__vespera_garde_n_4"], pattern("__vespera_garde_n_5"), custom(a, "b"))]
+            #[garde(custom({ use limits::MAX; ("__vespera_garde_n_6") }), custom(b"__vespera_garde_n_7"))]
+            #[doc = "__vespera_garde_n_8"]
+            #[other(custom("__vespera_garde_n_9"))]
             #[garde]
             n: usize,
         }"#,
@@ -437,16 +499,17 @@ fn markers_are_named_as_functions_of_the_source() {
     let mut attrs = item.fields.iter().next().unwrap().attrs.clone();
     let (source, n): (syn::Type, syn::Ident) =
         (syn::parse_quote!(Page<User>), syn::parse_quote!(n));
-    name_rule_fns(&mut attrs, &source, &n, &quote!(Field));
+    name_rule_fns(&mut attrs, &source, &n);
     let named: Vec<String> = attrs.iter().map(|attr| quote!(#attr).to_string()).collect();
     assert_eq!(
         named,
         [
             "# [garde (custom (< Page < User > > :: __vespera_garde_n_0) , inner (custom (< Page < User > > :: __vespera_garde_n_1) , length (max = 3)))]",
-            "# [cfg_attr (test , garde (custom (< Page < User > > :: __vespera_garde_n_2)))]",
-            "# [garde (custom (\"other\") , custom [\"__vespera_garde_n_3\"] , pattern (\"__vespera_garde_n_4\") , custom (a , \"b\"))]",
-            "# [garde (custom ({ use limits :: MAX ; (< Page < User > > :: __vespera_garde_n_6) }) , custom (b\"__vespera_garde_n_7\" , 8))]",
-            "# [doc = \"__vespera_garde_n_5\"]",
+            "# [garde (if (cond = custom (\"__vespera_garde_n_2\") , custom (< Page < User > > :: __vespera_garde_n_3)))]",
+            "# [garde (custom (\"other\") , custom [\"__vespera_garde_n_4\"] , pattern (\"__vespera_garde_n_5\") , custom (a , \"b\"))]",
+            "# [garde (custom ({ use limits :: MAX ; (\"__vespera_garde_n_6\") }) , custom (b\"__vespera_garde_n_7\"))]",
+            "# [doc = \"__vespera_garde_n_8\"]",
+            "# [other (custom (\"__vespera_garde_n_9\"))]",
             "# [garde]",
         ]
     );

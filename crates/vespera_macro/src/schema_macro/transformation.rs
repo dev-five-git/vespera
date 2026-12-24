@@ -34,15 +34,19 @@ use quote::{ToTokens, quote};
 use syn::punctuated::Punctuated;
 
 use super::cfg_eval::{cfg_attr_metas, statically_false};
-use super::file_lookup::is_extern_crate;
+use super::file_lookup::{call_site_module, is_extern_crate};
+use super::generate_type::helper_key::generated_beside;
 use super::input::PartialMode;
 use super::module_scope::{
-    Namespace, Resolved, module_scope, path_readable_from, path_tokens, resolve_name,
+    Namespace, Resolved, module_scope, path_tokens, readable_through, resolve_name,
     resolve_value_name,
 };
-use super::type_utils::{external_globs, is_prelude_name, is_std_resolved};
+use super::type_utils::{external_glob, is_prelude_name, is_std_resolved, several_external_globs};
 use crate::parser::extract_rename_all_for;
 use crate::parser::schema::{SerdeSide, extract_field_rename_for, rename_field};
+
+mod camel_case;
+pub use camel_case::camel_case_pin;
 
 /// Builds the partial set based on partial mode.
 ///
@@ -96,6 +100,16 @@ pub(super) fn serde_key(meta: &syn::Meta) -> String {
 /// reports the problem.
 pub fn rebuild_serde_attrs<'a>(
     attrs: impl IntoIterator<Item = &'a syn::Attribute>,
+    keep: impl FnMut(&syn::Meta) -> bool,
+) -> Vec<TokenStream> {
+    rebuild_rooted_serde_attrs(attrs, None, keep)
+}
+
+/// [`rebuild_serde_attrs`] with the function paths of every item re-rooted at
+/// `module_path` first ([`reroot_serde_metas`]; `None`: they already are).
+fn rebuild_rooted_serde_attrs<'a>(
+    attrs: impl IntoIterator<Item = &'a syn::Attribute>,
+    module_path: Option<&[String]>,
     mut keep: impl FnMut(&syn::Meta) -> bool,
 ) -> Vec<TokenStream> {
     let mut out = Vec::new();
@@ -103,12 +117,15 @@ pub fn rebuild_serde_attrs<'a>(
         if !attr.path().is_ident("serde") {
             continue;
         }
-        let Ok(items) =
+        let Ok(mut items) =
             attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
         else {
             out.push(quote! { #attr });
             continue;
         };
+        if let Some(module_path) = module_path {
+            reroot_serde_metas(items.iter_mut(), module_path);
+        }
         let kept: Vec<&syn::Meta> = items.iter().filter(|meta| keep(meta)).collect();
         if !kept.is_empty() {
             out.push(quote! { #[serde(#(#kept),*)] });
@@ -193,8 +210,12 @@ pub struct OptionWrap<'a> {
 ///     format. Such a field also gets `default` (serde requires it for a
 ///     missing field read by a custom fn) and `skip_serializing_if =
 ///     "Option::is_none"`.
+///
+/// Every serde function path is re-rooted at `module_path`, the module the
+/// field is written in (`None`: it already is; see [`reroot_serde_paths`]).
 pub fn field_serde_attrs(
     attrs: &[syn::Attribute],
+    module_path: Option<&[String]>,
     wrap: Option<&OptionWrap<'_>>,
     strip_rename: bool,
 ) -> (Vec<TokenStream>, TokenStream) {
@@ -202,7 +223,7 @@ pub fn field_serde_attrs(
     let mut kept_default = false;
     let mut ser_fn: Option<syn::ExprPath> = None;
     let mut de_fn: Option<syn::ExprPath> = None;
-    let mut out = rebuild_serde_attrs(attrs, |meta| {
+    let mut out = rebuild_rooted_serde_attrs(attrs, module_path, |meta| {
         let key = serde_key(meta);
         // `bound` names type parameters the (instantiated) DTO lacks.
         if (strip_rename && key == "rename") || key == "bound" {
@@ -253,10 +274,10 @@ pub fn field_serde_attrs(
         adapters.extend(quote! {
             #[doc(hidden)]
             #[allow(non_snake_case, clippy::ref_option)]
-            fn #ident<__S: serde::Serializer>(
+            pub(crate) fn #ident<__S: serde::Serializer>(
                 value: &Option<#inner>,
                 serializer: __S,
-            ) -> Result<__S::Ok, __S::Error> {
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
                 match value {
                     Some(inner) => #ser(inner, serializer),
                     None => serializer.serialize_none(),
@@ -271,9 +292,9 @@ pub fn field_serde_attrs(
         adapters.extend(quote! {
             #[doc(hidden)]
             #[allow(non_snake_case)]
-            fn #ident<'de, __D: serde::Deserializer<'de>>(
+            pub(crate) fn #ident<'de, __D: serde::Deserializer<'de>>(
                 deserializer: __D,
-            ) -> Result<Option<#inner>, __D::Error> {
+            ) -> ::core::result::Result<Option<#inner>, __D::Error> {
                 #de(deserializer).map(Some)
             }
         });
@@ -304,22 +325,22 @@ const SERDE_PATH_KEYS: &[&str] = &[
 /// module does not define or import (`Option::is_none`, `String::is_empty`)
 /// are kept as written; a name only an external glob import supplies is that
 /// glob's (R66-SM4-L3).
-pub fn reroot_serde_paths(attrs: &[syn::Attribute], module_path: &[String]) -> Vec<syn::Attribute> {
-    attrs
-        .iter()
-        .map(|attr| {
-            if !attr.path().is_ident("serde") {
-                return attr.clone();
-            }
-            let Ok(mut items) =
+pub fn reroot_serde_paths<'a>(
+    attrs: impl IntoIterator<Item = &'a syn::Attribute>,
+    module_path: &[String],
+) -> Vec<syn::Attribute> {
+    let mut rerooted: Vec<syn::Attribute> = attrs.into_iter().cloned().collect();
+    for attr in &mut rerooted {
+        if attr.path().is_ident("serde")
+            && let Ok(mut items) =
                 attr.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-            else {
-                return attr.clone();
-            };
+            && let syn::Meta::List(list) = &mut attr.meta
+        {
             reroot_serde_metas(items.iter_mut(), module_path);
-            syn::parse_quote! { #[serde(#items)] }
-        })
-        .collect()
+            list.tokens = quote! { #items };
+        }
+    }
+    rerooted
 }
 
 /// [`reroot_serde_paths`] for the items of one `serde(..)` list.
@@ -395,12 +416,8 @@ pub(super) fn glob_supplied(segments: &[String], module_path: &[String]) -> Opti
         return None;
     }
     let scope = module_scope(module_path)?;
-    let mut globs = external_globs(&scope);
-    let glob = globs.next()?;
-    globs
-        .next()
-        .is_none()
-        .then(|| glob.iter().chain(segments).cloned().collect())
+    let glob = external_glob(&scope)?;
+    (!several_external_globs(&scope)).then(|| glob.iter().chain(segments).cloned().collect())
 }
 
 /// `path` resolved in `module_path` (`None` when it has a leading `::` or
@@ -430,8 +447,15 @@ pub(super) fn reroot_syn_path(
         Namespace::Value => resolve_value_name(&segments, module_path),
     };
     let resolved = match resolved {
-        Resolved::Path(resolved) => resolved,
-        Resolved::Unknown => glob_supplied(&segments, module_path)?,
+        Resolved::Path(mut resolved) => {
+            // What the call site cannot read by any path is refused where the DTO is
+            // checked ([`unreadable_serde_path`]).
+            let private = readable_through(&resolved, ns, call_site_module().as_deref());
+            resolved.drain(private.unwrap_or_default());
+            resolved
+        }
+        Resolved::Unknown => generated_beside(&segments, module_path)
+            .or_else(|| glob_supplied(&segments, module_path))?,
     };
     // Keyword segments (`r#type`) are raw again on output.
     let mut rerooted: syn::Path = syn::parse2(path_tokens(&resolved)).ok()?;
@@ -663,22 +687,11 @@ pub struct RenameAll {
 }
 
 impl RenameAll {
-    /// The sides of the source container, unless `rename_all = ".."` was
-    /// given to `schema_type!` (or the source has no per-side form): then
-    /// `effective` on both sides.
-    pub fn new(input: Option<&String>, source_attrs: &[syn::Attribute], effective: &str) -> Self {
-        let serialize = extract_rename_all_for(source_attrs, SerdeSide::Serialize);
-        let deserialize = extract_rename_all_for(source_attrs, SerdeSide::Deserialize);
-        if input.is_none() && serialize != deserialize {
-            Self {
-                serialize,
-                deserialize,
-            }
-        } else {
-            Self {
-                serialize: Some(effective.to_string()),
-                deserialize: Some(effective.to_string()),
-            }
+    /// `rule` on both sides.
+    pub fn both(rule: &str) -> Self {
+        Self {
+            serialize: Some(rule.to_string()),
+            deserialize: Some(rule.to_string()),
         }
     }
 
@@ -722,28 +735,6 @@ pub fn rename_rule(lit: &syn::LitStr) -> syn::Result<String> {
     ))
 }
 
-/// Determines the effective `rename_all` strategy.
-///
-/// Priority:
-/// 1. If `input.rename_all` is specified, use it
-/// 2. Else if source has `rename_all` (its `side`), use it
-/// 3. Else default to "camelCase"
-///
-/// `multipart` mode reads the deserialize side, like the `Multipart`
-/// derive of the source (it used the serialize side, so a source with
-/// `rename_all(serialize = .., deserialize = ..)` expected other form
-/// field names).
-pub fn determine_rename_all(
-    input_rename_all: Option<&String>,
-    source_attrs: &[syn::Attribute],
-    side: SerdeSide,
-) -> String {
-    input_rename_all.map_or_else(
-        || extract_rename_all_for(source_attrs, side).unwrap_or_else(|| "camelCase".to_string()),
-        std::clone::Clone::clone,
-    )
-}
-
 /// How a `schema_type!` DTO renames its fields.
 pub struct DtoRenaming {
     /// The rule the DTO's serde / Multipart derive is read with (`""` when
@@ -768,41 +759,66 @@ pub fn serde_only_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
         .collect()
 }
 
-/// The [`DtoRenaming`] of a DTO built from a source with `source_attrs`.
+/// The [`DtoRenaming`] of a DTO built from a source with `source_attrs`: the
+/// `rename_all` parameter, else the source's own rule (both of its sides when
+/// they differ), else "camelCase". `side` is the one [`DtoRenaming::effective`]
+/// reads: `multipart` mode takes the deserialize side, like the `Multipart`
+/// derive of the source (it used the serialize side, so a source with
+/// `rename_all(serialize = .., deserialize = ..)` expected other form
+/// field names).
 pub fn dto_renaming(
     input_rename_all: Option<&String>,
     multipart: bool,
     source_attrs: &[syn::Attribute],
     side: SerdeSide,
 ) -> DtoRenaming {
+    // The parameter overrides the source on both sides: nothing of it is read.
+    if let Some(rule) = input_rename_all {
+        return DtoRenaming {
+            effective: rule.clone(),
+            rename_all: RenameAll::both(rule),
+            raw_names: false,
+        };
+    }
     // A non-multipart DTO is read by serde, which never reads the source's
     // `try_from_multipart(rename_all)` (it names form fields): only serde's own
     // rule applies to it (R24-SM4-M1).
-    let source_attrs: std::borrow::Cow<'_, [syn::Attribute]> = if multipart {
-        std::borrow::Cow::Borrowed(source_attrs)
-    } else {
-        std::borrow::Cow::Owned(serde_only_attrs(source_attrs))
-    };
-    let source_attrs = &source_attrs[..];
-    let raw_names = multipart
-        && input_rename_all.is_none()
-        && extract_rename_all_for(source_attrs, SerdeSide::Deserialize).is_none();
-    if raw_names {
+    let form_rule = |attr: &syn::Attribute| attr.path().is_ident("try_from_multipart");
+    let source_attrs: std::borrow::Cow<'_, [syn::Attribute]> =
+        if multipart || !source_attrs.iter().any(form_rule) {
+            std::borrow::Cow::Borrowed(source_attrs)
+        } else {
+            std::borrow::Cow::Owned(serde_only_attrs(source_attrs))
+        };
+    let serialize = extract_rename_all_for(&source_attrs, SerdeSide::Serialize);
+    let deserialize = extract_rename_all_for(&source_attrs, SerdeSide::Deserialize);
+    if multipart && deserialize.is_none() {
         return DtoRenaming {
             effective: String::new(),
             rename_all: RenameAll {
                 serialize: None,
                 deserialize: None,
             },
-            raw_names,
+            raw_names: true,
         };
     }
-    let effective = determine_rename_all(input_rename_all, source_attrs, side);
-    let rename_all = RenameAll::new(input_rename_all, source_attrs, &effective);
+    let own = match side {
+        SerdeSide::Serialize => &serialize,
+        SerdeSide::Deserialize => &deserialize,
+    };
+    let effective = own.clone().unwrap_or_else(|| "camelCase".to_string());
+    let rename_all = if serialize == deserialize {
+        RenameAll::both(&effective)
+    } else {
+        RenameAll {
+            serialize,
+            deserialize,
+        }
+    };
     DtoRenaming {
         effective,
         rename_all,
-        raw_names,
+        raw_names: false,
     }
 }
 
@@ -950,7 +966,7 @@ fn unreadable_serde_item(
         let Resolved::Path(resolved) = resolved else {
             return None;
         };
-        (!path_readable_from(&resolved, ns, call_site)).then(|| {
+        readable_through(&resolved, ns, call_site).err().map(|_| {
             syn::Error::new_spanned(
                 lit,
                 format!(

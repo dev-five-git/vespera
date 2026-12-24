@@ -152,14 +152,14 @@ fn fast_path_route_files_are_checked() {
     let cached: syn::File = syn::parse_str("pub fn handler() {}").unwrap();
     let file_cache = HashMap::from([("x.rs".to_string(), cached)]);
 
-    let message = validate_schema_backed_extractors_with_cache(&metadata, &file_cache)
+    let message = validate_schema_backed_extractors_with_cache(&metadata, &file_cache, &[])
         .expect_err("the fast-path file declares a non-`Schema` `Local`")
         .to_string();
     assert!(message.contains("`Json<Local>`"), "{message}");
 
     // Nothing to parse: the cached ASTs alone are checked.
     metadata.routes.truncate(1);
-    assert!(validate_schema_backed_extractors_with_cache(&metadata, &file_cache).is_ok());
+    assert!(validate_schema_backed_extractors_with_cache(&metadata, &file_cache, &[]).is_ok());
 }
 
 /// A `cfg(test)`-only route is mounted but never documented, so its
@@ -251,7 +251,7 @@ fn documented_twin_route_files_are_parsed_when_missing() {
     metadata.routes.push(stored.clone());
     metadata.documented_twins.push(stored);
 
-    let message = validate_schema_backed_extractors_with_cache(&metadata, &HashMap::new())
+    let message = validate_schema_backed_extractors_with_cache(&metadata, &HashMap::new(), &[])
         .expect_err("the documented twin takes a non-`Schema` `Local`")
         .to_string();
     assert!(message.contains("`Json<Local>`"), "{message}");

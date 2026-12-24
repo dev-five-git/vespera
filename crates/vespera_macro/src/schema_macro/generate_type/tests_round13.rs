@@ -80,6 +80,9 @@ fn multipart_vec_fields_are_not_required() {
     );
     let (code, _) = generate("UpDto from Up, multipart", &storage);
     insta::assert_snapshot!("round13_multipart_vec_defaults", code);
+    // `partial` leaves them as they are: there is no `Option<Vec<T>>` part.
+    let (code, _) = generate("UpPatch from Up, multipart, partial", &storage);
+    insta::assert_snapshot!("multipart_partial_vec", code);
     // A container default fills them itself.
     let storage = stored(
         "Up",
@@ -218,7 +221,7 @@ fn multipart_vec_fields_default_when_the_container_default_is_dropped() {
         "#[serde(default)] pub struct Up { pub files: Vec<String>, #[serde(default)] pub own: Vec<u8>, pub title: String }",
     );
     let (code, metadata) = generate(
-        r#"UpDto from Up, multipart, name = "UpForm", add = [("extra": String)]"#,
+        r#"UpDto from Up, multipart, ignore, name = "UpForm", add = [("extra": String)]"#,
         &storage,
     );
     assert!(!code.contains("__vespera_UpDto_default"), "{code}");

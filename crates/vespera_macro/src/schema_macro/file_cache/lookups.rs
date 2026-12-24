@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::metadata::StructMetadata;
 use crate::schema_macro::circular::{CircularAnalysis, analyze_circular_refs};
-use crate::schema_macro::crate_layout::{CrateLayout, call_site_file, layout_for};
+use crate::schema_macro::crate_layout::{CrateLayout, call_site_file, crate_layout, layout_for};
 use crate::schema_macro::file_lookup::{
     find_fk_column_from_target_entity, find_struct_from_schema_path,
 };
@@ -54,7 +54,11 @@ fn probe_layout() -> Option<CrateLayout> {
 ///
 /// The group is reused while it stays valid (checked once per epoch however
 /// many entries hold it), so N cached lookups store, replay and revalidate one
-/// shared dependency instead of N copies of the crate's file list (F1). Files
+/// shared dependency instead of N copies of the crate's file list (F1). Under
+/// rustc ([`super::sources_stable`]) no file is created or edited: the group
+/// is empty there (no listing, no `fs::metadata` per file of the crate) and
+/// only says that the answer is not one of plain files ([`tracked::Deps::plain`]),
+/// which keeps it out of the records kept across processes. Files
 /// the resolution reads outside the module directory (`#[path]` modules, a
 /// missing probe among them) are recorded in that entry's own dependencies,
 /// never in the group: another crate's files probed by the same long-lived
@@ -78,7 +82,11 @@ fn crate_group(layout: &CrateLayout) -> tracked::Deps {
         return deps;
     }
     profile::bump(profile::Counter::CrateFingerprint);
+    let (_, stable) = super::epoch_and_stability();
     let ((), deps) = tracked::tracked_group(|| {
+        if stable {
+            return;
+        }
         let files = super::list_rs_files(&layout.module_dir);
         for path in files.iter().chain(&layout.roots) {
             super::get_file_fingerprint(path);
@@ -159,14 +167,14 @@ fn candidate<L: LookupTable>(
     key: (&str, &str),
     layout: Option<&CrateLayout>,
     this_epoch: bool,
-) -> Option<(tracked::Deps, L::Value, bool)> {
+) -> Option<(tracked::Deps, L::Value)> {
     FILE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let (epoch, stable) = (cache.epoch, cache.sources_stable);
+        let epoch = cache.epoch;
         let entry = L::entry(&mut cache, key)?;
         let usable =
             entry.layout.as_ref() == layout && (!this_epoch || entry.last_epoch_validated == epoch);
-        usable.then(|| (entry.deps.clone(), entry.value.clone(), stable))
+        usable.then(|| (entry.deps.clone(), entry.value.clone()))
     })
 }
 
@@ -176,20 +184,24 @@ fn candidate<L: LookupTable>(
 /// * Validated this epoch for the current layout → served as is. The layout
 ///   is compared here too (L5, against the memoised `crate_layout`, no file is
 ///   probed): an entry resolved for another target's layout in the same epoch
-///   is never served, whatever made the call site differ.
+///   is never served, whatever made the call site differ. Under rustc
+///   ([`super::sources_stable`]) inputs cannot change: the layout match alone
+///   serves an entry of any epoch (F5).
 /// * Otherwise, computed for the current layout and its inputs still read the
-///   same → re-stamped and served. Under rustc ([`super::sources_stable`])
-///   inputs cannot change: the layout match alone serves it (F5).
+///   same → re-stamped and served.
 fn probe<L: LookupTable>(key: (&str, &str)) -> Probe<L::Value> {
-    let memoised = crate::schema_macro::crate_layout::crate_layout();
-    if let Some((deps, value, _)) = candidate::<L>(key, memoised.as_ref(), true) {
+    let (_, stable) = super::epoch_and_stability();
+    let memoised = crate_layout();
+    if let Some((deps, value)) = candidate::<L>(key, memoised.as_ref(), !stable) {
         tracked::replay(&deps);
         return Probe::Hit(value);
     }
-    // The layout first (no borrow held, R94-SMF-H1).
-    let layout = probe_layout();
-    if let Some((deps, value, stable)) = candidate::<L>(key, layout.as_ref(), false)
-        && (stable || deps.still_valid())
+    // The layout first (no borrow held, R94-SMF-H1); under rustc looking at
+    // its files again could only agree with the memoised one.
+    let layout = if stable { memoised } else { probe_layout() };
+    if !stable
+        && let Some((deps, value)) = candidate::<L>(key, layout.as_ref(), false)
+        && deps.still_valid()
     {
         FILE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -252,9 +264,10 @@ fn cached_lookup<L: LookupTable>(
 
 /// Get or compute circular reference analysis, with caching.
 ///
-/// Keyed by `source module | related module`, then by the definition text
-/// (compared, not cloned or hashed, on a hit). The table is cleared at every
-/// epoch bump: a transitive cycle check reads other models from disk.
+/// Keyed by `source module | related module`, then by the crate layout and the
+/// definition text (compared, not cloned or hashed, on a hit). The table is cleared at every
+/// epoch bump, except under rustc: a transitive cycle check reads other models
+/// from disk.
 pub fn get_circular_analysis(
     source_module_path: &[String],
     related_module_path: &[String],
@@ -266,6 +279,7 @@ pub fn get_circular_analysis(
         related_module_path.join("::")
     );
 
+    let layout = crate_layout();
     // The borrow must end before analyzing: analysis re-enters FILE_CACHE.
     let cached = FILE_CACHE.with(|cache| {
         let cache = cache.borrow();
@@ -273,8 +287,8 @@ pub fn get_circular_analysis(
             .circular_analysis
             .get(&modules)?
             .iter()
-            .find(|(cached, _)| cached == definition)
-            .map(|(_, analysis)| analysis.clone())
+            .find(|(at, cached, _)| *at == layout && cached == definition)
+            .map(|(_, _, analysis)| analysis.clone())
     });
     if let Some(result) = cached {
         FILE_CACHE.with(|cache| cache.borrow_mut().circular_cache_hits += 1);
@@ -289,7 +303,7 @@ pub fn get_circular_analysis(
             .circular_analysis
             .entry(modules)
             .or_default()
-            .push((definition.to_string(), result.clone()));
+            .push((layout, definition.to_string(), result.clone()));
     });
 
     result
@@ -351,6 +365,56 @@ mod tests {
     use super::*;
     use crate::schema_macro::crate_layout::test_call_site;
     use crate::schema_macro::file_cache::bump_epoch;
+
+    /// Under rustc an entry is served in every later expansion for its layout
+    /// alone, a miss looks at no file but those its own resolution opens, and
+    /// the answer still is none of plain files (a record kept on disk must not
+    /// be written from it).
+    #[test]
+    fn stable_sources_list_and_stat_nothing_for_a_lookup() {
+        use crate::schema_macro::file_cache::{metadata_call_count, tracked};
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("lib.rs"), "pub mod a; pub mod b;").unwrap();
+        for name in ["a", "b", "c", "d"] {
+            let text = format!("pub struct Model {{ pub {name}: i32 }}");
+            std::fs::write(src.join(format!("{name}.rs")), text).unwrap();
+        }
+        let _dir = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
+        let _args = crate::env_access::test_env::set_var(
+            crate::env_access::COMPILER_ARGS_KEY,
+            "rustc\n--crate-name\napp",
+        );
+        bump_epoch();
+        let counts = || {
+            let computed = profile::get(profile::Counter::LayoutFor);
+            (metadata_call_count(), computed)
+        };
+        let model = |name: &str| get_struct_from_schema_path(&format!("crate::{name}::Model"));
+        assert!(model("a").is_some());
+        let (stats, _) = counts();
+        assert!(model("b").is_some());
+        // The layout's own files and `a.rs` are known: only `b.rs` is new.
+        assert_eq!(counts().0 - stats, 1);
+        FILE_CACHE.with(|cache| assert!(cache.borrow().file_lists.is_empty()));
+
+        let first = model("a").unwrap();
+        let (stats, hits) = (
+            metadata_call_count(),
+            FILE_CACHE.with(|cache| cache.borrow().struct_lookup_cache_hits),
+        );
+        for _ in 0..3 {
+            bump_epoch();
+            let (again, deps) = tracked::tracked(|| model("a").unwrap());
+            assert!(Arc::ptr_eq(&first, &again));
+            assert!(deps.plain().is_none(), "the crate is an input");
+            assert!(deps.still_valid());
+        }
+        assert_eq!(metadata_call_count(), stats);
+        let now = FILE_CACHE.with(|cache| cache.borrow().struct_lookup_cache_hits);
+        assert_eq!(now - hits, 3);
+    }
 
     /// Without a manifest dir there is no layout and no crate group: a miss
     /// is cached for the epoch's later lookups and a next epoch serves it
@@ -638,6 +702,41 @@ mod tests {
         FILE_CACHE.with(|cache| assert!(!cache.borrow().circular_analysis.is_empty()));
         bump_epoch();
         FILE_CACHE.with(|cache| assert!(cache.borrow().circular_analysis.is_empty()));
+    }
+
+    /// Two DTOs of one model are two invocations with one analysis: under
+    /// rustc no model on disk changes between them, so the second asks nothing.
+    #[test]
+    fn circular_analysis_is_kept_for_a_stable_process() {
+        let _args = crate::env_access::test_env::set_var(
+            crate::env_access::COMPILER_ARGS_KEY,
+            "rustc\n--crate-name\napp",
+        );
+        bump_epoch();
+        let analyze = || {
+            get_circular_analysis(
+                &["crate".to_string()],
+                &["crate".to_string(), "x".to_string()],
+                "pub struct Model { pub id: i32 }",
+            )
+        };
+        let hits = || FILE_CACHE.with(|cache| cache.borrow().circular_cache_hits);
+        let _ = analyze();
+        let before = hits();
+        for _ in 0..2 {
+            bump_epoch();
+            let _ = analyze();
+        }
+        assert_eq!(hits() - before, 2);
+
+        // Another target's models are other files (`tests/x.rs`).
+        let _dir = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", "/nowhere");
+        let _site = test_call_site::set("/nowhere/tests/api.rs".into());
+        bump_epoch();
+        let _ = analyze();
+        assert_eq!(hits() - before, 2);
+        let _ = analyze();
+        assert_eq!(hits() - before, 3);
     }
 
     /// R24-SM1-L3: a crate group served from the memo still reports the crate

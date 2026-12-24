@@ -312,7 +312,7 @@ impl UseCollector {
     }
 
     /// Whether the derive's bare `Map` is serde_json's through a binding that
-    /// `resolve_file_aliases` pre-resolves to `vespera::serde_json::Map`: an explicit
+    /// `ItemSite::name_the_files_items` pre-resolves to `vespera::serde_json::Map`: an explicit
     /// serde_json `Map`, or a serde_json glob the innermost binding scope holds (or a
     /// followed crate glob that brings it). A nearer glob of another crate may bring its
     /// own `Map`, which would shadow the serde_json one that is further out: vespera cannot
@@ -359,8 +359,8 @@ impl UseCollector {
     /// followed to one), and a SeaORM glob that shares its scope with a glob of another
     /// crate still targets SeaORM's `JsonValue`: the globs of one scope are unordered, so
     /// the SeaORM one decides the name (R105-1, R106-MLF-2).
-    pub(super) fn bare_json_value_target(&self, scopes: &[Vec<String>]) -> Option<syn::Path> {
-        let target = self.decide_followed(
+    pub(super) fn bare_json_value_target(&self, scopes: &[Vec<String>]) -> Option<String> {
+        self.decide_followed(
             scopes,
             "JsonValue",
             &|path, binding| {
@@ -368,8 +368,7 @@ impl UseCollector {
                 is_json_value_import(path, binding).then(|| format!("{}::{leaf}", path.join("::")))
             },
             &|path| sea_orm_glob(path).then(|| format!("{}::JsonValue", path.join("::"))),
-        )?;
-        syn::parse_str(&target).ok()
+        )
     }
 
     /// The renamed spellings the derive's `scopes` decide to be an exempt item, as
@@ -381,7 +380,7 @@ impl UseCollector {
     /// `JsonValue` use. A name whose binding is not exempt, or that a
     /// nearer scope shadows, gives no target. The bare `Map` / `JsonValue` / `Value` names
     /// are not listed: their own rules apply to them.
-    pub(super) fn renamed_exempt_leaves(&self, scopes: &[Vec<String>]) -> Vec<(String, syn::Path)> {
+    pub(super) fn renamed_exempt_leaves(&self, scopes: &[Vec<String>]) -> Vec<(String, String)> {
         let serde = self.serde_crate_names(Some(scopes));
         renamed_names(self)
             .into_iter()
@@ -392,9 +391,7 @@ impl UseCollector {
                     &|path, binding| exempt_target(path, binding, &serde),
                     &|_| None,
                 )?;
-                syn::parse_str::<syn::Path>(&target)
-                    .ok()
-                    .map(|path| (name.to_owned(), path))
+                Some((name.to_owned(), target))
             })
             .collect()
     }

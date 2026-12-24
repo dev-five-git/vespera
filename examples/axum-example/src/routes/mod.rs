@@ -27,6 +27,8 @@ pub mod path;
 pub mod rejection;
 pub mod secured;
 pub mod shapes;
+#[cfg(test)]
+pub mod spellings;
 pub mod trailing_slash;
 pub mod r#type;
 pub mod typed_form;
@@ -34,6 +36,12 @@ pub mod typed_header;
 pub mod users;
 pub mod uuid_items;
 pub mod validated;
+#[cfg(test)]
+pub mod written;
+#[cfg(test)]
+pub mod written_cats;
+#[cfg(test)]
+pub mod written_dogs;
 
 /// Root endpoint.
 #[vespera::route(get)]

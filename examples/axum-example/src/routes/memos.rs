@@ -21,6 +21,10 @@ use vespera::{
 
 use crate::AppState;
 
+/// The `Result` of this file, as many a route file has one. The types below are generated
+/// with the one of `std`.
+type Result<T> = std::result::Result<Json<T>, (StatusCode, String)>;
+
 // ============================================================================
 // schema_type! generates request/response types from models in OTHER FILES
 // Also generates From<SourceType> impl when `add` is not used
@@ -147,7 +151,7 @@ pub async fn get_memo(Path(id): Path<i32>) -> Json<MemoResponse> {
 pub async fn get_memo_rel(
     Path(id): Path<i32>,
     State(app_state): State<Arc<AppState>>,
-) -> Result<Json<MemoResponseRel>, (StatusCode, String)> {
+) -> Result<MemoResponseRel> {
     // In real app, this would be a DB query returning Model
     // The relations are loaded by `MemoResponseRel::from_model` (a DB query),
     // so the handler below maps its failure to a `500`

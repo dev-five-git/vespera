@@ -6,7 +6,6 @@ use quote::quote;
 use syn::Type;
 
 use super::super::{
-    circular::generate_inline_type_construction,
     file_cache::{
         get_circular_analysis, get_module_path_from_schema_path, get_struct_from_schema_path,
     },
@@ -46,7 +45,8 @@ use super::{DB, FieldMapping, MODEL};
 ///
 /// The parameters are named `__vespera_model` / `__vespera_db` so a relation
 /// field called `model` or `db` (whose loaded value is bound to a local of
-/// that name) cannot shadow them.
+/// that name) cannot shadow them. `Result` is written with its path: the module
+/// of the call may have one of its own (`use crate::error::Result;`).
 ///
 /// # Errors
 ///
@@ -103,10 +103,10 @@ pub fn generate_from_model_with_relations(
             pub async fn from_model(
                 #MODEL: #source_type,
                 #DB: &sea_orm::DatabaseConnection,
-            ) -> Result<Self, sea_orm::DbErr> {
+            ) -> ::core::result::Result<Self, sea_orm::DbErr> {
                 #(#relation_loads)*
 
-                Ok(Self {
+                ::core::result::Result::Ok(Self {
                     #(#field_assignments),*
                 })
             }
@@ -134,13 +134,7 @@ fn relation_value(
         // `relation_adapters` wrapper: `From<Option<Model>>`.
         return quote! { ::core::convert::From::from(#source_ident) };
     }
-    if let Some((inline_type_name, included_fields)) = &rel.inline_type_info {
-        // The related model (relations stripped) behind the inline type.
-        let model_path = super::model_path_of(&normalize_token_str(schema_path));
-        let related = get_struct_from_schema_path(&model_path);
-        let related_def = related.as_ref().map_or("", |s| s.definition.as_str());
-        let construct =
-            generate_inline_type_construction(inline_type_name, included_fields, related_def, "r");
+    if let Some(construct) = &rel.inline_type_info {
         return match rel.relation_type.as_str() {
             "HasMany" => quote! { #source_ident.into_iter().map(|r| #construct).collect() },
             _ if !single => quote! { Default::default() },
@@ -160,12 +154,10 @@ fn relation_value(
     // `schema_type!` generating it decides (its `omit` / `pick` / `add`);
     // without one, a target `Model` with FK relations is taken to have them.
     let schema_str = normalize_token_str(schema_path);
-    let model_path = super::model_path_of(&schema_str);
-    let related = get_struct_from_schema_path(&model_path);
-    let related_def = related.as_ref().map_or("", |s| s.definition.as_str());
+    let related = || get_struct_from_schema_path(&super::model_path_of(&schema_str));
     let related_module = get_module_path_from_schema_path(schema_path);
     let schema_name = schema_str.rsplit("::").next().unwrap_or_default().trim();
-    let target_has_from_model = match target_shape(&related_module, schema_name, related_def) {
+    let target_has_from_model = match target_shape(&related_module, schema_name, &related) {
         Some(TargetShape::FromModel) => true,
         Some(TargetShape::From) => false,
         Some(TargetShape::Neither) => {
@@ -174,9 +166,10 @@ fn relation_value(
             );
             return quote! { ::core::compile_error!(#message) };
         }
-        None => {
-            get_circular_analysis(source_module_path, &related_module, related_def).has_fk_relations
-        }
+        None => related().is_some_and(|model| {
+            get_circular_analysis(source_module_path, &related_module, &model.definition)
+                .has_fk_relations
+        }),
     };
     match (target_has_from_model, rel.is_optional) {
         (true, true) => quote! {

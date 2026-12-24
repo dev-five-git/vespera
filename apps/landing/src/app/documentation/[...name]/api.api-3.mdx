@@ -115,7 +115,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 When `multipart` is enabled:
 - Derives `Multipart` instead of `Serialize`/`Deserialize`
 - Emits `#[serde(rename_all = "...")]` with the macro's `rename_all` or the source's; with neither, the fields keep their raw names (not `camelCase`)
-- Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`)
+- Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`); `partial` leaves them as they are
 - Preserves `#[form_data(...)]` attributes from the source struct
 - Skips SeaORM relation fields
 - Does not generate a `From` impl

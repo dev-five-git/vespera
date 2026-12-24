@@ -207,7 +207,9 @@ fn gated_lookup_matches_the_ungated_one_on_the_repository(#[case] relative: &str
 
 #[rstest]
 #[case::type_items("pub type A = u8; mod m { type r#B<T> = T; }", &["A", "B"], &[], &["m"])]
-#[case::renames("use a::{X as Y, r#Z as r#W}; fn f() { 1 as u32; }", &[], &["Y", "W", "u32"], &[])]
+#[case::renames("use a::{X as Y, r#Z as r#W}; pub use b::{c::{D as E}, F};", &[], &["Y", "W", "E"], &[])]
+#[case::casts_rename_nothing("use a::B; fn f() { <T as Trait>::g(x as u64); } use c::D as E;", &[], &["E"], &[])]
+#[case::renames_in_a_body("macro_rules! m { () => { use a::B as C; x as u64 } }", &[], &["C"], &[])]
 #[case::keyword_then_punct("type = ; as ; mod {}", &[], &[], &[])]
 #[case::raw_keyword_is_no_keyword("r#type A; r#as B; r#mod C;", &[], &[], &[])]
 #[case::raw_module("mod r#api;", &[], &[], &["api"])]
@@ -267,6 +269,7 @@ fn an_unlexable_file_lets_every_name_through() {
 #[rstest]
 #[case::no_return_type("fn h()", "", false)]
 #[case::unknown_name("fn h() -> Json<User>", "", false)]
+#[case::cast_target("fn h() -> Json<u64>", "fn f(n: usize) -> u64 { n as u64 }", false)]
 #[case::file_alias("fn h() -> Api<User>", "type Api<T> = T;", true)]
 #[case::file_rename("fn h() -> Api<User>", "use x::Y as Api;", true)]
 #[case::crate_alias("fn h() -> Shared<User>", "", true)]

@@ -52,6 +52,13 @@ pub struct CarriedAttrs {
     pub schema_default_cfgs: Vec<Predicate>,
 }
 
+/// The name of an attribute, as text: the attributes of a field are asked for
+/// several names, and each `path().is_ident(..)` makes this text again.
+pub fn name_of(attr: &syn::Attribute) -> String {
+    let ident = attr.path().get_ident();
+    ident.map(ToString::to_string).unwrap_or_default()
+}
+
 /// Collects the carried attributes of one source field (defined in
 /// `module_path`); `renamed`: the `rename` parameter renames the field (its
 /// wire name is then pinned by `schema_type!`). With `module_path` come the
@@ -63,28 +70,37 @@ pub fn carried_field_attrs(
     renamed: bool,
 ) -> CarriedAttrs {
     let mut carried = CarriedAttrs::default();
-    // A `cfg_attr` serde `rename` is kept unless the field's name is already
-    // fixed: a second `rename` would be a duplicate.
-    let keep_rename = !renamed && !has_serde_rename(attrs);
     for attr in attrs {
-        let path = attr.path();
-        if path.is_ident("schema") {
-            carried.schema_default |= schema_has_default(attr);
-            carried.schema.push(reroot_schema_attr(attr, module_path));
-        } else if path.is_ident("garde") {
-            carried.garde = true;
-            carried
-                .other
-                .push(reroot_garde_attr(attr, (module_path, garde_locals)));
-        } else if path.is_ident("deprecated") {
-            carried.deprecated = true;
-            carried.other.push(attr.clone());
-        } else if path.is_ident("cfg") {
-            carried.cfgs.push(attr.clone());
-            carried.other.push(attr.clone());
-        } else if path.is_ident("cfg_attr") {
-            let context = (schema_derived, keep_rename, module_path, garde_locals);
-            filtered_cfg_attr(attr, context, &mut carried);
+        match name_of(attr).as_str() {
+            "schema" => {
+                let items = schema_items(attr);
+                carried.schema_default |= items.as_deref().is_some_and(sets_default);
+                carried
+                    .schema
+                    .push(rerooted_schema(attr, items, module_path));
+            }
+            "garde" => {
+                carried.garde = true;
+                carried
+                    .other
+                    .push(reroot_garde_attr(attr, (module_path, garde_locals)));
+            }
+            "deprecated" => {
+                carried.deprecated = true;
+                carried.other.push(attr.clone());
+            }
+            "cfg" => {
+                carried.cfgs.push(attr.clone());
+                carried.other.push(attr.clone());
+            }
+            "cfg_attr" => {
+                // A `cfg_attr` serde `rename` is kept unless the field's name is
+                // already fixed: a second `rename` would be a duplicate.
+                let keep_rename = !renamed && !has_serde_rename(attrs);
+                let context = (schema_derived, keep_rename, module_path, garde_locals);
+                filtered_cfg_attr(attr, context, &mut carried);
+            }
+            _ => {}
         }
     }
     carried
@@ -204,12 +220,19 @@ fn carried_cfg_serde(
 /// source does not resolve. An attribute without `value_type`, or one that
 /// does not parse, is kept as written.
 pub fn reroot_schema_attr(attr: &syn::Attribute, module_path: &[String]) -> syn::Attribute {
-    let Some(items) = schema_items(attr) else {
+    rerooted_schema(attr, schema_items(attr), module_path)
+}
+
+/// [`reroot_schema_attr`] for an attribute whose `items` are read already.
+fn rerooted_schema(
+    attr: &syn::Attribute,
+    items: Option<Vec<SchemaItem>>,
+    module_path: &[String],
+) -> syn::Attribute {
+    let typed = |items: &Vec<SchemaItem>| items.iter().any(|item| item.value_type.is_some());
+    let Some(items) = items.filter(typed) else {
         return attr.clone();
     };
-    if items.iter().all(|item| item.value_type.is_none()) {
-        return attr.clone();
-    }
     let items = items.into_iter().map(|item| match item.value_type {
         Some(mut ty) => {
             reroot_type(&mut ty, module_path);
@@ -283,16 +306,9 @@ impl CarriedAttrs {
     /// on the `Some` value ([`option_wrap_garde_meta`]; `wrapped`: whether
     /// the DTO wraps the named field too), unless one sets `skip` / `dive`.
     pub fn for_option_wrap(mut self, wrapped: &dyn Fn(&str) -> bool) -> Self {
-        let pinned = std::cell::Cell::new(false);
-        for attr in &self.other {
-            map_garde_metas(attr, &|meta| {
-                pinned.set(pinned.get() || garde_meta_pins_rules(meta));
-                meta.clone()
-            });
-        }
-        if !pinned.get() {
+        if !self.other.iter().any(garde_attr_pins_rules) {
             for attr in &mut self.other {
-                *attr = map_garde_metas(attr, &|meta| option_wrap_garde_meta(meta, wrapped));
+                map_garde_metas(attr, &|meta| option_wrap_garde_meta(meta, wrapped));
             }
         }
         self.schema = self
@@ -345,7 +361,7 @@ impl CarriedAttrs {
     ) -> Vec<(String, bool)> {
         let refs = std::cell::RefCell::new(Vec::new());
         for attr in &mut self.other {
-            *attr = map_garde_metas(attr, &|meta| {
+            map_garde_metas(attr, &|meta| {
                 super::garde_peers::rename_garde_peers(meta, rename_map, &mut refs.borrow_mut())
             });
         }
@@ -411,26 +427,36 @@ impl CarriedAttrs {
     }
 }
 
-/// `attr` with `f` applied to its `garde(..)` metas: the attribute itself
-/// or the items of a (carried, so flattened) `cfg_attr`.
-fn map_garde_metas(attr: &syn::Attribute, f: &dyn Fn(&syn::Meta) -> syn::Meta) -> syn::Attribute {
+/// Applies `f` to the `garde(..)` metas of `attr`: the attribute itself or
+/// the items of a (carried, so flattened) `cfg_attr`.
+fn map_garde_metas(attr: &mut syn::Attribute, f: &dyn Fn(&syn::Meta) -> syn::Meta) {
     if attr.path().is_ident("garde") {
-        let meta = f(&attr.meta);
-        return syn::parse_quote!(#[#meta]);
-    }
-    if attr.path().is_ident("cfg_attr")
-        && let Ok((predicate, metas)) = attr.parse_args_with(parse_cfg_attr)
+        attr.meta = f(&attr.meta);
+    } else if attr.path().is_ident("cfg_attr")
+        && let Ok((predicate, mut metas)) = attr.parse_args_with(parse_cfg_attr)
+        && let syn::Meta::List(list) = &mut attr.meta
     {
-        let metas = metas.iter().map(|meta| {
-            if meta.path().is_ident("garde") {
-                f(meta)
-            } else {
-                meta.clone()
-            }
-        });
-        return syn::parse_quote!(#[cfg_attr(#predicate, #(#metas),*)]);
+        for meta in metas
+            .iter_mut()
+            .filter(|meta| meta.path().is_ident("garde"))
+        {
+            *meta = f(meta);
+        }
+        list.tokens = quote! { #predicate, #metas };
     }
-    attr.clone()
+}
+
+/// Whether a `garde(..)` meta of `attr` (see [`map_garde_metas`]) keeps every
+/// rule of the field where it is ([`garde_meta_pins_rules`]).
+fn garde_attr_pins_rules(attr: &syn::Attribute) -> bool {
+    if attr.path().is_ident("garde") {
+        return garde_meta_pins_rules(&attr.meta);
+    }
+    let pins = |meta: &syn::Meta| meta.path().is_ident("garde") && garde_meta_pins_rules(meta);
+    attr.path().is_ident("cfg_attr")
+        && attr
+            .parse_args_with(parse_cfg_attr)
+            .is_ok_and(|(_, metas)| metas.iter().any(pins))
 }
 
 /// A `#[schema(..)]` attribute of a field `partial` wraps in `Option` (see
@@ -452,7 +478,12 @@ fn option_wrap_schema(attr: syn::Attribute) -> Option<syn::Attribute> {
 
 /// Whether a `#[schema(..)]` attribute sets `default`.
 fn schema_has_default(attr: &syn::Attribute) -> bool {
-    schema_items(attr).is_some_and(|items| items.iter().any(|item| item.key == "default"))
+    schema_items(attr).is_some_and(|items| sets_default(&items))
+}
+
+/// Whether `default` is one of a `#[schema(..)]` attribute's items.
+fn sets_default(items: &[SchemaItem]) -> bool {
+    items.iter().any(|item| item.key == "default")
 }
 
 /// Every `cfg(q)` inside a field's `#[cfg_attr(p, ..)]` (nested ones
@@ -462,6 +493,13 @@ fn schema_has_default(attr: &syn::Attribute) -> bool {
 /// `#[cfg_attr(p, cfg(q))]` used to be emitted (and read) unconditionally.
 pub fn hoist_cfg_attr_cfgs(item: &mut syn::ItemStruct) {
     for field in &mut item.fields {
+        if !field
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("cfg_attr"))
+        {
+            continue;
+        }
         let mut attrs = Vec::with_capacity(field.attrs.len());
         for attr in std::mem::take(&mut field.attrs) {
             let parsed = attr
@@ -497,9 +535,10 @@ pub fn hoist_cfg_attr_cfgs(item: &mut syn::ItemStruct) {
 pub fn field_cfgs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
     let mut cfgs = Vec::new();
     for attr in attrs {
-        if attr.path().is_ident("cfg") {
+        let name = name_of(attr);
+        if name == "cfg" {
             cfgs.push(attr.clone());
-        } else if attr.path().is_ident("cfg_attr")
+        } else if name == "cfg_attr"
             && let Ok((predicate, metas)) = attr.parse_args_with(parse_cfg_attr)
         {
             split_cfgs(&predicate, metas, &mut cfgs);
@@ -842,9 +881,9 @@ mod tests {
     /// A `cfg_attr` the carry did not build (it always parses) is kept.
     #[test]
     fn map_garde_metas_keeps_unparseable_cfg_attr() {
-        let attr: syn::Attribute = syn::parse_quote!(#[cfg_attr(all())]);
-        let mapped = map_garde_metas(&attr, &|_| unreachable!());
-        assert_eq!(quote!(#mapped).to_string(), "# [cfg_attr (all ())]");
+        let mut attr: syn::Attribute = syn::parse_quote!(#[cfg_attr(all())]);
+        map_garde_metas(&mut attr, &|_| unreachable!());
+        assert_eq!(quote!(#attr).to_string(), "# [cfg_attr (all ())]");
     }
 
     #[rstest]

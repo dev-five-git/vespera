@@ -1,6 +1,5 @@
 ---
 source: crates/vespera_macro/src/multipart_impl/mod.rs
-assertion_line: 553
 expression: out
 ---
 impl<
@@ -43,10 +42,11 @@ impl<
                 }
             }
         }
-        let name = name
-            .ok_or(vespera::multipart::TypedMultipartError::MissingField {
+        let std::option::Option::Some(name) = name else {
+            return std::result::Result::Err(vespera::multipart::TypedMultipartError::MissingField {
                 field_name: std::string::String::from("name"),
-            })?;
+            });
+        };
         let cache: Vec<u8> = ::core::default::Default::default();
         std::result::Result::Ok(Self { name, cache })
     }

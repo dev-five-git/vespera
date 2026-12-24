@@ -23,8 +23,17 @@ fn input([docs, redoc, spec]: [bool; 3], merge: bool) -> ProcessedVesperaInput {
     }
 }
 
+/// The documents an optimised build compresses.
+fn precompressed(input: &ProcessedVesperaInput) -> Option<DocsGzip> {
+    let _args = test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n-C\nopt-level=3",
+    );
+    DocsGzip::of(input)
+}
+
 fn all() -> DocsGzip {
-    DocsGzip::of(&input([true, true, true], false)).unwrap()
+    precompressed(&input([true, true, true], false)).unwrap()
 }
 
 /// The three slots of `bundle`, inflated (`None` for an empty slot).
@@ -59,7 +68,7 @@ fn memoised_templates_are_the_rendered_pages() {
 /// first slot here is the spec's, which is not served).
 #[test]
 fn empty_slots_are_zero_length() {
-    let only_redoc = DocsGzip::of(&input([false, true, false], false)).unwrap();
+    let only_redoc = precompressed(&input([false, true, false], false)).unwrap();
     let bundle = only_redoc.bundle("{}").unwrap();
     assert_eq!(&bundle[..4], &0u32.to_le_bytes(), "the spec slot is empty");
 }
@@ -72,9 +81,10 @@ fn empty_slots_are_zero_length() {
 #[case::spec(input([false, false, true], false), true)]
 fn only_a_served_unmerged_document_is_precompressed(
     #[case] input: ProcessedVesperaInput,
-    #[case] precompressed: bool,
+    #[case] expected: bool,
 ) {
-    assert_eq!(DocsGzip::of(&input).is_some(), precompressed);
+    assert_eq!(precompressed(&input).is_some(), expected);
+    assert!(DocsGzip::of(&input).is_none(), "not without optimisation");
 }
 
 /// Each slot holds exactly the document the runtime serves as identity, so a
@@ -90,7 +100,7 @@ fn bundle_slots_inflate_to_the_identity_documents() {
             Some(redoc_html(spec)),
         ]
     );
-    let redoc_only = DocsGzip::of(&input([false, true, false], false)).unwrap();
+    let redoc_only = precompressed(&input([false, true, false], false)).unwrap();
     assert_eq!(
         members(&redoc_only.bundle(spec).unwrap()),
         [None, None, Some(redoc_html(spec))]
@@ -109,9 +119,9 @@ fn key_names_every_input() {
     let key = all().key(1);
     assert_eq!(key, all().key(1), "deterministic");
     assert_ne!(key, all().key(2), "spec hash");
-    let spec_only = DocsGzip::of(&input([false, false, true], false)).unwrap();
+    let spec_only = precompressed(&input([false, false, true], false)).unwrap();
     assert_ne!(key, spec_only.key(1), "slots served");
-    let pages = DocsGzip::of(&input([true, true, false], false)).unwrap();
+    let pages = precompressed(&input([true, true, false], false)).unwrap();
     assert_ne!(pages.key(1), spec_only.key(1), "page templates");
 }
 
@@ -125,15 +135,21 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
     let path = bundle_path("t", written.key);
     assert_eq!(fs::read(&path).unwrap(), docs.bundle(spec).unwrap());
     assert!(written.tokens.to_string().contains("include_bytes"));
-    assert_eq!(written.fingerprint, None, "just written: not trusted yet");
-    let recorded = (Some(written.key), written.fingerprint, written.hash);
-
-    // A hit: the recomputed key matches and the content hash verifies.
-    let loaded = load_docs_gzip("t", Some(docs), Some(7), recorded).unwrap();
-    assert_eq!(
-        loaded.map(|tokens| tokens.to_string()),
-        Some(written.tokens.to_string())
+    assert!(
+        written.fingerprint.is_some(),
+        "a later write shows by its time"
     );
+    let trusted = (Some(written.key), written.fingerprint, None);
+    let recorded = (Some(written.key), None, written.hash);
+
+    // A hit: the recomputed key matches, and the fingerprint or the content.
+    for recorded in [trusted, recorded] {
+        let loaded = load_docs_gzip("t", Some(docs), Some(7), recorded).unwrap();
+        assert_eq!(
+            loaded.map(|tokens| tokens.to_string()),
+            Some(written.tokens.to_string())
+        );
+    }
     // Nothing to compress: always valid.
     assert!(matches!(
         load_docs_gzip("t", None, None, (None, None, None)),
