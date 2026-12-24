@@ -43,6 +43,7 @@ use json_paths::{is_json_value_path, is_serde_json_map_path, serde_json_map_memb
 mod map_keys;
 mod time_schemas;
 mod unsigned_int;
+use crate::parser::parameters::is_any_value_schema;
 use crate::parser::type_groups::{strip_expr_groups, strip_type_groups};
 use unsigned_int::is_unsigned_int_type;
 mod builtin_names;
@@ -254,6 +255,18 @@ fn parse_type_impl(
                     "Box" | "Arc" | "Rc" | "Cow" => {
                         if let Some(inner_ty) = first_type_arg(args) {
                             return behind_a_pointer(inner_ty, known_schemas, struct_definitions);
+                        }
+                    }
+                    // The contents of a form field, documented as a field of their
+                    // type is. One nothing is known of is a file, as most are.
+                    "FieldData" => {
+                        let contents = first_type_arg(args)
+                            .map(|ty| {
+                                parse_type_to_schema_ref(ty, known_schemas, struct_definitions)
+                            })
+                            .filter(|contents| !is_any_value_schema(contents));
+                        if let Some(contents) = contents {
+                            return contents;
                         }
                     }
                     // std::num::NonZero<T> -> T's integer schema; unsigned
@@ -523,7 +536,6 @@ fn parse_type_impl(
                 "NaiveDate" | "Date" => Some(string_with_format("date")),
                 "Duration" => Some(duration_schema(path)),
                 // File upload types (vespera::multipart / tempfile)
-                // FieldData<NamedTempFile> → string with binary format
                 "FieldData" | "NamedTempFile" => Some(string_with_format("binary")),
                 // std::net / std::path / url: serde's human-readable impls
                 // write each as a JSON string (`"127.0.0.1"`, `"[::1]:80"`,

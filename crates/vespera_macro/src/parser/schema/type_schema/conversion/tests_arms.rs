@@ -187,6 +187,26 @@ fn bare_map_is_a_json_object_unless_it_is_a_known_schema() {
     ));
 }
 
+/// The server reads `FieldData<T>` as it reads a `T`. One vespera does not know is
+/// the type of a file more often than not.
+#[rstest::rstest]
+#[case::file("FieldData<NamedTempFile>", r#"{"type":"string","format":"binary"}"#)]
+#[case::text("FieldData<String>", r#"{"type":"string"}"#)]
+#[case::number(
+    "Vec<multipart::FieldData<i64>>",
+    r#"{"type":"array","items":{"type":"integer","format":"int64"}}"#
+)]
+#[case::nested("FieldData<FieldData<bool>>", r#"{"type":"boolean"}"#)]
+#[case::own_type("FieldData<Level>", r##"{"$ref":"#/components/schemas/Level"}"##)]
+#[case::unknown("FieldData<Image>", r#"{"type":"string","format":"binary"}"#)]
+fn a_field_with_its_metadata_is_what_it_holds(#[case] ty: &str, #[case] expected: &str) {
+    let known = std::collections::HashSet::from(["Level"]);
+    let definitions = std::collections::HashMap::<String, String>::new();
+    let ty: syn::Type = syn::parse_str(ty).unwrap();
+    let schema = super::parse_type_to_schema_ref(&ty, &known, &definitions);
+    assert_eq!(serde_json::to_string(&schema).unwrap(), expected);
+}
+
 /// `PhantomData<T>` is a unit to serde, and `std::path::Path` (behind a pointer)
 /// its text. axum's `Path<T>` always has an argument, a `Path` by itself is no
 /// type of std, and a documented one keeps its name.
