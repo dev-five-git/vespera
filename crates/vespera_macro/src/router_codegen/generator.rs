@@ -10,6 +10,10 @@ use crate::{
 
 use super::docs::{DocsPage, generate_docs_route_tokens, generate_spec_route_tokens};
 
+mod spellings;
+
+use spellings::{Spellings, second_spellings};
+
 /// `name` as a path segment: a plain identifier, or the raw `r#name` form
 /// for a keyword (`type.rs` is `mod r#type;`, `fn r#match` is recorded as
 /// `r#match`). `None` when it is neither (`my-file`, `2fa`, `self`).
@@ -90,7 +94,8 @@ fn crate_path_to(
 
 /// The call `.get("/path", crate::module::handler)` that mounts a route on a
 /// `vespera::__router::Routes`, or the `compile_error!` for an unsupported
-/// method / unaddressable handler.
+/// method / unaddressable handler. A path clients send in another spelling is
+/// mounted under both (see [`second_spellings`]).
 ///
 /// A `deprecated` handler (Rust's `#[deprecated]`, or the route's
 /// `deprecated` flag) is referenced through an `#[allow(deprecated)]`
@@ -103,6 +108,7 @@ fn route_call(
     function_name: &str,
     file_path: &str,
     deprecated: bool,
+    spellings: &Spellings<'_>,
 ) -> Result<proc_macro2::TokenStream, proc_macro2::TokenStream> {
     let Ok(http_method) = HttpMethod::try_from(method) else {
         let message = crate::method::unsupported_method_message(path, method);
@@ -110,12 +116,18 @@ fn route_call(
     };
     let mount = http_method_to_token_stream(http_method);
     let call_path = crate_path_to(module_path, function_name, file_path)?;
-    if deprecated {
-        return Ok(
-            quote!(.#mount(#path, { #[allow(deprecated)] let __vespera_handler = #call_path; __vespera_handler })),
-        );
+    let call = |path: &str| {
+        if deprecated {
+            quote!(.#mount(#path, { #[allow(deprecated)] let __vespera_handler = #call_path; __vespera_handler }))
+        } else {
+            quote!(.#mount(#path, #call_path))
+        }
+    };
+    let mut calls = call(path);
+    if let Some(sent) = spellings.get(&(method, path)) {
+        calls.extend(call(sent));
     }
-    Ok(quote!(.#mount(#path, #call_path)))
+    Ok(calls)
 }
 
 /// `#[cfg(all(..))] let __vespera_router = __vespera_router.get(..);` per
@@ -128,6 +140,7 @@ fn route_call(
 fn gated_route_statements(
     cfg_routes: &[CfgRoute],
     ungated: &RouteClaims,
+    spellings: &Spellings<'_>,
 ) -> Vec<proc_macro2::TokenStream> {
     cfg_routes
         .iter()
@@ -151,6 +164,7 @@ fn gated_route_statements(
                 &route.function_name,
                 &route.file_path,
                 route.deprecated,
+                spellings,
             ) {
                 Ok(call) => quote! {
                     #[cfg(all(#(#predicates),*))]
@@ -344,6 +358,12 @@ pub fn generate_router_code(
     merge_apps: &[syn::Path],
     cron_jobs: &[CronMetadata],
 ) -> proc_macro2::TokenStream {
+    let doc_routes = [
+        ("docs_url", docs_url),
+        ("redoc_url", redoc_url),
+        ("spec_url", spec_url),
+    ];
+    let spellings = second_spellings(metadata, doc_routes.map(|(_, url)| url));
     let mut router_nests = Vec::new();
     // A route's `compile_error!` is a statement ahead of the chain: spliced
     // into `.get(..).post(..)` it would be a syntax error hiding it.
@@ -357,6 +377,7 @@ pub fn generate_router_code(
             &route.function_name,
             &route.file_path,
             route.deprecated,
+            &spellings,
         ) {
             Ok(call) => router_nests.push(call),
             Err(error) => route_errors.push(error),
@@ -425,12 +446,11 @@ pub fn generate_router_code(
     let gated = if metadata.cfg_routes.is_empty() {
         Vec::new()
     } else {
-        let doc_routes = [
-            ("docs_url", docs_url),
-            ("redoc_url", redoc_url),
-            ("spec_url", spec_url),
-        ];
-        gated_route_statements(&metadata.cfg_routes, &ungated_claims(metadata, &doc_routes))
+        gated_route_statements(
+            &metadata.cfg_routes,
+            &ungated_claims(metadata, &doc_routes),
+            &spellings,
+        )
     };
     let router_expr = if gated.is_empty() && route_errors.is_empty() {
         quote!(vespera::__router::routes() #( #router_nests )* .into_router())

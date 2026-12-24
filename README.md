@@ -148,7 +148,10 @@ accepted and normalized at compile time (`:id` → `{id}`, `*rest` →
 after a parameter in its segment such as `{name}.png`, which axum's router
 cannot match) is a compile error on the path literal. A static prefix is fine
 (`/report-{year}` documents `year`); escaped literal braces `{{` / `}}` are not
-parameters and are documented percent-encoded (`%7B` / `%7D`).
+parameters and are documented percent-encoded (`%7B` / `%7D`). axum matches the
+path of a request as it was sent, and browsers percent-encode a brace, a space
+or a character outside ASCII first, so a route with one is served under both
+spellings (`path = "/한글"` also as `/%ED%95%9C%EA%B8%80`).
 
 A route file is normally a module of the route folder (`mod users;` in
 `routes/mod.rs`). One that a `#[path]` declaration outside the folder loads

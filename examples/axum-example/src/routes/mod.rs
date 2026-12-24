@@ -27,6 +27,8 @@ pub mod path;
 pub mod rejection;
 pub mod secured;
 pub mod shapes;
+#[cfg(test)]
+pub mod spellings;
 pub mod trailing_slash;
 pub mod r#type;
 pub mod typed_form;
