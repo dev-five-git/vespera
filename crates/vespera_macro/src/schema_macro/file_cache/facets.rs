@@ -5,15 +5,16 @@
 //! reports (inside the compiler every token of re-parsed text carries the call
 //! site's span): the inline `mod` chains of a file and the index of its modules
 //! (`module_scope`: what the module tree, the scopes and the struct lookups
-//! read), its test-gated items (`collector::test_scope`), the handler names
-//! several of its modules declare (`route_impl`) and what it imports and
-//! declares around a derive (`schema_assertions`). A request for any of them
+//! read), its test-gated items (`collector::test_scope`) and the handler names
+//! several of its modules declare (`route_impl`). A request for any of them
 //! builds every facet from one parse and keeps them together: the parse is the
-//! cost, the walks over the parsed file are cheap next to it. A route file is
-//! asked for two to four of them in one compilation (`#[derive(Schema)]`,
-//! `#[route]`, `vespera!`), so one value per facet, each with a parse of its
-//! own, cost a 500-route crate twenty more parses and a third of its expansion
-//! time.
+//! cost, the walks over the parsed file are cheap next to it. One value per
+//! facet, each with a parse of its own, cost a 500-route crate twenty more parses
+//! and a third of its expansion time.
+//!
+//! What a file imports and declares around a derive ([`bindings`]) is kept here
+//! too, but is no facet: every derive of a file asks for it, in builds where
+//! nobody asks for a facet, so it is read off the file's text and costs no parse.
 //!
 //! Every facet is a pure function of the parsed file (and of the feature set
 //! its `#[cfg]`s are read with), so it is the value its reader would build from
@@ -56,7 +57,6 @@ pub struct Facets {
     lines: Arc<FileLines>,
     gated: Arc<GatedItems>,
     handlers: Arc<AmbiguousHandlers>,
-    bindings: Arc<UseCollector>,
 }
 
 impl Facets {
@@ -67,7 +67,6 @@ impl Facets {
             lines: Arc::new(FileLines::of(file, content)),
             gated: Arc::new(GatedItems::of(file)),
             handlers: Arc::new(AmbiguousHandlers::of(file)),
-            bindings: Arc::new(UseCollector::of(file)),
         }
     }
 }
@@ -106,12 +105,6 @@ impl Facet for AmbiguousHandlers {
     }
 }
 
-impl Facet for UseCollector {
-    fn of(facets: &Facets) -> &Arc<Self> {
-        &facets.bindings
-    }
-}
-
 /// The facets of one content version, as a thread keeps them (`None`: it does
 /// not parse).
 struct Parsed(Option<Facets>);
@@ -128,17 +121,31 @@ pub fn facet<T: Facet>(path: &Path) -> Option<Arc<T>> {
     parsed.0.as_ref().map(|facets| Arc::clone(T::of(facets)))
 }
 
+/// The [`bindings`] of one content version, as a thread keeps them.
+struct Bindings(Option<Arc<UseCollector>>);
+
+/// What the file at `path` imports and declares: `None` when it cannot be read or
+/// does not parse.
+pub fn bindings(path: &Path) -> Option<Arc<UseCollector>> {
+    let read = super::derived::derived_from(path, |content| {
+        let version = versions().version(super::absolute(path), content, feature_set());
+        Bindings(version.bindings().cloned())
+    })?;
+    read.0.clone()
+}
+
 /// The source text the table keeps alive before it starts over: about half a
 /// million lines, more than one crate has, so only a server that has seen many
 /// crates gets there.
 const CAP_BYTES: usize = 16 << 20;
 
-/// One content version of a file and what a parse of it gives.
+/// One content version of a file and what was read off it.
 struct Version {
     content: Arc<String>,
     /// The feature set the `#[cfg]`s of the file are read with.
     features: Option<Vec<String>>,
     facets: OnceLock<Option<Facets>>,
+    bindings: OnceLock<Option<Arc<UseCollector>>>,
 }
 
 impl Version {
@@ -155,6 +162,12 @@ impl Version {
             super::with_fallback_parse(&text, |file| Facets::of(file, &self.content))
         });
         parsed.as_ref()
+    }
+
+    /// The bindings, read by the first thread that asks.
+    fn bindings(&self) -> Option<&Arc<UseCollector>> {
+        let read = || UseCollector::read(&self.content).map(Arc::new);
+        self.bindings.get_or_init(read).as_ref()
     }
 }
 
@@ -193,6 +206,7 @@ impl Versions {
             content: Arc::clone(content),
             features,
             facets: OnceLock::new(),
+            bindings: OnceLock::new(),
         });
         self.bytes += content.len();
         let replaced = self.files.insert(file, Arc::clone(&version));
@@ -222,13 +236,16 @@ mod tests {
         assert!(facet::<GatedItems>(&file).is_some());
         assert!(facet::<FileLines>(&file).is_some());
         assert!(facet::<AmbiguousHandlers>(&file).is_some());
-        assert!(facet::<UseCollector>(&file).is_some());
         assert_eq!(facet_parses() - before, 1, "one parse");
+        assert!(bindings(&file).is_some());
+        assert_eq!(facet_parses() - before, 1, "none for the bindings");
 
         let bad = temp.path().join("bad.rs");
         std::fs::write(&bad, "mod {").unwrap();
         assert!(facet::<GatedItems>(&bad).is_none());
+        assert!(bindings(&bad).is_none());
         assert!(facet::<GatedItems>(&temp.path().join("gone.rs")).is_none());
+        assert!(bindings(&temp.path().join("gone.rs")).is_none());
     }
 
     /// Runs `read` as rust-analyzer runs an expansion: on a fresh thread, whose

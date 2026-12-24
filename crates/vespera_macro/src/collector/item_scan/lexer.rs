@@ -349,38 +349,67 @@ fn doc_comment(bytes: &[u8], at: usize) -> Option<bool> {
     }
 }
 
-/// Whether an item, or an attribute that gates one, is written among the tokens of
-/// `text` in `range`, at any depth: whether one of the words that takes is there.
-/// `true` where the text ends inside a token.
+/// Whether an item is written among the tokens of `text` in `range`, at any depth:
+/// whether one of the words that takes is there. A macro call, a `const` and a `static`
+/// need none: they declare no type, and an item inside one has its own word. `true` where
+/// the text ends inside a token.
 pub(super) fn holds_item(text: &str, range: Range<usize>) -> bool {
+    holds_word(text, range, &starts_item)
+}
+
+/// Whether a `cfg` or a `cfg_attr` is written among the tokens of `text` in `range`, at any
+/// depth. `true` where the text ends inside a token.
+pub(super) fn holds_gate(text: &str, range: Range<usize>) -> bool {
+    holds_word(text, range, &gates)
+}
+
+/// [`holds_item`] or [`holds_gate`].
+pub(super) fn holds_gated_item(text: &str, range: Range<usize>) -> bool {
+    holds_word(text, range, &|word| gates(word) || starts_item(word))
+}
+
+fn gates(word: &[u8]) -> bool {
+    matches!(word, b"cfg" | b"cfg_attr")
+}
+
+fn starts_item(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"enum"
+            | b"extern"
+            | b"fn"
+            | b"impl"
+            | b"mod"
+            | b"struct"
+            | b"trait"
+            | b"type"
+            | b"union"
+            | b"use"
+    )
+}
+
+/// Whether a word `wanted` holds for is among the tokens of `text` in `range`, at any
+/// depth; `true` where the text ends inside a token.
+fn holds_word(text: &str, range: Range<usize>, wanted: &dyn Fn(&[u8]) -> bool) -> bool {
     let bytes = text.as_bytes().get(..range.end).unwrap_or_default();
     let mut at = range.start;
     while at < bytes.len() {
         let end = match CLASS[bytes[at] as usize] {
+            Class::Space | Class::Punct | Class::Open | Class::Close => {
+                at += 1;
+                continue;
+            }
             Class::Slash if starts_comment(bytes, at) => past_comment(bytes, at),
+            Class::Slash => Some(at + 1),
             Class::Quote => past_string(bytes, at),
             Class::Tick => past_tick(bytes, at),
             Class::Word => past_word(bytes, at).map(|(end, _)| end),
-            _ => Some(at + 1),
         };
         let Some(end) = end else {
             return true;
         };
-        if matches!(
-            &bytes[at..end],
-            b"cfg"
-                | b"cfg_attr"
-                | b"enum"
-                | b"extern"
-                | b"fn"
-                | b"impl"
-                | b"mod"
-                | b"struct"
-                | b"trait"
-                | b"type"
-                | b"union"
-                | b"use"
-        ) {
+        // The shortest of the words has two letters, the longest eight.
+        if matches!(end - at, 2..=8) && wanted(&bytes[at..end]) {
             return true;
         }
         at = end;

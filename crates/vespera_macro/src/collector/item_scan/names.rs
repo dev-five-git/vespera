@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use quote::quote;
 
-use super::lexer::{Kind, Lexer};
+use super::use_trees::{Leaf, leaves};
 use crate::parser::ident_text;
 
 /// One name a `use` item or a `type` alias of a file, or of an inline module of
@@ -93,61 +93,25 @@ impl Names {
     /// what it imports in `range`, between the `use` and the `;`.
     pub(super) fn add_use(&mut self, text: &str, range: Range<usize>, chain: &[String]) {
         // Tokens that do not lex import nothing: rustc refuses the file.
-        let _ = self.add_trees(text, range, &[], chain);
-    }
-
-    /// Adds what the trees in `range` bind (`a::b`, `c as d`, `e::{..}`, `f::*`,
-    /// a `,` between two), each below the path `prefix`.
-    fn add_trees(
-        &mut self,
-        text: &str,
-        range: Range<usize>,
-        prefix: &[String],
-        chain: &[String],
-    ) -> Option<()> {
-        let tokens = Lexer::new(text, range).trees()?;
-        for tree in tokens.split(|token| token.kind == Kind::Punct(b',')) {
-            let mut path = prefix.to_vec();
-            if tree
-                .first()
-                .is_some_and(|token| token.kind == Kind::Punct(b':'))
-            {
-                path.push(String::new());
-            }
-            let mut words = Vec::new();
-            for token in tree {
-                match token.kind {
-                    Kind::Word => words.push(text.get(token.start..token.end)?),
-                    Kind::Punct(b'*') if chain.is_empty() => self.globs = true,
-                    _ => {}
+        let _ = leaves(text, range, &mut Vec::new(), &mut |above, leaf| {
+            let (last, alias) = match leaf {
+                // A glob binds no name of its own.
+                Leaf::Glob => {
+                    self.globs |= chain.is_empty();
+                    return;
                 }
-            }
-            // `as` is a keyword: between two words it renames.
-            let name = match *words.as_slice() {
-                [.., "as", name] => {
-                    words.truncate(words.len() - 2);
-                    Some(unraw(name))
-                }
-                _ => None,
+                Leaf::Name(name) => (name, None),
+                Leaf::Rename { name, alias } => (name, Some(alias)),
             };
-            path.extend(words.into_iter().map(unraw));
-            match tree.last().map(|token| (token.kind, token.inside())) {
-                Some((Kind::Group(b'{'), inside)) => self.add_trees(text, inside, &path, chain)?,
-                Some((Kind::Word, _)) => {
-                    // `use a::b::{self};` names `b`.
-                    if path.len() > 1 && path.last().is_some_and(|last| last == "self") {
-                        path.pop();
-                    }
-                    if let Some(name) = name.or_else(|| path.last().cloned()) {
-                        let chain = chain.to_vec();
-                        self.imports.push(Import { chain, path, name });
-                    }
-                }
-                // A glob binds no name of its own; nothing follows a last `,`.
-                _ => {}
+            let mut path: Vec<String> = above.iter().copied().map(unraw).collect();
+            // `use a::b::{self};` names `b`.
+            if last != "self" || path.is_empty() {
+                path.push(unraw(last));
             }
-        }
-        Some(())
+            let name = alias.map_or_else(|| path[path.len() - 1].clone(), unraw);
+            let chain = chain.to_vec();
+            self.imports.push(Import { chain, path, name });
+        });
     }
 }
 

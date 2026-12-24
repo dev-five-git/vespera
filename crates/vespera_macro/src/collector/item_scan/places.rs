@@ -5,7 +5,6 @@ use std::ops::Range;
 
 use syn::parse::Parser as _;
 
-use super::lexer::{Lexer, Token};
 use super::names::{Names, unraw};
 use crate::collector::test_scope::{
     Position, attrs_test_harness, attrs_test_only, schema_derive_test_only,
@@ -106,44 +105,28 @@ impl Places {
     }
 }
 
-/// Builds [`Places`] and [`Names`] in one pass over a text, every offset past the
-/// last one.
-pub(super) struct Collect<'a> {
+/// The positions of the characters of a text, each asked for past the last one.
+pub(super) struct Lines<'a> {
     bytes: &'a [u8],
     /// How far lines are counted.
     at: usize,
     line: usize,
     line_start: usize,
-    /// The module being read.
-    module: usize,
-    places: Places,
-    names: Names,
 }
 
-impl<'a> Collect<'a> {
-    /// For a text whose first line starts at `start`.
-    pub(super) fn new(text: &'a str, start: usize) -> Self {
+impl<'a> Lines<'a> {
+    /// Those of a text whose first line starts at `start`.
+    pub(super) const fn new(text: &'a str, start: usize) -> Self {
         Self {
             bytes: text.as_bytes(),
             at: start,
             line: 1,
             line_start: start,
-            module: 0,
-            places: Places {
-                modules: vec![Module {
-                    name: String::new(),
-                    outer: 0,
-                    lines: 0..usize::MAX,
-                    test_only: false,
-                }],
-                spots: Vec::new(),
-            },
-            names: Names::default(),
         }
     }
 
     /// The position of the character at `offset`.
-    fn position(&mut self, offset: usize) -> Position {
+    pub(super) fn position(&mut self, offset: usize) -> Position {
         let end = offset.min(self.bytes.len());
         while self.at < end {
             if self.bytes[self.at] == b'\n' {
@@ -161,12 +144,42 @@ impl<'a> Collect<'a> {
         }
         (self.line, column)
     }
+}
+
+/// Builds [`Places`] and [`Names`] in one pass over a text, every offset past the
+/// last one.
+pub(super) struct Collect<'a> {
+    lines: Lines<'a>,
+    /// The module being read.
+    module: usize,
+    places: Places,
+    names: Names,
+}
+
+impl<'a> Collect<'a> {
+    /// For a text whose first line starts at `start`.
+    pub(super) fn new(text: &'a str, start: usize) -> Self {
+        Self {
+            lines: Lines::new(text, start),
+            module: 0,
+            places: Places {
+                modules: vec![Module {
+                    name: String::new(),
+                    outer: 0,
+                    lines: 0..usize::MAX,
+                    test_only: false,
+                }],
+                spots: Vec::new(),
+            },
+            names: Names::default(),
+        }
+    }
 
     /// Goes on in the inline module `name`, whose body starts at `start`, with
     /// its outer and its inner `attributes`; gives the module around it, for
     /// [`Self::leave`].
     pub(super) fn enter(&mut self, name: &str, attributes: [&str; 2], start: usize) -> usize {
-        let (line, _) = self.position(start);
+        let (line, _) = self.lines.position(start);
         let outer = std::mem::replace(&mut self.module, self.places.modules.len());
         self.places.modules.push(Module {
             name: name.trim_start_matches("r#").to_owned(),
@@ -179,15 +192,15 @@ impl<'a> Collect<'a> {
 
     /// Back to the module `outer` at the closing brace that stands at `end`.
     pub(super) fn leave(&mut self, outer: usize, end: usize) {
-        let (line, _) = self.position(end);
+        let (line, _) = self.lines.position(end);
         self.places.modules[self.module].lines.end = line + 1;
         self.module = outer;
     }
 
     /// Notes the type (`is_type`) or the macro call at `span`.
     pub(super) fn item(&mut self, attributes: &str, span: Range<usize>, is_type: bool) {
-        let start = self.position(span.start);
-        let end = self.position(span.end);
+        let start = self.lines.position(span.start);
+        let end = self.lines.position(span.end);
         self.places.spots.push(Spot {
             start,
             end,
@@ -209,15 +222,10 @@ impl<'a> Collect<'a> {
         self.names.add_use(text, range, &chain);
     }
 
-    /// Notes the `type` alias whose keyword `keyword` is, if it is that one.
-    pub(super) fn alias(&mut self, text: &str, keyword: &Token) {
-        if text.get(keyword.start..keyword.end) == Some("type")
-            && let Some(Some(name)) = Lexer::new(text, keyword.end..text.len()).tree()
-            && let Some(name) = text.get(name.start..name.end)
-        {
-            let (chain, _) = self.places.around(self.module);
-            self.names.add_alias(unraw(name), &chain);
-        }
+    /// Notes the `type` alias `name`.
+    pub(super) fn alias(&mut self, name: &str) {
+        let (chain, _) = self.places.around(self.module);
+        self.names.add_alias(unraw(name), &chain);
     }
 
     pub(super) fn finish(self) -> (Places, Names) {
