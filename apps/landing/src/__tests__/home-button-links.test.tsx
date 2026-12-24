@@ -31,7 +31,8 @@ describe('HomePage call-to-action buttons', () => {
     expect(getStarted?.querySelector('button')).toBeNull()
 
     const learnMore = getByText('Learn more').closest('a')
-    expect(learnMore?.getAttribute('href')).toBe('/documentation')
+    // `/documentation` only redirects there: one more fetch after the click.
+    expect(learnMore?.getAttribute('href')).toBe('/documentation/overview')
     expect(learnMore?.querySelector('button')).toBeNull()
   })
 })

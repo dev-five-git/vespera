@@ -11,6 +11,7 @@ documentation = "https://docs.rs/vespera_core"
 readme.workspace = true
 keywords = ["openapi", "json-schema", "axum", "vespera"]
 categories = ["web-programming", "data-structures"]
+exclude.workspace = true
 
 [package.metadata.docs.rs]
 # Document the feature-gated `cron` module and

@@ -142,7 +142,7 @@ with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`.
 
 ## Environment Variable Fallbacks
 
-Every parameter has a corresponding environment variable. The macro parameter takes priority over the env var, which takes priority over the built-in default.
+These parameters fall back to an environment variable. The macro parameter takes priority over the env var, which takes priority over the built-in default; a variable that is set but empty counts as unset.
 
 | Parameter | Environment Variable | Default |
 |-----------|---------------------|---------|
@@ -155,7 +155,9 @@ Every parameter has a corresponding environment variable. The macro parameter ta
 | `spec_url` | `VESPERA_SPEC_URL` | none |
 | `servers` | `VESPERA_SERVER_URL` + `VESPERA_SERVER_DESCRIPTION` | none |
 
-The `info` arguments (`description`, `summary`, `terms_of_service`, `contact_*`, `license*`) have no environment-variable fallback.
+The other `info` arguments (`description`, `summary`, `terms_of_service`, `contact_*`, `license*`), `security_schemes`, `security`, `tags` and `merge` have no environment-variable fallback.
+
+Two more variables control the build, not the document: `VESPERA_TARGET_DIR` moves vespera's build cache (default: the target directory of the running cargo build), and `VESPERA_CACHE_VERIFY=content` compares every cached file by content instead of by its metadata, for tools that pin all timestamps to a constant.
 
 ## API Info
 
@@ -318,8 +320,8 @@ mod routes;
 // Scans "routes" folder by default
 vespera::export_app!(MyApp);
 
-// Or with a custom directory
-vespera::export_app!(MyApp, dir = "api");
+// Or a custom directory (one export per name and crate)
+// vespera::export_app!(MyApp, dir = "api");
 ```
 
 This generates a struct with two associated items:

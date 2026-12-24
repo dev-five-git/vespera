@@ -56,6 +56,7 @@ describe('ContainerAnimator ref', () => {
     let closed = 0
     const { getByLabelText } = render(
       <ContainerAnimator
+        aria-label="side-bar"
         isOpen
         setIsOpen={() => {
           closed++
@@ -129,7 +130,7 @@ describe('ContainerAnimator scroll lock across sheets', () => {
 describe('ContainerAnimator animation end', () => {
   it('ignores an animationend bubbling up from a descendant', () => {
     const { getByLabelText, queryByLabelText, rerender } = render(
-      <ContainerAnimator isOpen setIsOpen={() => {}}>
+      <ContainerAnimator aria-label="side-bar" isOpen setIsOpen={() => {}}>
         <p>inside</p>
       </ContainerAnimator>,
     )
@@ -141,7 +142,11 @@ describe('ContainerAnimator animation end', () => {
 
     // Closing: the sheet stays mounted until its own close animation ends.
     rerender(
-      <ContainerAnimator isOpen={false} setIsOpen={() => {}}>
+      <ContainerAnimator
+        aria-label="side-bar"
+        isOpen={false}
+        setIsOpen={() => {}}
+      >
         <p>inside</p>
       </ContainerAnimator>,
     )
@@ -162,13 +167,17 @@ describe('ContainerAnimator animation end', () => {
 describe('ContainerAnimator close during open', () => {
   it('keeps the sheet mounted for its close animation when closed before the open animation ends', () => {
     const { getByLabelText, queryByLabelText, rerender } = render(
-      <ContainerAnimator isOpen setIsOpen={() => {}}>
+      <ContainerAnimator aria-label="side-bar" isOpen setIsOpen={() => {}}>
         <p>inside</p>
       </ContainerAnimator>,
     )
     // Closed while the open animation is still running (no animationend yet).
     rerender(
-      <ContainerAnimator isOpen={false} setIsOpen={() => {}}>
+      <ContainerAnimator
+        aria-label="side-bar"
+        isOpen={false}
+        setIsOpen={() => {}}
+      >
         <p>inside</p>
       </ContainerAnimator>,
     )

@@ -5,6 +5,7 @@ import Link from 'next/link'
 export function Footer() {
   return (
     <Flex
+      as="footer"
       bg="#2F313B"
       gap={['20px', null, null, 'initial']}
       justifyContent={[null, null, null, 'center']}
@@ -30,26 +31,25 @@ export function Footer() {
           </Text>
         </VStack>
         <Link
-          className={css({ display: 'contents' })}
+          className={css({
+            display: 'flex',
+            flex: '1',
+            gap: '4px',
+            justifyContent: ['flex-start', null, null, 'flex-end'],
+          })}
           href="https://devfive.kr"
         >
-          <Flex
-            flex="1"
-            gap="4px"
-            justifyContent={['flex-start', null, null, 'flex-end']}
-          >
-            <Text color="#FFF" typography="footerB">
-              DEVFIVE{' '}
-            </Text>
-            <Box
-              bg="#FFF"
-              boxSize="24px"
-              maskImage="url('/icons/external-link.svg')"
-              maskPos="center"
-              maskRepeat="no-repeat"
-              maskSize="contain"
-            />
-          </Flex>
+          <Text color="#FFF" typography="footerB">
+            DEVFIVE{' '}
+          </Text>
+          <Box
+            bg="#FFF"
+            boxSize="24px"
+            maskImage="url('/icons/external-link.svg')"
+            maskPos="center"
+            maskRepeat="no-repeat"
+            maskSize="contain"
+          />
         </Link>
       </VStack>
     </Flex>

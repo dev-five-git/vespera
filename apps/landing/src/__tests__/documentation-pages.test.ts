@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import { describe, expect, it } from 'bun:test'
 
 import { SIDE_MENU_ITEMS, SideMenuItem } from '@/constants'
@@ -16,6 +19,24 @@ describe('getDocumentationPagePaths', () => {
     expect(paths).toContainEqual(['api'])
     expect(paths).toContainEqual(['api', 'api-3'])
     expect(paths).toContainEqual(['theme', 'theme-2'])
+  })
+})
+
+// The side menu only opens and closes a group: the page of the group itself has
+// to be linked from somewhere else.
+describe('the page of a group', () => {
+  const docs = join(import.meta.dir, '../app/documentation/[...name]')
+  const links = readdirSync(docs)
+    .filter((file) => file.endsWith('.mdx'))
+    .flatMap((file) => [
+      ...readFileSync(join(docs, file), 'utf8').matchAll(/\]\(([^)#]+)/g),
+    ])
+    .map(([, link]) => link)
+
+  it.each(
+    DOCUMENTATION.filter(({ children }) => children).map(({ value }) => value),
+  )('is linked: %s', (value) => {
+    expect(links).toContain(`/documentation/${value}`)
   })
 })
 

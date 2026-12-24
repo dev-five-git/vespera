@@ -1,5 +1,5 @@
 ---
-source: examples/axum-example/tests/integration_test.rs
+source: examples/axum-example/tests/integration/api.rs
 assertion_line: 537
 expression: "std::fs::read_to_string(\"openapi.json\").unwrap()"
 ---

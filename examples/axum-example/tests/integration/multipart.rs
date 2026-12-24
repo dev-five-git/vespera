@@ -26,7 +26,7 @@ struct FormDataLimitTestRequest {
     pub data: Option<String>,
     /// 50-byte limit on a file upload field.
     #[form_data(limit = "50")]
-    pub file: Option<FieldData<tempfile::NamedTempFile>>,
+    pub file: Option<FieldData<vespera::tempfile::NamedTempFile>>,
 }
 
 async fn form_data_limit_handler(

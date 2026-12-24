@@ -40,21 +40,14 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-          cache: 'gradle'
       # GraalVM last, so JAVA_HOME / GRAALVM_HOME point at it (Spring Boot 4
-      # native builds need GraalVM for JDK 25).
+      # native builds need GraalVM for JDK 25); gradle-home below points
+      # Gradle's toolchain detection at the JDK 17 above.
       - uses: graalvm/setup-graalvm@aa9f8f0403ea5923f3136e7d965d41f98c28ac37 # v1.6.11
         with:
           java-version: '25'
           distribution: 'graalvm-community'
-      - name: Expose JDK 17 to Gradle toolchain detection
-        # setup-java installs into the tool cache, which Gradle's toolchain
-        # auto-detection does not scan; GraalVM (JAVA_HOME) is the last JDK
-        # set up, so the JDK 17 toolchain must come from the env vars here.
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.gradle"
-          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_17_ARM64' >> "$HOME/.gradle/gradle.properties"
+      - uses: ./.github/actions/gradle-home
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: Build rust-jni-demo cdylib (release)
         run: cargo build -p rust-jni-demo --release

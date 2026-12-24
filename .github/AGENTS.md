@@ -29,11 +29,13 @@
 #            packages, so vespera_inprocess would be linted with vespera_jni's
 #            connect-info + runtime on), never `--workspace`, whose feature
 #            unification hides defaults-off builds),
+#            cargo doc, doctests (the coverage run compiles none),
 #            bun install --frozen-lockfile, oxlint, bun test
 #   msrv     cargo check --all-features on Rust 1.88 (`rust-version` in the root
 #            Cargo.toml) for the 5 published crates — examples need newer Rust
 #   deny     cargo deny check (deny.toml: advisories, licenses, bans, sources)
-#   sbom     scripts/sbom.sh: CycloneDX SBOMs of all 7 packages (5 crates via a
+#   sbom     what only the release job would find out: `cargo publish --dry-run`,
+#            then scripts/sbom.sh: CycloneDX SBOMs of all 7 packages (5 crates via a
 #            hash-pinned cargo-cyclonedx; both Java libs via org.cyclonedx.bom
 #            `cyclonedxDirectBom`), uploaded as the `sbom` workflow artifact
 #   test-os  cargo test --workspace on windows-latest + macos-latest
@@ -56,7 +58,8 @@
 #            crate; release type is read from .changepacks/changepack_log_*.json,
 #            so an intentional break must be declared as a Minor (0.x) / Major bump
 #   miri     cargo miri nextest run (pinned nightly) over every vespera_inprocess
-#            unit test + the JNI-free unsafe helpers of vespera_jni;
+#            unit test + the JNI-free unsafe helpers of vespera_jni, split over
+#            two runners (`--partition`: matrix and divisor must agree);
 #            `#[cfg_attr(miri, ignore = "...")]` only for child-process or
 #            pathologically slow tests (`.config/nextest.toml` default-miri)
 #   loom     RUSTFLAGS="--cfg vespera_loom" cargo test --release --lib loom_
@@ -125,7 +128,15 @@
 # runs a gradlew starts with gradle/actions/wrapper-validation (the committed
 # gradle-wrapper.jar files) and each gradle-wrapper.properties carries the
 # distribution's `distributionSha256Sum` (bump it with distributionUrl, from
-# services.gradle.org/distributions/gradle-<v>-bin.zip.sha256). Workflows default to
+# services.gradle.org/distributions/gradle-<v>-bin.zip.sha256).
+# Gradle downloads are the known flake (Maven Central answers 429): every such
+# job restores ~/.gradle through .github/actions/gradle-home, and exactly one
+# job saves it: the JDK 17 legs of jni-e2e, on main, after all of their steps
+# passed. Never `cache: gradle` / setup-gradle's `basic`: without restore keys
+# each version bump started from an empty cache, and `basic` saves after a
+# failed job too (an entry is immutable, so a half-filled one made every later
+# run download the rest). These rules, the pins, a `timeout-minutes` on every
+# job and the gate list above are locked by scripts/workflows.test.ts. Workflows default to
 # `permissions: contents: read`. After changepacks publishes (even partially),
 # the release job runs scripts/release-artifacts.sh: it collects the published
 # .crate files (sha256 checked against crates.io) + JARs and regenerates the
