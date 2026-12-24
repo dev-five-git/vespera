@@ -74,12 +74,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use syn::ext::IdentExt;
 
 use quote::ToTokens;
 
 use super::{
     enum_schema::derives_serde_repr,
+    ident_text::ident_text,
     schema_attrs::extract_schema_constraints,
     scoped_ident::lookup_key,
     serde_attrs::{SerdeEnumRepr, SerdeSide, derives_serialize},
@@ -427,8 +427,8 @@ fn claim(claims: &mut BTreeMap<String, Option<usize>>, key: &str, index: usize) 
 /// The Rust ident of a struct or enum (the only items that read keys).
 fn item_ident(item: &syn::Item) -> Option<String> {
     match item {
-        syn::Item::Struct(item) => Some(item.ident.unraw().to_string()),
-        syn::Item::Enum(item) => Some(item.ident.unraw().to_string()),
+        syn::Item::Struct(item) => Some(ident_text(&item.ident)),
+        syn::Item::Enum(item) => Some(ident_text(&item.ident)),
         _ => None,
     }
 }
@@ -485,7 +485,7 @@ impl FlatKinds {
             if is_external_crate_path(path) {
                 return None;
             }
-            let ident = path.segments.last()?.ident.unraw().to_string();
+            let ident = ident_text(&path.segments.last()?.ident);
             self.bare.get(&ident).copied().flatten()
         })
     }
@@ -495,9 +495,10 @@ impl FlatKinds {
     fn claims(&self, path: &syn::Path) -> bool {
         lookup_key(path).is_some_and(|key| self.scoped.contains_key(&key))
             || (!is_external_crate_path(path)
-                && path.segments.last().is_some_and(|segment| {
-                    self.bare.contains_key(&segment.ident.unraw().to_string())
-                }))
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| self.bare.contains_key(&ident_text(&segment.ident))))
     }
 
     /// Whether serde reads a missing `ty` as `None`.
@@ -767,9 +768,10 @@ pub fn type_view_differs(ty: &syn::Type, local: &dyn Fn(&syn::Path) -> bool) -> 
     impl<'ast> syn::visit::Visit<'ast> for Visitor<'_> {
         fn visit_path(&mut self, path: &'ast syn::Path) {
             let std_name = path.segments.last().is_some_and(|segment| {
-                ["HashSet", "BTreeSet", "Decimal"]
-                    .iter()
-                    .any(|name| segment.ident.unraw() == name)
+                matches!(
+                    ident_text(&segment.ident).as_str(),
+                    "HashSet" | "BTreeSet" | "Decimal"
+                )
             });
             self.differs |=
                 (std_name && !(self.local)(path)) || super::type_schema::is_std_duration_path(path);

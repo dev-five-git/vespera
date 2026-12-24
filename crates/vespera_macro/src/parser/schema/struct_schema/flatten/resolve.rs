@@ -292,6 +292,22 @@ mod tests {
         assert!(builds < 3_000, "{builds}");
     }
 
+    /// What a conversion kept ends with it: the next one on the thread reads
+    /// its own definitions, which may declare the same names otherwise.
+    #[test]
+    fn the_next_conversion_reads_its_own_definitions() {
+        for ty in ["u8", "u16", "u8"] {
+            let source = format!(
+                "#[serde(deny_unknown_fields)] struct Top {{ #[serde(flatten)] mid: Mid }}
+                struct Mid {{ #[serde(flatten)] low: Low }}
+                struct Low {{ low: {ty} }}",
+            );
+            let json = convert("Top", &definitions(&source));
+            let format = format!("\"format\":\"{}\"", ty.replace('u', "uint"));
+            assert!(json.contains(&format), "{json}");
+        }
+    }
+
     /// A definition of a generated flatten graph: a struct or an enum over the
     /// definitions before it (over any of them in a `cyclic` graph).
     fn generated(

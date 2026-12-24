@@ -522,9 +522,8 @@ fn cyclic_wrapper_member_terminates_under_deny() {
 
 /// A chain of distinct structs, each flattening the next, is bounded: the
 /// recursion limit and the resolution budget stop it, so a chain four times the
-/// limit neither overflows the stack nor takes unbounded time (each level
-/// re-resolves the one below it, which is exponential without the budget). The
-/// output stays finite, and the far end (past the limit) never reaches it.
+/// limit neither overflows the stack nor takes unbounded time. The output stays
+/// finite, and the far end (past the limit) never reaches it.
 #[test]
 fn flatten_chain_past_the_recursion_limit_stops() {
     // Four times the recursion limit (`MAX_SCHEMA_RECURSION_DEPTH`, 32).

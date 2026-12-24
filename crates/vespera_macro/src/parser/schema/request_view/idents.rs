@@ -3,9 +3,9 @@
 //! transitively. A sidecar of `request_view`.
 
 use std::collections::BTreeSet;
-use syn::ext::IdentExt;
 
 use super::super::{
+    ident_text::ident_text,
     scoped_ident::lookup_key,
     serde_attrs::{SerdeSide, entity_candidates, entity_schema_path},
 };
@@ -53,7 +53,7 @@ pub(super) fn collect_idents(ty: &syn::Type, idents: &mut BTreeSet<String>) {
         fn visit_path(&mut self, path: &'ast syn::Path) {
             if let Some(last) = path.segments.last() {
                 self.0
-                    .insert(lookup_key(path).unwrap_or_else(|| last.ident.unraw().to_string()));
+                    .insert(lookup_key(path).unwrap_or_else(|| ident_text(&last.ident)));
             }
             syn::visit::visit_path(self, path);
         }
@@ -71,7 +71,7 @@ fn add_relation_targets(ty: &syn::Type, known: &BTreeSet<String>, idents: &mut B
     if let syn::Type::Path(type_path) = strip_type_groups(ty)
         && let Some(segment) = type_path.path.segments.last()
         && matches!(
-            segment.ident.unraw().to_string().as_str(),
+            ident_text(&segment.ident).as_str(),
             "HasOne" | "BelongsTo" | "HasMany"
         )
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments

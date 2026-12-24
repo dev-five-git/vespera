@@ -7,9 +7,8 @@ use std::{
     hash::Hash,
 };
 
-use syn::ext::IdentExt;
-
 use super::super::{
+    ident_text::ident_text,
     item_memo::parse_item,
     serde_attrs::{SerdeKeys, SerdeSide, extract_field_codec},
     type_schema::{documented_ident, may_assign},
@@ -60,7 +59,7 @@ fn reads(
     let wrapped = path.segments.last().and_then(|segment| {
         first_generic_type_arg(segment).filter(|_| {
             matches!(
-                segment.ident.unraw().to_string().as_str(),
+                ident_text(&segment.ident).as_str(),
                 "Box" | "Arc" | "Rc" | "Cow" | "Cell" | "RefCell" | "Mutex" | "RwLock"
             ) && !documented(path)
         })
