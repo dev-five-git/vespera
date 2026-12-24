@@ -35,6 +35,15 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
+/// MSVC reads a header without a byte order mark in the code page of the
+/// machine: under 949 (Korean), 932 or 936 every character beyond ASCII gave
+/// warning C4819 in the host's build, an error with `/WX`.
+#[test]
+fn the_header_is_ascii() {
+    let beyond = HEADER.lines().find(|line| !line.is_ascii());
+    assert_eq!(beyond, None);
+}
+
 /// Every `;`-terminated declaration (whitespace-normalised) that is not a
 /// preprocessor line.  Only empty pieces and the closing `}` of the
 /// `extern "C"` block are dropped, so any other declaration — whatever its
