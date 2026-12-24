@@ -686,15 +686,21 @@ Use `responses = [(status, Type)]` to document typed error bodies. `Type` may be
 a bare type name or a path such as `crate::errors::NotFoundError`; the path is
 resolved like any other type reference, so a `#[schema(name = "...")]` rename is
 honoured and a module qualifier picks between same-named types. When two
-documented types share a Rust name and one keeps it as its schema name
-(`a::Page`, and `b::Page` renamed with `#[schema(name = "RowPage")]`), a bare
+documented types share a Rust name (`a::Page`, and `b::Page` renamed with
+`#[schema(name = "RowPage")]`, or both renamed), a bare
 `Page` means the one the module writing it imports, in a handler signature, a
 `responses` entry and a struct field alike. A documented type imported under
 another name (`use crate::models::User as UserModel;`) is documented as that
 type wherever the new name is written; the rename must be written in a route
 file or in a file that declares a documented type (a rename made only in some
-other module and imported from there is documented as any value, `{}`). A bare name that two renamed types
-share is a compile error: write the module-qualified path. A JSON `$ref` to that schema is emitted
+other module and imported from there is documented as any value, `{}`). So is a
+type nothing documents (another crate's, or one without `#[derive(Schema)]`)
+that goes by the name of a documented one: `shared::Page` is not `models::Page`,
+unless it comes in through a glob import, which does not tell. An axum
+extractor or a standard type imported under another name (`use
+axum::extract::Path as AxumPath;`) is documented as what it is. A bare name that two renamed types
+share is a compile error where the imports do not tell which one it means (an
+import a macro writes): write the module-qualified path. A JSON `$ref` to that schema is emitted
 under that status; a type defined elsewhere (a merged child app) is referenced by
 its last path segment. `error_status = [400, 404]` remains available for schema-less extra
 error statuses; when both are present, a typed `responses` entry wins for the
