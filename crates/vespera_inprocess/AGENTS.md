@@ -115,6 +115,10 @@ vespera::jni_apps! {                                  // multi-app primary API
 }
 ```
 
+## What a thread keeps
+
+Three things of the dispatch core: the buffer escaped request headers are decoded into (`wire/header_pairs.rs`), the one response headers are written in (`wire.rs`), at most 8 KiB of each, and one router clone per app (`registry.rs`). User code runs while they are in use and may dispatch again, and so may a destructor of an exiting thread, once they are gone. So such a thing is taken out of its thread-local for as long as it is used (never borrowed), reached with `try_with`, and put back only when it is small. `tests/nested_dispatch_model.rs` dispatches inside dispatches from every place user code runs in (`VESPERA_MODEL_CASES=<n>` for more of it), `tests/thread_lifetime.rs` from an exiting thread, and it bounds what is kept.
+
 ## KEY FILES
 
 > Line counts are approximate and drift between refreshes.
