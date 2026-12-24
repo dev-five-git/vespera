@@ -23,45 +23,119 @@
 //! `#[serde(flatten)]` field or is an enum (what a flattened field or a tagged
 //! payload names is merged in, through any number of definitions).
 //!
+//! The document reads a name before the conversion does: one several types have
+//! is the one its module means, and a `type` alias or a renaming import is the
+//! type it stands for (`SharedIdents`). So are the names of the definitions
+//! taken here ([`resolved_types`]). What an alias stands for is in no
+//! definition, so a definition that holds the name of one takes every type.
+//!
 //! Taking a type nobody asks about changes nothing, so every rule here may be
 //! wider than the conversion's. A narrower one is a wrong schema: a conversion
 //! that starts to look into another definition needs its rule here
-//! (`tests::reachable_types_answer_as_the_whole_storage` compares the two).
+//! (`tests::reachable_types_answer_as_the_whole_storage` compares the two,
+//! `tests::a_schema_is_the_component_of_the_document` the schema and the document).
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
+use quote::ToTokens as _;
+
+use crate::collector::{AliasNames, alias_names};
 use crate::metadata::{CollectedMetadata, StructMetadata};
+use crate::openapi_generator::SharedIdents;
 use crate::parser::schema::wire_override::CODEC_TABLE;
+use crate::schema_macro::call_site_module;
+use crate::schema_macro::crate_layout::{call_site_file, crate_layout};
 use crate::schema_macro::module_scope::inline_chain_in;
 use crate::schema_macro::type_utils::{capitalize_first, snake_to_pascal_case};
 
+/// The [`reachable_types`], each name of their definitions written as the document
+/// reads it in the module that declares the type, and `ty` with its arguments
+/// written so for the module of the call (`None`: it stays as it is).
+///
+/// A name the document refuses stays as it is written: `vespera!` reports it.
+pub fn resolved_types(
+    requested: &StructMetadata,
+    ty: &syn::Type,
+    storage: &HashMap<String, StructMetadata>,
+) -> (CollectedMetadata, Option<syn::Type>) {
+    let text = ty.to_token_stream().to_string();
+    read_by_the_document(reachable_types(requested, &text, storage), &text)
+}
+
+/// What [`resolved_types`] makes of `types` and of the type `text` of the call.
+fn read_by_the_document(
+    mut types: CollectedMetadata,
+    text: &str,
+) -> (CollectedMetadata, Option<syn::Type>) {
+    // The arguments are one more text of the document, written where the call is.
+    let site = || call_site_file().zip(call_site_module());
+    let site = text.contains('<').then(site).flatten();
+    let call = site.as_ref().map(|(file, _)| {
+        let identity = format!("{}::schema!@1:0", file.display());
+        StructMetadata::new("schema!".to_string(), text.to_string()).with_source_identity(identity)
+    });
+    let shared = SharedIdents::of_crate(types.structs.iter().chain(&call), None, &[]);
+    if shared.is_empty() {
+        return (types, None);
+    }
+    for entry in &mut types.structs {
+        if let Ok(Some(definition)) = shared.qualify_definition(entry) {
+            entry.definition = definition;
+        }
+    }
+    let ty = site.and_then(|(_, module)| {
+        let ty = shared.qualify_type(text, &module).ok()??;
+        syn::parse_str(&ty).ok()
+    });
+    (types, ty)
+}
+
+/// What the aliases and renames of the crate that declares `entry` are called. None
+/// for a type of no known file, and for a crate that is not the one being compiled
+/// (a unit test's).
+fn names_passed_on(entry: &StructMetadata) -> Rc<AliasNames> {
+    let file = source_file(entry).zip(crate_layout());
+    if file.is_some_and(|(file, layout)| layout.contains(Path::new(file))) {
+        alias_names()
+    } else {
+        Rc::default()
+    }
+}
+
 /// The types of `storage` the schema of `requested`, named `ty` by the call
 /// (`Page<User>`), can depend on, sorted by name: the lookups never depend on
-/// the storage's order.
-pub fn reachable_types(
-    requested: &StructMetadata,
+/// the storage's order. The one of the name of `requested` is `requested`.
+pub fn reachable_types<'a>(
+    requested: &'a StructMetadata,
     ty: &str,
-    storage: &HashMap<String, StructMetadata>,
+    storage: &'a HashMap<String, StructMetadata>,
 ) -> CollectedMetadata {
-    let mut reach = Reach::new(storage);
-    reach.ask("", &requested.name);
-    let written_by_codecs = CODEC_TABLE.iter().map(|(_, wire)| *wire);
-    for text in written_by_codecs.chain([ty, &requested.definition]) {
-        reach.read(text);
+    let names = names_passed_on(requested);
+    let mut reach = Reach::new(storage, &names);
+    reach.found.insert(&requested.name, requested);
+    for (_, wire) in CODEC_TABLE {
+        reach.read(wire, "");
     }
+    // What the call names in front of its arguments is `requested`.
+    let arguments = ty.split_once('<').map_or("", |(_, arguments)| arguments);
+    reach.read(arguments, "");
+    reach.read(&requested.definition, rust_ident(requested));
     // Reading a definition costs a third of what a type left out saves: a walk
     // through a good part of the crate ends, and takes the rest unread.
     for _ in 0..64 + storage.len() / 8 {
-        let Some(definition) = reach.unread.pop() else {
+        let Some(entry) = reach.unread.pop() else {
             break;
         };
-        reach.read(definition);
+        reach.read(&entry.definition, rust_ident(entry));
     }
     if !reach.unread.is_empty() {
         reach.take_all();
     }
+    // The storage may hold another module's type of that name.
+    reach.found.insert(&requested.name, requested);
     let mut types = CollectedMetadata::new();
     types.structs = reach.found.into_values().cloned().collect();
     types
@@ -72,11 +146,13 @@ struct Reach<'a> {
     storage: &'a HashMap<String, StructMetadata>,
     /// The types whose schema name is not their Rust name, by both.
     renamed: Vec<Renamed<'a>>,
+    /// The names of the crate's `type` aliases, and the ones a `use` gives.
+    passed_on: HashSet<&'a str>,
     /// The first bytes of every name and of every word [`Reach::read`] looks
     /// for: most words of a definition start with none of them.
     initials: [bool; 256],
     found: BTreeMap<&'a str, &'a StructMetadata>,
-    unread: Vec<&'a str>,
+    unread: Vec<&'a StructMetadata>,
     /// Every type found is opened, not only a generic one.
     opens_all: bool,
 }
@@ -90,7 +166,7 @@ struct Renamed<'a> {
 }
 
 impl<'a> Reach<'a> {
-    fn new(storage: &'a HashMap<String, StructMetadata>) -> Self {
+    fn new(storage: &'a HashMap<String, StructMetadata>, names: &'a AliasNames) -> Self {
         let mut renamed: Vec<Renamed<'a>> = storage
             .values()
             .filter_map(|entry| {
@@ -102,15 +178,19 @@ impl<'a> Reach<'a> {
             })
             .collect();
         renamed.sort_unstable_by_key(|renamed| (renamed.ident, renamed.entry.name.as_str()));
+        let given = names.renamed.iter().map(|(_, name)| name);
+        let passed_on: HashSet<&str> = names.declared.keys().chain(given).map(|n| &**n).collect();
         let mut initials = [false; 256];
         let idents = renamed.iter().map(|renamed| renamed.ident);
         let read = ["flatten", "enum", "Schema", "Entity", "into"].into_iter();
+        let read = read.chain(passed_on.iter().copied());
         for name in storage.keys().map(String::as_str).chain(idents).chain(read) {
             initials[usize::from(name.as_bytes().first().copied().unwrap_or_default())] = true;
         }
         Self {
             storage,
             renamed,
+            passed_on,
             initials,
             found: BTreeMap::new(),
             unread: Vec::new(),
@@ -118,16 +198,19 @@ impl<'a> Reach<'a> {
         }
     }
 
-    /// Asks about every name of `text`, a type or an opened definition.
-    fn read(&mut self, text: &str) {
+    /// Asks about every name of `text`, a type or an opened definition. `own` is
+    /// the Rust name of that definition: alone, it means the type itself.
+    fn read(&mut self, text: &str, own: &str) {
         let initials = self.initials;
         for (module, word) in words(text, &initials) {
+            if module.is_empty() && word == own {
+                continue;
+            }
             match word {
                 "flatten" | "enum" if !self.opens_all => {
                     self.opens_all = true;
                     let closed = self.found.values().filter(|entry| !is_generic(entry));
-                    self.unread
-                        .extend(closed.map(|entry| entry.definition.as_str()));
+                    self.unread.extend(closed);
                 }
                 "Schema" | "Entity" if !module.is_empty() => self.ask_by_convention(module),
                 // `#[serde(into = "\u{55}ser")]`: an escape can spell a letter,
@@ -139,6 +222,7 @@ impl<'a> Reach<'a> {
                 {
                     self.take_all();
                 }
+                _ if self.passed_on.contains(word) => self.take_all(),
                 _ => {}
             }
             self.ask(module, word);
@@ -148,26 +232,36 @@ impl<'a> Reach<'a> {
     fn take_all(&mut self) {
         let all = self.storage.values();
         self.found.extend(all.map(|entry| (&*entry.name, entry)));
+        // Nothing is left to be found.
+        self.unread.clear();
     }
 
     /// Takes every type `ident`, written after the path segment `module`
     /// (empty: none), can name: the schema of that name, the type of that Rust
     /// name (a second one when it has one: two are named by neither), and each one
-    /// a module named `module` declares.
+    /// a module named `module` declares. All of that Rust name when no such module
+    /// declares one: the module of the text means one of them, or `module` passes
+    /// one on.
     fn ask(&mut self, module: &str, ident: &str) {
+        self.ask_as_declared(module, ident, true);
+    }
+
+    /// [`Self::ask`], where `all` says what becomes of a name no `module` declares.
+    fn ask_as_declared(&mut self, module: &str, ident: &str, all: bool) {
         let first = self
             .renamed
             .partition_point(|renamed| renamed.ident < ident);
-        let of_that_name = self.renamed[first..]
-            .iter()
-            .take_while(|renamed| renamed.ident == ident)
+        let of_that_name = self.renamed[first..].iter();
+        let of_that_name = of_that_name.take_while(|renamed| renamed.ident == ident);
+        let all = all && !of_that_name.clone().any(|one| one.is_declared_in(module));
+        let of_that_name = of_that_name
             .enumerate()
-            .filter(|(index, renamed)| *index < 2 || renamed.is_declared_in(module))
+            .filter(|(index, renamed)| all || *index < 2 || renamed.is_declared_in(module))
             .map(|(_, renamed)| renamed.entry);
         for entry in self.storage.get(ident).into_iter().chain(of_that_name) {
             let new = self.found.insert(&entry.name, entry).is_none();
             if new && (self.opens_all || is_generic(entry)) {
-                self.unread.push(&entry.definition);
+                self.unread.push(entry);
             }
         }
     }
@@ -175,7 +269,7 @@ impl<'a> Reach<'a> {
     /// The names of the schema of `module`, for its `Schema` or its `Entity`
     /// (`type_schema::conversion`, `serde_attrs::entity_candidates`).
     fn ask_by_convention(&mut self, module: &str) {
-        self.ask(module, "Schema");
+        self.ask_as_declared(module, "Schema", false);
         let capitalized = capitalize_first(module);
         let pascal = snake_to_pascal_case(&capitalized);
         for stem in [&pascal, &capitalized, module] {
@@ -195,12 +289,18 @@ impl Renamed<'_> {
     }
 }
 
+/// The file `entry` is declared in, as its source identity spells it.
+fn source_file(entry: &StructMetadata) -> Option<&str> {
+    let (item, _) = entry.source_identity.as_deref()?.rsplit_once('@')?;
+    Some(item.rsplit_once("::")?.0)
+}
+
 /// The innermost module `entry` is declared in, as the lookups place it
 /// (`rust_scope::crate_path`): an inline `mod` around it, else its file's.
 /// `None` without a source position.
 fn declaring_module(entry: &StructMetadata) -> Option<String> {
-    let (item, position) = entry.source_identity.as_deref()?.rsplit_once('@')?;
-    let file = Path::new(item.rsplit_once("::")?.0);
+    let file = Path::new(source_file(entry)?);
+    let (_, position) = entry.source_identity.as_deref()?.rsplit_once('@')?;
     let line = position.split_once(':')?.0.parse().ok()?;
     let inline = inline_chain_in(file, line)?.pop();
     inline.or_else(|| {
@@ -214,10 +314,14 @@ fn declaring_module(entry: &StructMetadata) -> Option<String> {
     })
 }
 
+/// The Rust name of `entry`.
+fn rust_ident(entry: &StructMetadata) -> &str {
+    entry.rust_ident.as_ref().unwrap_or(&entry.name)
+}
+
 /// Whether `entry` has type parameters: its Rust name is followed by a `<`.
 fn is_generic(entry: &StructMetadata) -> bool {
-    let ident = entry.rust_ident.as_ref().unwrap_or(&entry.name);
-    let mut after = entry.definition.split(ident.as_str()).skip(1);
+    let mut after = entry.definition.split(rust_ident(entry)).skip(1);
     after.any(|text| text.trim_start().starts_with('<'))
 }
 

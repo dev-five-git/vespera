@@ -40,6 +40,9 @@ use paths::build_path_items;
 pub use paths::{check_duplicate_routes, find_duplicate_operation_id};
 pub use route_claims::{RouteClaims, RouteConflict, path_shape};
 
+/// Which type a name means: `schema!` reads the names of its types as the document does.
+pub use component_schemas::shared_idents::SharedIdents;
+
 /// Run `f` with the `$ref` resolution context the component schemas are
 /// built with for `metadata` (every schema name, the `#[schema(name = ..)]`
 /// Rust-ident aliases and their `module::Ident` keys), so `schema!` resolves

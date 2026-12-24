@@ -1,13 +1,17 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use quote::ToTokens as _;
 use rstest::rstest;
 use syn::ext::IdentExt as _;
 
 use super::super::build_filtered_schema;
 use super::*;
+use crate::env_access::test_env;
+use crate::openapi_generator::generate_openapi_doc_with_metadata;
 use crate::parser::schema::{generic_instances::take_materialized, take_stopped};
+use crate::schema_macro::crate_layout::test_call_site;
+use crate::schema_macro::file_cache::bump_epoch;
+use crate::schema_macro::generate_schema_code;
 use crate::schema_macro::instantiate::instantiate;
 
 #[rstest]
@@ -54,17 +58,23 @@ fn stored(files: &[(String, String)]) -> (tempfile::TempDir, HashMap<String, Str
     (dir, storage)
 }
 
+/// Stores the types among `items`. A `#[doc(hidden)]` one has no derive.
 fn store(items: &[syn::Item], file: &Path, storage: &mut HashMap<String, StructMetadata>) {
     for item in items {
         let (ident, attrs) = match item {
             syn::Item::Struct(item) => (&item.ident, &item.attrs),
             syn::Item::Enum(item) => (&item.ident, &item.attrs),
             syn::Item::Mod(module) => {
-                store(&module.content.as_ref().unwrap().1, file, storage);
+                if let Some((_, items)) = &module.content {
+                    store(items, file, storage);
+                }
                 continue;
             }
-            _ => unreachable!("a type or a module"),
+            _ => continue,
         };
+        if attrs.contains(&syn::parse_quote!(#[doc(hidden)])) {
+            continue;
+        }
         let rust = ident.unraw().to_string();
         let mut name = rust.clone();
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("schema")) {
@@ -269,6 +279,142 @@ fn takes_what_the_schema_depends_on(
     }
 }
 
+/// [`stored`], as the crate being compiled.
+fn compiled(files: &[(&str, &str)]) -> (impl Sized, HashMap<String, StructMetadata>) {
+    let files: Vec<_> = files
+        .iter()
+        .map(|&(name, source)| (name.to_string(), source.to_string()))
+        .collect();
+    let (dir, storage) = stored(&files);
+    let manifest = test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let site = test_call_site::expand_at(dir.path().join("src/lib.rs"), 1);
+    bump_epoch();
+    ((manifest, site, dir), storage)
+}
+
+/// What `schema!(<call>)` gives.
+fn schema_macro(call: &str, storage: &HashMap<String, StructMetadata>) -> serde_json::Value {
+    let call = syn::parse_str(call).unwrap();
+    let tokens = generate_schema_code(&call, storage).unwrap();
+    let call: syn::ExprCall = syn::parse2(tokens).unwrap();
+    let json: syn::LitStr = syn::parse2(call.args.to_token_stream()).unwrap();
+    serde_json::from_str(&json.value()).unwrap()
+}
+
+/// A name of a definition that is not one stored type's alone is read by `schema!`
+/// as the document reads it: the types as they are written give another schema.
+#[rstest]
+#[case::alias(&[
+    ("lib.rs", "mod ids; use ids::OrderId; struct Asked { id: OrderId, all: Vec<crate::ids::OrderId>, row: Option<ids::Row> }"),
+    ("ids.rs", "pub type OrderId = i64; pub type Row = (OrderId, super::ids::Name); type Name = String;"),
+])]
+#[case::alias_of_a_type(&[
+    ("lib.rs", "mod a; mod b; use a::Author; struct Asked { by: Author, page: a::Page<u8> }"),
+    ("a.rs", "use crate::b::{Paged, User}; pub type Author = User; pub type Page<T> = Paged<T>;"),
+    ("b.rs", "#[schema(name = \"UserDto\")] struct User { no: u8 } struct Paged<T> { items: Vec<T>, by: User }"),
+])]
+#[case::flattened_alias(&[
+    ("lib.rs", "mod a; struct Asked { #[serde(flatten)] page: a::Paging, at: u8 }"),
+    ("a.rs", "pub type Paging = Page; struct Page { no: u32, by: super::User }"),
+    ("b.rs", "struct Other { no: u8 }"),
+])]
+#[case::alias_in_an_attribute(&[
+    ("lib.rs", "mod ids; use ids::Key; struct Asked { #[schema(value_type = Key)] id: u8, #[schema(value_type = Vec<ids::Key>)] all: u8 }"),
+    ("ids.rs", "pub type Key = String;"),
+])]
+#[case::alias_of_the_wire_type(&[
+    ("lib.rs", "mod a; #[serde(into = \"a::Sent\")] struct Asked { id: u8 }"),
+    ("a.rs", "pub type Sent = Wire; struct Wire { text: String }"),
+])]
+#[case::renamed_import(&[
+    ("lib.rs", "mod a; mod b; use a::User as UserModel; use b::Again; struct Asked { by: UserModel, before: Vec<Again> }"),
+    ("a.rs", "struct User { no: u8 }"),
+    ("b.rs", "pub use crate::a::User as Again;"),
+])]
+#[case::imported_twin(&[
+    ("lib.rs", "mod a; mod b; use b::User; struct Asked { by: User, of: a::User }"),
+    ("a.rs", "struct User { no: u8 }"),
+    ("b.rs", "#[schema(name = \"UserRow\")] struct User { text: String }"),
+])]
+#[case::twins_renamed(&[
+    ("lib.rs", "mod a; mod b; mod c; use c::User; struct Asked { by: User }"),
+    ("a.rs", "#[schema(name = \"A\")] struct User { no: u8 }"),
+    ("b.rs", "#[schema(name = \"B\")] struct User { no: u8 }"),
+    ("c.rs", "#[schema(name = \"C\")] struct User { no: u8 }"),
+])]
+#[case::flattened_twin(&[
+    ("lib.rs", "mod a; mod b; use b::Base; struct Asked { #[serde(flatten)] base: Base }"),
+    ("a.rs", "struct Base { no: u8 }"),
+    ("b.rs", "#[schema(name = \"BaseRow\")] struct Base { text: String }"),
+])]
+#[case::undocumented_twin(&[
+    ("lib.rs", "mod a; mod db; use db::User; struct Asked { by: User }"),
+    ("a.rs", "struct User { no: u8 }"),
+    ("db.rs", "#[doc(hidden)] pub struct User { text: String }"),
+])]
+fn a_schema_is_the_component_of_the_document(#[case] files: &[(&str, &str)]) {
+    let (_crate, storage) = compiled(files);
+    let all = whole(&storage);
+    let parsed = Some(HashMap::new());
+    let document = generate_openapi_doc_with_metadata(None, None, None, None, &all, parsed, &[]);
+    let components = document.components.unwrap().schemas.unwrap();
+    let component = serde_json::to_value(&components["Asked"]).unwrap();
+    assert_eq!(schema_macro("Asked", &storage), component);
+
+    let item = syn::parse_str(&storage["Asked"].definition).unwrap();
+    let written = build_filtered_schema(&item, &HashSet::new(), &HashSet::new(), &all);
+    assert_ne!(serde_json::to_value(&written).unwrap(), component);
+}
+
+/// So are the names among the type arguments of the call, in the module of the call.
+#[rstest]
+#[case::alias("Page<OrderId>", "Page<i64>")]
+#[case::alias_by_path("a::Page<Option<ids::OrderId>>", "Page<Option<i64>>")]
+#[case::imported_twin("Page<User>", "Page<b::User>")]
+#[case::renamed_import("Page<Member>", "Page<a::User>")]
+#[case::undocumented_twin("Page<db::User>", "Page<Unknown>")]
+fn the_arguments_of_a_schema_are_read_where_it_stands(#[case] call: &str, #[case] same: &str) {
+    let (_crate, storage) = compiled(&[
+        (
+            "lib.rs",
+            "mod a; mod b; mod db; mod ids; use a::{Page, User as Member}; use b::User; use ids::OrderId;",
+        ),
+        (
+            "a.rs",
+            "struct Page<T> { items: Vec<T>, by: User } struct User { no: u8 }",
+        ),
+        (
+            "b.rs",
+            "#[schema(name = \"UserRow\")] struct User { text: String }",
+        ),
+        ("db.rs", "#[doc(hidden)] pub struct User { text: String }"),
+        ("ids.rs", "pub type OrderId = i64;"),
+    ]);
+    let schema = schema_macro(call, &storage);
+    assert_eq!(schema, schema_macro(same, &storage));
+    assert_ne!(schema["properties"]["items"], serde_json::Value::Null);
+    let twins = ["Page<a::User>", "Page<b::User>", "Page<u8>"].map(|ty| schema_macro(ty, &storage));
+    assert!(twins[0] != twins[1] && twins[1] != twins[2]);
+}
+
+/// The types of one Rust name, each model's own `Schema`: the one asked for is taken
+/// alone, whatever it says of itself.
+#[rstest]
+#[case::by_path("a::Schema")]
+#[case::by_name("Schema")]
+fn a_type_does_not_take_its_namesakes(#[case] ty: &str) {
+    let source = |name: &str| {
+        format!(
+            "#[schema(name = \"{name}Schema\")] struct Schema {{ no: u8, of: Option<Box<Schema>> }}"
+        )
+    };
+    let files = ["a", "b", "c", "d", "e"].map(|name| (format!("{name}.rs"), source(name)));
+    let (_dir, storage) = stored(&files);
+    let types = reachable_types(&storage["aSchema"], ty, &storage).structs;
+    assert!(types.len() < 4, "{types:?}");
+    assert!(types.iter().any(|ty| ty.name == "aSchema"));
+}
+
 /// A walk that opens many of the types takes the others too, unread.
 #[rstest]
 #[case::short(60, false)]
@@ -342,8 +488,8 @@ struct Planned {
     generic: bool,
 }
 
-/// A type set: some types share a Rust name (each renamed), some are named by
-/// the convention of a module's schema.
+/// A type set: some types of several modules share a Rust name (each renamed),
+/// some are named by the convention of a module's schema.
 fn plan(choices: &mut Choices, count: usize) -> Vec<Planned> {
     let mut conventional = vec![
         "UserSchema",
@@ -356,27 +502,25 @@ fn plan(choices: &mut Choices, count: usize) -> Vec<Planned> {
         "B",
         "String",
     ];
+    let mut declared = HashSet::new();
     (0..count)
         .map(|index| {
+            let module = choices.below(MODULES.len());
             let shared = choices.one_in(2);
-            let ident = if shared {
-                choices
-                    .of(&["Schema", "Item", "Page", "Entity"])
-                    .to_string()
-            } else {
-                format!("T{index}")
-            };
+            let shared = shared.then(|| choices.of(&["Schema", "Item", "Page", "Entity"]));
+            let shared = shared.filter(|ident| declared.insert((module, *ident)));
+            let ident = shared.map_or_else(|| format!("T{index}"), str::to_string);
             let name = if choices.one_in(3) && !conventional.is_empty() {
                 conventional
                     .remove(choices.below(conventional.len()))
                     .to_string()
-            } else if shared {
+            } else if shared.is_some() {
                 format!("{}{index}", choices.of(&["Y", "N.", "a-"]))
             } else {
                 ident.clone()
             };
             Planned {
-                module: choices.below(MODULES.len()),
+                module,
                 ident,
                 name,
                 generic: choices.one_in(4),
@@ -485,13 +629,14 @@ fn definition(choices: &mut Choices, planned: &[Planned], index: usize) -> Strin
 
 /// Over generated type sets (shared Rust names, modules of one name, generics,
 /// cycles, flattening, tagged enums, conversions, relations) every struct gets
-/// the schema all types give it, and leaving out one of the taken types often
-/// does not: the comparison sees a missing rule.
+/// the schema all types give it, their names read as the document reads them, and
+/// leaving out one of the taken types often does not: the comparison sees a missing
+/// rule.
 #[test]
 fn reachable_types_answer_as_the_whole_storage() {
     let [schemas, in_storage, taken, needed] = compare_as_in_rustc(1..=24);
     assert!(
-        schemas > 200 && taken * 3 < in_storage * 2 && needed * 5 > taken,
+        schemas > 200 && taken * 3 < in_storage * 2 && needed * 6 > taken,
         "{schemas} schemas, {in_storage} types in storage, {taken} taken, {needed} needed"
     );
 }
@@ -520,22 +665,25 @@ fn compare(seeds: std::ops::RangeInclusive<u64>) -> [usize; 4] {
     for seed in seeds {
         let mut choices = Choices(seed);
         let planned = plan(&mut choices, 14);
-        let mut files: BTreeMap<&str, String> = BTreeMap::new();
+        let mut modules: BTreeMap<(&str, &str), String> = BTreeMap::new();
         for (index, ty) in planned.iter().enumerate() {
             let (file, inline, _) = MODULES[ty.module];
             let source = definition(&mut choices, &planned, index);
-            let file = files.entry(file).or_default();
-            if inline.is_empty() {
-                writeln!(file, "{source}").unwrap();
-            } else {
-                writeln!(file, "mod {inline} {{ {source} }}").unwrap();
-            }
+            writeln!(modules.entry((file, inline)).or_default(), "{source}").unwrap();
         }
-        let files: Vec<_> = files
-            .into_iter()
-            .map(|(file, source)| (file.to_string(), source))
-            .collect();
-        let (_dir, storage) = stored(&files);
+        let mut files = BTreeMap::from(MODULES.map(|(file, ..)| (file, String::new())));
+        files.insert("lib.rs", "mod a; mod b; mod c; mod user;\n".to_string());
+        files.insert("b/mod.rs", "mod user;\n".to_string());
+        for ((file, inline), source) in modules {
+            let source = if inline.is_empty() {
+                source
+            } else {
+                format!("mod {inline} {{\n{source}}}\n")
+            };
+            files.get_mut(file).unwrap().push_str(&source);
+        }
+        let files: Vec<_> = files.iter().map(|(file, text)| (*file, &**text)).collect();
+        let (_crate, storage) = compiled(&files);
         let all = whole(&storage);
         for planned_type in &planned {
             let asked = &storage[&planned_type.name];
@@ -548,22 +696,28 @@ fn compare(seeds: std::ops::RangeInclusive<u64>) -> [usize; 4] {
             } else {
                 planned_type.ident.clone()
             };
-            let types = reachable_types(asked, &ty, &storage);
             let ty: syn::Type = syn::parse_str(&ty).unwrap();
-            let schema = schema_of(asked, &ty, &all);
+            let schema_in = |types: &CollectedMetadata, read: Option<&syn::Type>| {
+                let mut entries = types.structs.iter();
+                let own = entries.find(|entry| entry.name == asked.name).unwrap();
+                schema_of(own, read.unwrap_or(&ty), types)
+            };
+            let named_as = ty.to_token_stream().to_string();
+            let (every, read) = read_by_the_document(all.clone(), &named_as);
+            let schema = schema_in(&every, read.as_ref());
+            let (types, read) = resolved_types(asked, &ty, &storage);
             assert_eq!(
-                schema_of(asked, &ty, &types),
+                schema_in(&types, read.as_ref()),
                 schema,
-                "seed {seed}, {}:\n{files:#?}",
+                "seed {seed}, {named_as}, {}:\n{files:#?}",
                 asked.definition
             );
             schemas += 1;
             in_storage += all.structs.len();
             taken += types.structs.len();
-            needed += types
-                .structs
-                .iter()
-                .filter(|entry| schema_of(asked, &ty, &without(&types, &entry.name)) != schema)
+            let others = types.structs.iter().filter(|ty| ty.name != asked.name);
+            needed += others
+                .filter(|ty| schema_in(&without(&types, &ty.name), read.as_ref()) != schema)
                 .count();
         }
     }

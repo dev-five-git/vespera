@@ -57,9 +57,8 @@ pub use input::{SchemaInput, SchemaTypeInput};
 
 use std::collections::{HashMap, HashSet};
 
-use codegen::{generate_filtered_schema, reachable_types, validate_filter_names};
+use codegen::{generate_filtered_schema, resolved_types, validate_filter_names};
 use proc_macro2::TokenStream;
-use quote::ToTokens as _;
 use type_utils::extract_type_name;
 
 use crate::metadata::StructMetadata;
@@ -267,9 +266,15 @@ pub fn generate_schema_code(
     };
     let struct_def = variant.as_ref().unwrap_or(struct_def);
 
-    // Parse the struct definition
-    let parsed_struct = parse_stored(&struct_def.definition, &input.ty, &type_name, "schema!")?;
-    let parsed_struct = instantiate::instantiate(parsed_struct, &input.ty, "schema!")?;
+    // Parse the struct definition, its names (and those of the type arguments of
+    // the call) written as the document reads them.
+    let (types, resolved) = resolved_types(struct_def, &input.ty, schema_storage);
+    let mut requested = types.structs.iter();
+    let definition = requested.find(|entry| entry.name == struct_def.name);
+    let definition = &definition.unwrap_or(struct_def).definition;
+    let parsed_struct = parse_stored(definition, &input.ty, &type_name, "schema!")?;
+    let ty = resolved.as_ref().unwrap_or(&input.ty);
+    let parsed_struct = instantiate::instantiate(parsed_struct, ty, "schema!")?;
     validate_filter_names(&parsed_struct, input, &type_name)?;
 
     // Build omit set
@@ -281,12 +286,11 @@ pub fn generate_schema_code(
     // Generate schema with filtering; the struct's field types resolve in
     // the module it is declared in.
     let source_module = storage_module_path(struct_def).unwrap_or_default();
-    let named_as = input.ty.to_token_stream().to_string();
     let schema_tokens = generate_filtered_schema(
         &parsed_struct,
         &omit_set,
         &pick_set,
-        &reachable_types(struct_def, &named_as, schema_storage),
+        &types,
         &struct_def.field_defaults,
         &source_module,
     )?;

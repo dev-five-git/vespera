@@ -24,7 +24,9 @@ use crate::parser::schema::generic_instances::{merge_materialized, take_material
 use crate::{error::err_call_site, metadata::CollectedMetadata, parser::parse_struct_to_schema};
 
 mod reachable;
-pub use reachable::reachable_types;
+#[cfg(test)]
+use reachable::reachable_types;
+pub use reachable::resolved_types;
 
 /// Generate a `schema!` expression: a runtime [`Schema`] identical to the
 /// OpenAPI component schema for `struct_item`, after applying `pick`/`omit`.
@@ -35,7 +37,7 @@ pub use reachable::reachable_types;
 /// generated OpenAPI component schema can never diverge.
 ///
 /// `types` are the stored types the conversion can ask about
-/// ([`reachable_types`]).
+/// ([`resolved_types`]).
 ///
 /// Refused when the build materialises a recursive generic instance (a field
 /// `Tree<u8>` of a `Tree<T>` that refers back to itself): its component is
