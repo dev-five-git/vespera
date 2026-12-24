@@ -114,7 +114,7 @@ pub struct StoredRouteInfo {
     pub inline_module: Option<String>,
     /// Whether only a test build has the handler, by a `#[cfg(..)]` of its OWN
     /// (`cfg(test)`, `all(test, ..)`, ...) or of the macro call that writes it
-    /// (`module_fns::is_test_only`). This tells the collector which twin of an
+    /// (`module_fns::Handler::test_only`). This tells the collector which twin of an
     /// identical-signature `#[cfg(test)]` / `#[cfg(not(test))]` pair this
     /// build stored, with no dependence on the compiler's argv (see
     /// `collector::test_scope`).

@@ -30,7 +30,10 @@ pub struct Handler {
     pub file: Option<PathBuf>,
     /// What [`inline_module_of`] says of it.
     pub inline_module: Option<String>,
-    /// What [`is_test_only`] says of it.
+    /// Whether only a test build is known to have it, by a `#[cfg(test)]` (or the
+    /// like) of its own or of the macro call that writes it. rustc hides a `cfg` that
+    /// holds from the macros after it: the item a `#[route]` is given does not tell it,
+    /// the text does.
     pub test_only: bool,
     /// Whether a macro writes it where no path leads `vespera!` to it: in an inline
     /// module, which is [`Self::inline_module`] then. One that is given the name by a
@@ -159,7 +162,7 @@ pub(super) fn in_a_module(scanned: &[(PathBuf, u64)]) -> Option<String> {
     let names: Vec<String> = names.collect();
     (!names.is_empty()).then(|| {
         format!(
-            "warning: vespera: not served: {}. Only what stands at the top level of a route \
+            "warning: vespera: not served by this app: {}. Only what stands at the top level of a route \
              file is a route: call the macro that writes such a handler there, outside of \
              the module.",
             names.join(", ")
@@ -191,9 +194,11 @@ pub(super) fn unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) -
     }
     (!names.is_empty()).then(|| {
         format!(
-            "warning: vespera: not served: {}. The macro that writes such a handler is \
+            "warning: vespera: not served by this app: {}. The macro that writes such a handler is \
              given nothing that stands in it, which is all that tells the route file it is \
-             called in: hand it the name of the handler, its path or one of its types.",
+             called in: hand it the name of the handler, its path or one of its types, \
+             matched as `ident`, `literal` or `ty` (a `tt` that is written twice or handed \
+             on to another macro tells nothing).",
             names.join(", ")
         )
     })
@@ -216,17 +221,6 @@ pub fn inline_module_of(file: Option<&Path>, name: &str, at: LineColumn) -> Opti
         return None;
     }
     cron_impl::inline_module_of(path.to_str(), name, at)
-}
-
-/// Whether only a test build is known to have the function `name` (unraw) whose
-/// name starts at `at` in `file`, by a `#[cfg(test)]` (or the like) of its own or
-/// of the macro call that writes it.
-///
-/// rustc hides a `cfg` that holds from the macros after it: the item a `#[route]`
-/// is given does not tell it, the text does.
-pub fn is_test_only(file: Option<&Path>, name: &str, at: LineColumn) -> bool {
-    let scope = file.and_then(FileScope::of);
-    scope.is_some_and(|scope| scope.fn_test_only(name, (at.line, at.column)))
 }
 
 /// Whether more than one module of `file` may declare a function `name`.
@@ -287,7 +281,10 @@ mod tests {
         assert_eq!(inline_module_of(None, "list", at), None);
         let gone = dir.path().join("gone.rs");
         assert_eq!(inline_module_of(Some(&gone), "list", at), None);
-        assert!(!is_test_only(Some(&gone), "list", at) && !is_test_only(None, "list", at));
+        for file in [Some(gone.clone()), None] {
+            let handler = Handler::at(file, "list", at, false);
+            assert!(!handler.test_only && !handler.declared && !handler.out_of_reach);
+        }
         assert!(may_repeat(&gone, "list"));
     }
 }

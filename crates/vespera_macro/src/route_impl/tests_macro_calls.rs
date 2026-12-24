@@ -208,7 +208,7 @@ fn a_name_at_second_hand_is_one_of_the_call() {
     assert_eq!(placed(), [list("macros.rs", Some(CALL))]);
     let scanned = [(krate.file("routes/cats.rs"), 0)];
     let warning = module_fns::unplaced(&current_crate_routes(), &scanned).unwrap();
-    assert!(warning.contains("not served: `list`"), "{warning}");
+    assert!(warning.contains("not served by this app: `list`"), "{warning}");
 
     let given = ("one", "get, path = \"/cat\"");
     expand_named(&krate, given, [CALL, CALL], in_macro);
@@ -277,7 +277,7 @@ fn a_handler_written_in_an_inline_module_is_left_out(
     // `list` is told its place by `one`.
     let expected = module.map(|module| {
         let place = format!("(`mod {module}` of {})", cats.display());
-        format!("warning: vespera: not served: `one` {place}, `list` {place}")
+        format!("warning: vespera: not served by this app: `one` {place}, `list` {place}")
     });
     let said = warning("routes/cats.rs");
     let named = said.as_deref().and_then(|said| said.split(". Only").next());
@@ -299,7 +299,7 @@ fn a_handler_without_a_place_is_named() {
     let scanned = |name: &str| [(krate.file(name), 0)];
     let text = module_fns::unplaced(&routes, &scanned("routes/cats.rs")).unwrap();
     assert!(
-        text.starts_with("warning: vespera: not served: `list` (macro in "),
+        text.starts_with("warning: vespera: not served by this app: `list` (macro in "),
         "{text}"
     );
     assert_eq!(text.matches("`list`").count(), 1);
