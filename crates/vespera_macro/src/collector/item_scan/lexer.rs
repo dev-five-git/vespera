@@ -357,6 +357,12 @@ pub(super) fn holds_item(text: &str, range: Range<usize>) -> bool {
     holds_word(text, range, &starts_item)
 }
 
+/// Whether `mod` is written among the tokens of `text` in `range`, at any depth. `true`
+/// where the text ends inside a token.
+pub(super) fn holds_module(text: &str, range: Range<usize>) -> bool {
+    holds_word(text, range, &|word| word == b"mod")
+}
+
 /// Whether a `cfg` or a `cfg_attr` is written among the tokens of `text` in `range`, at any
 /// depth. `true` where the text ends inside a token.
 pub(super) fn holds_gate(text: &str, range: Range<usize>) -> bool {

@@ -5,9 +5,10 @@ use std::path::Path;
 use rstest::rstest;
 
 use super::UseCollector;
-use super::test_support::{collect, shown};
+use super::test_support::{collect, lines, read, shown};
 use crate::file_utils::rust_files;
 use crate::schema_macro::file_cache::with_fallback_parse;
+use crate::schema_macro::module_scope::FileLines;
 
 /// Every kind of item, wherever it may stand: `collect` reads each source both ways.
 /// `expected` are the names of the bindings, declared items, gated names, inline modules and
@@ -158,17 +159,15 @@ fn generated_files_read_like_their_parse() {
     assert!(found.iter().all(|found| *found > 1000), "{found:?}");
 }
 
-/// A text the walk cannot cut is parsed, one that does not parse gives nothing.
+/// A text the walk cannot cut, or with a part that does not parse, gives nothing.
 #[rstest]
-#[case::by_the_parser("#!/usr/bin/env run\nstruct A; use b::c;", Some(1))]
-#[case::by_neither("struct A {", None)]
-#[case::an_attribute_that_does_not_parse("#[cfg(any())] #[cfg = ] struct A;", None)]
-#[case::an_item_that_does_not_parse("fn a(b c) { struct D; }", None)]
-#[case::an_item_of_a_module_that_does_not_parse("mod a { fn b(c d) { struct E; } }", None)]
-fn a_text_only_the_parser_can_answer(#[case] source: &str, #[case] declarations: Option<usize>) {
-    assert!(UseCollector::read_outline(source).is_none());
-    let read = UseCollector::read(source).map(|read| read.declarations.len());
-    assert_eq!(read, declarations);
+#[case::by_the_parser("#!/usr/bin/env run\nstruct A; use b::c;")]
+#[case::by_neither("struct A {")]
+#[case::an_attribute_that_does_not_parse("#[cfg(any())] #[cfg = ] struct A;")]
+#[case::an_item_that_does_not_parse("fn a(b c) { struct D; }")]
+#[case::an_item_of_a_module_that_does_not_parse("mod a { fn b(c d) { struct E; } }")]
+fn a_text_the_walk_cannot_answer_for(#[case] source: &str) {
+    assert!(read(source).is_none());
 }
 
 /// The files of a crate that uses the macros, and the runtime's.
@@ -193,8 +192,10 @@ fn assert_files(folders: &[&str]) {
     let mut cut = 0;
     for file in &files {
         let content = std::fs::read_to_string(file).unwrap();
-        let parsed = with_fallback_parse(&content, |file| shown(&UseCollector::of(file)));
-        let read = UseCollector::read_outline(&content).map(|read| shown(&read));
+        let parsed = with_fallback_parse(&content, |file| {
+            (shown(&UseCollector::of(file)), FileLines::of(file))
+        });
+        let read = read(&content).map(|read| shown(&read)).zip(lines(&content));
         cut += usize::from(read.is_some());
         if parsed.is_some() && read.is_some() {
             assert_eq!(read, parsed, "{}", file.display());

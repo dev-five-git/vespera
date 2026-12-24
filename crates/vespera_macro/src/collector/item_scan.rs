@@ -30,7 +30,7 @@ mod use_trees;
 use lexer::{Kind, Lexer, Token};
 pub use names::Import;
 pub(super) use names::Names;
-pub use outline::{Outlined, OutlinedItem, derive_names, outline};
+pub use outline::{Outlined, OutlinedItem, derive_names, outline, placed};
 pub(super) use places::{Place, Places};
 pub use use_trees::{Leaf, leaves};
 
@@ -336,6 +336,13 @@ impl Walk<'_> {
 fn whole(text: &str) -> Range<usize> {
     let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
     start..text.len()
+}
+
+/// Whether the file `text` may declare a module, which one without the word `mod` does not.
+/// The `#!` line of a script is no tokens: `true` for a file that has one.
+pub fn names_modules(text: &str) -> bool {
+    let range = whole(text);
+    text[range.clone()].starts_with("#!/") || lexer::holds_module(text, range)
 }
 
 /// What the collector reads off one file.

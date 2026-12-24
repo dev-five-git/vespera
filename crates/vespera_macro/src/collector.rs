@@ -16,7 +16,7 @@ mod unstored;
 pub use file_facts::{FileScope, may_name, route_file};
 pub use item_scan::{
     Import, Leaf, Outlined, OutlinedItem, derive_names, document_hash, facet_text, job_file,
-    leaves, outline,
+    leaves, names_modules, outline, placed,
 };
 pub use path_scan::{fingerprints_from_scan, scan_route_folder};
 pub use unstored::documented_off_file;

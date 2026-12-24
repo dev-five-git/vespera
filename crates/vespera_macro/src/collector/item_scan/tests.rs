@@ -406,3 +406,19 @@ fn items_are_known_by_their_words(#[case] text: &str, #[case] expected: bool) {
     assert_eq!(held.contains(&true), expected);
     assert_eq!(lexer::holds_gated_item(text, 0..text.len()), expected);
 }
+
+/// A file declares no module without the word that takes: strings, comments and raw names
+/// hold none. A script is not read.
+#[rstest]
+#[case::a_file("mod a;", true)]
+#[case::in_a_body("fn a() { mod b {} }", true)]
+#[case::written_by_a_macro("macro_rules! a { () => { mod b; } }", true)]
+#[case::elsewhere(
+    "// mod\n/* mod */ struct A; const B: &str = \"mod\"; type C = r#mod;",
+    false
+)]
+#[case::after_a_byte_order_mark("\u{feff}struct A;", false)]
+#[case::a_script("#!/usr/bin/env run\nstruct A;", true)]
+fn files_that_may_declare_a_module(#[case] text: &str, #[case] expected: bool) {
+    assert_eq!(names_modules(text), expected);
+}

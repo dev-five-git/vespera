@@ -1,6 +1,9 @@
 //! A file as the derive of one of its types reads it: the items that import or declare a
 //! name, and where each name stands.
 
+use std::cell::OnceCell;
+use std::ops::RangeInclusive;
+
 use proc_macro2::LineColumn;
 
 use super::lexer::{self, Kind, Lexer, Token};
@@ -31,10 +34,44 @@ pub enum OutlinedItem<'a> {
     Enum(&'a str),
     /// A union, a `type` alias or a trait.
     Named(&'a str),
-    /// A module, with its items when it is an inline one.
-    Module(&'a str, Option<Vec<Outlined<'a>>>),
-    /// An item with another one inside, in a body or in a block of its head: its text.
-    Whole(&'a str),
+    /// A module, with what its braces hold when it is an inline one.
+    Module(&'a str, Option<Within<'a>>),
+    /// An item with another one inside, in a body or in a block of its head.
+    Whole(Whole<'a>),
+}
+
+/// What the braces of an inline module hold.
+pub struct Within<'a> {
+    /// From the line of the opening brace to that of the closing one.
+    pub lines: RangeInclusive<usize>,
+    pub items: Vec<Outlined<'a>>,
+}
+
+/// An item only a parse can tell the parts of.
+pub struct Whole<'a> {
+    text: &'a str,
+    parsed: OnceCell<Option<Box<syn::Item>>>,
+}
+
+impl Whole<'_> {
+    /// The item, parsed once with the fallback forced: its spans are positions in its own
+    /// text ([`Self::position`]). `None` when it does not parse.
+    pub fn parsed(&self) -> Option<&syn::Item> {
+        let parse = || {
+            let _forced = crate::schema_macro::file_cache::force_fallback();
+            syn::parse_str(self.text).ok()
+        };
+        self.parsed.get_or_init(parse).as_deref()
+    }
+}
+
+/// Where the position `at` in the text of a [`Whole`] item is in the file, for one that
+/// starts at `origin`.
+pub const fn placed(origin: LineColumn, at: LineColumn) -> LineColumn {
+    LineColumn {
+        line: origin.line + at.line - 1,
+        column: at.column + if at.line == 1 { origin.column } else { 0 },
+    }
 }
 
 /// The items of the file `content` that import or declare a name, in order; `None` for a
@@ -55,11 +92,18 @@ fn outlined<'a>(text: &'a str, found: &Items, lines: &mut Lines<'a>) -> Option<V
         let name = text.get(item.name.start..item.name.end)?;
         let mut inner = 0..0;
         let kind = match (item.item, item.body.clone()) {
-            _ if whole => OutlinedItem::Whole(text.get(item.start..item.end)?),
+            _ if whole => OutlinedItem::Whole(Whole {
+                text: text.get(item.start..item.end)?,
+                parsed: OnceCell::new(),
+            }),
             (Item::Mod, Some(body)) => {
+                let (opened, closed) = (body.start - 1, body.end);
                 let found = Items::of(text, body)?;
                 inner = found.inner.clone();
-                OutlinedItem::Module(name, Some(outlined(text, &found, lines)?))
+                let from = lines.position(opened).0;
+                let items = outlined(text, &found, lines)?;
+                let lines = from..=lines.position(closed).0;
+                OutlinedItem::Module(name, Some(Within { lines, items }))
             }
             (Item::Mod, None) => OutlinedItem::Module(name, None),
             (Item::Use, _) => OutlinedItem::Use(text.get(item.name.end..item.end - 1)?),
@@ -135,7 +179,7 @@ mod tests {
 
     use super::*;
 
-    /// One line per item, those of a module indented below it.
+    /// One line per item, those of a module indented below it, with the lines of its braces.
     fn shown(items: &[Outlined<'_>], depth: usize) -> Vec<String> {
         let mut lines = Vec::new();
         for Outlined {
@@ -154,12 +198,15 @@ mod tests {
                 OutlinedItem::Enum(name) => ("enum", (*name).to_owned(), None),
                 OutlinedItem::Named(name) => ("named", (*name).to_owned(), None),
                 OutlinedItem::Module(name, within) => ("mod", (*name).to_owned(), within.as_ref()),
-                OutlinedItem::Whole(text) => ("whole", (*text).to_owned(), None),
+                OutlinedItem::Whole(whole) => ("whole", whole.text.to_owned(), None),
             };
             let gate = if *gated { " gated" } else { "" };
+            let braces = within.map_or_else(String::new, |within: &Within<'_>| {
+                format!(" {}-{}", within.lines.start(), within.lines.end())
+            });
             let indent = "  ".repeat(depth);
             lines.push(format!(
-                "{indent}{kind} {} @{}:{}{gate} [{}|{}]",
+                "{indent}{kind} {} @{}:{}{gate}{braces} [{}|{}]",
                 text.trim(),
                 at.line,
                 at.column,
@@ -169,7 +216,7 @@ mod tests {
             lines.extend(
                 within
                     .into_iter()
-                    .flat_map(|within| shown(within, depth + 1)),
+                    .flat_map(|within| shown(&within.items, depth + 1)),
             );
         }
         lines
@@ -197,9 +244,9 @@ mod tests {
         "/// Docs with a cfg.\n#[derive(Schema)]\nstruct A;\n#[cfg(unix)]\nmod b {\n    #![allow(x)]\n    #[serde(rename = \"cfg\")] enum C {}\n    mod d { #![cfg(test)] type E = u8; }\n}\nstruct F;",
         &[
             "struct A @3:7 [/// Docs with a cfg.\n#[derive(Schema)]|]",
-            "mod b @5:4 gated [#[cfg(unix)]|#![allow(x)]]",
+            "mod b @5:4 gated 5-9 [#[cfg(unix)]|#![allow(x)]]",
             "  enum C @7:34 [#[serde(rename = \"cfg\")]|]",
-            "  mod d @8:8 gated [|#![cfg(test)]]",
+            "  mod d @8:8 gated 8-8 [|#![cfg(test)]]",
             "    named E @8:31 [|]",
             "struct F @10:7 [|]",
         ]
@@ -219,7 +266,7 @@ mod tests {
         ]
     )]
     #[case::columns_are_characters("\u{feff}mod 가 { struct 나; } struct 다;", &[
-        "mod 가 @1:4 [|]",
+        "mod 가 @1:4 1-1 [|]",
         "  struct 나 @1:15 [|]",
         "struct 다 @1:27 [|]",
     ])]

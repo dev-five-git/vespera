@@ -12,21 +12,16 @@ use syn::visit::Visit as _;
 
 use super::use_tree::derives_schema;
 use super::{Binding, Declared, GatedName, UseCollector};
-use crate::collector::{Leaf, Outlined, OutlinedItem, derive_names, leaves, outline};
+use crate::collector::{Leaf, Outlined, OutlinedItem, derive_names, leaves, placed};
 use crate::schema_impl::serde_repr::{Declaration, declarations_of, for_each_derive};
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
-use crate::schema_macro::file_cache::{force_fallback, with_fallback_parse};
 
 impl UseCollector {
-    /// The bindings and declarations of the file `content`; `None` when it does not parse.
-    pub fn read(content: &str) -> Option<Self> {
-        Self::read_outline(content).or_else(|| with_fallback_parse(content, Self::of))
-    }
-
-    /// [`Self::read`] off the outline of the file alone.
-    pub(super) fn read_outline(content: &str) -> Option<Self> {
+    /// The bindings and declarations of the file with the outline `items`; `None` when only
+    /// a parse of the file gives them.
+    pub fn read(items: &[Outlined<'_>]) -> Option<Self> {
         let mut collector = Self::default();
-        collector.read_items(&outline(content)?, false)?;
+        collector.read_items(items, false)?;
         Some(collector.finished())
     }
 
@@ -74,11 +69,9 @@ impl UseCollector {
             at,
         } in items
         {
-            if let OutlinedItem::Whole(text) = item {
-                let _forced = force_fallback();
-                let parsed = syn::parse_str(text).ok()?;
+            if let OutlinedItem::Whole(item) = item {
                 self.origin = Some(at);
-                self.read_parsed(&[parsed], outside);
+                self.read_parsed(std::slice::from_ref(item.parsed()?), outside);
                 self.origin = None;
                 continue;
             }
@@ -127,7 +120,7 @@ impl UseCollector {
                     if !hidden {
                         self.inline_modules.push(self.scope.clone());
                     }
-                    self.read_items(within, hidden)?;
+                    self.read_items(&within.items, hidden)?;
                     self.scope.pop();
                 }
                 OutlinedItem::Use(_)
@@ -199,10 +192,6 @@ impl UseCollector {
 
     /// Where the position `at` of the parsed text is in the file.
     pub(super) fn placed(&self, at: LineColumn) -> LineColumn {
-        let origin = self.origin.unwrap_or(LineColumn { line: 1, column: 0 });
-        LineColumn {
-            line: origin.line + at.line - 1,
-            column: at.column + if at.line == 1 { origin.column } else { 0 },
-        }
+        self.origin.map_or(at, |origin| placed(origin, at))
     }
 }

@@ -137,7 +137,7 @@ mod tracked;
 pub use super::module_scope::file_struct as get_struct_definition;
 #[cfg(test)]
 pub use facets::facet_parses;
-pub use facets::{bindings, facet};
+pub use facets::{bindings, facet, file_lines};
 pub use lookups::{
     get_circular_analysis, get_fk_column, get_module_path_from_schema_path,
     get_struct_from_schema_path,

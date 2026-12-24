@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::functions::{Found, Functions};
 use super::module_items::ModuleNames;
 use super::struct_index::Structs;
-use super::{file_cache, file_lines, ident_name};
+use super::{file_cache, ident_name};
 use crate::schema_macro::crate_layout::{CrateLayout, crate_layout, path_key};
 
 /// The module `file` is declared as in `layout`'s module tree when the
@@ -73,7 +73,7 @@ pub fn module_inputs(module_path: &[String]) -> Option<Vec<String>> {
     })
 }
 
-/// What a file's cached index (`FileLines::top`, one fallback parse per content
+/// What a file's cached index ([`file_index`], one fallback parse per content
 /// version) holds of one of its modules, the file's own or an inline `mod`'s:
 /// everything a lookup in the module reads. The walks below read only these, so
 /// neither they nor the scope of the module they find parse a file.
@@ -104,7 +104,21 @@ pub(super) struct ModEntry {
     pub(super) macro_attr: bool,
 }
 
+/// The index of the module `file` holds; `None` when it cannot be read or parsed.
+pub fn file_index(file: &Path) -> Option<Arc<ModuleIndex>> {
+    file_cache::facet(file)
+}
+
 impl ModuleIndex {
+    /// The index of the file `content`, parsed with the fallback forced.
+    pub fn of_file(parsed: &syn::File, content: &str) -> Self {
+        // syn parses what follows the byte order mark and the `#!` line: the
+        // bytes of its spans are counted from there.
+        let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+        let shebang = parsed.shebang.as_ref().map_or(0, String::len);
+        Self::of(&parsed.items, content.len() - text.len() + shebang)
+    }
+
     /// The index of the module of `items`, whose text starts `base` bytes into
     /// its file's (see [`Structs::of`]).
     pub(super) fn of(items: &[syn::Item], base: usize) -> Self {
@@ -172,8 +186,8 @@ pub fn module_index(module_path: &[String]) -> Option<Arc<ModuleIndex>> {
 pub fn declares_sibling_file(root: &Path, name: &str) -> bool {
     let sibling = format!("{name}.rs");
     let loads = |path: &String| path.trim_start_matches("./") == sibling;
-    file_lines(root).is_some_and(|lines| {
-        lines.top.mods.iter().any(|module| {
+    file_index(root).is_some_and(|index| {
+        index.mods.iter().any(|module| {
             let own_file = module.inline.is_none() && module.path.as_ref().is_none_or(loads);
             module.name == name && own_file && !module.compiled_out
         })
@@ -225,7 +239,7 @@ fn locate(layout: &CrateLayout, segments: &[String]) -> Option<Cursor> {
     WALKS.with(|walks| walks.set(walks.get() + 1));
     let descend_all = |cursor: Cursor, segments: &[String]| {
         let mut segments = segments.iter();
-        segments.try_fold(cursor, |cursor, segment| descend(cursor, segment))
+        segments.try_fold(cursor, |cursor, segment| descend(&cursor, segment))
     };
     let src = &layout.module_dir;
     for split in (1..=segments.len()).rev() {
@@ -267,7 +281,7 @@ pub(super) struct Cursor {
 /// file (rustc reads its children from `<dir>/main/`); the roots are opened
 /// with `force_mod_rs`.
 fn open(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
-    let index = Arc::clone(&file_lines(path)?.top);
+    let index = file_index(path)?;
     let stem = path.file_stem()?.to_string_lossy().into_owned();
     Some(Cursor {
         index,
@@ -279,61 +293,96 @@ fn open(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
     })
 }
 
-/// Step from `cursor` into its child module `segment` (a cfg twin the
-/// compiler drops is skipped: `#[cfg(feature = "pg")] #[path = ..] mod m;`).
-fn descend(cursor: Cursor, segment: &str) -> Option<Cursor> {
-    let module = cursor
-        .index
-        .mods
-        .iter()
-        .find(|module| module.name == segment && !module.compiled_out)?;
-    if module.path.is_none() && module.undecided {
-        return None;
-    }
-    if let Some(index) = &module.inline {
-        let mut inline = cursor.inline.clone();
-        inline.push(module.path.clone().unwrap_or_else(|| segment.to_string()));
-        return Some(Cursor {
-            index: Arc::clone(index),
-            inline,
-            ..cursor
-        });
-    }
-    let mut base = if cursor.mod_rs {
-        cursor.file_dir.clone()
-    } else {
-        cursor.file_dir.join(&cursor.stem)
-    };
-    base.extend(&cursor.inline);
-    if let Some(custom) = &module.path {
-        let file = if cursor.inline.is_empty() {
-            cursor.file_dir.join(custom)
+/// A module declared in another one, not opened yet.
+enum Child {
+    /// Written in the braces of its declaration.
+    Inline(Cursor),
+    /// The files it may be loaded from, the first one there is, each with
+    /// whether its children stand beside it ([`Cursor::mod_rs`]).
+    Files(Vec<(PathBuf, bool)>),
+}
+
+impl Child {
+    /// The child module `segment` of `cursor` (a cfg twin the compiler drops
+    /// is skipped: `#[cfg(feature = "pg")] #[path = ..] mod m;`).
+    fn of(cursor: &Cursor, segment: &str) -> Option<Self> {
+        let module = cursor
+            .index
+            .mods
+            .iter()
+            .find(|module| module.name == segment && !module.compiled_out)?;
+        if module.path.is_none() && module.undecided {
+            return None;
+        }
+        if let Some(index) = &module.inline {
+            let mut child = cursor.clone();
+            child.index = Arc::clone(index);
+            let dir = module.path.clone().unwrap_or_else(|| segment.to_string());
+            child.inline.push(dir);
+            return Some(Self::Inline(child));
+        }
+        let mut base = if cursor.mod_rs {
+            cursor.file_dir.clone()
         } else {
-            base.join(custom)
+            cursor.file_dir.join(&cursor.stem)
         };
-        return open(&file, true);
+        base.extend(&cursor.inline);
+        Some(Self::Files(match &module.path {
+            Some(custom) if cursor.inline.is_empty() => vec![(cursor.file_dir.join(custom), true)],
+            Some(custom) => vec![(base.join(custom), true)],
+            None => vec![
+                (base.join(format!("{segment}.rs")), false),
+                (base.join(segment).join("mod.rs"), true),
+            ],
+        }))
     }
-    open(&base.join(format!("{segment}.rs")), false)
-        .or_else(|| open(&base.join(segment).join("mod.rs"), true))
+}
+
+/// Step from `cursor` into its child module `segment`.
+fn descend(cursor: &Cursor, segment: &str) -> Option<Cursor> {
+    match Child::of(cursor, segment)? {
+        Child::Inline(child) => Some(child),
+        Child::Files(files) => files.iter().find_map(|(file, mod_rs)| open(file, *mod_rs)),
+    }
+}
+
+/// Whether `file` may declare a module: whether `mod` is a word of it.
+fn names_modules(file: &Path) -> bool {
+    file_cache::get_file_content(file).is_some_and(|text| crate::collector::names_modules(&text))
+}
+
+/// The one of `files` a module is loaded from.
+fn loaded(files: Vec<(PathBuf, bool)>) -> Option<(PathBuf, bool)> {
+    files
+        .into_iter()
+        .find(|(file, _)| file_cache::is_file(file))
 }
 
 /// [`declared_module_of`] for the file whose path key is `target`.
 fn find(layout: &CrateLayout, target: &str, disk: &[String]) -> Option<Vec<String>> {
     #[cfg(test)]
     FINDS.with(|finds| finds.set(finds.get() + 1));
+    let mut visited: HashSet<String> = layout.roots.iter().map(|root| path_key(root)).collect();
+    // The common case: the disk path is the declared one (no full walk). The
+    // module around `target` tells: `target` itself is not opened, which took a
+    // parse of every file a type is derived in.
     let roots = || layout.roots.iter().filter_map(|root| open(root, true));
-    // The common case: the disk path is the declared one (no full walk).
-    let loads = |cursor: Cursor| {
-        disk.get(1..)
-            .unwrap_or_default()
-            .iter()
-            .try_fold(cursor, |cursor, segment| descend(cursor, segment))
-            .is_some_and(|found| found.inline.is_empty() && path_key(&found.file) == target)
+    let declared = match disk.get(1..).unwrap_or_default().split_last() {
+        None => visited.contains(target),
+        Some((name, around)) => roots().any(|root| {
+            let mut around = around.iter();
+            let around = around.try_fold(root, |cursor, segment| descend(&cursor, segment));
+            match around.and_then(|around| Child::of(&around, name)) {
+                Some(Child::Files(files)) => {
+                    loaded(files).is_some_and(|(file, _)| path_key(&file) == target)
+                }
+                _ => false,
+            }
+        }),
     };
-    if roots().any(loads) {
+    if declared {
         return None;
     }
-    let mut visited: HashSet<String> = layout.roots.iter().map(|root| path_key(root)).collect();
     roots().find_map(|root| walk(&root, &["crate".to_string()], target, &mut visited))
 }
 
@@ -348,23 +397,29 @@ fn walk(
     let children = cursor.index.mods.iter();
     let children: Vec<String> = children.map(|child| child.name.clone()).collect();
     for name in children {
-        let Some(child) = descend(cursor.clone(), &name) else {
-            continue;
-        };
+        let child = Child::of(cursor, &name);
         let mut child_module = module.to_vec();
         child_module.push(name);
-        // A module file of its own (an inline `mod` keeps walking its file).
-        if child.inline.is_empty() {
-            let key = path_key(&child.file);
-            if key == target {
-                return Some(child_module);
+        let child = match child {
+            Some(Child::Inline(child)) => Some(child),
+            // A module file of its own.
+            Some(Child::Files(files)) => {
+                let Some((file, mod_rs)) = loaded(files) else {
+                    continue;
+                };
+                let key = path_key(&file);
+                if key == target {
+                    return Some(child_module);
+                }
+                // One without a `mod` has no module below it.
+                let walked = visited.insert(key) && names_modules(&file);
+                walked.then(|| open(&file, mod_rs)).flatten()
             }
-            if !visited.insert(key) {
-                continue;
-            }
-        }
-        if let Some(found) = walk(&child, &child_module, target, visited) {
-            return Some(found);
+            None => None,
+        };
+        let found = child.and_then(|child| walk(&child, &child_module, target, visited));
+        if found.is_some() {
+            return found;
         }
     }
     None
@@ -447,6 +502,37 @@ mod tests {
         assert!(!declares_sibling_file(&temp.path().join("gone.rs"), "main"));
     }
 
+    /// The files a type is derived in are placed without a parse of them, and a file that
+    /// names no module is not opened on the way to one no parent declares.
+    #[test]
+    fn placing_a_file_parses_the_ones_around_it_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (path, content) in [
+            ("lib.rs", "mod models; mod plain;"),
+            ("models/mod.rs", "mod post; mod user;"),
+            ("models/post.rs", "pub struct Post; // mod"),
+            ("models/user.rs", "pub struct User { mod_id: u8 }"),
+            ("plain.rs", "fn module() -> &'static str { \"mod\" }"),
+            ("stray.rs", "pub struct Stray;"),
+        ] {
+            let path = dir.path().join("src").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        file_cache::bump_epoch();
+        for (file, module, parses) in [
+            ("models/user.rs", "crate::models::user", 2),
+            ("models/post.rs", "crate::models::post", 0),
+            ("stray.rs", "crate::stray", 0),
+        ] {
+            let before = file_cache::facet_parses();
+            let file = dir.path().join("src").join(file);
+            let found = layout_for(dir.path(), None).module_path_of(&file);
+            assert_eq!(found.join("::"), module);
+            assert_eq!(file_cache::facet_parses() - before, parses, "{module}");
+        }
+    }
+
     /// The walk reads the `mod` index with `descend`'s rules: an inline block
     /// and a `#[path]` inside it, a `cfg`-disabled twin skipped, an undecided
     /// `cfg_attr` path not followed, a non-mod-rs parent's directory, an
@@ -494,6 +580,13 @@ mod tests {
         "src/parent/kid.rs",
         "crate::parent::kid"
     )]
+    #[case::outside_the_module_directory(
+        "mod a; #[path = \"../shared.rs\"] mod shared;",
+        &[("src/a.rs", "struct A;")],
+        "shared.rs",
+        "crate::shared"
+    )]
+    #[case::outside_and_undeclared("mod a;", &[("src/a.rs", "")], "shared.rs", "crate")]
     #[case::unparsable_root("mod {", &[], "src/gen/q.rs", "crate::gen::q")]
     fn the_walk_follows_the_module_tree(
         #[case] lib: &str,
