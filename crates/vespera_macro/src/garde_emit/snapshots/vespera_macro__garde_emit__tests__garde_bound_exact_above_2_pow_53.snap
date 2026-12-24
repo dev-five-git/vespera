@@ -12,17 +12,7 @@ impl ::vespera::__validation::garde::Validate for U {
         ) -> ::vespera::__validation::garde::Path,
         __garde_report: &mut ::vespera::__validation::garde::Report,
     ) {
-        ::vespera::__validation::field(
-            __garde_report,
-            __garde_path,
-            "n",
-            ::vespera::__validation::garde::rules::range::apply(
-                &self.n,
-                (
-                    ::std::option::Option::Some(9007199254740992u64),
-                    ::std::option::Option::None,
-                ),
-            ),
-        );
+        ::vespera::__validation::rules(__garde_report, __garde_path)
+            .minimum("n", &self.n, 9007199254740992u64);
     }
 }

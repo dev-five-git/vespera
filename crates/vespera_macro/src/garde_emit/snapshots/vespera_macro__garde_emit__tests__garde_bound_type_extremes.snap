@@ -12,19 +12,7 @@ impl ::vespera::__validation::garde::Validate for U {
         ) -> ::vespera::__validation::garde::Path,
         __garde_report: &mut ::vespera::__validation::garde::Report,
     ) {
-        if let ::std::option::Option::Some(__garde_value) = &self.n {
-            ::vespera::__validation::field(
-                __garde_report,
-                __garde_path,
-                "n",
-                ::vespera::__validation::garde::rules::range::apply(
-                    __garde_value,
-                    (
-                        ::std::option::Option::Some(-128i8),
-                        ::std::option::Option::Some(127i8),
-                    ),
-                ),
-            );
-        }
+        ::vespera::__validation::rules(__garde_report, __garde_path)
+            .range("n", &self.n, -128i8, 127i8);
     }
 }

@@ -12,17 +12,7 @@ impl ::vespera::__validation::garde::Validate for U {
         ) -> ::vespera::__validation::garde::Path,
         __garde_report: &mut ::vespera::__validation::garde::Report,
     ) {
-        ::vespera::__validation::field(
-            __garde_report,
-            __garde_path,
-            "n",
-            ::vespera::__validation::garde::rules::range::apply(
-                &self.n,
-                (
-                    ::std::option::Option::None,
-                    ::std::option::Option::Some(10000000000000000000u64),
-                ),
-            ),
-        );
+        ::vespera::__validation::rules(__garde_report, __garde_path)
+            .maximum("n", &self.n, 10000000000000000000u64);
     }
 }

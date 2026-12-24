@@ -12,35 +12,26 @@ impl ::vespera::__validation::garde::Validate for User {
         ) -> ::vespera::__validation::garde::Path,
         __garde_report: &mut ::vespera::__validation::garde::Report,
     ) {
-        {
-            static __VESPERA_PATTERN: ::vespera::__validation::Pattern = ::vespera::__validation::Pattern::new(
-                "^[a-z]+$",
-            );
-            ::vespera::__validation::field(
-                __garde_report,
-                __garde_path,
+        ::vespera::__validation::rules(__garde_report, __garde_path)
+            .pattern(
                 "first_name",
-                ::vespera::__validation::garde::rules::pattern::apply(
-                    &self.first_name,
-                    (&__VESPERA_PATTERN,),
-                ),
+                &self.first_name,
+                {
+                    static __VESPERA_PATTERN: ::vespera::__validation::Pattern = ::vespera::__validation::Pattern::new(
+                        "^[a-z]+$",
+                    );
+                    &__VESPERA_PATTERN
+                },
+            )
+            .pattern(
+                "type",
+                &self.r#type,
+                {
+                    static __VESPERA_PATTERN: ::vespera::__validation::Pattern = ::vespera::__validation::Pattern::new(
+                        "^[0-9]+$",
+                    );
+                    &__VESPERA_PATTERN
+                },
             );
-        }
-        if let ::std::option::Option::Some(__garde_value) = &self.r#type {
-            {
-                static __VESPERA_PATTERN: ::vespera::__validation::Pattern = ::vespera::__validation::Pattern::new(
-                    "^[0-9]+$",
-                );
-                ::vespera::__validation::field(
-                    __garde_report,
-                    __garde_path,
-                    "type",
-                    ::vespera::__validation::garde::rules::pattern::apply(
-                        __garde_value,
-                        (&__VESPERA_PATTERN,),
-                    ),
-                );
-            }
-        }
     }
 }

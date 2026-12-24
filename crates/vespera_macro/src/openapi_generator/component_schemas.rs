@@ -665,7 +665,9 @@ pub(super) fn parse_component_schemas(
             }
             Some(schema)
         };
-        let mut built = Vec::with_capacity(2);
+        // Room for what there is: the views of every type wait here for the last worker, and
+        // one is most of a kilobyte before its properties.
+        let mut built = Vec::with_capacity(1);
         if views == Views::Both {
             let Some(schema) = with_own_instances(|| build_view(SerdeSide::Serialize)) else {
                 return Ok(None);
@@ -678,6 +680,7 @@ pub(super) fn parse_component_schemas(
                 request_view::with_request_view(|| build_view(SerdeSide::Deserialize))
             })
         {
+            built.reserve_exact(1);
             built.push((input_name, input));
         }
         Ok(Some(built))

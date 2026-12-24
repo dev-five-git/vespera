@@ -86,7 +86,7 @@ pub(super) fn inverted_length(
     })
 }
 
-/// The `f32` a float field's bound takes in the emitted validator (`float_some`):
+/// The `f32` a float field's bound takes in the emitted validator (`float_bound`):
 /// the nearest `f32` when its shortest decimal is the written bound (`0.1` stays
 /// `0.1f32`), else that nearest value stepped INWARD, for it may lie past a bound no
 /// `f32` holds (`16777217.0` rounds to `16777216.0`, which would admit a value the
