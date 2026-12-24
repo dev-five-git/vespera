@@ -433,8 +433,8 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
     scope
 }
 
-/// `module_path` (`crate::a::b` or `a::b`) written from the crate root, one key per module; `None` for a path that
-/// names no module of the crate.
+/// `module_path` (`crate::a::b` or `a::b`) written from the crate root, one key per
+/// module; `None` for a path that names no module of the crate.
 fn from_crate_root(module_path: &[String]) -> Option<std::borrow::Cow<'_, [String]>> {
     let segments = crate_relative(module_path)?;
     Some(if segments.len() < module_path.len() {
@@ -458,7 +458,8 @@ pub fn dto_input(module_path: &[String], name: &str) -> Option<String> {
 }
 
 /// The target of the `type name = ..;` alias of the module at `module`
-/// (`crate::a::b` or `a::b`), read off its cached scope. `None` when the module cannot be found or declares no such alias.
+/// (`crate::a::b` or `a::b`), read off its cached scope. `None` when the module cannot
+/// be found or declares no such alias.
 pub fn type_alias(module: &[String], name: &str) -> Option<AliasTarget> {
     let scope = module_scope(&from_crate_root(module)?)?;
     scope.names().type_aliases.get(name).cloned()
