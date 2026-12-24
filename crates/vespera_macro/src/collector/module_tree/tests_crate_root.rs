@@ -303,8 +303,8 @@ fn a_root_given_relative_to_the_working_directory_is_walked() {
 )]
 #[case::under_another_name_below_a_module(
     "api/mod.rs",
-    "pub mod inner { #[path = \"../v1/mod.rs\"] pub mod first; }",
-    "api/v1",
+    "pub mod inner { #[path = \"v1/mod.rs\"] pub mod first; }",
+    "api/inner/v1",
     Some("api::inner::first")
 )]
 #[case::not_loaded("lib.rs", "", "routes", None)]
@@ -318,8 +318,8 @@ fn a_root_given_relative_to_the_working_directory_is_walked() {
 #[case::binary_of_one_file("bin/server.rs", "mod routes;", "bin/routes", Some("routes"))]
 #[case::binary_under_another_name(
     "bin/server/main.rs",
-    "mod v1 { #[path = \"../routes/mod.rs\"] pub mod api; }",
-    "bin/server/routes",
+    "mod v1 { #[path = \"routes/mod.rs\"] pub mod api; }",
+    "bin/server/v1/routes",
     Some("v1::api")
 )]
 #[case::binary_with_modules_named_like_the_folder(
