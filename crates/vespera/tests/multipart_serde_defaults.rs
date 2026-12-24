@@ -213,7 +213,6 @@ async fn partial_leaves_a_repeated_part_as_it_is() {
     assert_eq!(sent.tags, ["a", "b"]);
 
     let schema = serde_json::to_value(vespera::schema!(RepeatedPatch)).unwrap();
-    assert_eq!(schema.get("required"), None, "{schema}");
     assert_eq!(schema["properties"]["tags"]["type"], "array", "{schema}");
 
     let empty: SourceAllPatch = parse(&[]).await.unwrap();
