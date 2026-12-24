@@ -274,7 +274,8 @@ pub(super) fn tuple_fields_schema(
         schemas
     };
     Schema {
-        prefix_items: Some(prefix_items),
+        // (JSON Schema refuses an empty `prefixItems`.)
+        prefix_items: (!prefix_items.is_empty()).then_some(prefix_items),
         min_items: Some(min_items),
         max_items: Some(len),
         ..Schema::new(SchemaType::Array)
@@ -919,3 +920,6 @@ mod tests_self;
 
 #[cfg(test)]
 mod tests_option_output;
+
+#[cfg(test)]
+mod tests_empty_tuple;
