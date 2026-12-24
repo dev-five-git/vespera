@@ -269,6 +269,15 @@ pub async fn async_in_flight() -> String {
     vespera::jni::async_in_flight().to_string()
 }
 
+/// Whose thread runs the handler: `worker` for one of the shared Tokio
+/// runtime, `host` for one of the JVM (Rust knows no name of those), as with
+/// the proxies' synchronous modes and `vespera.bridge.reactive-poll-first`.
+#[allow(clippy::unused_async)]
+#[vespera::route(get, path = "/thread", tags = ["diag"])]
+pub async fn thread() -> &'static str {
+    std::thread::current().name().map_or("host", |_| "worker")
+}
+
 /// Reads the whole request body, then panics — BEFORE any response header
 /// exists.  Paired with a large `POST` the Spring proxy's smart resolver
 /// routes it through bidirectional streaming (`dispatchFullStreamingWithHeader`),
@@ -350,6 +359,14 @@ mod tests {
 
         assert_eq!(count(&key), 1);
         assert_eq!(count(&format!("{key}:dropped")), 0);
+    }
+
+    /// Every thread that Rust starts for a runtime or a test has a name.
+    #[tokio::test]
+    async fn thread_tells_a_named_thread_from_one_of_a_host() {
+        assert_eq!(thread().await, "worker");
+        let unnamed = std::thread::spawn(|| futures_util::FutureExt::now_or_never(thread()));
+        assert_eq!(unnamed.join().unwrap(), Some("host"));
     }
 
     /// The drip response is declared `text/plain`, as its doc says.
