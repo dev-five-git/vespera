@@ -179,6 +179,7 @@ impl Seen {
 /// JSON reader over checked text.  `pos` only ever stops on an ASCII byte, at
 /// the end, or inside a string it is about to reject, so a string's range is
 /// always a valid slice of `text`.
+#[derive(Clone, Copy)]
 pub(super) struct Parser<'a> {
     text: &'a str,
     pos: usize,
@@ -219,7 +220,7 @@ impl<'a> Parser<'a> {
                     }
                     "headers" => {
                         seen.first(Seen::HEADERS, "duplicate field `headers`")?;
-                        self.read_headers(&mut out.headers)?;
+                        self.pos = self.read_headers(&mut out.headers)?;
                     }
                     "app" => {
                         seen.first(Seen::APP, "duplicate field `app`")?;
@@ -258,11 +259,15 @@ impl<'a> Parser<'a> {
     /// Parse a JSON object of `string -> string` into the flat list of
     /// `(name, value)` pairs.  Repeated names are preserved (matching the
     /// previous `de_cow_pairs` `Vec` behaviour — no dedup).
-    fn read_headers(&mut self, out: &mut HeaderPairs<'a>) -> Result<(), Rejected> {
+    ///
+    /// Works on a copy of the parser and returns the position behind the
+    /// object: as no call in the loop is given a reference to that copy, its
+    /// position stays in a register (1 % of a dispatch with 16 headers).
+    fn read_headers(mut self, out: &mut HeaderPairs<'a>) -> Result<usize, Rejected> {
         self.expect(b'{', "expected '{'")?;
         if self.eat(b'}') {
             // Empty object (the common headerless request).
-            return Ok(());
+            return Ok(self.pos);
         }
         out.set_source(self.text);
         loop {
@@ -274,7 +279,7 @@ impl<'a> Parser<'a> {
             }
             out.push(name, value);
             if self.closes(b'}', "expected ',' or '}' in headers object")? {
-                return Ok(());
+                return Ok(self.pos);
             }
         }
     }
@@ -290,9 +295,25 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             return Ok(span);
         }
-        out.decode(self.text.len() - start, |buf| {
+        let (span, end) = self.read_escaped_header_string(start, out)?;
+        self.pos = end;
+        Ok(span)
+    }
+
+    /// The string of the `headers` object that starts at `start` and whose
+    /// first escape the parser stands on, and the position behind it (see
+    /// [`Self::read_headers`]).
+    #[cold]
+    #[inline(never)]
+    fn read_escaped_header_string(
+        mut self,
+        start: usize,
+        out: &mut HeaderPairs<'a>,
+    ) -> Result<(Span, usize), Rejected> {
+        let span = out.decode(self.text.len() - start, |buf| {
             self.decode_string(start, buf)
-        })
+        })?;
+        Ok((span, self.pos))
     }
 
     /// Parse `app` / `remote_addr` / `scheme`: a JSON string (borrow/owned) or `null` (`None`),

@@ -232,9 +232,9 @@ fn wire_headers_cost_what_they_must() {
         }
     }
 
-    // All escaped strings of a request header share one buffer; a header value
-    // that is no slice of the input (nor a prebuilt one, as `"Windows"` is)
-    // then needs a copy of its own.
+    // The escaped strings of a request header are decoded into memory the
+    // thread keeps; a header value that is no slice of the input (nor a
+    // prebuilt one, as `"Windows"` is) then needs a copy of its own.
     let plain = r#""host":"a","accept":"*/*","x-1":"1","x-2":"2","x-3":"3","x-4":"4""#;
     let base = cost(|| dispatch(&get_wire("/ping", plain)));
     for escaped in 1..=4 {
@@ -243,7 +243,7 @@ fn wire_headers_cost_what_they_must() {
             headers = headers.replace(&format!(r#""{i}""#), r#""\"Haiku\"""#);
         }
         let got = cost(|| dispatch(&get_wire("/ping", &headers)));
-        assert_eq!(got.0, base.0 + 1 + escaped, "{escaped} escaped values");
+        assert_eq!(got.0, base.0 + escaped, "{escaped} escaped values");
     }
 
     // An error response is one allocation of its final size.

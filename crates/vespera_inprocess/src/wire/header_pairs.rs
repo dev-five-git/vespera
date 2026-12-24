@@ -4,14 +4,15 @@
 //! A pair is four `u32` offsets (16 bytes), so the list costs no allocation
 //! for a browser request behind a couple of proxies and nothing to drop.  A
 //! string with a JSON escape cannot be a range of the input: all of a
-//! request's escaped strings are decoded into one shared buffer instead (a
-//! Chrome request carries two or three: `sec-ch-ua`, `sec-ch-ua-platform`,
-//! `if-none-match`).
+//! request's escaped strings are decoded into one shared buffer instead, which
+//! the thread keeps for its next request (a Chrome request carries two or
+//! three: `sec-ch-ua`, `sec-ch-ua-platform`, `if-none-match`).
 //!
 //! The parsed wire header lives only in the synchronous request prelude (it is
 //! dropped before the router is awaited, see `prepare_owned_request`), so the
 //! inline slots never grow a dispatch future.
 
+use std::cell::Cell;
 use std::fmt;
 
 /// Number of header pairs stored inline: a browser request (`host`,
@@ -23,6 +24,15 @@ pub const INLINE_HEADERS: usize = 32;
 /// First capacity of the buffer the decoded strings share, unless less of the
 /// header is left to read.
 const DECODED_RESERVE: usize = 1024;
+
+/// The most memory a thread keeps for the decoded strings of its next request.
+const KEPT_DECODED_BYTES: usize = 8 * 1024;
+
+thread_local! {
+    /// What the last request of this thread decoded its strings into, for the
+    /// next one that has any.
+    static DECODED_STRINGS: Cell<String> = const { Cell::new(String::new()) };
+}
 
 /// Set in [`Span::start`] when the span indexes the decoded strings.
 const DECODED: u32 = 1 << 31;
@@ -82,6 +92,26 @@ pub struct HeaderPairs<'a> {
     len: usize,
 }
 
+impl Drop for HeaderPairs<'_> {
+    fn drop(&mut self) {
+        if self.decoded.capacity() != 0 {
+            keep_buffer(&mut self.decoded);
+        }
+    }
+}
+
+/// The request holds copies of its decoded strings, so their buffer is free for
+/// the next one.  A call: most requests have none.
+#[cold]
+#[inline(never)]
+fn keep_buffer(decoded: &mut String) {
+    if decoded.capacity() <= KEPT_DECODED_BYTES {
+        let mut buffer = std::mem::take(decoded);
+        buffer.clear();
+        let _ = DECODED_STRINGS.try_with(|kept| kept.set(buffer));
+    }
+}
+
 impl fmt::Debug for HeaderPairs<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -119,13 +149,15 @@ impl<'a> HeaderPairs<'a> {
     /// Decode one escaped string with `decode`, which appends to the buffer
     /// it is given, and return its span.  `remaining` is how much of the
     /// header JSON is left: a decoded string is never longer than its JSON
-    /// text, so one reservation covers every escaped string of a usual header.
+    /// text, so one reservation covers every escaped string of a usual header
+    /// (none, once the thread has a buffer).
     pub fn decode<E>(
         &mut self,
         remaining: usize,
         decode: impl FnOnce(&mut String) -> Result<(), E>,
     ) -> Result<Span, E> {
         if self.decoded.capacity() == 0 {
+            self.decoded = DECODED_STRINGS.try_with(Cell::take).unwrap_or_default();
             self.decoded.reserve(remaining.min(DECODED_RESERVE));
         }
         let start = self.decoded.len();
@@ -220,6 +252,26 @@ mod tests {
     fn a_pair_is_sixteen_bytes() {
         assert_eq!(size_of::<Pair>(), 16);
         assert!(size_of::<HeaderPairs<'_>>() <= 16 * INLINE_HEADERS + 80);
+    }
+
+    /// The next list decodes into the buffer of the last one, over what that
+    /// left there, unless the buffer is too large to be kept.
+    #[rstest::rstest]
+    #[case::usual(2000, true)]
+    #[case::large(KEPT_DECODED_BYTES + 1, false)]
+    fn the_decode_buffer_is_kept_for_the_next_list(#[case] len: usize, #[case] kept: bool) {
+        let list_of = |text: &str| {
+            let mut list = HeaderPairs::default();
+            let span = list
+                .decode(text.len(), |buf| write!(buf, "{text}"))
+                .unwrap();
+            list.push(span, span);
+            assert_eq!(list.iter().collect::<Vec<_>>(), [(text, text)]);
+            list
+        };
+        let capacity = list_of(&"x".repeat(len)).decoded.capacity();
+        assert!(capacity >= len);
+        assert_eq!(list_of("etag").decoded.capacity() == capacity, kept);
     }
 
     #[test]
