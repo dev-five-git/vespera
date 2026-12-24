@@ -66,12 +66,6 @@ fn app() -> Router {
 
 vespera_inprocess::ffi_app!(app);
 
-/// Reallocations per response of the C ABI: its buffer has room to spare,
-/// which is given back when it becomes the `Box<[u8]>` the host frees.  `0`
-/// once dispatch builds a response in a buffer of its exact size: an exact
-/// one is handed over as it is (unit test in `ffi.rs`).
-const SHRINKS: usize = 1;
-
 /// `(allocations, reallocations)` of `runs` runs of `op` on this thread, after
 /// as many to warm up what is kept between them.
 fn count(runs: usize, mut op: impl FnMut()) -> (usize, usize) {
@@ -147,7 +141,9 @@ fn the_host_entry_points_stay_within_their_allocation_budget() {
             }
             assert!(out_len > body);
         });
-        assert_eq!(reallocs, 20 * SHRINKS, "vespera_dispatch, {body} bytes");
+        // The response is built in a buffer of its exact size, which becomes the
+        // `Box<[u8]>` the host frees as it is.
+        assert_eq!(reallocs, 0, "vespera_dispatch, {body} bytes");
 
         let (sender, responses) = mpsc::sync_channel::<usize>(1);
         let user_data = Box::into_raw(Box::new(sender)).cast::<c_void>();
@@ -165,6 +161,6 @@ fn the_host_entry_points_stay_within_their_allocation_budget() {
             let len = responses.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(len > body);
         });
-        assert_eq!(reallocs, 20 * SHRINKS, "async, {body} bytes");
+        assert_eq!(reallocs, 0, "async, {body} bytes");
     }
 }
