@@ -6,8 +6,9 @@
 //! site's span): the inline `mod` chains of a file and the index of its modules
 //! (`module_scope`: what the module tree, the scopes and the struct lookups
 //! read), its functions for `#[cron]` / `#[route]` placement
-//! (`cron_impl`), its test-gated items (`collector::test_scope`) and the
-//! handler names several of its modules declare (`route_impl`). A request for
+//! (`cron_impl`), its test-gated items (`collector::test_scope`), the
+//! handler names several of its modules declare (`route_impl`) and what it
+//! imports and declares around a derive (`schema_assertions`). A request for
 //! any of them builds every facet from one parse and keeps them together: the
 //! parse is the cost (10 to 20 ms for a 60 KiB route file in a debug build, the
 //! profile proc macros run in), the walks over the parsed file are cheap next
@@ -43,6 +44,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use crate::collector::test_scope::GatedItems;
 use crate::cron_impl::FnIndex;
 use crate::route_impl::AmbiguousHandlers;
+use crate::schema_assertions::UseCollector;
 use crate::schema_macro::cfg_eval::feature_set;
 use crate::schema_macro::module_scope::FileLines;
 
@@ -53,6 +55,7 @@ pub struct Facets {
     fns: Arc<FnIndex>,
     gated: Arc<GatedItems>,
     handlers: Arc<AmbiguousHandlers>,
+    bindings: Arc<UseCollector>,
 }
 
 impl Facets {
@@ -64,6 +67,7 @@ impl Facets {
             fns: Arc::new(FnIndex::of(file)),
             gated: Arc::new(GatedItems::of(file)),
             handlers: Arc::new(AmbiguousHandlers::of(file)),
+            bindings: Arc::new(UseCollector::of(file)),
         }
     }
 }
@@ -105,6 +109,12 @@ impl Facet for GatedItems {
 impl Facet for AmbiguousHandlers {
     fn of(facets: &Facets) -> &Arc<Self> {
         &facets.handlers
+    }
+}
+
+impl Facet for UseCollector {
+    fn of(facets: &Facets) -> &Arc<Self> {
+        &facets.bindings
     }
 }
 
@@ -215,6 +225,7 @@ mod tests {
         assert!(facet::<GatedItems>(&file).is_some());
         assert!(facet::<FileLines>(&file).is_some());
         assert!(facet::<AmbiguousHandlers>(&file).is_some());
+        assert!(facet::<UseCollector>(&file).is_some());
         assert_eq!(facet_parses() - before, 1, "one parse");
 
         let bad = temp.path().join("bad.rs");

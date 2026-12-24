@@ -67,7 +67,7 @@ use map_leaf::{
     BareNames, InheritedName, ScopeFacts, inherited_errors, is_serde_json_map_leaf,
     named_by_the_file, std_aliases, through_crate_alias, unshadowed,
 };
-pub use map_leaf::{ItemSite, call_site_path, with_declaring_item};
+pub use map_leaf::{ItemSite, UseCollector, call_site_path, with_declaring_item};
 
 /// Emit BOTH the marker-trait impl AND the per-field leaf-type
 /// assertions for `input` — the single entry point called from
@@ -414,11 +414,7 @@ impl<'s> Leaves<'s> {
             Type::Array(inner) => self.walk(&inner.elem),
             Type::Paren(inner) => self.walk(&inner.elem),
             Type::Group(inner) => self.walk(&inner.elem),
-            Type::Tuple(tuple) => {
-                for elem in &tuple.elems {
-                    self.walk(elem);
-                }
-            }
+            Type::Tuple(tuple) => tuple.elems.iter().for_each(|elem| self.walk(elem)),
             _ => {}
         }
     }

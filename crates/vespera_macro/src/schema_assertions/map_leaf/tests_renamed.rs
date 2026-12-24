@@ -3,7 +3,7 @@
 //! same innermost-first rule as the bare `Map` / `JsonValue`, and a name a `#[cfg]` leaves
 //! undecided is left as written (it keeps its assertion, see `site::bare_targets`).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::DeriveSite;
 use super::inherited::scopes_inherited;
@@ -181,7 +181,7 @@ fn the_facts_of_a_place_are_worked_out_once() {
     let collector = collect(src);
     let facts = |name: &str| collector.facts_of(&DeriveSite::named(name));
     let page = facts("Page");
-    assert!(Rc::ptr_eq(&page, &facts("Page")));
+    assert!(Arc::ptr_eq(&page, &facts("Page")));
     let names: Vec<&str> = page
         .inherited
         .iter()
@@ -191,13 +191,13 @@ fn the_facts_of_a_place_are_worked_out_once() {
     assert!(page.aliases.is_empty() && page.targets.is_empty());
     // Two derives of one module share an answer, and it is not the inner module's.
     let outer = facts("Outer");
-    assert!(Rc::ptr_eq(&outer, &facts("Other")));
+    assert!(Arc::ptr_eq(&outer, &facts("Other")));
     assert!(outer.inherited.is_empty());
     let alias = ("Map".to_owned(), "std::collections::BTreeMap".to_owned());
     assert_eq!(outer.aliases, std::slice::from_ref(&alias));
     // A macro's derive: every binding of the file, no inherited name.
     let elsewhere = facts("Missing");
-    assert!(Rc::ptr_eq(&elsewhere, &facts("AlsoMissing")));
+    assert!(Arc::ptr_eq(&elsewhere, &facts("AlsoMissing")));
     assert_eq!(elsewhere.aliases, [alias]);
     assert!(elsewhere.inherited.is_empty() && elsewhere.targets.is_empty());
 }

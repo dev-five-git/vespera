@@ -695,9 +695,7 @@ fn empty_integer_range(
     exact: &ExactBounds,
 ) -> Option<String> {
     let kind = kind.filter(|kind| integer_range(kind).is_some())?;
-    let (Some(minimum), Some(maximum)) = (minimum, maximum) else {
-        return None;
-    };
+    let (minimum, maximum) = minimum.zip(maximum)?;
     let whole = |value: f64| ExactInt {
         negative: value < 0.0,
         magnitude: value.abs() as u128,

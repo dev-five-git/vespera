@@ -4,21 +4,20 @@
 //! Every `#[derive(Schema)]` asks its source file the same questions: which crate aliases
 //! apply, which bare names are serde_json's, which names an ancestor's glob brings in, and
 //! which derives rustc did not show it. The answers depend on the file and on the scope the
-//! item is declared in, so a file keeps them per scope ([`ScopeFacts`], for as long as its
-//! bindings are kept, see `collector_memo`), and a derive looks its item up once
-//! ([`ItemSite`]) for all of its steps.
+//! item is declared in, so a file keeps them per scope ([`ScopeFacts`], with its bindings),
+//! and a derive looks its item up once ([`ItemSite`]) for all of its steps.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use proc_macro2::LineColumn;
 
+use super::collector_memo::collector_at;
 use super::inherited::{InheritedName, scopes_inherited};
 use super::use_tree::chain;
-use super::{BareNames, Binding, DeriveSite, PathRewriter, UseCollector, memoized_collector};
+use super::{BareNames, Binding, DeriveSite, PathRewriter, UseCollector};
 use crate::parser::strip_raw_prefix_owned;
 use crate::schema_impl::serde_repr::Declaration;
 
@@ -38,7 +37,7 @@ pub(in crate::schema_assertions) struct ScopeFacts {
     scopes: Option<Vec<Vec<String>>>,
     /// The names bound or declared in them (see [`ItemSite::leaves_unbound`]), read on the
     /// first ask: `None` when a glob may bind any name, or the scopes are not known.
-    bound: OnceCell<Option<HashSet<String>>>,
+    bound: OnceLock<Option<HashSet<String>>>,
 }
 
 impl ScopeFacts {
@@ -59,7 +58,7 @@ impl ScopeFacts {
             }),
             inherited,
             scopes,
-            bound: OnceCell::new(),
+            bound: OnceLock::new(),
         }
     }
 }
@@ -102,9 +101,9 @@ pub(super) fn bare_targets(
 #[derive(Default)]
 pub(super) struct ScopeMemo {
     /// The facts of an item the file does not declare.
-    file_wide: OnceCell<Rc<ScopeFacts>>,
+    file_wide: OnceLock<Arc<ScopeFacts>>,
     /// The facts per scope an item is declared in.
-    scopes: RefCell<HashMap<Vec<String>, Rc<ScopeFacts>>>,
+    scopes: Mutex<HashMap<Vec<String>, Arc<ScopeFacts>>>,
 }
 
 /// Where a file declares a derived item (see [`UseCollector::place_of`]).
@@ -146,23 +145,22 @@ impl UseCollector {
     }
 
     /// The facts of the derive `site`, read on the first ask of its place.
-    pub(super) fn facts_of(&self, site: &DeriveSite) -> Rc<ScopeFacts> {
+    pub(super) fn facts_of(&self, site: &DeriveSite) -> Arc<ScopeFacts> {
         match self.place_of(site) {
-            Place::Unknown => Rc::clone(
-                self.memo
-                    .file_wide
-                    .get_or_init(|| Rc::new(ScopeFacts::read(self, None))),
-            ),
-            Place::Ambiguous => Rc::default(),
+            Place::Unknown => {
+                let read = || Arc::new(ScopeFacts::read(self, None));
+                Arc::clone(self.memo.file_wide.get_or_init(read))
+            }
+            Place::Ambiguous => Arc::default(),
             Place::In(scope) => {
-                if let Some(facts) = self.memo.scopes.borrow().get(scope) {
-                    return Rc::clone(facts);
+                // A thread that panicked in here left the table as it was.
+                let kept = self.memo.scopes.lock();
+                let mut kept = kept.unwrap_or_else(PoisonError::into_inner);
+                if let Some(facts) = kept.get(scope) {
+                    return Arc::clone(facts);
                 }
-                let facts = Rc::new(ScopeFacts::read(self, Some(chain(scope))));
-                self.memo
-                    .scopes
-                    .borrow_mut()
-                    .insert(scope.to_vec(), Rc::clone(&facts));
+                let facts = Arc::new(ScopeFacts::read(self, Some(chain(scope))));
+                kept.insert(scope.to_vec(), Arc::clone(&facts));
                 facts
             }
         }
@@ -198,15 +196,15 @@ pub struct ItemSite {
     /// The position of the item's name, when the compiler reports one.
     position: Option<LineColumn>,
     /// The bindings and declarations of the file.
-    collector: Rc<UseCollector>,
+    collector: Arc<UseCollector>,
     /// The facts of the item's place in it.
-    pub(in crate::schema_assertions) facts: Rc<ScopeFacts>,
+    pub(in crate::schema_assertions) facts: Arc<ScopeFacts>,
 }
 
 impl ItemSite {
     /// The site of the item `name`, whose name stands at `position` of `file`.
     pub fn of(name: &str, position: Option<LineColumn>, file: &Path) -> Self {
-        let collector = memoized_collector(Some(file));
+        let collector = collector_at(Some(file));
         let facts = collector.facts_of(&DeriveSite {
             name: name.to_owned(),
             at: position,

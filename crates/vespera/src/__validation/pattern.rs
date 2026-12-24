@@ -122,11 +122,13 @@ mod tests {
         static FIRST: Pattern = Pattern::new(r"^shared-\d$");
         static SECOND: Pattern = Pattern::new(r"^shared-\d$");
         static OTHER: Pattern = Pattern::new(r"^other-\d$");
+        let local = Pattern::new(r"^shared-\d$");
         assert!(FIRST.regex.get().is_none(), "nothing asked yet");
         assert!(FIRST.is_match("shared-1") && !FIRST.is_match("shared-x"));
         assert!(SECOND.is_match("shared-2") && !SECOND.is_match("other-2"));
         assert!(OTHER.is_match("other-3") && !OTHER.is_match("shared-3"));
         assert!(std::ptr::eq(FIRST.regex(), SECOND.regex()));
+        assert!(std::ptr::eq(FIRST.regex(), local.regex()));
         assert!(!std::ptr::eq(FIRST.regex(), OTHER.regex()));
         // The text a failure names is the regex's own.
         assert_eq!(

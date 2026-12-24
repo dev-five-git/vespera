@@ -4,10 +4,9 @@
 use rstest::rstest;
 use syn::visit_mut::VisitMut;
 
-use super::test_support::{
-    bare_names_at, collect, crate_aliases_at, memoized_crate_aliases, name_the_files_items,
-};
+use super::test_support::{bare_names_at, collect, crate_aliases_at, name_the_files_items};
 use super::*;
+use crate::schema_macro::file_cache;
 
 fn parse_ty(src: &str) -> Type {
     syn::parse_str::<Type>(src).expect("valid type")
@@ -352,46 +351,26 @@ fn the_stored_text_keeps_a_generic_parameter_named_like_a_std_alias() {
     assert!(plain.contains("std::collections::HashMap"), "{plain}");
 }
 
-/// The memo answers a file's aliases from its path and mtime: a second
-/// call on the same file is a hit, another file is read on its own.
-#[test]
-fn memoized_crate_aliases_are_keyed_by_file() {
-    let dir = std::env::temp_dir();
-    let with_alias = dir.join(format!("vespera-memo-{}-a.rs", std::process::id()));
-    let without = dir.join(format!("vespera-memo-{}-b.rs", std::process::id()));
-    std::fs::write(&with_alias, "use vespera::serde_json as sj;\n").unwrap();
-    std::fs::write(&without, "use crate::game::Map;\n").unwrap();
-    let expected = vec![("sj".to_string(), "vespera::serde_json".to_string())];
-    assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
-    assert_eq!(memoized_crate_aliases(Some(&with_alias)), expected);
-    assert_eq!(memoized_crate_aliases(Some(&without)), Vec::new());
-    assert_eq!(memoized_crate_aliases(None), Vec::new());
-    std::fs::remove_file(&with_alias).unwrap();
-    std::fs::remove_file(&without).unwrap();
-}
-
 /// R80-MR4-L1: an edit that changes the length but restores the mtime (a
-/// coarse-timestamp filesystem, a `cp -p`) is not answered from the memo.
+/// coarse-timestamp filesystem, a `cp -p`) is seen by the next invocation, and each file
+/// is read on its own.
 #[test]
-fn memoized_crate_aliases_notice_an_edit_that_keeps_the_mtime() {
-    let path = std::env::temp_dir().join(format!("vespera-memo-{}-c.rs", std::process::id()));
+fn crate_aliases_notice_an_edit_that_keeps_the_mtime() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let (path, other) = (temp.path().join("a.rs"), temp.path().join("b.rs"));
     std::fs::write(&path, "use vespera::serde_json as sj;\n").unwrap();
+    std::fs::write(&other, "use crate::game::Map;\n").unwrap();
     let original = std::fs::metadata(&path).unwrap().modified().unwrap();
     file_cache::bump_epoch();
     let before = vec![("sj".to_string(), "vespera::serde_json".to_string())];
-    assert_eq!(memoized_crate_aliases(Some(&path)), before);
+    assert_eq!(crate_aliases_at(Some(&path)), before);
+    assert_eq!(crate_aliases_at(Some(&other)), Vec::new());
 
     std::fs::write(&path, "use vespera::serde_json as renamed;\n").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(original)
-        .unwrap();
+    crate::trust::test_support::set_mtime(&path, original);
     file_cache::bump_epoch();
     let after = vec![("renamed".to_string(), "vespera::serde_json".to_string())];
-    assert_eq!(memoized_crate_aliases(Some(&path)), after);
-    std::fs::remove_file(&path).unwrap();
+    assert_eq!(crate_aliases_at(Some(&path)), after);
 }
 
 /// A generic parameter named like an alias shadows it, and only that alias

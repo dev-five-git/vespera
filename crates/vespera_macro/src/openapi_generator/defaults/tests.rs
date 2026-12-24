@@ -206,19 +206,15 @@ fn process_default_functions_omits_a_cfg_twin_default() {
 #[test]
 fn extract_default_value_from_function_direct_expr() {
     let func = parse_fn("fn default_value() -> i32 { 42 }");
-    assert_eq!(
-        extract_default_value_from_function(&func.block),
-        Some(Value::Number(42.into()))
-    );
+    let value = extract_default_value_from_function(&func.block);
+    assert_eq!(value, Some(Value::Number(42.into())));
 }
 
 #[test]
 fn extract_default_value_from_function_explicit_return() {
     let func = parse_fn(r#"fn default_value() -> String { return "hello".to_string() }"#);
-    assert_eq!(
-        extract_default_value_from_function(&func.block),
-        Some(Value::String("hello".to_string()))
-    );
+    let value = extract_default_value_from_function(&func.block);
+    assert_eq!(value, Some(Value::String("hello".to_string())));
 }
 
 #[test]
@@ -305,12 +301,8 @@ fn extract_default_value_from_function_no_value() {
 #[case::macro_statement_may_return("fn d() -> u32 { bail_early!(flag); 3 }")]
 #[case::macro_expression_may_return("fn d() -> u32 { let _x = early!(flag); 3 }")]
 fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str) {
-    let func = parse_fn(src);
-    assert_eq!(
-        extract_default_value_from_function(&func.block),
-        None,
-        "{src}"
-    );
+    let value = extract_default_value_from_function(&parse_fn(src).block);
+    assert_eq!(value, None, "{src}");
 }
 
 #[rstest]
@@ -323,11 +315,8 @@ fn extract_default_value_from_function_rejects_non_tail_values(#[case] src: &str
     Value::Number(12_345_678_901_234_567_890_u64.into())
 )]
 fn extract_default_value_from_function_reads_the_tail(#[case] src: &str, #[case] expected: Value) {
-    let func = parse_fn(src);
-    assert_eq!(
-        extract_default_value_from_function(&func.block),
-        Some(expected)
-    );
+    let value = extract_default_value_from_function(&parse_fn(src).block);
+    assert_eq!(value, Some(expected));
 }
 
 // ---------- extract_schema_default_attr ----------

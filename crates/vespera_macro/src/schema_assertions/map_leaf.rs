@@ -10,8 +10,6 @@ use syn::Type;
 use syn::visit::Visit;
 
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
-#[cfg(test)]
-use crate::schema_macro::file_cache;
 use crate::schema_macro::is_crate_local_root;
 use use_tree::{crate_rooted, derives_schema, flatten_use_tree};
 
@@ -279,9 +277,10 @@ struct GatedName {
 const GLOB_NAME: &str = "*";
 
 /// Every binding of a file, with the path segments above it and the inline
-/// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top).
+/// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top): one of
+/// the file's `file_cache::facet`s.
 #[derive(Default)]
-struct UseCollector {
+pub struct UseCollector {
     /// The inline modules enclosing the item being visited, then the block
     /// markers (`{block 3}`) of the fn / const / static bodies it sits in: rustc
     /// scopes a block's items to that block (see [`Self::visit_block`]).
@@ -517,7 +516,6 @@ mod site;
 #[cfg(test)]
 mod test_support;
 mod use_tree;
-use collector_memo::memoized_collector;
 pub(super) use inherited::{InheritedName, inherited_errors};
 use rewrite::PathRewriter;
 pub(super) use rewrite::{named_by_the_file, std_aliases};

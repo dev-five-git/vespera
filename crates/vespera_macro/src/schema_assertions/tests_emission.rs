@@ -40,7 +40,7 @@ fn a_field_has_one_function_and_a_type_one_item(
 /// so an error about one shows the field and no other line; the rest is the derive's.
 #[test]
 fn an_assertion_points_at_the_field_of_its_leaf() {
-    let src = "struct S {\n    #[serde(default)]\n    pub a: Wire,\n    pub(crate) b: Other,\n    c: Third,\n}";
+    let src = "struct S {\n    #[serde(default)]\n    pub a: Wire,\n    pub(crate) b: Other,\n    c: Third,\n    pub d: Fourth,\n}";
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
     let emitted = emit_field_assertions(&input, &checked(&input), &ScopeFacts::default());
     let mut spans = Vec::new();
@@ -54,7 +54,12 @@ fn an_assertion_points_at_the_field_of_its_leaf() {
         found.dedup();
         found
     };
-    let fields = [((2, 4), (3, 15)), ((4, 4), (4, 23)), ((5, 4), (5, 12))];
+    let fields = [
+        ((2, 4), (3, 15)),
+        ((4, 4), (4, 23)),
+        ((5, 4), (5, 12)),
+        ((6, 4), (6, 17)),
+    ];
     assert_eq!(at("Schema"), fields);
     assert_eq!(at("__vespera_assert_schema"), fields);
     assert_eq!(at("Wire"), [((3, 11), (3, 15))]);
