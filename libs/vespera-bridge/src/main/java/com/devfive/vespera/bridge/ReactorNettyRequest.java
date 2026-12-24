@@ -103,12 +103,24 @@ final class ReactorNettyRequest {
     }
 
     /**
-     * Whether the connection (the stream, on HTTP/2) of {@code request} is closed; {@code false}
-     * when its server does not tell. The native request of reactor-netty is the exchange's
-     * {@link Disposable} connection.
+     * Whether the connection (the stream, on HTTP/2) of {@code request} is closed, or the server has
+     * answered the request itself; {@code false} when its server does not tell. The native request of
+     * reactor-netty is the exchange's {@link Disposable} connection.
      */
     static boolean connectionClosed(ServerHttpRequest request) {
         return nativeRequest(request) instanceof Disposable netty && netty.isDisposed();
+    }
+
+    /**
+     * Whether {@code failure} ended a body because its client took longer to send it than the server
+     * waits ({@code HttpServer.readTimeout}, {@code requestTimeout}).
+     */
+    static boolean timedOut(Throwable failure) {
+        return switch (failure.getClass().getName()) {
+            case "io.netty.handler.timeout.ReadTimeoutException",
+                    "reactor.netty.http.server.RequestTimeoutException" -> true;
+            default -> false;
+        };
     }
 
     /** The class of a request that refused to show a native one: it is asked once, each refusal is an exception. */

@@ -4,6 +4,8 @@ import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 import org.slf4j.MDC;
 import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.CoreSubscriber;
 import reactor.core.Exceptions;
@@ -293,6 +295,12 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     @Override
     public void bodyRead(ReactiveRequestBody read) {
         body = read;
+        if (!cancelled() && ReactorNettyRequest.connectionClosed(exchange.getRequest())) {
+            // A part of a body: reactor-netty has answered 400 to a chunk it cannot read, and ends
+            // the body as if that had been its last one. It does not cancel the exchange either.
+            overWithoutUs(HttpStatus.BAD_REQUEST.value());
+            return;
+        }
         if (!ReactiveRequestBody.consumedBodyCheckNeeded(exchange, read.length(), declared)) {
             arrived();
             return;
@@ -310,8 +318,53 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     public void bodyFailed(Throwable failed) {
         if (ReactiveFormBodySupport.multipartConsumed(exchange, failed)) {
             bodyRead(ReactiveRequestBody.EMPTY);
+        } else if (failed instanceof ResponseStatusException) {
+            fail(failed);
+        } else if (ReactorNettyRequest.timedOut(failed)) {
+            // At once: the server closes the connection next.
+            fail(new ResponseStatusException(HttpStatus.REQUEST_TIMEOUT, BODY_TIMED_OUT, failed));
+        } else {
+            failUnlessTheClientLeft(failed, 2);
+        }
+    }
+
+    /** Body of the {@code 408} for a request body that took longer than the server waits. */
+    static final String BODY_TIMED_OUT = "request body timed out";
+
+    /**
+     * The body failed: a failure of this server, which the client is told, or a client that left.
+     * reactor-netty tells the reader of the body first; it closes a connection that was reset after
+     * that, and then cancels the exchange ({@link #cancel} reports it) in a task of the event loop.
+     *
+     * @param turns the tasks of the event loop to wait for that
+     */
+    private void failUnlessTheClientLeft(Throwable failed, int turns) {
+        Executor loop = turns > 0 ? ReactorNettyRequest.eventLoop(exchange.getRequest()) : null;
+        if (loop != null) {
+            try {
+                loop.execute(() -> failUnlessTheClientLeft(failed, turns - 1));
+                return;
+            } catch (RejectedExecutionException stopped) {
+                // The server is stopping: nothing comes any more.
+            }
+        }
+        if (!cancelled() && ReactorNettyRequest.connectionClosed(exchange.getRequest())) {
+            overWithoutUs(VesperaReactiveProxyHandler.CLIENT_CLOSED_REQUEST);
         } else {
             fail(failed);
+        }
+    }
+
+    /** The exchange is over before the request was sent, and nobody cancelled this call: report {@code status}. */
+    private void overWithoutUs(int status) {
+        if (!STATE.compareAndSet(this, RUNNING, DECIDED)) {
+            return;
+        }
+        stopInputsAndStream();
+        try {
+            px.completeCancelled(status, out.panicked());
+        } finally {
+            end(null);
         }
     }
 
