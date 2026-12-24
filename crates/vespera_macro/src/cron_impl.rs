@@ -33,7 +33,9 @@ use proc_macro2::LineColumn;
 use crate::collector::FileScope;
 use crate::macro_storage::{CrateStorage, SourceIdentified};
 use crate::metadata::CronOptions;
-use crate::schema_macro::crate_layout::{call_site_file, item_position, place_at, place_of_call};
+use crate::schema_macro::crate_layout::{
+    call_site_file, item_position, place_at, place_of_call, tell_the_call,
+};
 use crate::schema_macro::file_cache;
 
 /// Metadata stored by `#[cron]` for later consumption by `vespera!()`.
@@ -643,7 +645,9 @@ pub fn process_cron_attribute(
         expression.into_iter().chain(item.clone()).collect()
     };
     let name = item_fn.sig.ident.span();
-    let told = place_at(name, rest);
+    let told = place_at(name, item_fn.sig.fn_token.span, rest);
+    // Only one the call names has something to tell.
+    tell_the_call();
     let file = call_site_file();
     let file_path = file.as_ref().map(|path| path.display().to_string());
     let at = item_position(name);

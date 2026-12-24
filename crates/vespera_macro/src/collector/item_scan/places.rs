@@ -21,26 +21,15 @@ struct Module {
     test_only: bool,
 }
 
-/// A type, a macro call or a `macro_rules!` of a file or of an inline module.
+/// A type or a macro call of a file or of an inline module.
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Spot {
-    kind: SpotKind,
-    /// Where the name of the type stands, or where the macro starts.
+    /// Where the name of the type stands, or where the call starts.
     start: Position,
-    /// Where the macro ends (its start, for a type).
+    /// Where the call ends (its start, for a type).
     end: Position,
     module: usize,
     test_only: bool,
-}
-
-/// What a [`Spot`] is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug))]
-pub(super) enum SpotKind {
-    Type,
-    MacroCall,
-    /// A `macro_rules!`: a token in it says nothing of where the macro is called.
-    MacroRules,
 }
 
 /// A fn of a file or of an inline module.
@@ -67,6 +56,9 @@ pub(in crate::collector) struct Places {
     spots: Vec<Spot>,
     /// In source order as well.
     functions: Vec<Function>,
+    /// Where each `macro_rules!` starts and ends, also one that is written in the call of
+    /// another macro (`cfg_if! { .. }`), in source order as well.
+    definitions: Vec<(Position, Position)>,
 }
 
 /// What [`Places::at`] knows about a position.
@@ -97,11 +89,13 @@ impl Places {
         })
     }
 
-    /// Whether `position` is in a `macro_rules!`.
+    /// Whether `position` is in a `macro_rules!`: a token there says nothing of where the
+    /// macro is called.
     pub(in crate::collector) fn in_macro_rules(&self, position: Position) -> bool {
-        let after = self.spots.partition_point(|spot| spot.start <= position);
-        let spot = self.spots[..after].last();
-        spot.is_some_and(|spot| spot.kind == SpotKind::MacroRules && position < spot.end)
+        let definitions = &self.definitions;
+        let after = definitions.partition_point(|(start, _)| *start <= position);
+        let last = definitions[..after].last();
+        last.is_some_and(|(_, end)| position < *end)
     }
 
     /// The inline modules whose braces' lines hold `line`, outermost first, as
@@ -250,6 +244,7 @@ impl<'a> Collect<'a> {
                 }],
                 spots: Vec::new(),
                 functions: Vec::new(),
+                definitions: Vec::new(),
             },
             names: Names::default(),
         }
@@ -277,16 +272,27 @@ impl<'a> Collect<'a> {
         self.module = outer;
     }
 
-    /// Notes the type or the macro at `span`.
-    pub(super) fn item(&mut self, attributes: &str, span: Range<usize>, kind: SpotKind) {
+    /// Notes the type (`is_type`) or the macro call at `span`, with the `macro_rules!` it
+    /// is or holds.
+    pub(super) fn item(
+        &mut self,
+        attributes: &str,
+        span: Range<usize>,
+        definitions: &[Range<usize>],
+        is_type: bool,
+    ) {
         let start = self.lines.position(span.start);
+        for definition in definitions {
+            let start = self.lines.position(definition.start);
+            let end = self.lines.position(definition.end);
+            self.places.definitions.push((start, end));
+        }
         let end = self.lines.position(span.end);
         self.places.spots.push(Spot {
-            kind,
             start,
             end,
             module: self.module,
-            test_only: test_only([attributes, ""], kind == SpotKind::Type),
+            test_only: test_only([attributes, ""], is_type),
         });
     }
 

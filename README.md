@@ -1433,7 +1433,7 @@ Only files under that folder are discovered. A `#[vespera::route]` function in a
 
 A binary of the package can have route files of its own: `vespera!(dir = "bin/server/routes")` in `src/bin/server/main.rs` serves `src/bin/server/routes/`.
 
-A handler may be written by a `macro_rules!` of another file, under a name of its own too (`crud!(User);` in `src/routes/users.rs`): it is a route of the file that calls the macro. What the call hands to the macro (a name, a path, a type) tells `vespera!` which file that is. A macro that is given nothing cannot write a route, and the build says so in a warning.
+A handler may be written by a `macro_rules!` of another file, under a name of its own too (`crud!(User);` in `src/routes/users.rs`): it is a route of the file that calls the macro. What the call hands to the macro (a name, a path, a type) tells `vespera!` which file that is. Match it as `ident`, `literal`, `ty` or `path`: the compiler does not say where a `tt` comes from that the macro writes twice or hands on to another macro. A macro that is given nothing cannot write a route, nor can one that is called in an inline `mod { .. }`, and the build says so in a warning.
 
 ### Merging Multiple Vespera Apps
 

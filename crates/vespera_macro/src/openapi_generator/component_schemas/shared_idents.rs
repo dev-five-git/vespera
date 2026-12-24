@@ -23,6 +23,9 @@
 //! and documented as any value. And so is the name of a `type` alias (`aliases`):
 //! it is replaced by the type the alias stands for.
 //!
+//! The documented type itself may be declared more than once, alike in several modules
+//! (`alike`): a use of any of them is a use of it.
+//!
 //! A use the scope cannot pin down (a macro-made import, a glob of another
 //! crate) stays as written and keeps the lookup by name: `Page` is then the
 //! schema of that name. When every `Page` is renamed there is no such schema,
@@ -41,12 +44,14 @@ use crate::metadata::{CollectedMetadata, StructMetadata};
 use crate::parser::schema::rewrite_attribute_types;
 use crate::parser::{ident_text, is_known_crate, is_known_type_name};
 use crate::route_impl::StoredRouteInfo;
+use crate::schema_macro::crate_layout::crate_layout;
 use crate::schema_macro::module_scope::{
-    Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, file_module, module_scope,
-    resolve_name, segment_ident, type_alias,
+    Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, module_scope, resolve_name,
+    segment_ident, type_alias,
 };
 
 mod aliases;
+mod alike;
 mod homonyms;
 
 pub use homonyms::next_path;
@@ -73,6 +78,9 @@ pub struct SharedIdents {
     /// What modules import such a name as, by module and name
     /// ([`aliases::imported`]).
     imported: HashMap<Vec<String>, HashMap<String, Vec<String>>>,
+    /// The other declarations of such a type, by their crate path, with the path the
+    /// documented one is registered under (`alike`).
+    alike: HashMap<String, Vec<String>>,
 }
 
 /// A documented type: its schema name, and the source identity it was stored with.
@@ -184,12 +192,14 @@ fn registered(meta: &StructMetadata) -> Option<(String, Declared)> {
 }
 
 /// The module the module tree gives the file of a source identity, its
-/// `#[path]` declarations included, and the inline `mod`s around its line.
+/// `#[path]` declarations included, and the inline `mod`s around its line. `None` for a
+/// file the crate does not load as a module.
 fn tree_module(identity: &str) -> Option<Vec<String>> {
     let (base, _) = identity.rsplit_once('@')?;
-    let mut module = file_module(Path::new(base.rsplit_once("::")?.0))?;
-    module.extend(rust_scope::inline_chain(identity)?);
-    Some(module)
+    let file = Path::new(base.rsplit_once("::")?.0);
+    let module = crate_layout()?.loaded_module_of(file)?;
+    let inline = rust_scope::inline_chain(identity)?;
+    Some(module.iter().cloned().chain(inline).collect())
 }
 
 impl SharedIdents {
@@ -328,6 +338,7 @@ impl SharedIdents {
         }
         shared.imported = aliases::imported(&scopes, &aliases.names);
         shared.aliases = aliases.names;
+        shared.find_alike(&structs);
         shared
     }
 
@@ -403,9 +414,13 @@ impl SharedIdents {
     fn meaning(&self, segments: &[String], module: &[String]) -> Meaning {
         let Some(mut path) = self.in_scope(segments, module) else {
             let here = [module, segments].concat();
-            let written = self.paths.get(&here.join("::"));
-            let written = written.filter(|declared| !declared.twice);
-            return written.map_or(Meaning::Open, |_| Meaning::Declaration(here));
+            let declared = |path: &[String]| self.paths.get(&path.join("::"));
+            let written = match declared(&here) {
+                Some(_) => Some(here),
+                None => self.declared_at(&here),
+            };
+            let written = written.filter(|path| declared(path).is_some_and(|it| !it.twice));
+            return written.map_or(Meaning::Open, Meaning::Declaration);
         };
         let shared = segments.last().is_some_and(|name| self.shares(name));
         let mut seen = HashSet::new();
@@ -457,8 +472,12 @@ impl SharedIdents {
 
     /// The registered path of the documented type the module tree finds at
     /// `path`, when that is another one: the type of a file a `#[path]` loads is
-    /// registered by the file's place on disk.
+    /// registered by the file's place on disk, and of the types several modules
+    /// declare alike one is.
     fn declared_at(&self, path: &[String]) -> Option<Vec<String>> {
+        if let Some(documented) = self.alike.get(&path.join("::")) {
+            return Some(documented.clone());
+        }
         let (name, owner) = path.split_last()?;
         let here = self.paths.iter().filter(|(registered, declared)| {
             registered.rsplit("::").next() == Some(name.as_str())
@@ -613,7 +632,10 @@ impl SharedIdents {
             syn::Item::Enum(item) => item.generics.clone(),
             _ => return (None, None),
         };
-        let module = declaring_module(meta).unwrap_or_default();
+        // Its names are those of its module, which a `#[path]` may load from anywhere.
+        let module = meta.source_identity.as_deref().and_then(tree_module);
+        let module = module.or_else(|| declaring_module(meta));
+        let module = module.unwrap_or_default();
         let mut rewrite = Qualify::new(self, &module, &generics);
         // Its own ident is the type itself, wherever it is declared.
         rewrite.own = Some(declared_ident(meta));

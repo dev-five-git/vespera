@@ -210,6 +210,8 @@ pub struct SchemaTypeInput {
 #[derive(Clone, Debug, Default)]
 pub struct ParamSpans {
     fields: Vec<(&'static str, String, proc_macro2::Span)>,
+    /// That of the `from`.
+    pub from: Option<proc_macro2::Span>,
 }
 
 /// A source field name as the macro reads it: `r#type` names the field
@@ -355,7 +357,10 @@ impl Parse for SchemaTypeInput {
         let mut rename_all = None;
         let mut multipart = false;
         let mut omit_default = false;
-        let mut spans = ParamSpans::default();
+        let mut spans = ParamSpans {
+            from: Some(from_ident.span()),
+            ..ParamSpans::default()
+        };
         // Reject a repeated parameter (e.g. `pick = .., pick = ..` or a bare
         // `partial, partial`) with a spanned error instead of letting the
         // later value silently overwrite the earlier one.

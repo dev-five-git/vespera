@@ -497,6 +497,15 @@ pub fn process_derive_schema(input: &syn::DeriveInput) -> (Option<StructMetadata
     derive_schema(input.clone())
 }
 
+/// The `struct`, `enum` or `union` of the item (`crate_layout::place_at`).
+pub fn keyword(input: &syn::DeriveInput) -> proc_macro2::Span {
+    match &input.data {
+        syn::Data::Struct(data) => data.struct_token.span,
+        syn::Data::Enum(data) => data.enum_token.span,
+        syn::Data::Union(data) => data.union_token.span,
+    }
+}
+
 /// [`derive_schema`] without the hidden rule functions, the first refusal as an error; and
 /// whether the items name something deprecated.
 fn derive_schema_items(
@@ -553,6 +562,10 @@ fn derive_schema_items(
         .map_or_else(ItemSite::default, |file| {
             ItemSite::of(&ident, ident_position(&input.ident), file)
         });
+    if !site.is_declared() {
+        // A macro writes it: the others of the call stand where its name does.
+        crate::schema_macro::crate_layout::tell_the_call();
+    }
     // Extract default values from serde(default = "fn_name") attributes at derive time.
     let defaulted = defaulted_fields(&input, &checked);
     let mut field_defaults = BTreeMap::new();

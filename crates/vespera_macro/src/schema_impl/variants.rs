@@ -131,6 +131,22 @@ pub fn in_module(name: &str, module: &[String]) -> Option<StructMetadata> {
     (!super::stale::left_its_module(&found)).then_some(found)
 }
 
+/// Every item [`in_module`] answers with, of any name and module: those that share their
+/// schema with the one of another module, the one the storage has included. None in the
+/// usual crate.
+pub fn all() -> Vec<StructMetadata> {
+    let variants = VARIANTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let names = variants.get(&super::current_crate_key());
+    let items = names.into_iter().flat_map(HashMap::values).flatten();
+    let mut items: Vec<StructMetadata> = items.map(|(_, metadata)| metadata.clone()).collect();
+    drop(variants);
+    items.retain(|item| !super::stale::left_its_module(item));
+    items.sort_by(|a, b| a.source_identity.cmp(&b.source_identity));
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

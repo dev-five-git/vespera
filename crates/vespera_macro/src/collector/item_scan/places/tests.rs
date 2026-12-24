@@ -7,7 +7,8 @@ use super::*;
 use crate::collector::test_scope::GatedItems;
 
 /// A token of a `macro_rules!` tells nothing of where the macro is called; the
-/// arguments of a call and whatever else stands in the file do.
+/// arguments of a call and whatever else stands in the file do. The macro may be
+/// written in the call of another one.
 #[rstest]
 #[case::the_body("struct Made", 0, true)]
 #[case::another_macro_in_the_body("inner_macro", 0, true)]
@@ -17,6 +18,11 @@ use crate::collector::test_scope::GatedItems;
 #[case::a_type("struct Plain", 0, false)]
 #[case::in_a_module("struct Deep", 0, true)]
 #[case::a_call_beside_it("make!(Other", 0, false)]
+#[case::in_a_call("struct Gated", 0, true)]
+#[case::in_the_same_call("struct Tuple", 0, true)]
+#[case::beside_it_in_the_call("struct Beside", 0, false)]
+#[case::named_in_a_comment("struct Told", 0, false)]
+#[case::past_the_call("struct Last", 0, false)]
 fn a_position_in_a_macro_rules_is_known(
     #[case] text: &str,
     #[case] nth: usize,
@@ -36,9 +42,21 @@ mod inner {
     macro_rules! deep { () => { struct Deep; } }
     make!(Other);
 }
+cfg_if! {
+    if #[cfg(unix)] {
+        // macro_rules! no {
+        struct Told;
+        // }
+        macro_rules! gated { () => { struct Gated; } }
+        struct Beside;
+    } else { macro_rules! tuple (() => { struct Tuple; }); }
+}
+struct Last;
 ";
     let places = places(source);
     assert_eq!(places.in_macro_rules(position(source, text, nth)), expected);
+    let beside = places.at(position(source, "Beside", 0));
+    assert_eq!(beside.map(|place| place.modules), Some(Vec::new()));
     let below = self::places("struct Above;\nmacro_rules! m { () => {} }\n");
     assert!(!below.in_macro_rules((1, 0)));
 }

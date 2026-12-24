@@ -34,3 +34,39 @@ macro_rules! crud {
     };
 }
 pub(crate) use crud;
+
+/// Two handlers the call names. A `tt` that is handed on to another macro is said to stand
+/// in this one: the path of the second handler tells where they are.
+macro_rules! handed_on {
+    ($alone:tt, $told:tt, $path:literal) => {
+        crate::written::handed_on!(@write $alone, $told, $path);
+    };
+    (@write $alone:tt, $told:tt, $path:literal) => {
+        #[vespera::route(get)]
+        pub async fn $alone() -> Answer {
+            stringify!($alone)
+        }
+
+        #[vespera::route(get, path = $path)]
+        pub async fn $told() -> Answer {
+            stringify!($told)
+        }
+    };
+}
+pub(crate) use handed_on;
+
+/// The handler `$name` and one the call gives nothing of: the name tells where it is.
+macro_rules! beside {
+    ($name:ident) => {
+        #[vespera::route(get, path = "/beside")]
+        pub async fn beside() -> Answer {
+            "beside"
+        }
+
+        #[vespera::route(get, path = "/named")]
+        pub async fn $name() -> Answer {
+            "named"
+        }
+    };
+}
+pub(crate) use beside;

@@ -14,6 +14,7 @@ use crate::env_access::{COMPILER_ARGS_KEY, test_env};
 use crate::metadata::StructMetadata;
 use crate::openapi_generator::shared_ident_key;
 use crate::route_impl::StoredRouteInfo;
+use crate::schema_impl::{current_crate_schemas, register_schema};
 use crate::schema_macro::file_cache::bump_epoch;
 
 const LINKED: &str = "rustc\n--extern\nother=libother.rlib\n--extern\naxum=libaxum.rlib\n\
@@ -201,6 +202,92 @@ fn the_documented_type_stays_documented(
         "{operation}"
     );
     assert_eq!(content(&operation["responses"]["200"]), &reference);
+}
+
+/// The types two modules declare alike (`src/a.rs` and `file`, which holds `text`),
+/// registered in that order or the other: the ones of the last are stored.
+fn alike(krate: &Crate, file: &str, text: &str, items: &[(&str, &str)], last: bool) {
+    fs::write(krate.temp.path().join(file), text).unwrap();
+    bump_epoch();
+    let mut files = ["src/a.rs", file];
+    if last {
+        files.reverse();
+    }
+    for file in files {
+        for (name, definition) in items {
+            let item = krate.schema(file, name, name, definition);
+            register_schema((*name).to_string(), item).unwrap();
+        }
+    }
+}
+
+/// What the storage has of the crate, sorted.
+fn stored() -> Vec<StructMetadata> {
+    let mut structs: Vec<StructMetadata> = current_crate_schemas().values().cloned().collect();
+    structs.sort_by(|a, b| a.name.cmp(&b.name));
+    structs
+}
+
+/// Two route files that each write one DTO for themselves declare one component: a use
+/// of either is documented, whichever of them the storage has.
+#[rstest]
+#[case::the_files_own("src/routes/four.rs", "pub struct Item { pub a : u32 }", "Item")]
+#[case::by_self(
+    "src/routes/four.rs",
+    "pub struct Item { pub a : u32 }",
+    "self :: Item"
+)]
+#[case::imported("src/b.rs", "use crate::b::Item;", "Item")]
+#[case::renamed("src/b.rs", "use crate::b::Item as Other;", "Other")]
+#[case::by_path("src/b.rs", "", "crate :: b :: Item")]
+fn a_type_two_modules_declare_alike_is_documented(
+    #[case] file: &str,
+    #[case] scope: &str,
+    #[case] ty: &str,
+    #[values(true, false)] last: bool,
+) {
+    let krate = krate();
+    let item = "pub struct Item { pub a : u32 }";
+    alike(&krate, file, item, &[("Item", item)], last);
+    let signature = format!("async fn four (Json (b) : Json < {ty} >) -> Json < Vec < {ty} > >");
+    let document = Route::new(scope, &signature).document(&krate, stored());
+    let document = document.unwrap();
+    let operation = &document["paths"]["/four"]["post"];
+    let reference = json!({ "$ref": "#/components/schemas/Item" });
+    assert_eq!(content(&operation["requestBody"]), &reference, "{document}");
+    let response = content(&operation["responses"]["200"]);
+    assert_eq!(response["items"], reference, "{document}");
+}
+
+/// Types naming each other are alike when all of them are; one whose text names another
+/// type in its own module is not the documented one.
+#[rstest]
+#[case::each_other("pub struct Row;", json!({ "$ref": "#/components/schemas/Left" }))]
+#[case::another_type("use crate::b::Row;", json!({}))]
+fn alike_is_what_names_the_same_types(#[case] row: &str, #[case] expected: Value) {
+    let krate = krate();
+    let left = "pub struct Left { pub right : Option < Box < Right > > }";
+    let right = "pub struct Right { pub left : Option < Box < Left > > , pub row : Row }";
+    let four = format!("{left}\n{right}\n{row}\n");
+    let own = format!("{left}\n{right}\npub struct Row;\n");
+    fs::write(krate.temp.path().join("src/a.rs"), own).unwrap();
+    fs::write(krate.temp.path().join("src/b.rs"), "pub struct Row;\n").unwrap();
+    let mut items = vec![("Left", left), ("Right", right)];
+    let declared = row.starts_with("pub struct");
+    if declared {
+        items.push(("Row", "pub struct Row ;"));
+    }
+    alike(&krate, "src/routes/four.rs", &four, &items, true);
+    let mut structs = stored();
+    if !declared {
+        structs.push(krate.schema("src/a.rs", "Row", "Row", "pub struct Row ;"));
+    }
+    let other = "# [schema (name = \"RowOfB\")] pub struct Row { pub b : u32 }";
+    structs.push(krate.schema("src/b.rs", "Row", "RowOfB", other));
+    let route = Route::new(&four, "async fn four () -> Json < Left >");
+    let document = route.document(&krate, structs).unwrap();
+    let response = &document["paths"]["/four"]["post"]["responses"]["200"];
+    assert_eq!(content(response), &expected, "{document}");
 }
 
 /// The derive a route file imports (`use vespera::Schema;`) is not the type a

@@ -338,6 +338,38 @@ fn the_types_of_one_macro_take_each_others_place() {
     super::tests::remove_current_crate_schema(key);
 }
 
+/// The token a derive reads the number of its macro call off is one the macro writes.
+#[rstest::rstest]
+#[case::a_struct("pub struct Item { a: u8 }", 4)]
+#[case::an_enum("enum Item { A }", 0)]
+#[case::a_union("pub(crate) union Item { a: u8 }", 11)]
+fn the_keyword_of_an_item(#[case] item: &str, #[case] column: usize) {
+    let input: syn::DeriveInput = syn::parse_str(item).unwrap();
+    assert_eq!(keyword(&input).start().column, column);
+}
+
+/// A type whose name the macro is given tells the other items of the call where it is;
+/// one its file declares is of no call.
+#[test]
+fn a_type_named_by_the_call_tells_the_others() {
+    use crate::schema_macro::crate_layout::{place_at, place_of_call, test_call_site::expand_at};
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("a.rs");
+    std::fs::write(&file, "query!(Page);\npub struct Item;\n").unwrap();
+    let place = |name: &str, mark: &str, call: u32| {
+        let _site = expand_at(dir.path().join("macros.rs"), 3)
+            .with_token(name, &file, mark)
+            .in_call(call);
+        crate::schema_macro::file_cache::bump_epoch();
+        let input: syn::DeriveInput = syn::parse_str(&format!("pub struct {name};")).unwrap();
+        place_at(input.ident.span(), keyword(&input), TokenStream::new);
+        process_derive_schema(&input).0.unwrap();
+        place_of_call(call).map(|(_, at)| (at.line, at.column))
+    };
+    assert_eq!(place("Page", "query!(", 7_400_001), Some((1, 7)));
+    assert_eq!(place("Item", "struct ", 7_400_002), None);
+}
+
 /// What tells two such types from others: where the macro has the name.
 #[test]
 fn a_type_named_by_a_macro_says_where() {
@@ -354,7 +386,7 @@ fn a_type_named_by_a_macro_says_where() {
     let _site = expand_at(macros.clone(), 3).with_token("page", &call, "query!");
     crate::schema_macro::file_cache::bump_epoch();
     let input: syn::DeriveInput = syn::parse_str("struct ListQuery { page: u32 }").unwrap();
-    place_at(input.ident.span(), || {
+    place_at(input.ident.span(), keyword(&input), || {
         quote::ToTokens::to_token_stream(&input)
     });
     let in_macro = Some(format!("{}@3:0", macros.display()));
