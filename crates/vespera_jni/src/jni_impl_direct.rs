@@ -31,14 +31,12 @@
 //! keeps reachable.  Code that reaches them anyway — reflection with
 //! `setAccessible`, `MethodHandles.privateLookupIn`, a hand-written JNI
 //! `CallStatic*` — already holds a capability equivalent to arbitrary memory
-//! access (`Unsafe`, JNI), so they add nothing for it.  The one path that
-//! needs no such capability is a **split package**: on the class path, any
-//! JAR may define its own class in `com.devfive.vespera.bridge` and call the
-//! package-private natives directly.  The bridge JAR must therefore seal the
-//! package (`Sealed: true` in its manifest; on the module path strong
-//! encapsulation already closes it) — the JVM then refuses a class of that
-//! package from any other code source.  That manifest entry is part of this
-//! contract: without it the boundary is a convention, not an enforcement.
+//! access (`Unsafe`, JNI), so they add nothing for it.  On the class path a
+//! JAR may also define its own class in `com.devfive.vespera.bridge` (a split
+//! package) and call the package-private natives directly.  The bridge JAR is
+//! not sealed against that on purpose (`DirectStash` says why): sealing would
+//! stop neither reflection nor a native library such a JAR brings along.  The
+//! boundary is a convention between trusted code, not an enforcement.
 
 use jni::EnvUnowned;
 use jni::objects::{JByteBuffer, JClass};

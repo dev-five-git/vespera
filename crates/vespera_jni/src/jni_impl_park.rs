@@ -22,7 +22,7 @@
 //! # Task context of the first poll
 //!
 //! The first poll runs on the Java caller thread with the shared runtime's
-//! context entered (`RuntimeLease::enter_host`, a no-op waker), **outside any Tokio
+//! context entered (`RuntimeLease::poll_host`, a no-op waker), **outside any Tokio
 //! task and outside `block_on`**; only a `Pending` remainder becomes a task.
 //! So, in this mode only, one request can observe two task contexts:
 //!
@@ -43,7 +43,6 @@
 //! (every request runs as one `dispatchAsync` task).  Wrapping the first
 //! poll in a task would cost the cross-thread hand-off this mode removes.
 
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::ptr;
 use std::task::{Context, Poll, Waker};
@@ -128,12 +127,7 @@ fn poll_first(
     );
     // The no-op waker is never relied on: a `Pending` future is spawned, and
     // the task's first poll re-registers every wake-up with the real waker.
-    let first = {
-        let _context = runtime.enter_host();
-        dispatch
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-    };
+    let first = runtime.poll_host(dispatch.as_mut(), &mut Context::from_waker(Waker::noop()));
     match first {
         Poll::Ready(Ok(wire)) => return PollFirst::Done(wire),
         Poll::Ready(Err(payload)) => return PollFirst::Done(caught_panic_wire(payload)),

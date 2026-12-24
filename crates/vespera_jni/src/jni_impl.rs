@@ -33,9 +33,9 @@ use config::{async_overloaded_wire, try_acquire_async_permit};
 // so a cdylib exporting both serves JVM and C hosts from ONE runtime.
 pub use vespera_inprocess::runtime::{
     DEFAULT_RUNTIME_MAX_BLOCKING_THREADS, RUNTIME_SHUT_DOWN_MSG, RuntimeHook,
-    block_on_shared_runtime, on_shared_runtime, runtime, runtime_max_blocking_threads,
-    runtime_unavailable_wire, runtime_worker_threads, set_runtime_max_blocking_threads,
-    set_runtime_worker_threads, start_runtime_for_hooks,
+    block_on_shared_runtime, discard_panic_payload, on_shared_runtime, runtime,
+    runtime_max_blocking_threads, runtime_unavailable_wire, runtime_worker_threads,
+    set_runtime_max_blocking_threads, set_runtime_worker_threads, start_runtime_for_hooks,
 };
 
 /// Set by [`mark_jni_loaded`]: a JVM (not a C host) loaded this library.
@@ -299,20 +299,6 @@ pub fn guard_void_symbol(body: impl FnOnce()) -> bool {
             discard_panic_payload(payload);
             true
         }
-    }
-}
-
-/// Drop a caught panic payload so that nothing can unwind out of the drop.
-///
-/// A payload is an arbitrary `Box<dyn Any + Send>` (`std::panic::panic_any`):
-/// its own `Drop` may panic.  Every outer landing pad of a JNI symbol drops
-/// the payload it caught OUTSIDE its `catch_unwind`, so such a second panic
-/// would unwind out of the `extern "system"` function and abort the JVM.  It
-/// is caught here instead; the second payload is leaked rather than dropped
-/// (it could panic again).
-pub fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) {
-    if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
-        std::mem::forget(second);
     }
 }
 
