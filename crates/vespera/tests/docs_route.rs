@@ -5,7 +5,7 @@
 //! `(headers, &'static str)` handler it replaced.
 //!
 //! The routes below have the shape `router_codegen/docs.rs` emits (the
-//! macro's own output is covered by `axum-example`'s `integration_docs.rs`);
+//! macro's own output is covered by `axum-example`'s `integration/docs.rs`);
 //! the runtime-built one also awaits `CachedDocument::prepare` first, which
 //! moves its one-time build to the blocking pool.
 

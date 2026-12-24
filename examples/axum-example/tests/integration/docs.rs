@@ -22,7 +22,7 @@ async fn spec_url_serves_the_generated_openapi_document() {
     let server = TestServer::new(create_app().await);
     let spec: Value = serde_json::from_str(&served_spec(&server).await).unwrap();
 
-    let on_disk: Value = serde_json::from_str(include_str!("../openapi.json")).unwrap();
+    let on_disk: Value = serde_json::from_str(include_str!("../../openapi.json")).unwrap();
     assert_eq!(spec, on_disk);
     // Merged child app routes are part of the served document.
     assert!(
