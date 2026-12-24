@@ -340,7 +340,8 @@ fn request_builder(method: Method, path: &str, query: &str) -> http::request::Bu
 /// with `&` (`/items?page=2` + `limit=10` -> `/items?page=2&limit=10`), or with
 /// nothing when `path` ends in `?` / `&`.  Always appending `?` produced
 /// `/items?page=2?limit=10`, which `http::Uri` accepts but `Query<..>` decodes
-/// as `page = "2?limit=10"` with no `limit` at all.
+/// as `page = "2?limit=10"` with no `limit` at all.  A fragment of `path` is cut
+/// first: `http::Uri` drops everything from `#` on, the joined query included.
 /// Shared between the production [`build_uri`] parser and the bench-only
 /// [`request_builder`] twin so any future edit to the URI-composition
 /// invariant (e.g. percent-encoding a stray fragment) touches ONE spot —
@@ -350,15 +351,15 @@ fn request_builder(method: Method, path: &str, query: &str) -> http::request::Bu
 /// byte-identical to the previous inline `String::with_capacity` sites.
 #[inline]
 fn compose_path_query(path: &str, query: &str) -> String {
-    let mut uri = String::with_capacity(path.len() + 1 + query.len());
-    uri.push_str(path);
-    if !path.contains('?') {
-        uri.push('?');
-    } else if !path.ends_with(['?', '&']) {
-        uri.push('&');
-    }
-    uri.push_str(query);
-    uri
+    let path = path.split_once('#').map_or(path, |(path, _)| path);
+    let separator = if !path.contains('?') {
+        "?"
+    } else if path.ends_with(['?', '&']) {
+        ""
+    } else {
+        "&"
+    };
+    [path, separator, query].concat()
 }
 
 /// Parse the request [`Uri`] from `path` (+ optional `query`), mirroring
