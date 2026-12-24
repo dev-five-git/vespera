@@ -34,6 +34,7 @@ fn an_attribute_that_may_name_a_default(#[case] attribute: syn::Attribute, #[cas
 #[rstest]
 #[case::types_default("struct S { #[serde(default)] a: u8, #[serde(default)] b: u8 }", 2)]
 #[case::absent_key("struct S { #[serde(default)] a: Option<Option<u8>> }", 0)]
+#[case::read_by_nobody("struct S { #[schema(other(default))] a: u8 }", 0)]
 #[case::other(
     "struct S { #[serde(default = \"f\")] a: u8, #[schema(default = \"1\")] b: u8, c: u8 }",
     0

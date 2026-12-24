@@ -266,13 +266,12 @@ fn optional_schema_refs<'a>(schema: Option<&'a SchemaRef>, out: &mut Vec<Name<'a
 }
 
 fn schema_ref_refs<'a>(schema: &'a SchemaRef, out: &mut Vec<Name<'a>>) -> bool {
-    match schema {
-        SchemaRef::Ref(reference) => {
-            out.extend(component(&reference.ref_path));
-            true
-        }
-        SchemaRef::Inline(schema) => schema_refs(schema, out),
-    }
+    let reference = match schema {
+        SchemaRef::Inline(schema) => return schema_refs(schema, out),
+        SchemaRef::Ref(reference) => reference,
+    };
+    out.extend(component(&reference.ref_path));
+    true
 }
 
 /// The `$ref`s of `schema` (see the module docs); `false` when it does not

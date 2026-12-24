@@ -181,12 +181,10 @@ impl Finder<'_, '_> {
             return;
         };
         let meta = self.structs[index];
-        // A type whose place is not known (an editor's expansion) tells nothing.
         let identity = meta.source_identity.as_deref();
-        let Some((modules, _)) = identity.and_then(|identity| self.crate_paths.of(identity)) else {
-            return;
-        };
-        let Some(path) = scope.absolute(path, chain) else {
+        let place = identity.and_then(|identity| self.crate_paths.of(identity));
+        // A type whose place is not known (an editor's expansion) tells nothing.
+        let Some(((modules, _), path)) = place.zip(scope.absolute(path, chain)) else {
             return;
         };
         let documented: Vec<&str> = std::iter::once("crate")
@@ -242,23 +240,21 @@ impl Finder<'_, '_> {
 fn leads_elsewhere(path: &[String], documented: &[&str]) -> bool {
     let mut path = path.to_vec();
     let mut seen = HashSet::new();
-    while path != documented {
+    // Two `use`s naming each other end at the path seen twice.
+    while path != documented && seen.insert(path.clone()) {
         if path.first().is_some_and(|root| is_foreign_root(root)) {
             return true;
         }
-        let Some((name, owner)) = path.split_last() else {
-            return false;
-        };
-        let Some(named) = module_scope(owner).and_then(|scope| scope.type_path(name)) else {
+        let owned = path.split_last();
+        let Some(named) = owned.and_then(|(name, owner)| module_scope(owner)?.type_path(name))
+        else {
             return false;
         };
         // The module declares it itself.
         if named == path {
             return true;
         }
-        if !seen.insert(std::mem::replace(&mut path, named)) {
-            return false;
-        }
+        path = named;
     }
     false
 }

@@ -847,10 +847,7 @@ fn numeric_some(
 
 #[cfg(feature = "validation")]
 fn rust_numeric_kind(ty: &Type) -> Option<String> {
-    let Type::Path(tp) = ty else {
-        return None;
-    };
-    let last = tp.path.segments.last()?;
+    let last = crate::schema_macro::type_utils::last_path_segment(ty)?;
     let name = last.ident.to_string();
     matches!(
         name.as_str(),

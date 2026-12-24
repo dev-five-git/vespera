@@ -353,10 +353,10 @@ impl Stored {
         crate::route_impl::process_route_attribute(args, handler.to_token_stream()).unwrap();
         // A unit test has no call-site file: what `#[route]` reads off it is
         // filled in here.
+        let mut route = crate::route_impl::current_crate_routes()[0].clone();
         let mut all = crate::route_impl::ROUTE_STORAGE.lock().unwrap();
-        let stored = all.remove(&crate::schema_impl::current_crate_key());
+        all.remove(&crate::schema_impl::current_crate_key());
         drop(all);
-        let mut route = stored.unwrap().first().unwrap().clone();
         let sig = crate::route_impl::stored_signature(&item.sig, Some(file));
         route.fn_sig_str = quote!(#sig).to_string();
         route.inline_module = Some(module.to_owned());
