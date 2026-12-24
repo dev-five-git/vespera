@@ -19,6 +19,10 @@ import java.util.Map;
  * ({@code prefixItems}) becomes an array of any of its elements' schemas, and
  * {@code propertyNames} is lost.
  *
+ * <p>A reference that may be {@code null} becomes {@code nullable} next to an {@code allOf} of it,
+ * the form client generators read; to the letter, 3.0.3 heeds {@code nullable} only next to a
+ * {@code type}.
+ *
  * <p>A schema that accepts anything ends as {@code true}: from <code>{}</code>, or any schema
  * without a type, swagger's 3.0 mapper makes an object.
  */
