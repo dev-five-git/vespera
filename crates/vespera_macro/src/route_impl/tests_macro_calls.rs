@@ -208,7 +208,10 @@ fn a_name_at_second_hand_is_one_of_the_call() {
     assert_eq!(placed(), [list("macros.rs", Some(CALL))]);
     let scanned = [(krate.file("routes/cats.rs"), 0)];
     let warning = module_fns::unplaced(&current_crate_routes(), &scanned).unwrap();
-    assert!(warning.contains("not served by this app: `list`"), "{warning}");
+    assert!(
+        warning.contains("not served by this app: `list`"),
+        "{warning}"
+    );
 
     let given = ("one", "get, path = \"/cat\"");
     expand_named(&krate, given, [CALL, CALL], in_macro);
@@ -286,15 +289,18 @@ fn a_handler_written_in_an_inline_module_is_left_out(
 }
 
 /// Of a handler nothing tells the place of the last call is kept, as if one call wrote
-/// it again. It is named once, unless the file of the macro is a route file.
-#[test]
-fn a_handler_without_a_place_is_named() {
+/// it again. It is named once, unless the file of the macro is a route file. So it is
+/// by a compiler whose spans give no number of the call.
+#[rstest]
+#[case::by_number(7_200_201, 7_200_202)]
+#[case::without_a_number(0, 0)]
+fn a_handler_without_a_place_is_named(#[case] first: u32, #[case] last: u32) {
     let krate = Crate::new();
-    krate.expand(7_200_201, None);
-    krate.expand(7_200_202, None);
+    krate.expand(first, None);
+    krate.expand(last, None);
     let routes = current_crate_routes();
     let calls: Vec<_> = routes.iter().map(|route| route.macro_call).collect();
-    assert_eq!(calls, [Some(7_200_202)]);
+    assert_eq!(calls, [Some(last)]);
 
     let scanned = |name: &str| [(krate.file(name), 0)];
     let text = module_fns::unplaced(&routes, &scanned("routes/cats.rs")).unwrap();

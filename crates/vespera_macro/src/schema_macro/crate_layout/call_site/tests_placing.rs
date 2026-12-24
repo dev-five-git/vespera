@@ -186,7 +186,8 @@ fn a_call_without_a_number_tells_its_own_items_only() {
     assert!(matches!(told, Told::Token(_)));
     bump_epoch();
     let told = place_at(name("list"), name("list"), TokenStream::new);
-    assert!(matches!(told, Told::Nothing(None)));
+    assert_eq!(told.unplaced(), Some(0));
+    assert_eq!(place_of_call(0), None);
     assert_eq!(place(), (macros, 4, 0));
 }
 

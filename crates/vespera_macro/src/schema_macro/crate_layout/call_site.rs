@@ -63,6 +63,9 @@ pub fn place_at(name: Span, keyword: Span, others: impl FnOnce() -> TokenStream)
         };
         (Told::Sibling, sibling)
     } else {
+        // A macro does write what stands in one, whether or not the compiler tells the
+        // number of the call: 0, which is that of none, has no place.
+        let call = call.or_else(|| named.is_some().then_some(0));
         keep(named.or_else(|| CallSite::of(Span::call_site())));
         return Told::Nothing(call);
     };
@@ -93,7 +96,7 @@ pub enum Told {
     /// Another item of the same macro call.
     Sibling,
     /// Nothing so far: the macro writes all of it. The number of the call, for
-    /// [`place_of_call`].
+    /// [`place_of_call`]; `None` where the compiler does not tell that a macro does.
     Nothing(Option<u32>),
 }
 
