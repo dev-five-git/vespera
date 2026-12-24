@@ -146,7 +146,7 @@ impl Record {
 /// the same invocation in parallel, and two plain writes can interleave into a
 /// file that parses as neither.
 fn write_record(record_path: &Path, record: &Record) {
-    if let Ok(json) = serde_json::to_string(record) {
+    if let Ok(json) = super::json::to_string(record) {
         if let Some(parent) = record_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -298,28 +298,23 @@ fn record_key(
             }
         }
     }
-    // Which type each identity belongs to is part of the hash too.
-    let mut types: Vec<&String> = schema_storage.keys().collect();
-    types.sort_unstable();
-    hasher.write_u64(types.len() as u64);
-    for name in types {
-        feed_str(&mut hasher, name);
-        feed_opt_str(&mut hasher, schema_storage[name].source_identity.as_deref());
-    }
-    let mut handlers: Vec<(&str, &str, bool)> = route_storage
-        .iter()
-        .filter_map(|route| {
-            let file = route.file_path.as_deref()?;
-            Some((file, route.fn_name.as_str(), route.own_test_only))
-        })
-        .collect();
-    handlers.sort_unstable();
-    hasher.write_u64(handlers.len() as u64);
-    for (file, name, test_only) in handlers {
-        feed_str(&mut hasher, file);
-        feed_str(&mut hasher, name);
-        hasher.write_u8(u8::from(test_only));
-    }
+    // Which type each identity belongs to is part of the hash too. Sums of a
+    // hash per type and per handler: their order does not count.
+    let types = schema_storage.iter().fold(0, |sum: u64, (name, meta)| {
+        let mut one = StableHasher::new();
+        feed_str(&mut one, name);
+        feed_opt_str(&mut one, meta.source_identity.as_deref());
+        sum.wrapping_add(one.finish())
+    });
+    hasher.write_u64(types);
+    let handlers = route_storage.iter().fold(0, |sum: u64, route| {
+        let mut one = StableHasher::new();
+        feed_opt_str(&mut one, route.file_path.as_deref());
+        feed_str(&mut one, &route.fn_name);
+        one.write_u8(u8::from(route.own_test_only));
+        sum.wrapping_add(one.finish())
+    });
+    hasher.write_u64(handlers);
     // The types sharing a Rust name and the definitions naming one (none in
     // the usual crate): which of them a bare use means is part of the hash.
     let structs: Vec<&StructMetadata> = schema_storage.values().collect();

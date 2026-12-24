@@ -14,7 +14,8 @@
 //! One input is still std's: a merging `vespera!`'s call-site file goes in
 //! through `Path`'s `Hash` (see `invocation_tag_at`), so a std change to that
 //! stream renames the files of merging invocations only.
-//! Hashes that only compare values within one build may keep `DefaultHasher`.
+//! Hashes that only compare values may use `DefaultHasher`, which costs several
+//! times as much in a macro built without optimisation.
 
 use std::hash::Hasher;
 

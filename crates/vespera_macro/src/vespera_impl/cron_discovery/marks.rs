@@ -141,7 +141,7 @@ pub(super) fn write_record(path: &Path, key: u64, entries: &HashMap<String, Mark
         key,
         entries: entries.clone(),
     };
-    if let (Ok(json), Some(parent)) = (serde_json::to_string(&file), path.parent()) {
+    if let (Ok(json), Some(parent)) = (super::super::json::to_string(&file), path.parent()) {
         let _ = std::fs::create_dir_all(parent);
         let _ = super::super::sidecar_write::write_atomic(path, json);
     }

@@ -17,7 +17,7 @@ use crate::{
 use super::macro_dev;
 use super::path_utils::{current_crate_tag, find_target_dir};
 use super::route_hash::with_route_hash;
-use super::stable_hash::{feed_opt_str, feed_str, feed_strs};
+use super::stable_hash::{StableHasher, feed_opt_str, feed_str, feed_strs};
 use super::stamps;
 
 /// Current cache format. Bump when the on-disk layout changes —
@@ -422,39 +422,45 @@ impl MergeSpecCache {
     }
 }
 
-/// Compute a deterministic hash of SCHEMA_STORAGE contents. A type's source
-/// identity goes in without its position, which any edit above the type moves:
-/// what the document reads off it is part of the verdicts
-/// (`collector::test_scope::verdict_hash`).
+/// Compute a deterministic hash of SCHEMA_STORAGE contents: the sum of a hash
+/// per type, so the order of the map does not count and nothing is sorted.
 pub(super) fn compute_schema_hash(schema_storage: &HashMap<String, StructMetadata>) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut keys: Vec<&String> = schema_storage.keys().collect();
-    keys.sort();
-    for key in keys {
-        key.hash(&mut hasher);
-        let meta = &schema_storage[key];
-        meta.name.hash(&mut hasher);
-        meta.definition.hash(&mut hasher);
-        meta.include_in_openapi.hash(&mut hasher);
+    schema_storage.iter().fold(0, |sum: u64, (key, meta)| {
+        sum.wrapping_add(type_hash(key, meta))
+    })
+}
+
+/// Hash of one stored type. Its fields are named one by one, so a new one does
+/// not compile until it is hashed, or left out, here.
+fn type_hash(key: &str, meta: &StructMetadata) -> u64 {
+    let StructMetadata {
+        name,
+        definition,
+        include_in_openapi,
         // Module-qualified refs to a `#[schema(name = ..)]` rename resolve
         // through the declaring module (`rust_scope`), read from these: two
         // identical-bodied `v1::User` / `v2::User` swapping their names
         // must not hit a stale cache.
-        meta.explicit_schema_name.hash(&mut hasher);
-        meta.rust_ident.hash(&mut hasher);
-        let identity = meta.source_identity.as_deref();
-        identity
-            .map(|identity| identity.rsplit_once('@').map_or(identity, |(base, _)| base))
-            .hash(&mut hasher);
-        // Field defaults (`#[serde(default = "fn")]`) feed the generated
-        // OpenAPI `default` values but are NOT part of `definition`, so a
-        // changed default would otherwise hit a STALE route cache and reuse
-        // outdated spec defaults.  `BTreeMap` iterates in sorted key order
-        // (deterministic); hash each field name + its serialized JSON value.
-        for (field, value) in &meta.field_defaults {
-            field.hash(&mut hasher);
-            value.to_string().hash(&mut hasher);
-        }
+        explicit_schema_name,
+        rust_ident,
+        source_identity,
+        // The `default` values of the document, which no `definition` shows
+        // (`#[serde(default = "fn")]`).
+        field_defaults,
+        // Only `schema_type!` reads them.
+        rule_fns: _,
+    } = meta;
+    // Without the position, which any edit above the type moves: what the
+    // document reads off it is part of the verdicts
+    // (`collector::test_scope::verdict_hash`).
+    let identity = source_identity
+        .as_deref()
+        .map(|identity| identity.rsplit_once('@').map_or(identity, |(base, _)| base));
+    let mut hasher = StableHasher::new();
+    (key, name, definition, include_in_openapi).hash(&mut hasher);
+    (explicit_schema_name, rust_ident, identity).hash(&mut hasher);
+    for (field, value) in field_defaults {
+        (field, value.to_string()).hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -614,7 +620,7 @@ pub(super) fn hash_invocation_settings(
 fn hash_security_scheme(scheme: &SecurityScheme, hasher: &mut impl Hasher) {
     feed_str(
         hasher,
-        serde_json::to_string(scheme)
+        super::json::to_string(scheme)
             .as_deref()
             .unwrap_or("scheme:unserializable"),
     );
@@ -624,7 +630,7 @@ fn hash_security_scheme(scheme: &SecurityScheme, hasher: &mut impl Hasher) {
 /// cache file, so the hash is the fixed one of [`stable_hash`]: a
 /// toolchain upgrade must not orphan the cache (R57-MR6-L1).
 pub(super) fn compute_export_config_hash(app_name: &str, folder_name: &str, prefix: &str) -> u64 {
-    let mut hasher = super::stable_hash::StableHasher::new();
+    let mut hasher = StableHasher::new();
     feed_str(&mut hasher, "export_app:v1");
     feed_str(&mut hasher, app_name);
     feed_str(&mut hasher, folder_name);
@@ -784,7 +790,7 @@ pub(super) fn write_cache(cache_path: &Path, cache: &VesperaCache, metadata_json
     }
     super::profile::bump(super::profile::Counter::SpecSerialize);
     // An unserializable header leaves an empty first line: a miss next time.
-    let header = serde_json::to_string(cache).unwrap_or_default();
+    let header = super::json::to_string(cache).unwrap_or_default();
     let _ = super::sidecar_write::replace_record(cache_path, format!("{header}\n{metadata_json}"));
 }
 

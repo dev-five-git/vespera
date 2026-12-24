@@ -4,6 +4,8 @@ use std::hash::{Hash, Hasher};
 
 use crate::route_impl::StoredRouteInfo;
 
+use super::stable_hash::StableHasher;
+
 /// Fold everything `#[route]` stored for this crate into `schema_hash`.
 ///
 /// The router and the document are made from the stored entries, and the route
@@ -13,9 +15,10 @@ use crate::route_impl::StoredRouteInfo;
 /// (`#[cfg_attr(staging, route(get, path = "/s"))]`) or written by another
 /// attribute macro.
 pub(super) fn with_route_hash(schema_hash: u64, route_storage: &[StoredRouteInfo]) -> u64 {
-    let mut routes: Vec<u64> = route_storage.iter().map(route_hash).collect();
-    routes.sort_unstable();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let routes = route_storage
+        .iter()
+        .fold(0, |sum: u64, route| sum.wrapping_add(route_hash(route)));
+    let mut hasher = StableHasher::new();
     (schema_hash, routes).hash(&mut hasher);
     hasher.finish()
 }
@@ -44,7 +47,7 @@ fn route_hash(route: &StoredRouteInfo) -> u64 {
         inline_module,
         own_test_only,
     } = route;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = StableHasher::new();
     (file_path, fn_name, fn_sig_str, inline_module, own_test_only).hash(&mut hasher);
     (method, custom_path, success_status, error_status, tags).hash(&mut hasher);
     (

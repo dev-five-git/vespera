@@ -226,7 +226,7 @@ pub(super) fn finish() {
             })
             .collect(),
     };
-    if let Ok(json) = serde_json::to_string(&file) {
+    if let Ok(json) = super::super::json::to_string(&file) {
         if let Some(parent) = session.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

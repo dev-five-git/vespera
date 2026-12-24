@@ -52,7 +52,7 @@ impl SchemaMergeGuard {
         };
 
         for (name, schema) in schemas {
-            let definition = serde_json::to_string(schema).map_err(|error| {
+            let definition = super::json::to_string(schema).map_err(|error| {
                 syn::Error::new(
                     span,
                     format!(
@@ -82,7 +82,7 @@ impl SchemaMergeGuard {
         span: Span,
     ) -> MacroResult<()> {
         for (name, scheme) in schemes.into_iter().flatten() {
-            let definition = serde_json::to_string(scheme).map_err(|error| syn::Error::new(span, format!("OpenAPI merge: failed to compare security scheme `{name}` from {origin}. Error: {error}.")))?;
+            let definition = super::json::to_string(scheme).map_err(|error| syn::Error::new(span, format!("OpenAPI merge: failed to compare security scheme `{name}` from {origin}. Error: {error}.")))?;
             match self.security_schemes.entry(name.clone()) {
                 Entry::Vacant(slot) => {
                     slot.insert((definition, origin.to_string()));

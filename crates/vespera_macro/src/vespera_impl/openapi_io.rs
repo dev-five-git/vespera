@@ -108,7 +108,7 @@ pub(super) struct GeneratedOpenApi {
 /// downstream compilation), and the one the pretty text is made from.
 fn compact_spec(doc: &vespera_core::openapi::OpenApi) -> MacroResult<String> {
     super::profile::bump(super::profile::Counter::SpecSerialize);
-    serde_json::to_string(doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))
+    super::json::to_string(doc).map_err(|e| err_call_site(format!("OpenAPI generation: failed to serialize document to JSON. Error: {e}. Check that all schema types are serializable.")))
 }
 
 pub(super) struct EmbeddedSpecWrite {
