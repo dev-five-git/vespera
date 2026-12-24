@@ -81,17 +81,30 @@ pub fn skips_none_on_output(attrs: &[syn::Attribute]) -> bool {
         if !meta.path.is_ident("skip_serializing_if") {
             return Ok(false);
         }
-        let path = meta.value()?.parse::<syn::LitStr>()?.parse::<syn::Path>()?;
-        let mut segments = path.segments.iter().rev();
-        found |= segments
-            .next()
-            .is_some_and(|last| last.ident.unraw() == "is_none")
-            && segments
-                .next()
-                .is_some_and(|ty| ty.ident.unraw() == "Option");
+        found |= names_option_is_none(&meta.value()?.parse::<syn::LitStr>()?)?;
         Ok(true)
     });
     found
+}
+
+/// Whether a `skip_serializing_if` predicate is a path to `Option::is_none`
+/// (parsed only when its text can be one that is not spelled the plain way).
+pub(super) fn names_option_is_none(predicate: &syn::LitStr) -> syn::Result<bool> {
+    let text = predicate.value();
+    if text == "Option::is_none" {
+        return Ok(true);
+    }
+    if !text.contains("is_none") {
+        return Ok(false);
+    }
+    let path = predicate.parse::<syn::Path>()?;
+    let mut segments = path.segments.iter().rev();
+    Ok(segments
+        .next()
+        .is_some_and(|last| last.ident.unraw() == "is_none")
+        && segments
+            .next()
+            .is_some_and(|ty| ty.ident.unraw() == "Option"))
 }
 
 /// The type a container is converted through on `side`:

@@ -99,11 +99,29 @@ pub(super) fn ref_override_of(def: &str) -> Option<(String, bool)> {
     def_fact(
         def,
         |facts| &mut facts.ref_override,
-        |def| {
-            parse_schema_def(def)
-                .and_then(|parsed| super::extract_schema_ref_override(parsed.attrs()))
+        // Read through the memo's shared item: only its attributes are needed,
+        // so nothing is copied (`parse_schema_def` hands out an owned one).
+        |def| match &*crate::parser::schema::item_memo::parse_item(def)? {
+            syn::Item::Struct(syn::ItemStruct { attrs, .. })
+            | syn::Item::Enum(syn::ItemEnum { attrs, .. }) => {
+                super::extract_schema_ref_override(attrs)
+            }
+            _ => None,
         },
     )
+}
+
+/// Whether the definition text `def` may hold an attribute argument
+/// `key = ..` (the whole word `key`, spaces, `=`). Only a scan, so the facts
+/// above are asked of a definition that can have them: every `$ref` to a type
+/// with some `#[schema(..)]` on a field parsed that whole definition for them.
+/// It may answer yes for other text (`table_name = ..` is not `name`, but a doc
+/// comment may say anything), never no for an argument that is there.
+pub(super) fn may_assign(def: &str, key: &str) -> bool {
+    def.match_indices(key).any(|(at, _)| {
+        !def[..at].ends_with(|before: char| before == '_' || before.is_alphanumeric())
+            && def[at + key.len()..].trim_start().starts_with('=')
+    })
 }
 
 /// The expression each const parameter of `generics` takes from `args`
@@ -500,6 +518,28 @@ mod tests {
         crate::schema_macro::file_cache::bump_epoch();
         assert_eq!(schema_name_of(named).as_deref(), Some("UserDto"));
         DEF_FACTS.with(|facts| assert_eq!(facts.borrow().1.len(), 1));
+    }
+
+    /// Only the whole word followed by `=` can be the argument.
+    #[rstest]
+    #[case::argument("# [schema (name = \"X\")] struct S ;", "name", true)]
+    #[case::no_spaces("#[schema(nullable,ref=\"X\")]struct S;", "ref", true)]
+    #[case::raw("#[schema(r#name = \"X\")] struct S;", "name", true)]
+    #[case::second_match("#[schema(format = \"name\", name = \"X\")] struct S;", "name", true)]
+    #[case::longer_key(
+        "#[serde(rename = \"X\")] #[t(table_name = 1)] struct S;",
+        "name",
+        false
+    )]
+    #[case::field(
+        "#[schema(minimum = 1)] struct S { name: String, href: u8 }",
+        "name",
+        false
+    )]
+    #[case::string("#[schema(pattern = \"ref\")] struct S;", "ref", false)]
+    #[case::last_word("ref", "ref", false)]
+    fn arguments_a_definition_may_hold(#[case] def: &str, #[case] key: &str, #[case] may: bool) {
+        assert_eq!(may_assign(def, key), may, "{def}");
     }
 
     /// `#[schema(name)]` is read off a struct, an enum or a union (what parses

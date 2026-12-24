@@ -6,14 +6,13 @@
 
 use syn::ext::IdentExt;
 
-use super::{FlatKind, FlatKinds};
+use super::{FlatKind, FlatKinds, facts::FieldFacts};
 use crate::parser::schema::{
-    schema_attrs::extract_schema_constraints,
     serde_attrs::{
-        SerdeEnumRepr, extract_enum_repr, extract_flatten, extract_serde_skip_flags,
-        extract_transparent, extract_untagged,
+        SerdeEnumRepr, SerdeKeys, SerdeSide, extract_enum_repr, extract_transparent,
+        extract_untagged,
     },
-    struct_schema::{flattened_member, peel},
+    struct_schema::peel,
 };
 use crate::schema_macro::type_utils::option_inner;
 
@@ -39,94 +38,61 @@ pub(in crate::parser::schema) enum FlatRead<'a> {
     Through(&'a syn::Type),
 }
 
-/// What [`FlatKinds::item_kind`] reads off a struct or enum, computed once for
-/// the whole fixpoint (the attributes do not change between its rounds).
-pub(super) struct ItemFacts<'a> {
-    pub(super) generics: &'a syn::Generics,
-    /// The types of a named struct's flattened members serde reads on input,
-    /// each its `value_type` or declared type, seen as `struct_schema::flatten`
-    /// sees it (`flattened_member`).
-    pub(super) flattened: Vec<syn::Type>,
-    pub(super) read: FlatRead<'a>,
-    pub(super) is_enum: bool,
-}
-
-/// The [`ItemFacts`] of `item`; `None` for an item that reads no keys.
-pub(super) fn item_facts(item: &syn::Item) -> Option<ItemFacts<'_>> {
-    let (generics, is_enum) = match item {
-        syn::Item::Struct(definition) => (&definition.generics, false),
-        syn::Item::Enum(definition) => (&definition.generics, true),
-        _ => return None,
-    };
-    let flattened = match item {
-        syn::Item::Struct(syn::ItemStruct {
-            fields: syn::Fields::Named(fields),
-            ..
-        }) => fields
-            .named
-            .iter()
-            .filter(|field| extract_flatten(&field.attrs) && reads_on_input(field))
-            .map(|field| {
-                let constraints = extract_schema_constraints(&field.attrs);
-                flattened_member(field, &constraints).0.clone()
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    Some(ItemFacts {
-        generics,
-        flattened,
-        read: flat_read(item),
-        is_enum,
-    })
-}
-
-/// Whether serde reads `field` on input: a field skipped there (`skip`, or
-/// `skip_deserializing`) takes no keys from the buffer, so a flattened one
-/// neither makes its struct a map nor leaves keys for a later map.
-pub(super) fn reads_on_input(field: &syn::Field) -> bool {
-    let skip = extract_serde_skip_flags(&field.attrs);
-    !skip.skip && !skip.skip_deserializing
-}
-
 /// How serde reads `item` when it is flattened (see [`FlatRead`]).
 pub(in crate::parser::schema) fn flat_read(item: &syn::Item) -> FlatRead<'_> {
-    let read = |field: &&syn::Field| reads_on_input(field);
     match item {
         syn::Item::Struct(item) => {
-            let transparent = extract_transparent(&item.attrs);
-            match &item.fields {
-                syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                    FlatRead::Through(&fields.unnamed[0].ty)
-                }
-                fields if transparent => fields
-                    .iter()
-                    .find(read)
-                    .map_or(FlatRead::Takes, |field| FlatRead::Through(&field.ty)),
-                syn::Fields::Named(fields)
-                    if fields
-                        .named
-                        .iter()
-                        .filter(read)
-                        .any(|field| extract_flatten(&field.attrs)) =>
-                {
-                    FlatRead::Leaves { known_keys: true }
-                }
-                _ => FlatRead::Takes,
-            }
+            let members = item.fields.iter().map(|field| {
+                let keys = SerdeKeys::of(&field.attrs);
+                let read = !keys.skip.skipped_on(SerdeSide::Deserialize);
+                (field, read, read && keys.flatten)
+            });
+            struct_read(&item.fields, extract_transparent(&item.attrs), members)
         }
-        syn::Item::Enum(item)
-            if !matches!(
-                extract_enum_repr(&item.attrs),
-                SerdeEnumRepr::ExternallyTagged | SerdeEnumRepr::AdjacentlyTagged { .. }
-            ) || item
-                .variants
-                .iter()
-                .any(|variant| extract_untagged(&variant.attrs)) =>
-        {
-            FlatRead::Leaves { known_keys: false }
+        syn::Item::Enum(item) => {
+            let mut variants = item.variants.iter();
+            enum_read(
+                &extract_enum_repr(&item.attrs),
+                variants.any(|variant| extract_untagged(&variant.attrs)),
+            )
         }
         _ => FlatRead::Takes,
+    }
+}
+
+/// [`flat_read`] of a struct with `fields`: `members` gives each of them with
+/// whether serde reads it on input, and whether it is flattened there.
+pub(super) fn struct_read<'a>(
+    fields: &'a syn::Fields,
+    transparent: bool,
+    mut members: impl Iterator<Item = (&'a syn::Field, bool, bool)>,
+) -> FlatRead<'a> {
+    match fields {
+        syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+            FlatRead::Through(&fields.unnamed[0].ty)
+        }
+        _ if transparent => members
+            .find(|(_, read, _)| *read)
+            .map_or(FlatRead::Takes, |(field, ..)| FlatRead::Through(&field.ty)),
+        syn::Fields::Named(_) if members.any(|(.., flattened)| flattened) => {
+            FlatRead::Leaves { known_keys: true }
+        }
+        _ => FlatRead::Takes,
+    }
+}
+
+/// [`flat_read`] of an enum represented as `repr`, `untagged` when one of its
+/// variants is.
+pub(super) const fn enum_read<'a>(repr: &SerdeEnumRepr, untagged: bool) -> FlatRead<'a> {
+    if untagged
+        || matches!(
+            repr,
+            SerdeEnumRepr::InternallyTagged { .. } | SerdeEnumRepr::Untagged
+        )
+    {
+        FlatRead::Leaves { known_keys: false }
+    } else {
+        FlatRead::Takes
     }
 }
 
@@ -141,24 +107,24 @@ pub(in crate::parser::schema) fn flat_read(item: &syn::Item) -> FlatRead<'_> {
 /// rejected. A flattened type parameter may be any of these
 /// (`W<Option<Page>>`), so it differs too. Members are seen through
 /// `value_type` / `Box` / `Arc` / ... like the schema builder sees them
-/// ([`flattened_member`]).
+/// ([`FieldFacts::member`]).
 pub(super) fn flatten_differs(
-    fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
+    fields: &[FieldFacts<'_>],
     generics: &syn::Generics,
     deny_unknown_fields: bool,
     flat: &FlatKinds,
 ) -> bool {
     let mut kinds = Vec::new();
     // A member skipped on both sides is not in either view (serde ignores it).
-    for field in fields.iter().filter(|field| {
-        extract_flatten(&field.attrs) && !extract_serde_skip_flags(&field.attrs).fully_skipped()
-    }) {
-        let constraints = extract_schema_constraints(&field.attrs);
-        let (ty, optional) = flattened_member(field, &constraints);
+    for field in fields
+        .iter()
+        .filter(|field| field.keys.flatten && !field.keys.skip.fully_skipped())
+    {
+        let (ty, optional) = field.member();
         if optional || is_type_param(peel(ty), generics) {
             return true;
         }
-        kinds.push(flat.field_kind(field, generics));
+        kinds.push(flat.type_kind(ty, generics));
     }
     let maps = kinds
         .iter()

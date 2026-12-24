@@ -6,11 +6,10 @@ use std::collections::BTreeSet;
 use syn::ext::IdentExt;
 
 use super::super::{
-    schema_attrs::extract_schema_constraints,
     scoped_ident::lookup_key,
     serde_attrs::{SerdeSide, entity_candidates, entity_schema_path},
-    wire_override::container_override_type,
 };
+use super::facts::{FieldFacts, ItemFacts, Members};
 use crate::parser::type_groups::strip_type_groups;
 use crate::schema_macro::type_utils::option_inner;
 
@@ -18,31 +17,27 @@ use crate::schema_macro::type_utils::option_inner;
 /// their `#[schema(value_type = ..)]` types, the entity components of their
 /// relations (see [`add_relation_targets`]), and the container's `value_type` /
 /// `into` / `from` / `try_from` types. `known` holds every component name.
-pub(super) fn referenced_idents(item: &syn::Item, known: &BTreeSet<String>) -> BTreeSet<String> {
+pub(super) fn referenced_idents(
+    item: &ItemFacts<'_>,
+    known: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut idents = BTreeSet::new();
-    let mut add_fields = |fields: &syn::Fields| {
+    let mut add_fields = |fields: &[FieldFacts<'_>]| {
         for field in fields {
-            collect_idents(&field.ty, &mut idents);
-            add_relation_targets(&field.ty, known, &mut idents);
-            if let Some(value_type) = extract_schema_constraints(&field.attrs).value_type {
+            collect_idents(&field.field.ty, &mut idents);
+            add_relation_targets(&field.field.ty, known, &mut idents);
+            if let Some(value_type) = &field.value_type {
                 collect_idents(&value_type.0, &mut idents);
             }
         }
     };
-    let attrs = match item {
-        syn::Item::Struct(item) => {
-            add_fields(&item.fields);
-            &item.attrs
-        }
-        syn::Item::Enum(item) => {
-            item.variants.iter().for_each(|v| add_fields(&v.fields));
-            &item.attrs
-        }
-        _ => return idents,
-    };
+    match &item.members {
+        Members::Struct { facts, .. } => add_fields(facts),
+        Members::Enum(variants) => variants.iter().for_each(|v| add_fields(&v.fields)),
+    }
     for side in [SerdeSide::Serialize, SerdeSide::Deserialize] {
-        if let Some(ty) = container_override_type(attrs, side) {
-            collect_idents(&ty, &mut idents);
+        if let Some(ty) = item.container_override(side) {
+            collect_idents(ty, &mut idents);
         }
     }
     idents

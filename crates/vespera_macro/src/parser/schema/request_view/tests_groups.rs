@@ -7,9 +7,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rstest::rstest;
 use serde_json::json;
 
-use super::super::struct_schema::parse_struct_to_schema;
-use super::idents::referenced_idents;
-use super::tests::kinds_by_ident;
+use super::super::{enum_schema::parse_enum_to_schema, struct_schema::parse_struct_to_schema};
+use super::test_support::{flat_kinds, item_differs, item_idents, kinds_by_ident, sources_of};
 use super::*;
 
 /// `ty` wrapped the way `macro_rules!` wraps a `$t:ty` fragment.
@@ -29,8 +28,8 @@ fn invisible(ty: &str) -> syn::Type {
 #[case::paren(syn::parse_str("(Option<u8>)").unwrap())]
 fn option_through_groups_differs_per_direction(#[case] ty: syn::Type) {
     let item: syn::Item = syn::parse_quote!(struct A { y: #ty });
-    let flat = FlatKinds::of(&[]);
-    assert!(directly_differs(&item, &flat));
+    let flat = flat_kinds(&[]);
+    assert!(item_differs(&item, &flat));
 }
 
 /// The request view of an `Option` through a `$t:ty` fragment accepts the key
@@ -52,6 +51,120 @@ fn option_through_groups_is_not_required_on_input(#[case] ty: syn::Type) {
     assert!(!required.contains(&json!("y")), "{value}");
 }
 
+/// serde fills a missing `Box<Option<T>>` with `None`: a std wrapper hands its
+/// deserializer on to the `Option`, at any depth. The request view does not
+/// require such a field either, and the two views differ. A codec makes the key
+/// mandatory again, a wrapper around anything else never was optional, and a
+/// documented type named like a wrapper is the struct it is.
+#[rstest]
+#[case::boxed("Box<Option<u8>>", true)]
+#[case::arc("std::sync::Arc<Option<u8>>", true)]
+#[case::rc("std::rc::Rc<Option<u8>>", true)]
+#[case::cow("std::borrow::Cow<'static, Option<u8>>", true)]
+#[case::cell("std::cell::Cell<Option<u8>>", true)]
+#[case::ref_cell("std::cell::RefCell<Option<u8>>", true)]
+#[case::mutex("std::sync::Mutex<Option<u8>>", true)]
+#[case::rw_lock("std::sync::RwLock<Option<u8>>", true)]
+#[case::nested("Box<std::sync::Arc<Option<u8>>>", true)]
+#[case::option_of_option("Box<Option<Option<u8>>>", true)]
+#[case::parenthesized("(Box<(Option<u8>)>)", true)]
+#[case::no_option("Box<Vec<Option<u8>>>", false)]
+#[case::other_generic("Vec<Option<u8>>", false)]
+#[case::documented_cell("Cell<Option<u8>>", false)]
+fn option_behind_a_std_wrapper_is_not_required_on_input(#[case] ty: &str, #[case] absent: bool) {
+    let own = ("Cell", "struct Cell<T> { t: T }");
+    let known: HashSet<&str> = HashSet::from([own.0]);
+    let definitions: HashMap<&str, &str> = HashMap::from([own]);
+    let documented = [syn::parse_str(own.1).unwrap()];
+    let flat = flat_kinds(&sources_of(&documented));
+    let required = |src: &str| {
+        let item: syn::ItemStruct = syn::parse_str(src).unwrap();
+        let schema = parse_struct_to_schema(&item, &known, &definitions);
+        serde_json::to_value(schema).unwrap()["required"].clone()
+    };
+    let differs = |src: &str| item_differs(&syn::parse_str(src).unwrap(), &flat);
+
+    let plain = format!("struct S {{ y: {ty}, z: Box<u8> }}");
+    assert_eq!(required(&plain), json!(["y", "z"]), "{ty}");
+    let expected = if absent {
+        json!(["z"])
+    } else {
+        json!(["y", "z"])
+    };
+    assert_eq!(with_request_view(|| required(&plain)), expected, "{ty}");
+    assert_eq!(differs(&plain), absent, "{ty}");
+
+    // serde asks for the key again when a codec reads the field.
+    let codec = format!(
+        r#"struct S {{ #[serde(with = "m")] #[schema(value_type = Option<u8>)] y: {ty}, z: u8 }}"#
+    );
+    assert_eq!(
+        with_request_view(|| required(&codec)),
+        json!(["y", "z"]),
+        "{ty}"
+    );
+    assert!(!differs(&codec), "{ty}");
+
+    // Left out by both sides: nothing differs (one of the two stays required).
+    let omitted = format!(r#"struct S {{ #[serde(skip_serializing_if = "f")] y: {ty}, z: u8 }}"#);
+    assert_eq!(required(&omitted), json!(["z"]), "{ty}");
+    assert_eq!(differs(&omitted), !absent, "{ty}");
+}
+
+/// The premise of the test above, checked against serde itself.
+#[test]
+fn serde_fills_a_missing_wrapped_option() {
+    use std::{borrow::Cow, cell, sync};
+    #[derive(serde::Deserialize)]
+    struct S {
+        boxed: Box<Option<u8>>,
+        cow: Cow<'static, Option<u8>>,
+        cell: cell::Cell<Option<u8>>,
+        ref_cell: cell::RefCell<Option<u8>>,
+        mutex: sync::Mutex<Option<u8>>,
+        rw_lock: sync::RwLock<Option<u8>>,
+        nested: Box<cell::RefCell<Option<u8>>>,
+    }
+    let s: S = serde_json::from_str("{}").unwrap();
+    assert_eq!((*s.boxed, *s.cow, s.cell.get()), (None, None, None));
+    assert_eq!((*s.ref_cell.borrow(), *s.nested.borrow()), (None, None));
+    assert_eq!(*s.mutex.lock().unwrap(), None);
+    assert_eq!(*s.rw_lock.read().unwrap(), None);
+}
+
+/// The content key of an adjacently tagged newtype variant is read the same
+/// way, and an internally tagged one never carries `None`.
+#[test]
+fn tagged_variants_look_through_a_std_wrapper_to_the_option() {
+    let base = ("Base", "struct Base { a: u8 }");
+    let known: HashSet<&str> = HashSet::from([base.0]);
+    let definitions: HashMap<&str, &str> = HashMap::from([base]);
+    let branch = |src: &str| {
+        let item: syn::ItemEnum = syn::parse_str(src).unwrap();
+        let schema = parse_enum_to_schema(&item, &known, &definitions);
+        serde_json::to_value(schema).unwrap()["oneOf"][0].clone()
+    };
+    for (ty, absent) in [
+        ("Option<u8>", true),
+        ("Box<Option<u8>>", true),
+        ("Box<u8>", false),
+    ] {
+        let src = format!(r#"#[serde(tag = "t", content = "c")] enum E {{ A({ty}) }}"#);
+        assert_eq!(branch(&src)["required"], json!(["t", "c"]), "{ty}");
+        let expected = if absent {
+            json!(["t"])
+        } else {
+            json!(["t", "c"])
+        };
+        let request = with_request_view(|| branch(&src));
+        assert_eq!(request["required"], expected, "{ty}");
+        let item = syn::parse_str(&src).unwrap();
+        assert_eq!(item_differs(&item, &flat_kinds(&[])), absent, "{ty}");
+    }
+    let internal = |ty: &str| branch(&format!(r#"#[serde(tag = "t")] enum E {{ A({ty}) }}"#));
+    assert_eq!(internal("Box<Option<Base>>"), internal("Base"));
+}
+
 /// A `BelongsTo<user::Entity>` field through a `$t:ty` fragment references its
 /// target component, as the bare relation does.
 #[test]
@@ -59,7 +172,7 @@ fn relation_through_group_references_its_target() {
     let relation = invisible("BelongsTo<user::Entity>");
     let item: syn::Item = syn::parse_quote!(struct Post { author: #relation });
     let known = BTreeSet::from(["User".to_string()]);
-    assert!(referenced_idents(&item, &known).contains("User"));
+    assert!(item_idents(&item, &known).contains("User"));
 }
 
 /// `struct W<T>(Option<T>)` reads like its argument, as a flattened `Option<T>`

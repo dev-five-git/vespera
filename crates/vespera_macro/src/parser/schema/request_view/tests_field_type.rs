@@ -4,7 +4,7 @@
 
 use rstest::rstest;
 
-use super::*;
+use super::test_support::{flat_kinds, item_differs};
 
 /// Round 44: the Rust type of a field a `value_type` or `#[schema(any)]`
 /// replaces is not what the view documents, so it must not make the view
@@ -22,6 +22,6 @@ use super::*;
 )]
 fn field_documented_type_decides_the_view(#[case] src: &str, #[case] expected: bool) {
     let item: syn::Item = syn::parse_str(src).unwrap();
-    let flat = FlatKinds::of(&[]);
-    assert_eq!(directly_differs(&item, &flat), expected, "{src}");
+    let flat = flat_kinds(&[]);
+    assert_eq!(item_differs(&item, &flat), expected, "{src}");
 }

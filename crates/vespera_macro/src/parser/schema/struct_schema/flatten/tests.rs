@@ -4,6 +4,7 @@
 use rstest::rstest;
 
 use super::*;
+use crate::parser::schema::parse_struct_to_schema;
 
 /// `resolve_type` sees through the wrappers serde sees through, and
 /// gives up on anything that is not a plain struct / enum definition.
