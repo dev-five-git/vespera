@@ -23,7 +23,7 @@ The 0.10 release carries these breaking changes (0.x: a minor bump is breaking).
 
 ### Docs routes
 
-- **gzip.** `docs_url` / `redoc_url` / `spec_url` send `Content-Encoding: gzip` (with an `ETag` of its own) when `Accept-Encoding` prefers it, and `Vary: accept-encoding` always. `vespera!` compresses the documents at compile time; a `merge = [...]` spec is compressed once at runtime. Requests without `Accept-Encoding`, such as the in-process JNI dispatch, get the same identity document and `ETag` as before. **Migration:** none for `vespera!` users.
+- **gzip.** `docs_url` / `redoc_url` / `spec_url` send `Content-Encoding: gzip` (with an `ETag` of its own) when `Accept-Encoding` prefers it, and `Vary: accept-encoding` always. `vespera!` compresses the documents at compile time in an optimised build; in any other build, and for a `merge = [...]` spec, each is compressed once at runtime. Requests without `Accept-Encoding`, such as the in-process JNI dispatch, get the same identity document and `ETag` as before. **Migration:** none for `vespera!` users.
 
 ### Java bridge (`vespera-bridge`)
 

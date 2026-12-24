@@ -231,9 +231,9 @@ pub(super) fn sidecar_matches(
 }
 
 /// Deterministic content hash for sidecar spec validation. It names the
-/// content-addressed sidecar file, so it uses the fixed [`stable_hash`] FNV-1a.
+/// content-addressed sidecar file, so it uses the fixed hash of [`stable_hash`].
 pub(super) fn hash_str(s: &str) -> u64 {
-    super::profile::bump(super::profile::Counter::FnvPass);
+    super::profile::bump(super::profile::Counter::SpecHash);
     super::stable_hash::stable_str_hash(s)
 }
 
@@ -622,7 +622,7 @@ fn hash_security_scheme(scheme: &SecurityScheme, hasher: &mut impl Hasher) {
 }
 
 /// Compute a deterministic hash for `export_app!` inputs. It names the export
-/// cache file, so the hash is the fixed FNV-1a of [`stable_hash`]: a
+/// cache file, so the hash is the fixed one of [`stable_hash`]: a
 /// toolchain upgrade must not orphan the cache (R57-MR6-L1).
 pub(super) fn compute_export_config_hash(app_name: &str, folder_name: &str, prefix: &str) -> u64 {
     let mut hasher = super::stable_hash::StableHasher::new();

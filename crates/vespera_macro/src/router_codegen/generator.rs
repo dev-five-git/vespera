@@ -320,8 +320,9 @@ pub struct EmbeddedDocs {
     /// The compact spec (`include_str!` of the embed sidecar).
     pub spec: proc_macro2::TokenStream,
     /// The compile-time gzip bundle (`include_bytes!`, see
-    /// `vespera_impl::docs_gzip`); `None` compresses on the first gzip request
-    /// instead. Ignored with `merge`: the merged spec is only known at runtime.
+    /// `vespera_impl::docs_gzip`); `None` (a build without optimisation)
+    /// compresses on the first gzip request instead. Ignored with `merge`: the
+    /// merged spec is only known at runtime.
     pub gzip: Option<proc_macro2::TokenStream>,
 }
 

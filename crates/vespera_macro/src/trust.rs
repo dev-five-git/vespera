@@ -26,22 +26,50 @@
 //!    build sandboxes that pin every mtime to a constant: no metadata is
 //!    trusted, every record is verified by content hash.
 //!
-//! The change stamp and the content hash are FNV-1a 64 (see [`fnv1a`]), not
+//! The change stamp and the content hash are made by [`hash_bytes`], not by
 //! `DefaultHasher`: both are persisted, and std does not fix that algorithm.
 
 use std::time::{Duration, SystemTime};
 
-/// FNV-1a 64 offset basis and prime (the published constants).
-pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// The state every hash starts from.
+pub const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-/// FNV-1a 64 of `bytes`, continuing from `state`. The algorithm is fixed by
-/// its specification, so a value stored in a record means the same on every
-/// toolchain (`DefaultHasher`'s algorithm is unspecified across Rust releases).
-pub fn fnv1a(state: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(state, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
-    })
+/// Mixes one word into `state`, with the finalizer of SplitMix64. It is a
+/// bijection of the word and of the state, so two inputs that differ in one
+/// word never share a hash.
+pub const fn hash_word(state: u64, word: u64) -> u64 {
+    let mut mixed = state ^ word;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
+
+/// The hash of `bytes`, continuing from `state`: each eight bytes as one
+/// little-endian word, then the bytes left over with their number. That last
+/// word ends every call, so `"ab"` then `"c"` is not `"a"` then `"bc"`.
+///
+/// Written out here because its values are stored in records and file names,
+/// which must mean the same on every toolchain (the algorithm of
+/// `DefaultHasher` is unspecified across Rust releases). Word by word and by
+/// index because a macro is built without optimisation: a byte at a time cost
+/// four times as much, and a build hashes every definition and route file.
+pub fn hash_bytes(state: u64, bytes: &[u8]) -> u64 {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut state = state;
+    let mut next = 0;
+    while next < words.len() {
+        state = hash_word(state, u64::from_le_bytes(words[next]));
+        next += 1;
+    }
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    // At most seven bytes are left over: the eighth is free for their number.
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        last[7] = rest.len() as u8;
+    }
+    // From the inverted state: no whole word is taken for this one.
+    hash_word(!state, u64::from_le_bytes(last))
 }
 
 /// How close to its reader's start a modification must be for a later rewrite
@@ -65,10 +93,10 @@ pub fn racy(modified: SystemTime, floor: SystemTime) -> bool {
 #[cfg(unix)]
 pub fn change_stamp(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    let mut hash = fnv1a(FNV_OFFSET, &meta.ctime().to_le_bytes());
-    hash = fnv1a(hash, &meta.ctime_nsec().to_le_bytes());
-    hash = fnv1a(hash, &meta.ino().to_le_bytes());
-    hash = fnv1a(hash, &meta.dev().to_le_bytes());
+    let mut hash = hash_word(HASH_SEED, meta.ctime().cast_unsigned());
+    hash = hash_word(hash, meta.ctime_nsec().cast_unsigned());
+    hash = hash_word(hash, meta.ino());
+    hash = hash_word(hash, meta.dev());
     // `0` is "no stamp": never the stamp of a real file.
     hash | 1
 }
@@ -83,7 +111,7 @@ pub fn change_stamp(meta: &std::fs::Metadata) -> u64 {
 pub fn change_stamp(meta: &std::fs::Metadata) -> u64 {
     use std::os::windows::fs::MetadataExt;
     // `| 1`: never the "no stamp" value `0`.
-    fnv1a(FNV_OFFSET, &meta.creation_time().to_le_bytes()) | 1
+    hash_word(HASH_SEED, meta.creation_time()) | 1
 }
 
 /// Other platforms: nothing a restore cannot keep is readable here.
@@ -99,11 +127,11 @@ pub fn verify_content() -> bool {
     crate::env_access::var("VESPERA_CACHE_VERIFY").is_ok_and(|value| value == "content")
 }
 
-/// The content hash a record keeps beside a file's metadata: FNV-1a 64 of the
-/// bytes. It is persisted (route, verdict, cron and sidecar records), so it
-/// must be the same algorithm on every toolchain.
+/// The content hash a record keeps beside a file's metadata. It is persisted
+/// (route, verdict, cron and sidecar records), so it must be the same algorithm
+/// on every toolchain.
 pub fn content_hash(bytes: &[u8]) -> u64 {
-    fnv1a(FNV_OFFSET, bytes)
+    hash_bytes(HASH_SEED, bytes)
 }
 
 /// [`content_hash`] of the file at `path` as it reads now; `None` when it
@@ -175,13 +203,55 @@ mod tests {
         assert!(!verify_content());
     }
 
-    /// The persisted hashes are pinned to the published FNV-1a 64 vectors, so
-    /// a toolchain change cannot make every stored record a miss.
+    /// The persisted hashes are pinned, so a toolchain change cannot make every
+    /// stored record a miss.
     #[test]
-    fn content_hash_is_pinned_to_fnv1a() {
-        assert_eq!(content_hash(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(content_hash(b"a"), 0xaf63_dc4c_8601_ec8c);
-        assert_eq!(content_hash(b"foobar"), 0x8594_4171_f739_67e8);
+    fn content_hash_is_pinned() {
+        assert_eq!(content_hash(b""), 0x7ddc_93b2_b3a9_15af);
+        assert_eq!(content_hash(b"foobar"), 0xb513_dac2_6a56_9f10);
+        assert_eq!(content_hash(b"eight or more"), 0x5fc7_260a_f0e7_caf1);
+    }
+
+    /// The finalizer is the published one: the first outputs of SplitMix64 for
+    /// the seed 0 are its values for multiples of the golden ratio.
+    #[test]
+    fn a_word_is_mixed_as_splitmix64_does() {
+        const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+        assert_eq!(hash_word(0, GOLDEN), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(hash_word(0, GOLDEN.wrapping_mul(2)), 0x6e78_9e6a_a1b9_65f4);
+    }
+
+    /// Every length around the words, every byte of it changed in every bit, a
+    /// zero more at the end, and every cut into two calls: all hashes differ.
+    #[test]
+    fn every_small_change_shows_in_the_hash() {
+        let text = b"pub struct User { pub id: u64 }";
+        let mut seen = std::collections::HashSet::new();
+        for len in 0..=text.len() {
+            let text = &text[..len];
+            assert!(seen.insert(content_hash(text)), "{len}");
+            let zeros = vec![0; len + 1];
+            assert!(seen.insert(content_hash(&zeros)), "{len} zeros");
+            for bit in 0..len * 8 {
+                let mut changed = text.to_vec();
+                changed[bit / 8] ^= 1 << (bit % 8);
+                assert!(seen.insert(content_hash(&changed)), "{len} bit {bit}");
+            }
+            for cut in 0..=len {
+                let first = hash_bytes(HASH_SEED, &text[..cut]);
+                assert!(
+                    seen.insert(hash_bytes(first, &text[cut..])),
+                    "{len} cut {cut}"
+                );
+            }
+        }
+    }
+
+    /// The word that ends a call is not taken for eight bytes of text.
+    #[test]
+    fn the_last_word_is_no_text() {
+        let ended = hash_bytes(content_hash(b"abc"), b"");
+        assert_ne!(ended, content_hash(b"abc\0\0\0\0\x03"));
     }
 
     #[test]

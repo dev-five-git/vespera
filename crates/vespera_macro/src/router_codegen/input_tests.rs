@@ -976,16 +976,16 @@ fn missing_comma_between_entries_is_a_compile_error(#[case] tokens: proc_macro2:
     assert!(syn::parse2::<AutoRouterInput>(tokens).is_err());
 }
 
-/// R70-M5-L1: the literal hash is the fixed FNV-1a stream over the token text
+/// R70-M5-L1: the literal hash is this crate's own hash of the token text
 /// (not `DefaultHasher`), so the invocation tag's file names survive a
 /// toolchain upgrade.
 #[test]
-fn test_auto_router_input_literal_hash_is_fixed_fnv1a() {
+fn test_auto_router_input_literal_hash_is_pinned() {
     let tokens = quote::quote!(title = "T");
     let input: AutoRouterInput = syn::parse2(tokens).unwrap();
     assert_eq!(
         input.literal_hash,
         crate::vespera_impl::stable_hash::stable_str_hash("title = \"T\"")
     );
-    assert_eq!(input.literal_hash, 0x4d60_4300_8cfc_e633);
+    assert_eq!(input.literal_hash, 0x222e_977c_1151_5aa6);
 }

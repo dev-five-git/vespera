@@ -54,7 +54,7 @@ pub struct AutoRouterInput {
     /// Hash of the macro arguments' token text (`TokenStream::to_string`, the
     /// compiler's rendering rather than the source bytes), before any
     /// environment fallback (see `vespera_impl::invocation::invocation_tag`).
-    /// Fixed FNV-1a, so the file names it feeds survive a toolchain upgrade
+    /// This crate's own hash, so the file names it feeds survive a toolchain upgrade
     /// (R70-M5-L1).
     pub literal_hash: u64,
 }

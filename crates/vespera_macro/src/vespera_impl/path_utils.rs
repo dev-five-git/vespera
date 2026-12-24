@@ -67,7 +67,7 @@ fn build_discriminator(args: &[String]) -> String {
         return profile;
     }
     features.sort_unstable();
-    // The hash names the build's files, so it is the fixed FNV-1a of
+    // The hash names the build's files, so it is the fixed hash of
     // `stable_hash` (R57-MR6-L1).
     let mut hasher = super::stable_hash::StableHasher::new();
     super::stable_hash::feed_strs(&mut hasher, features.iter().copied());
@@ -831,15 +831,15 @@ mod tests {
         );
     }
 
-    /// The feature digest is pinned to the fixed FNV-1a stream (R90-MR6-L1):
-    /// the list length, then each feature name's bytes and `0xff`.
+    /// The feature digest is pinned (R90-MR6-L1): the list length, then each
+    /// feature name.
     #[test]
     fn build_discriminator_feature_digest_is_pinned() {
         let args =
             |list: &[&str]| -> Vec<String> { list.iter().map(|arg| (*arg).to_owned()).collect() };
         assert_eq!(
             build_discriminator(&args(&["--cfg", "feature=\"a\"", "--cfg", "feature=\"b\""])),
-            ".68d954e6"
+            ".8ef07088"
         );
     }
 

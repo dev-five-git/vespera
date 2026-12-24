@@ -29,6 +29,10 @@ fn app(dir: &TempDir) -> (ProcessedVesperaInput, PathBuf) {
     (processed, openapi)
 }
 
+fn compiled_with(args: &str) -> crate::env_access::test_env::EnvGuard {
+    crate::env_access::test_env::set_var(crate::env_access::COMPILER_ARGS_KEY, args)
+}
+
 fn expand(processed: &ProcessedVesperaInput) {
     process_vespera_macro(processed, &HashMap::new(), &[], Span::call_site())
         .expect("vespera! expands");
@@ -170,6 +174,7 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
 ) {
     let dir = TempDir::new().unwrap();
     let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let _optimised = compiled_with("rustc\n-C\nopt-level=3");
     let (mut processed, openapi) = app(&dir);
     processed.docs_url = Some("/docs".to_string());
     let tokens = || {
@@ -234,4 +239,70 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
     let cache = mark_cache(dir.path());
     assert_eq!(tokens(), first);
     assert!(fs::read_to_string(&cache).unwrap().contains("hit_probe"));
+}
+
+/// A build without optimisation leaves the documents to the runtime and makes no
+/// bundle. It shares the cache with an optimised one, whose hit makes the bundle
+/// from the embedded spec and records it; neither turns the other's build into a
+/// miss.
+#[test]
+fn builds_with_and_without_a_bundle_share_the_cache() {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let (mut processed, _) = app(&dir);
+    processed.docs_url = Some("/docs".to_string());
+    // The tokens of a build, and whether it was a hit.
+    let build = |args: &str| {
+        let _args = compiled_with(args);
+        crate::schema_macro::file_cache::bump_epoch();
+        let _ = crate::vespera_impl::profile::take_summary();
+        let tokens = process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site())
+            .expect("vespera! expands")
+            .to_string();
+        // The document and the cache; a hit writes at most the latter.
+        let counters = crate::vespera_impl::profile::take_summary();
+        (tokens, !counters.contains("spec_serialize=2 "))
+    };
+    let bundles = || {
+        let target = crate::vespera_impl::path_utils::find_target_dir(dir.path());
+        let files = fs::read_dir(target.join("vespera")).unwrap().flatten();
+        let names = files.map(|entry| entry.path());
+        let bundle = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "bin");
+        names.filter(bundle).collect::<Vec<_>>()
+    };
+    let (plain, optimised) = ("rustc", "rustc\n-C\nopt-level=3");
+
+    let (lazy, hit) = build(plain);
+    assert!(lazy.contains("Gzip :: Lazy") && !hit, "{lazy}");
+    assert_eq!(bundles(), [] as [PathBuf; 0]);
+
+    let (embedded, hit) = build(optimised);
+    assert!(embedded.contains("include_bytes") && hit, "{embedded}");
+    let [bundle] = &bundles()[..] else {
+        panic!("one bundle: {:?}", bundles());
+    };
+
+    // A damaged one is made again, and nobody else's build is a miss.
+    let made = fs::read(bundle).unwrap();
+    crate::trust::test_support::backdate_tree(dir.path());
+    assert_eq!(build(optimised), (embedded.clone(), true));
+    fs::write(bundle, "damaged").unwrap();
+    assert_eq!(build(optimised), (embedded.clone(), true));
+    assert_eq!(fs::read(bundle).unwrap(), made);
+    assert_eq!(build(plain), (lazy, true));
+    assert_eq!(build(optimised), (embedded.clone(), true));
+
+    // Without the spec to make it from, the hit is a miss.
+    let written = |ext: &str| {
+        let files = fs::read_dir(bundle.parent().unwrap()).unwrap().flatten();
+        let paths = files.map(|entry| entry.path());
+        paths
+            .filter(|path| path.to_string_lossy().ends_with(ext))
+            .collect::<Vec<_>>()
+    };
+    for path in written(".bin").iter().chain(&written(".json")) {
+        fs::remove_file(path).unwrap();
+    }
+    assert_eq!(build(optimised), (embedded, false));
+    assert_eq!(fs::read(bundle).unwrap(), made);
 }

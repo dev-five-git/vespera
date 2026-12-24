@@ -592,7 +592,7 @@ fn parse_file_cached(cache: &mut FileCache, path: &Path) -> Option<syn::File> {
 
 /// Walk every `.rs` file under `dir` and fingerprint the sorted PATHS.
 ///
-/// The fingerprint is the FNV-1a 64 ([`crate::trust::content_hash`]) of the
+/// The fingerprint is the hash ([`crate::trust::content_hash`]) of the
 /// paths' encoded bytes in path-sorted order, deterministic across runs and
 /// toolchains (it is persisted in verdict records). It changes iff a `.rs`
 /// file under `dir` is added, removed or renamed: a listing dependency is the

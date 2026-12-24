@@ -105,24 +105,24 @@ fn test_hash_str_deterministic_and_content_sensitive() {
     assert_ne!(hash_str("abc"), hash_str("abd"));
 }
 
-/// The file-name hashes are pinned values of the fixed FNV-1a stream, not
+/// The file-name hashes are pinned values of this crate's hash, not
 /// `DefaultHasher` output that a toolchain upgrade would rename (R57-MR6-L1).
 #[test]
-fn file_name_hashes_are_pinned_to_the_fixed_fnv1a_stream() {
-    assert_eq!(hash_str("abc"), 0xfc18_2483_ee08_06dc);
+fn file_name_hashes_are_pinned() {
+    assert_eq!(hash_str("abc"), 0x1497_8257_7c5c_62d4);
     assert_eq!(
         compute_export_config_hash("ThirdApp", "routes", ""),
-        0xda0c_82fb_22aa_f890
+        0xb6e7_923f_bb6d_52e3
     );
 }
 
 /// The literal-argument hash (R70-M5-L1) is this same fixed stream over the
 /// token text, so the pinned value covers the tag's file names too.
 #[test]
-fn literal_arguments_hash_is_pinned_to_the_fixed_fnv1a_stream() {
+fn literal_arguments_hash_is_pinned() {
     assert_eq!(
         crate::vespera_impl::stable_hash::stable_str_hash("routes, title = \"T\""),
-        0x1223_e418_d56f_39bd
+        0x6fcd_acba_295b_a32f
     );
 }
 
@@ -702,11 +702,10 @@ fn merge_alias_ambiguity_is_refused_without_a_manifest_dir() {
 }
 
 /// Pins the settings digest (`hash_invocation_settings`, the tag of an
-/// invocation without a literal hash) to the byte stream the fixed FNV-1a
-/// produced before the explicit string writes (R90-MR6-L1): a std change to
-/// `str`'s `Hash` must not rename the files.
+/// invocation without a literal hash) (R90-MR6-L1): a std change to `str`'s
+/// `Hash` must not rename the files.
 #[test]
-fn settings_digest_is_pinned_to_the_fixed_fnv1a_stream() {
+fn settings_digest_is_pinned() {
     let processed = ProcessedVesperaInput {
         folder_name: "api".to_string(),
         title: Some("T".to_string()),
@@ -730,7 +729,7 @@ fn settings_digest_is_pinned_to_the_fixed_fnv1a_stream() {
     };
     let mut hasher = crate::vespera_impl::stable_hash::StableHasher::new();
     hash_invocation_settings(&processed, &mut hasher);
-    assert_eq!(std::hash::Hasher::finish(&hasher), 0x3ced_d982_3fc2_df18);
+    assert_eq!(std::hash::Hasher::finish(&hasher), 0x731f_40e0_fc81_8cfd);
 }
 
 /// A child spec is read and deserialized once, however often it is asked

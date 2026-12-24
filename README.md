@@ -823,12 +823,14 @@ with `/` and they must not share a path (both are compile errors).
 - All three answer with a strong `ETag` (`If-None-Match` → `304`) and, when
   the request's `Accept-Encoding` prefers gzip (q-values honoured, `gzip;q=0`
   refuses it), with `Content-Encoding: gzip` and a tag of its own; every
-  response carries `Vary: accept-encoding`. `vespera!` compresses the
-  documents **at compile time** (deterministic gzip embedded next to the spec,
-  so the binary compresses nothing at runtime; a 96 KB spec, such as
-  `axum-example`'s, adds about 14 KB of read-only data). With `merge = [...]`
-  the spec is only known at runtime and each document is compressed once, on its first gzip request. A
-  request without `Accept-Encoding` — such as the in-process JNI / C ABI
+  response carries `Vary: accept-encoding`. In an optimised build
+  (`--release`, any `opt-level` but `0`) `vespera!` compresses the documents
+  **at compile time** (deterministic gzip embedded next to the spec, so the
+  binary compresses nothing at runtime; a 96 KB spec, such as
+  `axum-example`'s, adds about 14 KB of read-only data). An unoptimised build
+  does not spend its compile time on that, and with `merge = [...]` the spec is
+  only known at runtime: there each document is compressed once, on its first
+  gzip request, to the same bytes. A request without `Accept-Encoding` — such as the in-process JNI / C ABI
   dispatch, or springdoc's in-process spec fetch — gets the plain document.
 
 ## `#[vespera::route]` Macro Reference

@@ -426,52 +426,59 @@ fn holds_word(text: &str, range: Range<usize>, wanted: &dyn Fn(&[u8]) -> bool) -
 /// The hash of the tokens of `text` with each of the `left_out` parts (in
 /// order, each from the end of a token to the start of one) read as nothing.
 ///
-/// What is hashed is the text itself, every run of whitespace and plain comments
-/// between two tokens as one mark: the same bytes give the same tokens, with the
-/// same ones touching (which is what printing a token stream shows). `None` where
-/// the text ends inside a token.
+/// What is hashed is the text itself, the tokens that touch in one piece, so every
+/// run of whitespace and plain comments between two tokens is the end of one: the
+/// same pieces give the same tokens, with the same ones touching (which is what
+/// printing a token stream shows). `None` where the text ends inside a token.
 pub(super) fn token_hash(text: &str, left_out: &[Range<usize>]) -> Option<u64> {
-    /// Two bytes that UTF-8 text never holds.
-    const GAP: u8 = 0xff;
-    const LEFT_OUT: u8 = 0xfe;
+    use crate::trust::{HASH_SEED, hash_bytes, hash_word};
+    /// The word a part left out counts as: eight bytes UTF-8 text never holds.
+    const LEFT_OUT: u64 = 0xfefe_fefe_fefe_fefe;
     let bytes = text.as_bytes();
-    let mut hash = crate::trust::FNV_OFFSET;
+    let mut hash = HASH_SEED;
     let mut skip = 0;
+    // The tokens from `piece` to `at` touch.
+    let mut piece = 0;
     let mut at = 0;
-    let mut gap = false;
     while at < bytes.len() {
         if skip < left_out.len() && at >= left_out[skip].start {
-            hash = crate::trust::fnv1a(hash, &[LEFT_OUT]);
+            hash = hash_word(hash_bytes(hash, &bytes[piece..at]), LEFT_OUT);
             at = left_out[skip].end;
+            piece = at;
             skip += 1;
             continue;
         }
-        let end = match CLASS[bytes[at] as usize] {
+        let gap = match CLASS[bytes[at] as usize] {
             Class::Space => {
-                gap = true;
-                at += 1;
-                continue;
-            }
-            Class::Slash if starts_comment(bytes, at) => {
-                let end = past_comment(bytes, at)?;
-                if doc_comment(bytes, at).is_none() {
-                    gap = true;
-                    at = end;
-                    continue;
+                let mut end = at + 1;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
                 }
-                end
+                Some(end)
             }
+            Class::Slash if starts_comment(bytes, at) && doc_comment(bytes, at).is_none() => {
+                Some(past_comment(bytes, at)?)
+            }
+            _ => None,
+        };
+        if let Some(end) = gap {
+            if piece < at {
+                hash = hash_bytes(hash, &bytes[piece..at]);
+            }
+            at = end;
+            piece = end;
+            continue;
+        }
+        at = match CLASS[bytes[at] as usize] {
+            Class::Slash if starts_comment(bytes, at) => past_comment(bytes, at)?,
             Class::Quote => past_string(bytes, at)?,
             Class::Tick => past_tick(bytes, at)?,
             Class::Word => past_word(bytes, at)?.0,
-            Class::Open | Class::Close | Class::Slash | Class::Punct => at + 1,
+            _ => at + 1,
         };
-        if gap && hash != crate::trust::FNV_OFFSET {
-            hash = crate::trust::fnv1a(hash, &[GAP]);
-        }
-        gap = false;
-        hash = crate::trust::fnv1a(hash, bytes.get(at..end)?);
-        at = end;
+    }
+    if piece < at {
+        hash = hash_bytes(hash, bytes.get(piece..at)?);
     }
     Some(hash)
 }

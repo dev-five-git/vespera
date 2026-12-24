@@ -28,10 +28,9 @@ use super::{
     merge_conflicts::{check_merge_route_conflicts, doc_routes},
     merge_lookup::{current_export_crate, export_key, export_spec_path, merged_export_checks},
     openapi_io::{
-        PreviousOutputs, compact_spec, embed_spec_path, ensure_openapi_files_from_cache,
-        generate_openapi, load_validated_sidecar_specs_for, openapi_output_fingerprints,
-        openapi_outputs_intact, pretty_sidecar_path, write_pretty_sidecar,
-        write_spec_for_embedding,
+        PreviousOutputs, embed_spec_path, ensure_openapi_files_from_cache, generate_openapi,
+        load_validated_sidecar_specs_for, openapi_output_fingerprints, openapi_outputs_intact,
+        pretty_sidecar_path, write_pretty_sidecar, write_spec_for_embedding,
     },
     path_utils::{find_folder_path, find_target_dir},
     route_merge::merge_route_storage_data,
@@ -59,9 +58,13 @@ fn restamped_header(
 ) -> VesperaCache {
     if let Some(hash) = restamped.spec_json_hash {
         restamped.spec_json_fingerprint = recordable_fingerprint(&embed_spec_path(tag, hash));
-        if let (Some(docs), Some(_)) = (DocsGzip::of(processed), restamped.docs_gzip_key) {
-            restamped.docs_gzip_fingerprint =
-                recordable_fingerprint(&bundle_path(tag, docs.key(hash)));
+        if let Some(docs) = DocsGzip::of(processed) {
+            // The hit verified the bundle, or made it.
+            let key = docs.key(hash);
+            let path = bundle_path(tag, key);
+            restamped.docs_gzip_key = Some(key);
+            restamped.docs_gzip_fingerprint = recordable_fingerprint(&path);
+            restamped.docs_gzip_hash = crate::trust::file_content_hash(&path);
         }
     }
     if let (Some(pretty), Some(hash)) = (pretty, restamped.spec_pretty_hash) {
@@ -285,8 +288,6 @@ pub fn process_vespera_macro(
         )?;
         stage("generate_and_write_openapi");
 
-        // Everything that needs the pretty text runs before the compact one
-        // is serialized, so the two never coexist.
         let pretty = openapi
             .pretty
             .as_ref()
@@ -297,9 +298,7 @@ pub fn process_vespera_macro(
             openapi_output_fingerprints(&processed.openapi_file_names, pretty.map(|(text, _)| text))
         });
         drop(openapi.pretty);
-        let spec_json = openapi.doc.as_ref().map(compact_spec).transpose()?;
-        drop(openapi.doc);
-        let spec_json = spec_json.map(|json| {
+        let spec_json = openapi.spec_json.map(|json| {
             let hash = hash_str(&json);
             (json, hash)
         });

@@ -29,8 +29,8 @@ impl DocsPage {
 /// A representation built at run time is built on the blocking pool first
 /// (`CachedDocument::prepare`), never on the worker polling the handler: every
 /// identity representation (a page is rendered from the spec on first use,
-/// and a spec is static text), the gzip of a `merge = [...]` spec, and the gzip
-/// of an empty compile-time slot. `prepare` is a no-op once built, and for a
+/// and a spec is static text), the gzip of a `merge = [...]` spec or of an
+/// unoptimised build, and the gzip of an empty compile-time slot. `prepare` is a no-op once built, and for a
 /// compile-time gzip (served from static data).
 fn cached_document_route(
     url: &str,
