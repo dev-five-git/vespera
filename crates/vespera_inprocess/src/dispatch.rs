@@ -12,8 +12,9 @@ use http_body_util::BodyExt;
 
 use crate::Router;
 use crate::bounded::{
-    Deadline, Prefetched422, append_capped, prefetch_422_body, response_alloc_failed_wire,
-    response_too_large_wire, timeout_wire,
+    Deadline, Prefetched422, append_capped, prefetch_422_body, request_alloc_failed_msg,
+    response_alloc_failed_msg, response_alloc_failed_wire, response_too_large_wire, timeout_wire,
+    try_copy,
 };
 use crate::config::max_buffered_response_bytes;
 use crate::direct::{
@@ -21,13 +22,14 @@ use crate::direct::{
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, ConnectionInfo, Routed, SplitResponse, body_from_bytes,
-    build_request_from_bytes, build_split_request, collect_text_response, oneshot_and_split, route,
+    BODY_STREAM_ERROR_MSG, ConnectionInfo, Routed, SplitResponse, TextResponse, body_from_bytes,
+    build_request_from_bytes, build_split_request, collect_text_response, oneshot_and_split,
+    response_envelope, route,
 };
 use crate::registry::{AppRouter, resolve_app};
 use crate::wire::{
-    MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, error_wire,
-    parse_wire_header_into, split_wire_borrowed, split_wire_request, to_wire_bytes,
+    MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, envelope_text,
+    error_wire, parse_wire_header_into, split_wire_borrowed, split_wire_request, to_wire_bytes,
     with_wire_header,
 };
 
@@ -264,23 +266,14 @@ fn case_variant_header_name(headers: &HashMap<String, String>) -> Option<String>
 }
 
 /// Copy a request body the caller only lends, for the request that owns it.
-///
-/// Fallible, like the copies of the JNI and C ABI layers: a body too large for
-/// the memory left is refused with `413`, where an infallible copy would abort
-/// the host process.  An empty body allocates nothing.
 fn copy_body(body: &[u8]) -> Result<Bytes, (u16, String)> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(body.len()).map_err(|_| {
-        let len = body.len();
-        let msg = format!("request body of {len} bytes could not be allocated");
-        (413, msg)
-    })?;
-    copy.extend_from_slice(body);
-    Ok(Bytes::from(copy))
+    try_copy(body)
+        .map(Bytes::from)
+        .ok_or_else(|| (413, request_alloc_failed_msg(body.len())))
 }
 
 /// Build the request of a text-envelope dispatch and route it, or answer the
-/// envelope refusing it.
+/// status and message refusing it.
 ///
 /// Synchronous, like the wire preludes: the envelope's strings are only read
 /// here, so an owned envelope is freed before the handler runs.
@@ -289,14 +282,14 @@ fn route_envelope(
     envelope: &RequestEnvelope,
     body: Bytes,
     principal: Option<crate::Principal>,
-) -> Result<Routed, ResponseEnvelope> {
+) -> Result<Routed, (u16, String)> {
     let headers = &envelope.headers;
     // `http::HeaderMap` panics past 32 768 entries; the wire parser caps
     // the count at `MAX_REQUEST_HEADERS`, this envelope entry does it here.
     if headers.len() > MAX_REQUEST_HEADERS {
-        return Err(refusal_envelope((431, TOO_MANY_HEADERS_MSG.to_owned())));
+        return Err((431, TOO_MANY_HEADERS_MSG.to_owned()));
     }
-    let built = build_request_from_bytes(
+    let mut built = build_request_from_bytes(
         &envelope.method,
         &envelope.path,
         &envelope.query,
@@ -312,13 +305,13 @@ fn route_envelope(
     {
         let name = crate::bounded::echo_prefix(&name);
         let msg = format!("duplicate header `{name}`: names differing only in case");
-        return Err(refusal_envelope((400, msg)));
+        return Err((400, msg));
     }
-    let mut request = built.map_err(refusal_envelope)?;
-    if let Some(principal) = principal {
+    // Changed in place: `built?` moves the request twice.
+    if let (Ok(request), Some(principal)) = (&mut built, principal) {
         request.extensions_mut().insert(principal);
     }
-    Ok(route(AppRouter::Owned(router), request))
+    built.map(|request| route(AppRouter::Owned(router), request))
 }
 
 /// Status for a wire-header parse failure: `431` when the header carried
@@ -406,54 +399,22 @@ async fn dispatch_owned_to_parts(input: Vec<u8>) -> Result<SplitResponse, Vec<u8
 
 // ── Dispatch (direct API — backward compatible) ──────────────────────
 
-/// Hand-rendered `500` [`ResponseEnvelope`] JSON used by [`dispatch`] when
-/// `serde_json::to_string` fails (unreachable in practice — see the call
-/// site).
-///
-/// COUPLING: these bytes mirror `ResponseEnvelope`'s serde shape
-/// field-for-field (`status`, `headers`, `body`, `metadata.version`), and
-/// the nested object mirrors [`ResponseMetadata`].  Adding or renaming a
-/// serialized field on either type (`envelope.rs`) without updating this
-/// literal breaks the byte-identity guard
-/// `tests::fallback_matches_serde_serialization` below — that test is the
-/// drift tripwire, so keep the two in lockstep.  Mirrors the same discipline
-/// `crate::wire::header_write::write_response_header` documents against
-/// `hand_serialize_matches_serde_serialize`.
-const ENVELOPE_SERIALIZATION_FALLBACK: &str = concat!(
-    r#"{"status":500,"headers":{},"body":"envelope serialization failed","#,
-    r#""metadata":{"version":""#,
-    env!("CARGO_PKG_VERSION"),
-    r#""}}"#,
-);
-
-/// Preserves the derived `ResponseEnvelope` JSON shape if serialization fails.
-fn envelope_serialization_fallback() -> String {
-    String::from(ENVELOPE_SERIALIZATION_FALLBACK)
-}
-
 /// Dispatch a [`RequestEnvelope`] through an axum [`Router`] and
 /// return the serialised [`ResponseEnvelope`] JSON.
 ///
 /// This borrows the envelope and copies its body, the one field the
-/// request keeps (no memory for that copy → `413`).  Callers that already
-/// own a [`RequestEnvelope`] should prefer [`dispatch_owned`] to skip the
-/// copy.
+/// request keeps (no memory for that copy → `413`; none for the text of the
+/// response → `500`).  Callers that already own a [`RequestEnvelope`] should
+/// prefer [`dispatch_owned`] to skip the copy.
 pub async fn dispatch(router: Router, envelope: &RequestEnvelope) -> String {
-    let result = dispatch_typed(router, envelope).await;
-    // Room for the whole text, which `serde_json::to_string` grows into from
-    // 128 bytes: a body that is JSON itself gains a backslash per quote.
-    let mut json = Vec::with_capacity(512 + result.body.len() + result.body.len() / 4);
-    // The fallback is unreachable in practice: `ResponseEnvelope` derives
-    // `Serialize` over only primitives, `String`, `BTreeMap`, and
-    // `Cow<'static, str>` — none of which can `Err` in `serde_json`, whose
-    // output is UTF-8.  Keeping it (instead of unwrapping) leaves this public
-    // direct-API entry free of unwind sites, matching the no-panic discipline
-    // documented in [`crate::internal::Routed`], [`crate::wire::header_write`],
-    // and [`crate::wire::header_read::expect_literal`].
-    serde_json::to_writer(&mut json, &result)
-        .ok()
-        .and_then(|()| String::from_utf8(json).ok())
-        .unwrap_or_else(envelope_serialization_fallback)
+    let (status, message) = match text_response(router, envelope).await {
+        Ok((status, headers, body)) => match envelope_text(status, &headers, &body) {
+            Some(text) => return text,
+            None => (500, response_alloc_failed_msg(body.len())),
+        },
+        Err(refusal) => refusal,
+    };
+    envelope_text(status, &http::HeaderMap::new(), message.as_bytes()).unwrap_or_default()
 }
 
 /// Typed dispatch — returns a [`ResponseEnvelope`] directly.
@@ -461,16 +422,10 @@ pub async fn dispatch(router: Router, envelope: &RequestEnvelope) -> String {
 /// See [`dispatch`] for the body copy; prefer [`dispatch_owned`]
 /// when the envelope is already owned.
 pub async fn dispatch_typed(router: Router, envelope: &RequestEnvelope) -> ResponseEnvelope {
-    let body = match copy_body(envelope.body.as_bytes()) {
-        Ok(body) => body,
-        Err(refusal) => return refusal_envelope(refusal),
-    };
-    let future = match route_envelope(router, envelope, body, envelope.principal.clone()) {
-        Ok(future) => future,
-        Err(refusal) => return refusal,
-    };
-    let response = collect_text_response(future.await).await;
-    response.unwrap_or_else(refusal_envelope)
+    let response = text_response(router, envelope).await;
+    response
+        .and_then(response_envelope)
+        .unwrap_or_else(refusal_envelope)
 }
 
 /// Dispatch an owned [`RequestEnvelope`] — moves its body into the HTTP
@@ -481,17 +436,36 @@ pub async fn dispatch_typed(router: Router, envelope: &RequestEnvelope) -> Respo
 pub async fn dispatch_owned(router: Router, envelope: RequestEnvelope) -> ResponseEnvelope {
     let future = match route_owned_envelope(router, envelope) {
         Ok(future) => future,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal_envelope(refusal),
     };
     let response = collect_text_response(future.await).await;
-    response.unwrap_or_else(refusal_envelope)
+    response
+        .and_then(response_envelope)
+        .unwrap_or_else(refusal_envelope)
+}
+
+/// The collected response to an envelope the caller only lends, or the status
+/// and message that refuse it.
+#[expect(
+    clippy::manual_async_fn,
+    reason = "an async fn stores an argument used after an await twice (rust-lang/rust#62958)"
+)]
+fn text_response(
+    router: Router,
+    envelope: &RequestEnvelope,
+) -> impl Future<Output = Result<TextResponse, (u16, String)>> {
+    async move {
+        let body = copy_body(envelope.body.as_bytes())?;
+        let future = route_envelope(router, envelope, body, envelope.principal.clone())?;
+        collect_text_response(future.await).await
+    }
 }
 
 /// [`route_envelope`] of an envelope that ends here.
 fn route_owned_envelope(
     router: Router,
     mut envelope: RequestEnvelope,
-) -> Result<Routed, ResponseEnvelope> {
+) -> Result<Routed, (u16, String)> {
     let body = Bytes::from(std::mem::take(&mut envelope.body));
     let principal = envelope.principal.take();
     route_envelope(router, &envelope, body, principal)

@@ -1,16 +1,20 @@
 //! A copy that finds no memory answers the request; it does not abort the host
-//! process. Two copies of a dispatch are as large as the caller makes them:
+//! process. The copies of a dispatch that are as large as the client or the
+//! handler makes them:
 //!
 //! - the request body, by the entry points that only borrow the request: `413`,
 //!   like the copies of the JNI and C ABI layers;
 //! - what a resumable direct write has put into `out` when the body turns out
-//!   not to fit: `500`, like the buffered response.
+//!   not to fit: `500`, like the buffered response;
+//! - the response body of the text API when the handler keeps it, and the JSON
+//!   text around it: `500` as well.
 //!
 //! Own test binary, with one test: its global allocator refuses one size.
 #![allow(unsafe_code)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::convert::Infallible;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
@@ -18,7 +22,7 @@ use axum::body::Body;
 use axum::routing::{get, post};
 use bytes::Bytes;
 use vespera_inprocess::{
-    DirectWriteResult, PendingDirectResponse, RequestEnvelope, ResumableDirectWrite,
+    DirectWriteResult, PendingDirectResponse, RequestEnvelope, ResumableDirectWrite, dispatch,
     dispatch_into_async_borrowed, dispatch_into_async_borrowed_resumable, dispatch_typed,
     register_app,
 };
@@ -57,8 +61,12 @@ async fn growing() -> Body {
     Body::from_stream(futures_util::stream::iter(frames))
 }
 
+/// `LARGE` bytes the handler keeps, each of them two in a JSON text.
+static QUOTES: LazyLock<&'static [u8]> = LazyLock::new(|| Vec::leak(vec![b'"'; LARGE]));
+
 fn router() -> Router {
     Router::new()
+        .route("/quotes", get(|| async { Bytes::from_static(&QUOTES) }))
         .route(
             "/",
             post(|body: Bytes| async move { body.len().to_string() }),
@@ -176,6 +184,35 @@ async fn a_written_prefix_that_cannot_be_kept_is_a_500() {
     assert_eq!((status, body.len()), (200, 2 * LARGE + 1));
 }
 
+async fn a_response_text_that_cannot_be_allocated_is_a_500() {
+    let envelope = RequestEnvelope {
+        method: "GET".to_owned(),
+        path: "/quotes".to_owned(),
+        ..RequestEnvelope::default()
+    };
+    let refused = format!("response buffer of {LARGE} bytes could not be allocated");
+    LazyLock::force(&QUOTES);
+
+    REFUSED.store(LARGE, Ordering::Relaxed);
+    let response = dispatch_typed(router(), &envelope).await;
+    assert_eq!((response.status, &response.body), (500, &refused));
+
+    // The JSON text: its first size, then the one it grows to.
+    let first = 512 + LARGE + LARGE / 4;
+    for size in [first, 2 * first] {
+        REFUSED.store(size, Ordering::Relaxed);
+        let text = dispatch(router(), &envelope).await;
+        let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(answer["status"], 500, "{size}");
+        assert_eq!(answer["body"], refused.as_str(), "{size}");
+    }
+    REFUSED.store(usize::MAX, Ordering::Relaxed);
+    let text = dispatch(router(), &envelope).await;
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["status"], 200);
+    assert_eq!(answer["body"].as_str().map(str::len), Some(LARGE));
+}
+
 #[test]
 fn a_copy_without_memory_is_an_answer() {
     register_app(router);
@@ -184,4 +221,5 @@ fn a_copy_without_memory_is_an_answer() {
         .unwrap();
     runtime.block_on(a_request_body_that_cannot_be_copied_is_a_413());
     runtime.block_on(a_written_prefix_that_cannot_be_kept_is_a_500());
+    runtime.block_on(a_response_text_that_cannot_be_allocated_is_a_500());
 }

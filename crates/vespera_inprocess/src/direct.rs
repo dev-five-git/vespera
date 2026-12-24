@@ -15,7 +15,7 @@ use http_body_util::BodyExt;
 
 use crate::bounded::{
     Deadline, Prefetched422, prefetch_422_body, response_alloc_failed_wire,
-    response_too_large_wire, timeout_wire,
+    response_too_large_wire, timeout_wire, try_copy,
 };
 use crate::config::max_buffered_response_bytes;
 use crate::envelope::ResponseMetadata;
@@ -331,13 +331,9 @@ impl Written {
             Self::Instead(wire) => return resumable_from_wire(out, wire),
             Self::Overflow(rest) => rest,
         };
-        let mut head = rest.header.unwrap_or_default();
-        if head.is_empty() {
-            if head.try_reserve_exact(rest.written).is_err() {
-                return resumable_from_wire(out, response_alloc_failed_wire(rest.written));
-            }
-            head.extend_from_slice(&out[..rest.written]);
-        }
+        let Some(head) = rest.header.or_else(|| try_copy(&out[..rest.written])) else {
+            return resumable_from_wire(out, response_alloc_failed_wire(rest.written));
+        };
         ResumableDirectWrite::Overflow(PendingDirectResponse {
             head,
             header_len: rest.header_len,

@@ -276,7 +276,7 @@ pub unsafe fn read_request_byte_array_sized(
             // exception to scrub here.
             Err(vespera_inprocess::error_wire(
                 413,
-                &format!("request body of {len} bytes could not be allocated"),
+                &vespera_inprocess::__request_alloc_failed_msg(len),
             ))
         }
         // Unreachable (`len` came from a `jsize`), and no JNI call was made.

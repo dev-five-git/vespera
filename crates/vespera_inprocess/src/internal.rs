@@ -15,6 +15,7 @@ use axum::routing::future::RouteFuture;
 use bytes::Bytes;
 use http::{Method, Request, Uri, header::CONTENT_TYPE, uri::Scheme};
 
+use crate::bounded::{response_alloc_failed_msg, try_copy};
 use crate::envelope::{HeaderValue, ResponseEnvelope, ResponseMetadata};
 use crate::registry::AppRouter;
 
@@ -108,12 +109,14 @@ fn parse_scheme(raw: &str) -> Option<Scheme> {
     }
 }
 
-/// Raw response parts on the wire path.  Headers stay as the owned
-/// [`http::HeaderMap`] taken from `Response::into_parts` — zero
-/// per-header allocation; conversion to the public
-/// `BTreeMap<String, HeaderValue>` shape happens only on the text
-/// envelope path ([`collect_text_response`]).
+/// Raw response parts.  Headers stay as the owned [`http::HeaderMap`] taken
+/// from `Response::into_parts` — zero per-header allocation; conversion to the
+/// public `BTreeMap<String, HeaderValue>` shape happens only for a typed
+/// envelope ([`response_envelope`]).
 pub type ResponseParts = (u16, http::HeaderMap, Bytes, ResponseMetadata);
+
+/// Status, headers and body of a response collected for the text envelope API.
+pub type TextResponse = (u16, http::HeaderMap, Bytes);
 
 /// Canonical 500-fallback message emitted when a response body stream
 /// errors mid-drain (a truncated body must never be reported as a clean
@@ -694,10 +697,7 @@ fn collect_header_map(headers: &http::HeaderMap) -> BTreeMap<String, HeaderValue
     resp_headers
 }
 
-/// Collect an axum response into the text envelope.  Headers with repeated
-/// names are collapsed into [`HeaderValue::Multi`] so semantics (e.g.
-/// `set-cookie`) are preserved, and a body that is not UTF-8 becomes the
-/// empty string.
+/// Collect an axum response for the text envelope API.
 ///
 /// A body-stream error while collecting returns `Err((500, _))` instead
 /// of silently yielding an empty body — a truncated/failed response must
@@ -709,7 +709,7 @@ fn collect_header_map(headers: &http::HeaderMap) -> BTreeMap<String, HeaderValue
 /// error is a response).
 pub fn collect_text_response(
     response: axum::response::Response,
-) -> impl Future<Output = Result<ResponseEnvelope, (u16, String)>> {
+) -> impl Future<Output = Result<TextResponse, (u16, String)>> {
     // Taken apart before the future exists, which would store it twice.
     let (parts, body) = response.into_parts();
     async move {
@@ -717,17 +717,28 @@ pub fn collect_text_response(
         // grown fallibly — the text-envelope path materialises the whole body.
         let max = crate::config::max_buffered_response_bytes();
         let body = crate::bounded::collect_capped(body, max).await?;
-        Ok(ResponseEnvelope {
-            status: parts.status.as_u16(),
-            headers: collect_header_map(&parts.headers),
-            // `Vec::from(Bytes)` reuses the underlying buffer when the `Bytes`
-            // is uniquely owned (the common case for a collected response
-            // body), copying only for a shared/static slice — unlike
-            // `to_vec()`, which always allocates and copies.
-            body: String::from_utf8(Vec::from(body)).unwrap_or_default(),
-            metadata: ResponseMetadata::current(),
-        })
+        Ok((parts.status.as_u16(), parts.headers, body))
     }
+}
+
+/// The envelope of a collected response.  Headers with repeated names are
+/// collapsed into [`HeaderValue::Multi`] so semantics (e.g. `set-cookie`) are
+/// preserved, and a body that is not UTF-8 becomes the empty string.
+pub fn response_envelope(response: TextResponse) -> Result<ResponseEnvelope, (u16, String)> {
+    let (status, headers, body) = response;
+    // The usual body, collected or built by the handler, is ours alone and
+    // keeps its buffer; a shared or static one is copied.
+    let body = if body.is_unique() {
+        Vec::from(body)
+    } else {
+        try_copy(&body).ok_or_else(|| (500, response_alloc_failed_msg(body.len())))?
+    };
+    Ok(ResponseEnvelope {
+        status,
+        headers: collect_header_map(&headers),
+        body: String::from_utf8(body).unwrap_or_default(),
+        metadata: ResponseMetadata::current(),
+    })
 }
 
 /// Response parts of a dispatched request: `(status, headers, metadata,

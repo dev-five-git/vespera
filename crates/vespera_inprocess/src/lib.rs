@@ -157,6 +157,8 @@ pub use app_names::{__app_names_unique, __app_names_valid};
 /// Re-export `axum::Router` so consumers don't need a direct axum dependency.
 pub use axum::Router;
 pub use bounded::DISPATCH_TIMEOUT_MSG;
+#[doc(hidden)]
+pub use bounded::request_alloc_failed_msg as __request_alloc_failed_msg;
 pub use cancel::{cancel, cancellable, cancellable_in_flight};
 /// For `ffi_apps!` and `vespera_jni`.
 #[doc(hidden)]

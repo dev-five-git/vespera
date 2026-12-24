@@ -109,6 +109,22 @@ pub async fn collect_capped(mut body: Body, max: usize) -> Result<Bytes, (u16, S
     Ok(first.unwrap_or_else(|| Bytes::from(joined)))
 }
 
+/// A copy of `bytes`, or `None` without the memory for it: a copy as large as
+/// a client or a handler makes it has to end in an answer (`413` / `500`), not
+/// in the abort of the host process an infallible one ends in.  Copying nothing
+/// allocates nothing.
+pub fn try_copy(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).ok()?;
+    copy.extend_from_slice(bytes);
+    Some(copy)
+}
+
+/// Message of the `413` for a request there is no memory to copy.
+pub fn request_alloc_failed_msg(len: usize) -> String {
+    format!("request body of {len} bytes could not be allocated")
+}
+
 /// Message of the `500` produced when a buffered response's buffer could
 /// not be allocated.
 pub fn response_alloc_failed_msg(len: usize) -> String {

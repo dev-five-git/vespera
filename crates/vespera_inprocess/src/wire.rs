@@ -12,6 +12,9 @@ use bytes::{Buf, Bytes};
 use crate::envelope::ResponseMetadata;
 use crate::internal::{ConnectionInfo, HEADER_TOO_LARGE_MSG, ResponseParts};
 
+/// The JSON text of the text envelope API.
+mod envelope_text;
+pub use envelope_text::envelope_text;
 /// Hand-rolled request-header parser (replacement for the `serde_json`
 /// derive path: identical on known fields, stricter inside unknown values;
 /// the serde version is retained as

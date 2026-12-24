@@ -31,6 +31,7 @@ use std::{
     time::Duration,
 };
 
+use crate::bounded::{request_alloc_failed_msg, try_copy};
 use crate::runtime::{
     AsyncPermit, RuntimeLease, async_overloaded_wire, block_on_shared_runtime,
     discard_panic_payload, runtime, runtime_unavailable_wire, shutdown_runtime,
@@ -148,15 +149,7 @@ fn own_request(input: RequestInput<'_>) -> Result<Vec<u8>, Vec<u8>> {
     if let Some(err) = check_ingress_cap(len) {
         return Err(err);
     }
-    let mut owned = Vec::new();
-    owned.try_reserve_exact(len).map_err(|_| {
-        error_wire(
-            413,
-            &format!("request body of {len} bytes could not be allocated"),
-        )
-    })?;
-    owned.extend_from_slice(input);
-    Ok(owned)
+    try_copy(input).ok_or_else(|| error_wire(413, &request_alloc_failed_msg(len)))
 }
 
 /// The wire response for a synchronous buffered dispatch of `input`.

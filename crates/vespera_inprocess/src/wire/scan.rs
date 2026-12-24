@@ -68,22 +68,27 @@ pub fn run_end<const LATIN1: bool>(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
+/// Whether any byte of `block` [`is_stop`].
+#[inline]
+pub fn has_stop<const LATIN1: bool, const N: usize>(block: &[u8; N]) -> bool {
+    // Every byte is looked at, as numbers: without a branch in it the loop is a
+    // few vector compares.
+    let stops = block.iter().fold(0, |stops, &byte| {
+        stops
+            | u8::from(byte == b'"')
+            | u8::from(byte == b'\\')
+            | u8::from(byte < 0x20)
+            | (u8::from(LATIN1) & (byte >> 7))
+    });
+    stops != 0
+}
+
 /// Step over the whole blocks of plain bytes from `at` on.
 #[inline(never)]
 fn skip_blocks<const LATIN1: bool>(bytes: &[u8], mut at: usize) -> usize {
-    while let Some(block) = bytes.get(at..).and_then(<[u8]>::first_chunk::<BLOCK>) {
-        // Every byte is looked at, as numbers: without a branch in it the loop
-        // is a few vector compares.
-        let stops = block.iter().fold(0, |stops, &byte| {
-            stops
-                | u8::from(byte == b'"')
-                | u8::from(byte == b'\\')
-                | u8::from(byte < 0x20)
-                | (u8::from(LATIN1) & (byte >> 7))
-        });
-        if stops != 0 {
-            break;
-        }
+    while let Some(block) = bytes.get(at..).and_then(<[u8]>::first_chunk::<BLOCK>)
+        && !has_stop::<LATIN1, BLOCK>(block)
+    {
         at += BLOCK;
     }
     at

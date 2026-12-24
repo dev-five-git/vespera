@@ -140,24 +140,34 @@ pub(super) fn write_text<S: JsonSink, const LATIN1: bool>(sink: &mut S, bytes: &
     }
 }
 
-/// Append the JSON rendering of a byte that does not stand for itself: a
-/// Latin-1 `char` past ASCII, or an escape of the set `serde_json` emits.
-fn write_special<S: JsonSink>(sink: &mut S, byte: u8) {
-    let short = match byte {
-        0x80.. => return sink.put(&[0xC0 | (byte >> 6), 0x80 | (byte & 0x3F)]),
+/// What follows the backslash in the escape of `byte`, one of the set
+/// `serde_json` escapes: a short form, or `u` before the number of a control
+/// character that has none.
+pub(super) const fn escape_letter(byte: u8) -> u8 {
+    match byte {
         b'"' | b'\\' => byte,
         0x08 => b'b',
         b'\t' => b't',
         b'\n' => b'n',
         0x0C => b'f',
         b'\r' => b'r',
-        // A C0 control with no short form.
-        _ => {
+        _ => b'u',
+    }
+}
+
+/// Append the JSON rendering of a byte that does not stand for itself: a
+/// Latin-1 `char` past ASCII, or an escape ([`escape_letter`]).
+fn write_special<S: JsonSink>(sink: &mut S, byte: u8) {
+    if byte >= 0x80 {
+        return sink.put(&[0xC0 | (byte >> 6), 0x80 | (byte & 0x3F)]);
+    }
+    match escape_letter(byte) {
+        b'u' => {
             let [hi, lo] = [byte >> 4, byte & 0xF].map(|nibble| HEX[usize::from(nibble & 0xF)]);
-            return sink.put(&[b'\\', b'u', b'0', b'0', hi, lo]);
+            sink.put(&[b'\\', b'u', b'0', b'0', hi, lo]);
         }
-    };
-    sink.put(&[b'\\', short]);
+        short => sink.put(&[b'\\', short]),
+    }
 }
 
 /// Where the status digits stand in every response header.
@@ -224,7 +234,7 @@ const SMALL_CAP: usize = 4;
 /// - single-valued headers render as a JSON string, repeated names as a
 ///   JSON array in insertion order;
 /// - values render through the Latin-1 contract ([`write_header_value`]).
-fn write_headers<S: JsonSink>(sink: &mut S, headers: &http::HeaderMap) {
+pub(super) fn write_headers<S: JsonSink>(sink: &mut S, headers: &http::HeaderMap) {
     // Up to `STACK_CAP` entries sort in a stack buffer, larger sets in a `Vec`.
     match headers.len() {
         0 => {}
