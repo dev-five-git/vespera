@@ -471,7 +471,7 @@ mod tests {
                 slots.map(|(_, clone)| clone.is_some()).collect::<Vec<_>>()
             })
         };
-        assert!(cached().is_empty());
+        assert_eq!(cached(), [false; 0]);
         for _ in 0..3 {
             assert_eq!(
                 status(AppRouter::Registered(stored).call(get("/"))).await,

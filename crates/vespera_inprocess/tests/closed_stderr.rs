@@ -55,8 +55,8 @@ fn an_unwritable_warning_does_not_fail_the_dispatch() {
         ("VESPERA_MAX_REQUEST_BYTES", "10MB"),
         ("VESPERA_DEFAULT_JSON_CONTENT_TYPE", "maybe"),
     ];
-    let test = "an_unwritable_warning_does_not_fail_the_dispatch";
-    without_stderr(test, &knobs, || {
+    let name = "an_unwritable_warning_does_not_fail_the_dispatch";
+    without_stderr(name, &knobs, || {
         register_app(|| Router::new().route("/", post(|body: String| async { body })));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()

@@ -386,6 +386,8 @@ impl AsyncCompletion {
         if self.attempt(oversized.as_deref().map_or(pieces, |wire| [wire, &[]])) {
             return None;
         }
+        // Freed before the wait for Java's heap.
+        drop(response);
         Some(Box::pin(self.retry()))
     }
 

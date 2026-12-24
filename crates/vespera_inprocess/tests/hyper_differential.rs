@@ -611,7 +611,7 @@ async fn in_process(case: &Case) -> Vec<(&'static str, Reply, Option<Seen>)> {
         move || {
             chunks
                 .find(|chunk| !chunk.is_empty())
-                .map_or(RequestChunk::End, |chunk| RequestChunk::Data(chunk.into()))
+                .map_or(RequestChunk::End, RequestChunk::Data)
         },
         |chunk: &[u8]| {
             body.extend_from_slice(chunk);

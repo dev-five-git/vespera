@@ -383,24 +383,6 @@ fn allocation_budgets() {
         let _ = rt.block_on(dispatch_into_async_borrowed(&wire_json_1k, &mut out));
     });
 
-    // ── Case J: bodyless GET (borrowed) carrying a host `principal` (name,
-    // 3 authorities, 2 attributes): parsed straight into the shared
-    // `Principal` (`Arc`) request extension.
-    let wire_principal = principal_wire("/ping");
-    assert_eq!(borrowed_status(&rt, &wire_principal, &mut out), 200);
-    let with_principal = measure(200, 2000, || {
-        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_principal, &mut out));
-    });
-
-    // ── Case K: Case J's principal, extracted by the handler. The extension
-    // is a shared handle, so the extraction copies no field: K adds only the
-    // `/whoami` route's own difference over J.
-    let wire_whoami = principal_wire("/whoami");
-    assert_eq!(borrowed_status(&rt, &wire_whoami, &mut out), 200);
-    let extracted_principal = measure(200, 2000, || {
-        let _ = rt.block_on(dispatch_into_async_borrowed(&wire_whoami, &mut out));
-    });
-
     let mut more = more_cases(&rt, &mut out);
     more.extend(text_cases(&rt));
 
@@ -417,12 +399,6 @@ fn allocation_budgets() {
         ("G 12-header-POST borrowed", &headers12_post, BUDGET_G),
         ("H 2KiB-echo materialise", &echo_2k, BUDGET_H),
         ("I 12-header-GET 1KiB-JSON borrowed", &json_1k, BUDGET_I),
-        ("J principal-GET borrowed", &with_principal, BUDGET_J),
-        (
-            "K principal-extracting-GET borrowed",
-            &extracted_principal,
-            BUDGET_K,
-        ),
     ];
     cases.extend(
         more.iter()
@@ -441,6 +417,18 @@ fn more_cases(rt: &Runtime, out: &mut [u8]) -> Vec<(&'static str, Sample, Budget
         });
         cases.push((name, sample, budget));
     };
+
+    // ── Case J: bodyless GET carrying a host `principal` (name, 3 authorities,
+    // 2 attributes): parsed straight into the shared `Principal` (`Arc`)
+    // request extension.
+    let principal = principal_wire("/ping");
+    borrowed("J principal-GET borrowed", &principal, BUDGET_J);
+
+    // ── Case K: Case J's principal, extracted by the handler. The extension
+    // is a shared handle, so the extraction copies no field: K adds only the
+    // `/whoami` route's own difference over J.
+    let whoami = principal_wire("/whoami");
+    borrowed("K principal-extracting-GET borrowed", &whoami, BUDGET_K);
 
     // ── Case L: `/` is the default `Uri`, so nothing is copied to parse it.
     let root = encode("GET", "/", &[], &[]);
