@@ -14,6 +14,8 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * Per-request response wrapper of {@link VesperaProxyController}:
@@ -83,14 +85,14 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     /** Created by the first use of {@link #rare()}: {@code null} for almost every request. */
     private Rare rare;
 
-    /** State only an {@code ASYNC} request has, or one whose Rust CORS header replaced a filter's. */
+    /** State only an {@code ASYNC} request has, or one whose Rust header replaced a filter's. */
     private static final class Rare {
         /**
-         * Values of filter-set {@code Access-Control-*} headers a Rust value
-         * replaced ({@code cors=rust}), restored by {@link #resetProxyOutput()}.
+         * Values of filter-set headers a Rust value replaced ({@code Access-Control-*}
+         * with {@code cors=rust}, {@link #defaults}), restored by {@link #resetProxyOutput()}.
          * Lazily created.
          */
-        Map<String, List<String>> replacedCors;
+        Map<String, List<String>> replaced;
         /**
          * Set once the ASYNC request ended (timeout, error, completion). Guarded by
          * the wrapper's own monitor (it is created per request by the proxy and
@@ -103,6 +105,15 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         boolean adviceWrites;
         /** The {@code Content-Type} the response had before the ASYNC request started. */
         String filterContentType;
+        /** Names of the headers the response had before the ASYNC request started. */
+        Set<String> filterHeaders;
+        /**
+         * Of the response of an async dispatch: names of the headers written since the request
+         * started, by code that found none (Spring Security's defaults, the {@code Allow} of
+         * {@code FrameworkServlet}). In every other mode Rust's are there by then and it writes
+         * none, so here Rust's replace them.
+         */
+        Set<String> defaults;
         /** Written by the async response executor, read by the async dispatch thread. */
         volatile DeferredValidators deferredValidators;
     }
@@ -278,20 +289,24 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
             return;
         }
         Rare state = rare();
-        if (state.replacedCors == null) {
-            state.replacedCors = new LinkedHashMap<>();
+        if (state.replaced == null) {
+            state.replaced = new LinkedHashMap<>();
         }
-        state.replacedCors.putIfAbsent(name, new ArrayList<>(current));
+        state.replaced.putIfAbsent(name, new ArrayList<>(current));
     }
 
     private enum CorsAction { ADD, REPLACE, DROP }
 
     /**
-     * What to do with an upstream (Rust) {@code Access-Control-*} header:
-     * decided on its first write, by whether the response already carries
-     * that header from someone else (Spring's CORS processing or a filter).
+     * What to do with an upstream (Rust) header that is an {@code Access-Control-*}
+     * one or has a default ({@link Rare#defaults}): decided on its first write,
+     * by whether the response already carries that header from someone else
+     * (Spring's CORS processing or a filter).
      */
     private CorsAction corsAction(String name) {
+        if (rare != null && rare.defaults != null && name != null && rare.defaults.contains(name)) {
+            return wrote(name) ? CorsAction.ADD : CorsAction.REPLACE;
+        }
         if (cors == null || name == null || !name.regionMatches(true, 0, CORS_PREFIX, 0, CORS_PREFIX.length())) {
             return CorsAction.ADD;
         }
@@ -337,6 +352,13 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         Rare state = rare();
         state.adviceWrites = adviceWrites;
         state.filterContentType = getContentType();
+        state.filterHeaders = headerNames((HttpServletResponse) getResponse());
+    }
+
+    private static Set<String> headerNames(HttpServletResponse response) {
+        Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        names.addAll(response.getHeaderNames());
+        return names;
     }
 
     /** {@code result} answers this request. */
@@ -361,7 +383,18 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
 
     /** This request's wrapper for the response of its async dispatch. */
     ProxyServletResponse forDispatch(HttpServletResponse dispatched) {
-        return new ProxyServletResponse(dispatched, requestIdHeader, requestId, cors);
+        ProxyServletResponse response = new ProxyServletResponse(dispatched, requestIdHeader, requestId, cors);
+        Set<String> since = headerNames(dispatched);
+        since.removeAll(rare().filterHeaders);
+        // These two add up whoever writes them, and when.
+        since.remove(HttpHeaders.SET_COOKIE);
+        since.remove(HttpHeaders.VARY);
+        // CORS headers have an owner (corsAction).
+        since.removeIf(name -> name.regionMatches(true, 0, CORS_PREFIX, 0, CORS_PREFIX.length()));
+        if (!since.isEmpty()) {
+            response.rare().defaults = since;
+        }
+        return response;
     }
 
     /**
@@ -543,10 +576,10 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
                 foreign.put(name, values);
             }
         }
-        if (rare != null && rare.replacedCors != null) {
-            // A filter-set CORS header a Rust value replaced (cors=rust): its
-            // Rust value was dropped above, put the filter's back.
-            rare.replacedCors.forEach((name, values) -> {
+        if (rare != null && rare.replaced != null) {
+            // A filter-set header a Rust value replaced: the Rust value was
+            // dropped above, put the filter's back.
+            rare.replaced.forEach((name, values) -> {
                 if (!containsName(foreign, name)) {
                     foreign.put(name, values);
                 }
@@ -575,7 +608,7 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         writtenValues = null;
         writtenCount = 0;
         if (rare != null) {
-            rare.replacedCors = null;
+            rare.replaced = null;
         }
         upstreamRequestId = false;
         if (defaultApplied) {
