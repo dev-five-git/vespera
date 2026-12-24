@@ -2,7 +2,6 @@
 //! at a time for a source text or a scratch file (a unit test's call site declares none).
 
 use std::path::Path;
-use std::sync::Arc;
 
 use proc_macro2::LineColumn;
 
@@ -10,7 +9,7 @@ use super::collector_memo::collector_at;
 use super::inherited::InheritedName;
 use super::site::Place;
 use super::use_tree::chain;
-use super::{BareNames, DeriveSite, ItemSite, ScopeFacts, UseCollector};
+use super::{BareNames, DeriveSite, ItemSite, UseCollector};
 use crate::schema_macro::module_scope::FileLines;
 
 /// The bindings of `src` as one file, read off its text and off a parse of it. What is
@@ -84,11 +83,6 @@ pub(super) fn page_scopes(collector: &UseCollector) -> Vec<Vec<String>> {
     collector
         .scopes_of(&DeriveSite::named("Page"))
         .expect("the derive is declared")
-}
-
-/// The facts the derive `site` of the file at `path` reads.
-pub(super) fn facts_at(path: &Path, site: &DeriveSite) -> Arc<ScopeFacts> {
-    collector_at(Some(path)).facts_of(site)
 }
 
 /// Rewrites `input` as the derive of an item of the file at `path` stores it.

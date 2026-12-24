@@ -74,14 +74,15 @@ impl<'a> Route<'a> {
         let responses = self.responses.iter();
         let responses: Vec<_> = responses.map(|(at, ty)| (*at, (*ty).to_string())).collect();
         route.typed_responses = (!responses.is_empty()).then_some(responses);
-        metadata.routes.push(route);
         let storage = [StoredRouteInfo {
             fn_name: "four".to_string(),
             method: Some("post".to_string()),
             file_path: Some(file.display().to_string()),
             fn_sig_str: self.signature.to_string(),
+            typed_responses: route.typed_responses.clone(),
             ..Default::default()
         }];
+        metadata.routes.push(route);
         try_generate_openapi_doc_with_metadata(None, None, None, None, &metadata, None, &storage)
             .map(|doc| serde_json::to_value(&doc).unwrap())
             .map_err(|error| error.to_string())

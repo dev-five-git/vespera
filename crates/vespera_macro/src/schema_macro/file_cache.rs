@@ -104,6 +104,9 @@ pub use contents::get_file_content_source;
 use contents::{ContentEntry, get_file_content_inner};
 /// Plain data derived from a file's content, reused while the content is.
 mod derived;
+/// What a pure function of a file's text gives, one value for all threads.
+mod latest;
+pub use latest::Latest;
 /// Phase-4 path-string resolution caches (struct / FK / module-path / circular
 /// lookups), split into the `lookups` sidecar to keep this file within the
 /// source-size budget. They share the parent `FILE_CACHE` + the

@@ -621,19 +621,10 @@ pub fn storage_module_path(metadata: &StructMetadata) -> Option<Vec<String>> {
     let file = Path::new(file);
     let mut module = layout.own_module_of(file)?.to_vec();
     // Only disambiguates a repeated name: an unreadable line is no line.
-    let line = position
-        .split(':')
-        .next()
-        .and_then(|line| line.parse().ok())
-        .unwrap_or_default();
-    // The file's cached line index (no parse per storage hit).
-    if let Some(chain) = crate::schema_macro::module_scope::item_module_chain_cached(
-        file,
-        ident.trim_start_matches("r#"),
-        line,
-    ) {
-        module.extend(chain);
-    }
+    let line = position.split(':').next()?.parse().unwrap_or_default();
+    let ident = ident.trim_start_matches("r#");
+    let chain = crate::schema_macro::module_scope::item_module_chain_cached(file, ident, line);
+    module.extend(chain.unwrap_or_default());
     Some(module)
 }
 

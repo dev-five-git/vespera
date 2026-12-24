@@ -182,11 +182,14 @@ pub fn module_index(module_path: &[String]) -> Option<Arc<ModuleIndex>> {
 /// `mod <name> { .. }` or a `#[path]` naming another file loads no
 /// `<name>.rs` (R90-SMA1-L1). Every `layout_for` of a library crate asks: the
 /// answer is read off the file's cached index, an input of an enclosing tracked
-/// computation like every other read (a parse of its own cost one per thread).
+/// computation like every other read (a parse of its own cost one per thread). Hardly
+/// a root holds the name at all: its text tells that without a parse.
 pub fn declares_sibling_file(root: &Path, name: &str) -> bool {
     let sibling = format!("{name}.rs");
     let loads = |path: &String| path.trim_start_matches("./") == sibling;
-    file_index(root).is_some_and(|index| {
+    let named = file_cache::get_file_content(root).filter(|text| text.contains(name));
+    let index = named.and_then(|_| file_index(root));
+    index.is_some_and(|index| {
         index.mods.iter().any(|module| {
             let own_file = module.inline.is_none() && module.path.as_ref().is_none_or(loads);
             module.name == name && own_file && !module.compiled_out
@@ -500,6 +503,54 @@ mod tests {
         file_cache::bump_epoch();
         assert_eq!(declares_sibling_file(&lib, "main"), !sees_edit);
         assert!(!declares_sibling_file(&temp.path().join("gone.rs"), "main"));
+    }
+
+    /// Most roots do not hold the word: that takes no parse of them.
+    #[test]
+    fn a_root_without_the_name_is_not_parsed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let lib = temp.path().join("lib.rs");
+        std::fs::write(&lib, "pub mod other;").unwrap();
+        file_cache::bump_epoch();
+        let parses = file_cache::facet_parses();
+        assert_eq!(layout_for(temp.path(), None).roots.len(), 2);
+        assert!(!super::declares_sibling_file(&lib, "main"));
+        assert_eq!(file_cache::facet_parses(), parses);
+        assert!(super::declares_sibling_file(&lib, "other"));
+        assert_eq!(file_cache::facet_parses(), parses + 1);
+    }
+
+    /// The files around a file tell its module, whichever declaration loads it:
+    /// the file itself is not parsed for it, and need not even parse.
+    #[rstest::rstest]
+    #[case::by_its_name("mod a;", "src/a.rs", "crate::a", 1)]
+    #[case::mod_rs("mod a;", "src/a/mod.rs", "crate::a", 1)]
+    #[case::below_another("mod b;", "src/b/a.rs", "crate::b::a", 2)]
+    #[case::by_a_path("#[path = \"a.rs\"] mod c;", "src/a.rs", "crate::c", 1)]
+    #[case::by_a_path_below("mod b;", "src/a.rs", "crate::b::d", 2)]
+    #[case::the_root("", "src/lib.rs", "crate", 0)]
+    #[case::not_loaded("", "src/a.rs", "crate::a", 1)]
+    fn a_file_is_placed_without_a_parse_of_it(
+        #[case] root: &str,
+        #[case] file: &str,
+        #[case] expected: &str,
+        #[case] parses: usize,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (path, content) in [
+            ("src/b.rs", "mod a; #[path = \"a.rs\"] mod d;"),
+            (file, "struct {"),
+            ("src/lib.rs", root),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        file_cache::bump_epoch();
+        let parsed = file_cache::facet_parses();
+        let module = layout_for(dir.path(), None).module_path_of(&dir.path().join(file));
+        assert_eq!(module.join("::"), expected);
+        assert_eq!(file_cache::facet_parses() - parsed, parses);
     }
 
     /// The files a type is derived in are placed without a parse of them, and a file that

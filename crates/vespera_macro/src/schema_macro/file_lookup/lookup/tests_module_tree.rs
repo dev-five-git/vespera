@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::schema_macro::crate_layout::test_call_site;
-use crate::schema_macro::file_cache::bump_epoch;
+use crate::schema_macro::file_cache::{bump_epoch, facet_parses};
 
 const TREE: &str = r#"
 pub struct RootModel { pub id: i32 }
@@ -388,6 +388,28 @@ fn storage_module_path_follows_inline_modules(
     let stored = StructMetadata::new("X".to_string(), String::new())
         .with_source_identity(format!("{}::{at}", file.display()));
     assert_eq!(storage_module_path(&stored).unwrap().join("::"), expected);
+}
+
+/// The files that load the file of a stored type are parsed for its module, the
+/// file itself never.
+#[rstest]
+#[case::at_the_top("pub struct User;", "1:11", "crate::models::user")]
+#[case::in_a_module("mod a { struct User; }", "1:15", "crate::models::user::a")]
+#[case::in_a_body("mod a { fn f() { struct User; } }", "1:24", "crate::models::user::a")]
+fn the_file_of_a_stored_type_is_not_parsed_for_its_module(
+    #[case] content: &str,
+    #[case] at: &str,
+    #[case] expected: &str,
+) {
+    let (dir, _guard) = temp_crate("lib.rs");
+    let file = dir.path().join("src/models/user.rs");
+    std::fs::write(&file, content).unwrap();
+    bump_epoch();
+    let stored = StructMetadata::new("User".to_string(), String::new())
+        .with_source_identity(format!("{}::User@{at}", file.display()));
+    let parsed = facet_parses();
+    assert_eq!(storage_module_path(&stored).unwrap().join("::"), expected);
+    assert_eq!(facet_parses() - parsed, 2);
 }
 
 #[rstest]

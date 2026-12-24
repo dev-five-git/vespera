@@ -10,7 +10,7 @@ use proc_macro2::TokenTree;
 use quote::quote;
 
 use super::super::inline_types::inline_type_prefix;
-use super::aliases::{AliasTarget, alias_targets};
+use super::aliases::{Alias, AliasTarget, alias_targets, aliases};
 use super::visibility::Vis;
 use super::{Namespace, ValueKind, ident_name, relative_base};
 use crate::schema_macro::{cfg_eval, field_attrs};
@@ -33,6 +33,8 @@ pub(super) struct ModuleNames {
     pub(super) globs: Vec<Glob>,
     /// The `type` aliases with a path target (`aliases.rs`).
     pub(super) type_aliases: HashMap<String, AliasTarget>,
+    /// Every `type` alias, as what it stands for (`aliases.rs`).
+    pub(super) aliases: HashMap<String, Alias>,
     /// The variant names of each enum (a glob import of the enum names them;
     /// `garde_paths` reads them from the module's cached scope).
     pub(super) enum_variants: HashMap<String, Vec<String>>,
@@ -51,6 +53,7 @@ impl ModuleNames {
             .collect();
         let mut names = Self {
             type_aliases: alias_targets(&items),
+            aliases: aliases(&items),
             ..Self::default()
         };
         for item in items {

@@ -6,10 +6,17 @@ fn parse_ty(src: &str) -> Type {
     syn::parse_str::<Type>(src).expect("valid type")
 }
 
+/// The site of an item about which its file says `facts`.
+pub(super) fn site_with(facts: ScopeFacts) -> ItemSite {
+    let mut site = ItemSite::default();
+    site.facts = std::sync::Arc::new(facts);
+    site
+}
+
 /// The leaves of the field type `ty` a derive asserts in a file that says nothing about it.
 fn leaves_of_type(ty: &Type) -> Vec<String> {
-    let (generics, facts) = (HashSet::new(), ScopeFacts::default());
-    let mut leaves = Leaves::new(&generics, &facts);
+    let (generics, site) = (HashSet::new(), ItemSite::default());
+    let mut leaves = Leaves::new(&generics, &site);
     leaves.document(ty, Span::call_site);
     assert!(leaves.refused.is_empty());
     leaves
@@ -42,7 +49,7 @@ pub(super) fn checked(input: &syn::DeriveInput) -> Checked {
 
 /// The leaf assertions of `input` in a file that says nothing about its names.
 pub(super) fn assertions(input: &syn::DeriveInput) -> String {
-    emit_field_assertions(input, &checked(input), &ScopeFacts::default()).to_string()
+    emit_field_assertions(input, &checked(input), &ItemSite::default()).to_string()
 }
 
 /// Both supplements of `input` in such a file.
@@ -129,8 +136,8 @@ fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> Str
         .iter()
         .map(|(alias, name)| ((*alias).to_string(), (*name).to_string()))
         .collect();
-    let generics = HashSet::new();
-    let mut leaves = Leaves::new(&generics, &facts);
+    let (generics, site) = (HashSet::new(), site_with(facts));
+    let mut leaves = Leaves::new(&generics, &site);
     leaves.document(&parse_ty(src), Span::call_site);
     leaves.assertion().unwrap_or_default().to_string()
 }

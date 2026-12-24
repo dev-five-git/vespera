@@ -472,7 +472,7 @@ fn own_cfg_inline_module(file: &Path) -> Option<(String, String)> {
 
 /// The facts holding `file`'s [`FileRoutes`] (`routes` is `None` when the
 /// file does not parse).
-fn file_routes(file: &Path) -> Option<std::rc::Rc<super::file_facts::FileFacts>> {
+fn file_routes(file: &Path) -> Option<std::sync::Arc<super::file_facts::FileFacts>> {
     super::file_facts::of(file)
 }
 

@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use proc_macro2::LineColumn;
@@ -34,11 +34,13 @@ pub(in crate::schema_assertions) struct ScopeFacts {
     /// The names an ancestor's glob brings in, or that a `#[cfg]` leaves undecided: a
     /// field type that roots one is refused.
     pub(in crate::schema_assertions) inherited: Vec<InheritedName>,
-    /// The scopes the item sees, when its place is known.
-    scopes: Option<Vec<Vec<String>>>,
+    /// The scopes the item sees, the outermost first, when its place is known.
+    pub(super) scopes: Option<Vec<Vec<String>>>,
     /// The names bound or declared in them (see [`ItemSite::leaves_unbound`]), read on the
     /// first ask: `None` when a glob may bind any name, or the scopes are not known.
     bound: OnceLock<Option<HashSet<String>>>,
+    /// Which bindings of the file are written in the scopes (see [`Self::written`]).
+    written: OnceLock<Vec<usize>>,
 }
 
 impl ScopeFacts {
@@ -60,7 +62,24 @@ impl ScopeFacts {
             inherited,
             scopes,
             bound: OnceLock::new(),
+            written: OnceLock::new(),
         }
+    }
+
+    /// The bindings written in the scopes, in the order of the file `collector` read.
+    pub(super) fn written<'a>(
+        &'a self,
+        collector: &'a UseCollector,
+    ) -> impl Iterator<Item = &'a (Vec<String>, Binding, Vec<String>)> + 'a {
+        let written = self.written.get_or_init(|| {
+            let scopes = self.scopes.as_deref().unwrap_or_default();
+            let bindings = collector.bindings.iter().enumerate();
+            let written = bindings.filter(|(_, (.., scope))| scopes.contains(scope));
+            written.map(|(index, _)| index).collect()
+        });
+        written
+            .iter()
+            .filter_map(|index| collector.bindings.get(*index))
     }
 }
 
@@ -154,18 +173,21 @@ impl UseCollector {
                 Arc::clone(self.memo.file_wide.get_or_init(read))
             }
             Place::Ambiguous => Arc::default(),
-            Place::In(scope) => {
-                // A thread that panicked in here left the table as it was.
-                let kept = self.memo.scopes.lock();
-                let mut kept = kept.unwrap_or_else(PoisonError::into_inner);
-                if let Some(facts) = kept.get(scope) {
-                    return Arc::clone(facts);
-                }
-                let facts = Arc::new(ScopeFacts::read(self, Some(chain(scope))));
-                kept.insert(scope.to_vec(), Arc::clone(&facts));
-                facts
-            }
+            Place::In(scope) => self.facts_in(scope),
         }
+    }
+
+    /// The facts of an item in `scope`, read on the first ask of it.
+    pub(super) fn facts_in(&self, scope: &[String]) -> Arc<ScopeFacts> {
+        // A thread that panicked in here left the table as it was.
+        let kept = self.memo.scopes.lock();
+        let mut kept = kept.unwrap_or_else(PoisonError::into_inner);
+        if let Some(facts) = kept.get(scope) {
+            return Arc::clone(facts);
+        }
+        let facts = Arc::new(ScopeFacts::read(self, Some(chain(scope))));
+        kept.insert(scope.to_vec(), Arc::clone(&facts));
+        facts
     }
 
     /// The names of the imports, types and modules written in `scopes`, without a raw
@@ -198,9 +220,21 @@ pub struct ItemSite {
     /// The position of the item's name, when the compiler reports one.
     position: Option<LineColumn>,
     /// The bindings and declarations of the file.
-    collector: Arc<UseCollector>,
+    pub(super) collector: Arc<UseCollector>,
     /// The facts of the item's place in it.
     pub(in crate::schema_assertions) facts: Arc<ScopeFacts>,
+    pub(super) in_crate: InCrate,
+}
+
+/// Where in the crate the file of an [`ItemSite`] is.
+#[derive(Default)]
+pub(super) enum InCrate {
+    #[default]
+    Unknown,
+    /// At this path.
+    At(PathBuf),
+    /// The site is that of a whole module, the one at this path from the crate root.
+    Module(Vec<String>),
 }
 
 impl ItemSite {
@@ -215,6 +249,22 @@ impl ItemSite {
             position,
             collector,
             facts,
+            in_crate: InCrate::At(file.to_path_buf()),
+        }
+    }
+
+    /// The site of the module at `path` from the crate root, which is `scope` of the file
+    /// `collector` read.
+    pub(super) fn of_module(
+        path: &[String],
+        collector: &Arc<UseCollector>,
+        scope: &[String],
+    ) -> Self {
+        Self {
+            position: None,
+            collector: Arc::clone(collector),
+            facts: collector.facts_in(scope),
+            in_crate: InCrate::Module(path.to_vec()),
         }
     }
 

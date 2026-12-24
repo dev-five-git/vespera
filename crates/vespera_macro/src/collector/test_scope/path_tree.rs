@@ -34,6 +34,7 @@ use syn::Item;
 
 use super::path_variants::path_variants;
 use super::{attrs_test_only, lexical, same_spelling_key};
+use crate::collector::alias_names::AliasNames;
 use crate::schema_macro::file_cache;
 
 /// Which edges of a `#[path]` target's module tree a walk follows.
@@ -94,7 +95,7 @@ pub(in crate::collector) struct ModDecls {
 
 /// The `mod` declarations of `file` (none when it is unreadable or does not
 /// parse), read off its `file_facts`.
-fn mod_decls(file: &Path) -> std::rc::Rc<crate::collector::file_facts::FileFacts> {
+fn mod_decls(file: &Path) -> std::sync::Arc<crate::collector::file_facts::FileFacts> {
     crate::collector::file_facts::of(file).unwrap_or_default()
 }
 
@@ -316,8 +317,17 @@ pub(super) struct PathDecl {
     pub(super) gated: bool,
 }
 
-/// Every `#[path]` declaration in the module tree of the crate whose sources
-/// are under `src_dir`. The tree is walked from `lib.rs` / `main.rs` / the
+/// What the module files of a crate hold that is asked of the crate as a whole.
+#[derive(Default)]
+pub(in crate::collector) struct CrateWalk {
+    /// Every `#[path]` declaration.
+    pub(super) path_decls: Vec<PathDecl>,
+    /// What its `type` aliases are called.
+    pub(in crate::collector) aliases: std::rc::Rc<AliasNames>,
+}
+
+/// The [`CrateWalk`] of the crate whose sources are under `src_dir`. The
+/// module tree is walked from `lib.rs` / `main.rs` / the
 /// [`super::compiled_root`] `root` with rustc's directory rules and every
 /// `cfg` ignored (a gated declaration is listed with `gated`). A file no
 /// declaration reaches is not compiled, so its declarations are not listed.
@@ -326,27 +336,31 @@ pub(super) struct PathDecl {
 /// expansion classifies files through several scopes (the route cache key,
 /// the collector, the documented view): it is kept while none of the files
 /// it read changed (`file_cache::Tracked`, confirmed once per epoch).
-pub(super) fn path_declarations(src_dir: &Path, root: Option<&Path>) -> std::rc::Rc<Vec<PathDecl>> {
+pub(in crate::collector) fn crate_walk(
+    src_dir: &Path,
+    root: Option<&Path>,
+) -> std::rc::Rc<CrateWalk> {
     type Key = (PathBuf, Option<PathBuf>);
-    type Memo = file_cache::TrackedMemo<Key, std::rc::Rc<Vec<PathDecl>>>;
+    type Memo = file_cache::TrackedMemo<Key, std::rc::Rc<CrateWalk>>;
     thread_local! {
         // Swept like every path-keyed cache (`file_cache::sweep`).
         static MEMO: RefCell<Memo> = RefCell::new(Memo::new());
     }
     let key = (src_dir.to_path_buf(), root.map(Path::to_path_buf));
-    if let Some(decls) = MEMO.with(|memo| memo.borrow_mut().get(&key)) {
-        return decls;
+    if let Some(found) = MEMO.with(|memo| memo.borrow_mut().get(&key)) {
+        return found;
     }
-    let walk = || std::rc::Rc::new(walk_path_declarations(src_dir, root));
+    let walk = || std::rc::Rc::new(walk_crate(src_dir, root));
     let entry = file_cache::Tracked::compute(walk);
-    let decls = std::rc::Rc::clone(entry.peek());
+    let found = std::rc::Rc::clone(entry.peek());
     MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
-    decls
+    found
 }
 
-/// [`path_declarations`], walked.
-fn walk_path_declarations(src_dir: &Path, root: Option<&Path>) -> Vec<PathDecl> {
+/// [`crate_walk`], walked.
+fn walk_crate(src_dir: &Path, root: Option<&Path>) -> CrateWalk {
     let mut decls = Vec::new();
+    let mut aliases = AliasNames::default();
     // Visited by (file, children_dir), as in `tree_of` (R82-MR1-L1, canonical
     // directories R83-MR1-L1).
     let mut visited = HashSet::new();
@@ -362,6 +376,7 @@ fn walk_path_declarations(src_dir: &Path, root: Option<&Path>) -> Vec<PathDecl> 
         let key = same_spelling_key(&file).unwrap_or_else(|| file.clone());
         if visited.insert(visit_key(&key, &children_dir)) {
             let facts = mod_decls(&file);
+            aliases.read(&file, &facts.names);
             let mods = &facts.mod_decls;
             for decl in &mods.decls {
                 if let Some(target) = path_target(&file, &children_dir, decl) {
@@ -386,7 +401,10 @@ fn walk_path_declarations(src_dir: &Path, root: Option<&Path>) -> Vec<PathDecl> 
             pending.extend(children(&file, &children_dir, Reach::Any, None));
         }
     }
-    decls
+    CrateWalk {
+        path_decls: decls,
+        aliases: std::rc::Rc::new(aliases),
+    }
 }
 
 #[cfg(test)]

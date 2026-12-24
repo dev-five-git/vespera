@@ -4,6 +4,7 @@
 //! names are given (`inherited_names_of`) rather than read.
 
 use super::map_leaf::inherited_names_of;
+use super::tests::site_with;
 use super::*;
 use crate::schema_assertions::with_test_call_site_aliases;
 
@@ -13,7 +14,7 @@ fn refusals(src: &str) -> usize {
     let mut facts = ScopeFacts::default();
     facts.inherited = inherited_names_of(&[("Map", "std::collections::BTreeMap")]);
     let checked = Checked::read(&input).unwrap();
-    let emitted = emit_field_assertions(&input, &checked, &facts).to_string();
+    let emitted = emit_field_assertions(&input, &checked, &site_with(facts)).to_string();
     // Its one item is the refusal: no leaf of these fields is asserted.
     assert!(!emitted.contains("__vespera_assert_schema"), "{emitted}");
     emitted.matches("compile_error").count()

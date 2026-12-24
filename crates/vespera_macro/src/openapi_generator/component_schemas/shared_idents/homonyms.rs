@@ -8,35 +8,37 @@
 //!
 //! Such a name is looked for where a use takes its types from: the imports and
 //! `type` aliases of the route files and of the files of the documented types, the
-//! types the route files declare, and the paths the stored signatures, `responses`
-//! types and definitions write. Each path is followed through the imports of the
-//! modules it names. A name found here is only resolved with more care
+//! types the route files declare, the paths the stored signatures, `responses`
+//! types and definitions write, and every name of the `type` aliases they use
+//! (`aliases`). Each path is followed through the imports of the modules it names. A name found here is only resolved with more care
 //! (`SharedIdents::meaning`): one found for nothing changes nothing, one missed
 //! keeps the lookup by name. Missed is what a glob import (`use shared::*;`) or a
 //! macro brings in.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
+use super::aliases::Aliases;
 use super::{declared_ident, is_foreign_root, source_file};
 use crate::collector::{FileScope, Import};
 use crate::metadata::StructMetadata;
-use crate::openapi_generator::component_schemas::request_types::is_word;
+use crate::openapi_generator::component_schemas::request_types::{Words, is_word};
 use crate::openapi_generator::component_schemas::rust_scope::CratePaths;
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::module_scope::{file_module, inline_chain_in, module_scope};
 
 /// The names of `structs` undocumented types go by too, sorted, each with the
 /// documented type of that name. `idents` holds each Rust ident with the index of
-/// a type declared with it; `scopes` are the `route_files` and the files of the
-/// documented types.
+/// a type declared with it; `scopes` are the `route_files`, the files of the
+/// documented types and those of the `aliases`.
 pub(super) fn homonyms<'a>(
     structs: &[&'a StructMetadata],
     idents: HashMap<&'a str, usize>,
     scopes: &[Scope<'_>],
-    route_files: &BTreeSet<&Path>,
-    routes: &[StoredRouteInfo],
+    (route_files, routes): (&BTreeSet<&Path>, &[StoredRouteInfo]),
+    aliases: &Aliases,
 ) -> Vec<(&'a str, &'a StructMetadata)> {
     let mut names = idents;
     // The schema name of a renamed type is looked up like an ident.
@@ -87,6 +89,17 @@ pub(super) fn homonyms<'a>(
             finder.check_written(&meta.definition, scope, &chain.unwrap_or_default());
         }
     }
+    // An alias a glob brings in is in no import of the file that names it.
+    for name in aliases.names.keys() {
+        finder.note(name);
+    }
+    for alias in &aliases.declared {
+        if let Some(scope) = scopes.get(alias.file.as_path()) {
+            for text in &alias.texts {
+                finder.check_names(text, scope, &alias.chain);
+            }
+        }
+    }
     let found = finder.found.into_iter();
     found.map(|(name, index)| (name, structs[index])).collect()
 }
@@ -99,8 +112,8 @@ fn line_of(meta: &StructMetadata) -> Option<usize> {
 
 /// What the paths written in one file start at.
 pub(super) struct Scope<'a> {
-    file: &'a Path,
-    names: FileScope,
+    pub(super) file: &'a Path,
+    pub(super) names: FileScope,
     module: OnceCell<Option<Vec<String>>>,
 }
 
@@ -119,10 +132,16 @@ impl<'a> Scope<'a> {
         self.names.imports()
     }
 
+    /// The module the file is; `None` without a crate layout.
+    pub(super) fn module(&self) -> Option<&Vec<String>> {
+        let module = self.module.get_or_init(|| file_module(self.file));
+        module.as_ref()
+    }
+
     /// `path`, written in the inline module `chain` of the file, from the crate
     /// root, or as it is when it is another crate's. `None` without a crate
     /// layout.
-    fn absolute(&self, path: &[String], chain: &[String]) -> Option<Vec<String>> {
+    pub(super) fn absolute(&self, path: &[String], chain: &[String]) -> Option<Vec<String>> {
         let mut path = path.to_vec();
         // An import the first segment names stands for it; `use api::dto; use
         // crate::api;` takes a step for each.
@@ -138,11 +157,7 @@ impl<'a> Scope<'a> {
         if path[0] == "crate" || is_foreign_root(&path[0]) {
             return Some(path);
         }
-        let module = self
-            .module
-            .get_or_init(|| file_module(self.file))
-            .as_ref()?;
-        let mut module: Vec<String> = module.iter().chain(chain).cloned().collect();
+        let mut module: Vec<String> = self.module()?.iter().chain(chain).cloned().collect();
         for segment in path {
             match segment.as_str() {
                 "self" => {}
@@ -219,11 +234,21 @@ impl Finder<'_, '_> {
         }
     }
 
+    /// [`Self::check`] of every name `text` writes, alone or at the end of a path.
+    fn check_names(&mut self, text: &str, scope: &Scope<'_>, chain: &[String]) {
+        for name in Words(text) {
+            if self.names.contains_key(name) {
+                self.check(name, &["self".to_owned(), name.to_owned()], scope, chain);
+            }
+        }
+        self.check_written(text, scope, chain);
+    }
+
     /// [`Self::check`] of every path `text` writes.
     fn check_written(&mut self, text: &str, scope: &Scope<'_>, chain: &[String]) {
         let mut at = 0;
-        while let Some((segments, end)) = next_path(text, at) {
-            at = end;
+        while let Some((segments, written)) = next_path(text, at) {
+            at = written.end;
             if let Some(name) = segments.last()
                 && self.names.contains_key(*name)
             {
@@ -260,9 +285,9 @@ fn leads_elsewhere(path: &[String], documented: &[&str]) -> bool {
 }
 
 /// The next path of two or more segments `text` writes from byte `at` on (`a ::
-/// b :: C`, with or without the spaces), and where it ends. A path starting with
-/// `::` has an empty first segment.
-fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, usize)> {
+/// b :: C`, with or without the spaces), and where. A path starting with `::` has
+/// an empty first segment.
+pub(super) fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, Range<usize>)> {
     let bytes = text.as_bytes();
     loop {
         let colon = at + text[at..].find("::")?;
@@ -272,7 +297,8 @@ fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, usize)> {
             .rev()
             .take_while(|byte| is_word(*byte))
             .count();
-        let mut segments = vec![&before[before.len() - start..]];
+        let start = before.len() - start;
+        let mut segments = vec![&before[start..]];
         at = colon;
         while text[at..].starts_with("::") {
             let mut name = at + 2;
@@ -293,7 +319,7 @@ fn next_path(text: &str, mut at: usize) -> Option<(Vec<&str>, usize)> {
             }
         }
         if segments.len() > 1 {
-            return Some((segments, at));
+            return Some((segments, start..at));
         }
         at = colon + 2;
     }
@@ -319,9 +345,10 @@ mod tests {
     fn paths_of_a_text(#[case] text: &str, #[case] expected: &[&str]) {
         let mut found = Vec::new();
         let mut at = 0;
-        while let Some((segments, end)) = next_path(text, at) {
-            assert!(end > at);
-            at = end;
+        while let Some((segments, written)) = next_path(text, at) {
+            assert!(written.end > at);
+            assert!(text[written.clone()].starts_with(segments[0]));
+            at = written.end;
             found.push(segments.join("|"));
         }
         assert_eq!(found, expected);

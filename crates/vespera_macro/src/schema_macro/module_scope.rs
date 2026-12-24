@@ -34,7 +34,10 @@ mod module_items;
 mod reroot;
 mod struct_index;
 mod tokens;
-pub use aliases::{AliasTarget, SegmentArgs};
+pub use aliases::{
+    Alias, AliasTarget, MAX_ALIAS_DEPTH, MAX_ALIAS_EXPANSIONS, SegmentArgs, TypeAlias,
+    type_arguments,
+};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
 use declared::located;
@@ -445,6 +448,13 @@ fn from_crate_root(module_path: &[String]) -> Option<std::borrow::Cow<'_, [Strin
 pub fn type_alias(module: &[String], name: &str) -> Option<AliasTarget> {
     let scope = module_scope(&from_crate_root(module)?)?;
     scope.names().type_aliases.get(name).cloned()
+}
+
+/// What the `type` alias `name` (without a raw prefix) of the module at `module` stands
+/// for, read like [`type_alias`].
+pub fn alias(module: &[String], name: &str) -> Option<Alias> {
+    let scope = module_scope(&from_crate_root(module)?)?;
+    scope.names().aliases.get(name).cloned()
 }
 
 /// What a name written inside a module refers to.

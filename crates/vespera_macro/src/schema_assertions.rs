@@ -53,18 +53,20 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
 
+use crate::parser::is_known_type_name;
 use crate::parser::schema::{
     SerdeSide, attribute_types, declared_projection_error, extract_skip, is_builtin_openapi_type,
     is_chrono_time_delta_path, parameter_bounds, schema_attrs::extract_schema_constraints,
 };
 use crate::schema_impl::checked::{Checked, SerdeKeys, documented_type};
+use crate::schema_macro::module_scope::{MAX_ALIAS_DEPTH, MAX_ALIAS_EXPANSIONS, type_arguments};
 use crate::schema_macro::{is_crate_local_root, is_extern_crate};
 
 mod map_leaf;
 #[cfg(test)]
 pub use map_leaf::with_test_call_site_aliases;
 use map_leaf::{
-    BareNames, InheritedName, ScopeFacts, inherited_errors, is_serde_json_map_leaf,
+    BareNames, InheritedName, Named, ScopeFacts, inherited_errors, is_serde_json_map_leaf,
     named_by_the_file, std_aliases, through_crate_alias, unshadowed,
 };
 pub use map_leaf::{ItemSite, UseCollector, call_site_path, with_declaring_item};
@@ -84,7 +86,7 @@ pub fn emit_schema_supplements(
 ) -> TokenStream {
     let mut supplements = emit_marker_impl(input);
     // `extend` with one stream joins it in one step; with its tokens it takes them apart.
-    supplements.extend([emit_field_assertions(input, checked, &site.facts)]);
+    supplements.extend([emit_field_assertions(input, checked, site)]);
     supplements.extend(ambiguous_projection(input).map(|error| error.to_compile_error()));
     supplements
 }
@@ -198,6 +200,8 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 ///   module is not followed, see `map_leaf::inherited_errors`):
 ///   the map itself is exempt, and its value type `V` is asserted like a
 ///   field type of its own.
+/// - Leaf is a `type` alias of this crate (`type OrderId = i64;`): the leaves of what
+///   it stands for are asserted instead (see `Leaves::through_alias`).
 /// - Leaf type's path references any generic parameter of the parent
 ///   struct — those can only be checked at the use site where the
 ///   generic is instantiated (the parent's marker impl is unconditional
@@ -212,7 +216,7 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 fn emit_field_assertions(
     input: &syn::DeriveInput,
     checked: &Checked,
-    facts: &ScopeFacts,
+    site: &ItemSite,
 ) -> TokenStream {
     // Every generic parameter kind: a type `T`, a const `N`, a lifetime
     // (`"'a"`) — none of them is in scope in a module-level assertion. One
@@ -228,7 +232,7 @@ fn emit_field_assertions(
             syn::GenericParam::Lifetime(l) => format!("'{}", l.lifetime.ident),
         })
         .collect();
-    let mut leaves = Leaves::new(&generics, facts);
+    let mut leaves = Leaves::new(&generics, site);
 
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| checked.container_override(&input.attrs, side));
@@ -252,7 +256,7 @@ fn emit_field_assertions(
 
     // Tuple-struct fields and enum variant payloads are documented too. Their leaves
     // are not asserted, but the inherited-name refusal still applies (R101-SCOPE-1).
-    if fields_documented && !facts.inherited.is_empty() {
+    if fields_documented && !site.facts.inherited.is_empty() {
         for field in other_documented_fields(&input.data) {
             leaves.refuse_inherited(field);
         }
@@ -307,6 +311,8 @@ fn other_documented_fields(data: &syn::Data) -> Vec<&syn::Field> {
 /// name a type the derive cannot follow.
 struct Leaves<'s> {
     generics: &'s HashSet<String>,
+    /// Where the names of the types are looked up.
+    site: &'s ItemSite,
     /// The bare names that are serde_json's / SeaORM's items.
     bare: BareNames,
     /// The file's crate aliases, without the ones a generic parameter shadows.
@@ -319,6 +325,13 @@ struct Leaves<'s> {
     inherited: &'s [InheritedName],
     /// The leaves found in the type being documented.
     found: Vec<Type>,
+    /// Whether that type holds its leaves inside another one: a container, a tuple, a
+    /// reference.
+    within: bool,
+    /// How many aliases that type was looked through on the way to where it is being read.
+    depth: usize,
+    /// How many aliases it may still be looked through.
+    expansions: usize,
     /// The leaves to assert, by the type that names them, with the span their assertion is
     /// reported at.
     asserted: Vec<(Vec<Type>, Span)>,
@@ -327,17 +340,22 @@ struct Leaves<'s> {
 }
 
 impl<'s> Leaves<'s> {
-    fn new(generics: &'s HashSet<String>, facts: &'s ScopeFacts) -> Self {
+    fn new(generics: &'s HashSet<String>, site: &'s ItemSite) -> Self {
+        let facts: &ScopeFacts = &site.facts;
         let shadowed = |name: &str| generics.contains(name);
         let aliases = unshadowed(&facts.aliases, shadowed);
         Self {
             generics,
+            site,
             bare: facts.bare,
             std_items: std_aliases(&aliases),
             aliases,
             targets: unshadowed(&facts.targets, shadowed),
             inherited: &facts.inherited,
             found: Vec::new(),
+            within: false,
+            depth: 0,
+            expansions: MAX_ALIAS_EXPANSIONS,
             asserted: Vec::new(),
             refused: TokenStream::new(),
         }
@@ -350,15 +368,21 @@ impl<'s> Leaves<'s> {
         if self.refuse(ty) {
             return;
         }
+        self.expansions = MAX_ALIAS_EXPANSIONS;
+        self.read(ty);
+        if !self.found.is_empty() {
+            self.asserted
+                .push((std::mem::take(&mut self.found), span()));
+        }
+    }
+
+    /// Collects the leaves of `ty`, a type as the file writes it.
+    fn read(&mut self, ty: &Type) {
         // The type as the stored derive text reads it: a renamed serde_json / SeaORM leaf
         // (`use serde_json::Map as M;`) is its full path, so it is not asserted, and a
         // `std` / `core` item alias (`Map` for `use std::collections::HashMap as Map;`) is
         // the item, so its container unwrapping and builtin check see the std name.
         self.walk(&named_by_the_file(ty, &self.std_items, &self.targets));
-        if !self.found.is_empty() {
-            self.asserted
-                .push((std::mem::take(&mut self.found), span()));
-        }
     }
 
     /// Refuses each type path of `ty` that roots a name an ancestor module's glob brings in
@@ -409,14 +433,20 @@ impl<'s> Leaves<'s> {
                     self.walk_path(ty, segment);
                 }
             }
-            Type::Reference(inner) => self.walk(&inner.elem),
-            Type::Slice(inner) => self.walk(&inner.elem),
-            Type::Array(inner) => self.walk(&inner.elem),
+            Type::Reference(inner) => self.walk_into(&inner.elem),
+            Type::Slice(inner) => self.walk_into(&inner.elem),
+            Type::Array(inner) => self.walk_into(&inner.elem),
             Type::Paren(inner) => self.walk(&inner.elem),
             Type::Group(inner) => self.walk(&inner.elem),
-            Type::Tuple(tuple) => tuple.elems.iter().for_each(|elem| self.walk(elem)),
+            Type::Tuple(tuple) => tuple.elems.iter().for_each(|elem| self.walk_into(elem)),
             _ => {}
         }
+    }
+
+    /// [`Self::walk`] for the `inner` type of another one.
+    fn walk_into(&mut self, inner: &Type) {
+        self.within = true;
+        self.walk(inner);
     }
 
     /// [`Self::walk`] for the path `leaf`, whose last segment is `segment`.
@@ -433,7 +463,7 @@ impl<'s> Leaves<'s> {
             _ => return self.classify(leaf, segment, name),
         };
         if let Some(inner) = inner {
-            self.walk(inner);
+            self.walk_into(inner);
         }
     }
 
@@ -460,7 +490,7 @@ impl<'s> Leaves<'s> {
         // instead of the map itself.
         if is_serde_json_map_leaf(resolved, self.bare) {
             if let Some(value) = type_argument(segment, 1) {
-                self.walk(value);
+                self.walk_into(value);
             }
             return;
         }
@@ -474,9 +504,61 @@ impl<'s> Leaves<'s> {
             && !is_serde_json_value_leaf(resolved)
             && !is_bare_json_value_leaf(resolved, self.bare)
             && !type_contains_generic(leaf, self.generics)
+            && !self.through_alias(leaf, segment, name)
         {
             self.found.push(leaf.clone());
         }
+    }
+
+    /// Collects the leaves of what `leaf` (its last segment `segment`, called `name`)
+    /// stands for when it is a `type` alias of the crate; `false` when it is none. rustc
+    /// reads the alias as its type, which has a `Schema` impl only when it is one of the
+    /// crate's own: `OrderId` for an `i64` has none.
+    fn through_alias(&mut self, leaf: &Type, segment: &syn::PathSegment, name: &str) -> bool {
+        // A name the parser knows is the type it knows in the document too.
+        let looked = self.depth < MAX_ALIAS_DEPTH && self.expansions > 0;
+        let path = match leaf {
+            Type::Path(leaf) if looked && !is_known_type_name(name) => &leaf.path,
+            _ => return false,
+        };
+        let Some(Named { alias, site }) = self.site.alias_of(path, name) else {
+            return false;
+        };
+        self.expansions -= 1;
+        let arguments = type_arguments(&segment.arguments);
+        let Some(site) = site else {
+            // Its names are the ones the item sees.
+            let Some(ty) = alias.given(arguments, |_| {}) else {
+                return false;
+            };
+            self.depth += 1;
+            self.read(&ty);
+            self.depth -= 1;
+            return true;
+        };
+        let Ok(ty) = syn::parse_str::<Type>(&alias.target) else {
+            return false;
+        };
+        let none = HashSet::new();
+        let mut there = Leaves::new(&none, &site);
+        (there.depth, there.expansions) = (self.depth + 1, self.expansions);
+        there.read(&ty);
+        self.expansions = there.expansions;
+        // The names of another module cannot be written here. A type of the crate alone has
+        // the alias for a name; of one inside another type only what the use gives it does.
+        let parameter = |found: &Type| {
+            let called = |name: &str| matches!(found, Type::Path(ty) if ty.path.is_ident(name));
+            alias.parameters.iter().position(|(name, _)| called(name))
+        };
+        match there.found.as_slice() {
+            [own] if !there.within && parameter(own).is_none() => self.found.push(leaf.clone()),
+            found => {
+                let given = found.iter().filter_map(parameter);
+                let given = given.filter_map(|at| arguments.get(at));
+                given.for_each(|argument| self.walk_into(argument));
+            }
+        }
+        true
     }
 
     /// The `const _` item that asserts the leaves collected, none for no leaf.
@@ -633,6 +715,9 @@ fn is_serde_json_value_leaf(ty: &Type) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_aliases;
 
 #[cfg(test)]
 mod tests_emission;

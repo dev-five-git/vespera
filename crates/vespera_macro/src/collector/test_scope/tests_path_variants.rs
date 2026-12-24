@@ -105,8 +105,9 @@ fn undecided_path_declaration_is_gated_by_its_predicate(
     #[case] expected_gated: bool,
 ) {
     let dir = crate_with(&[("lib.rs", lib), (path_file, "pub fn f() {}")]);
-    let decls = path_tree::path_declarations(&dir.path().join("src"), None);
-    let decl = decls
+    let walk = path_tree::crate_walk(&dir.path().join("src"), None);
+    let decl = walk
+        .path_decls
         .iter()
         .find(|decl| matches!(&decl.target, path_tree::TreeRoot::File(file) if file.ends_with(path_file)))
         .expect("the path variant is listed");
@@ -131,7 +132,7 @@ fn file_loaded_from_two_directories_keeps_both_children(#[case] lib: &str) {
         ("a/x.rs", "#[path = \"hidden.rs\"]\nmod p;\n"),
         ("a/hidden.rs", "pub fn f() {}\n"),
     ]);
-    let decls = path_tree::path_declarations(&dir.path().join("src"), None);
+    let decls = &path_tree::crate_walk(&dir.path().join("src"), None).path_decls;
     assert!(
         decls.iter().any(|decl| decl.declarer.ends_with("a/x.rs")),
         "the #[path] declaration of a/x.rs is missed: {:?}",

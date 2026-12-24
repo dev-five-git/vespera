@@ -11,7 +11,6 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::{GatedItems, Position, TestScope, gated_items, parse_identity};
@@ -29,7 +28,7 @@ pub(super) struct StoredTypes<'a> {
 struct StoredFile {
     /// Whether the file itself is in `cfg(test)` builds alone.
     test_only: bool,
-    facts: Option<Rc<file_facts::FileFacts>>,
+    facts: Option<Arc<file_facts::FileFacts>>,
     /// The test-only items of a parse, for a type the walk does not place.
     gated: Option<Arc<GatedItems>>,
 }
