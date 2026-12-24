@@ -255,16 +255,34 @@ fn a_macro_calling_another_one_is_at_one_place(#[case] told: [u32; 2], #[case] p
 }
 
 /// One called in an inline module is no route: no path leads `vespera!` to it, and the
-/// macro of another file gives its author no line to move.
+/// macro of another file gives its author no line to move. The build says so where the
+/// file is a route file, unless only a test has the module.
 #[rstest]
-#[case::of_a_test("/probe", 7_200_101)]
-#[case::of_any_module("/inner", 7_200_102)]
-fn a_handler_written_in_an_inline_module_is_left_out(#[case] path: &str, #[case] call: u32) {
+#[case::of_a_test("/probe", 7_200_101, None)]
+#[case::of_any_module("/inner", 7_200_102, Some("inner"))]
+fn a_handler_written_in_an_inline_module_is_left_out(
+    #[case] path: &str,
+    #[case] call: u32,
+    #[case] module: Option<&str>,
+) {
     let krate = Crate::new();
     krate.expand(call, None);
     assert_eq!(stored().len(), 1);
     krate.expand(call, Some(path));
     assert_eq!(stored(), []);
+
+    let warning = |file: &str| module_fns::in_a_module(&[(krate.file(file), 0)]);
+    assert_eq!(warning("routes/mod.rs"), None);
+    let cats = krate.file("routes/cats.rs");
+    // `list` is told its place by `one`.
+    let expected = module.map(|module| {
+        let place = format!("(`mod {module}` of {})", cats.display());
+        format!("warning: vespera: not served: `one` {place}, `list` {place}")
+    });
+    let said = warning("routes/cats.rs");
+    let named = said.as_deref().and_then(|said| said.split(". Only").next());
+    assert_eq!(named, expected.as_deref());
+    warn_unplaced(&[], &[(cats, 0)]);
 }
 
 /// Of a handler nothing tells the place of the last call is kept, as if one call wrote

@@ -7,12 +7,15 @@
 //! `vespera!` needs as well, tells it for all of its handlers, where
 //! `cron_impl::inline_module_of`, whose answers it gives, parses the file.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use proc_macro2::{LineColumn, TokenStream};
 
 use crate::collector::FileScope;
 use crate::cron_impl;
+use crate::macro_storage::CrateStorage;
 use crate::schema_macro::crate_layout::{
     call_site_file, item_position, place_at, place_of_call, tell_the_call, written_elsewhere,
 };
@@ -30,8 +33,9 @@ pub struct Handler {
     /// What [`is_test_only`] says of it.
     pub test_only: bool,
     /// Whether a macro writes it where no path leads `vespera!` to it: in an inline
-    /// module. One that is given the name by a call in the same file is told from no
-    /// other (rustc then reports the path), unless the module is a test's.
+    /// module, which is [`Self::inline_module`] then. One that is given the name by a
+    /// call in the same file is told from no other (rustc then reports the path), unless
+    /// the module is a test's.
     pub out_of_reach: bool,
     /// The number of the macro call that writes it, when nothing tells where that is.
     pub macro_call: Option<u32>,
@@ -74,11 +78,12 @@ impl Handler {
         };
         let unknown = scope.filter(|_| inline_module.is_none());
         let call = unknown.and_then(|scope| scope.call_module(position));
-        let in_a_module = call.is_some_and(|module| !module.is_empty());
+        let module = call
+            .filter(|module| !module.is_empty() && (in_a_call || test_only || written_elsewhere()));
         Self {
-            out_of_reach: in_a_module && (in_a_call || test_only || written_elsewhere()),
+            out_of_reach: module.is_some(),
             file,
-            inline_module,
+            inline_module: inline_module.or(module),
             test_only,
             macro_call: None,
             declared,
@@ -94,16 +99,17 @@ pub(super) fn place_the_rest(routes: &mut Vec<StoredRouteInfo>) {
         let Some(call) = route.macro_call else {
             return true;
         };
-        let told = place_of_call(call);
-        let handler = told.map(|(file, at)| Handler::at(Some(file), &route.fn_name, at, true));
-        let mut served = true;
-        if let Some(handler) = handler {
+        if let Some((file, at)) = place_of_call(call) {
+            let handler = Handler::at(Some(file), &route.fn_name, at, true);
             let file = handler.file.as_deref();
             route.file_path = file.map(|file| file.display().to_string());
             route.inline_module = handler.inline_module;
             route.own_test_only |= handler.test_only;
             route.macro_call = None;
-            served = !handler.out_of_reach;
+            if handler.out_of_reach {
+                keep_apart(route.clone());
+                return false;
+            }
         }
         // Stored as the macro writes it: an alias in it is one of that file.
         if let Ok(signature) = syn::parse_str(&route.fn_sig_str) {
@@ -111,29 +117,75 @@ pub(super) fn place_the_rest(routes: &mut Vec<StoredRouteInfo>) {
             let module = route.inline_module.as_deref();
             route.fn_sig_str = stored_signature_for_handler(&signature, file, module);
         }
-        served
+        true
     });
     crate::macro_storage::merge_unplaced(routes);
 }
 
-/// Says which handlers are not served because nothing tells where they stand, when
-/// the file of the macro that writes them is none of the `scanned` route files.
-pub fn warn_unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) {
-    if let Some(warning) = unplaced(routes, scanned) {
-        eprintln!("{warning}");
+/// The handlers out of reach ([`Handler::out_of_reach`]) that a build may not lose
+/// without a word.
+static OUT_OF_REACH: CrateStorage<StoredRouteInfo> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Keeps a handler out of reach for [`warn_unplaced`]. One of a test is none to miss.
+pub(super) fn keep_apart(handler: StoredRouteInfo) {
+    if !handler.own_test_only {
+        crate::macro_storage::register(&OUT_OF_REACH, handler);
     }
 }
 
-/// The text of [`warn_unplaced`]; `None` when there is no such handler.
-pub(super) fn unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) -> Option<String> {
+/// Says which handlers are not served because nothing tells where they stand, when
+/// the file of the macro that writes them is none of the `scanned` route files, and
+/// which because they stand in an inline module of one.
+pub fn warn_unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) {
+    for warning in [unplaced(routes, scanned), in_a_module(scanned)] {
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+    }
+}
+
+/// The text of [`warn_unplaced`] for the handlers a macro writes in inline modules.
+pub(super) fn in_a_module(scanned: &[(PathBuf, u64)]) -> Option<String> {
+    let handlers = crate::macro_storage::current_crate_items(&OUT_OF_REACH);
+    let is_scanned = is_one_of(scanned);
+    let names = handlers.iter().filter_map(|handler| {
+        let file = handler
+            .file_path
+            .as_deref()
+            .filter(|file| is_scanned(file))?;
+        let module = handler.inline_module.as_deref()?;
+        Some(format!("`{}` (`mod {module}` of {file})", handler.fn_name))
+    });
+    let names: Vec<String> = names.collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "warning: vespera: not served: {}. Only what stands at the top level of a route \
+             file is a route: call the macro that writes such a handler there, outside of \
+             the module.",
+            names.join(", ")
+        )
+    })
+}
+
+/// Tells the `scanned` route files from others, however a path is spelled.
+fn is_one_of(scanned: &[(PathBuf, u64)]) -> impl Fn(&str) -> bool {
     let cwd = file_cache::current_dir();
-    let key = |file: &Path| crate::collector::route_file_key(file, &cwd);
+    let key = move |file: &Path| crate::collector::route_file_key(file, &cwd);
+    move |file| {
+        let file = key(Path::new(file));
+        scanned.iter().any(|(scanned, _)| key(scanned) == file)
+    }
+}
+
+/// The text of [`warn_unplaced`] for the handlers without a place; `None` when there
+/// is no such handler.
+pub(super) fn unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) -> Option<String> {
+    let is_scanned = is_one_of(scanned);
     let mut names: Vec<String> = Vec::new();
     for route in routes.iter().filter(|route| route.macro_call.is_some()) {
         let file = route.file_path.as_deref().unwrap_or_default();
         let name = format!("`{}` (macro in {file})", route.fn_name);
-        let written = key(Path::new(file));
-        if !names.contains(&name) && !scanned.iter().any(|(file, _)| key(file) == written) {
+        if !names.contains(&name) && !is_scanned(file) {
             names.push(name);
         }
     }

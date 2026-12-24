@@ -415,7 +415,9 @@ pub fn process_route_attribute(
         macro_call: handler.macro_call,
         file_path: source_file.map(|p| p.display().to_string()),
     };
-    if !handler.out_of_reach {
+    if handler.out_of_reach {
+        module_fns::keep_apart(stored);
+    } else {
         register_route(stored);
     }
 
