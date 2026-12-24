@@ -707,7 +707,7 @@ final class VesperaWireCodec {
             return new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
         }
         if (buf == null || buf.capacity() > HEADER_RETAIN_CAPACITY) {
-            buf = new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
+            buf = new ExposedByteArrayOutputStream(state.headerDecay.shrunkTo(HEADER_INITIAL_CAPACITY));
             buf.owner = state;
             state.header = buf;
         } else {
@@ -738,13 +738,12 @@ final class VesperaWireCodec {
             return;
         }
         int capacity = buf.capacity();
-        int target = capacity > HEADER_RETAIN_CAPACITY
-                ? HEADER_INITIAL_CAPACITY
-                : owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE, owner.clock);
-        if (target != capacity) {
-            ExposedByteArrayOutputStream smaller = new ExposedByteArrayOutputStream(target);
-            smaller.owner = owner;
-            owner.header = smaller;
+        if (capacity > HEADER_RETAIN_CAPACITY
+                || owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE,
+                        owner.clock) != capacity) {
+            // The handler may have run already: nothing may fail here any
+            // more, so the smaller buffer is allocated by the next encode.
+            owner.header = null;
         }
     }
 
