@@ -101,11 +101,15 @@ pub struct Place {
     pub up: Option<Box<Path>>,
     #[serde(flatten)]
     pub also: PhantomData<Job>,
+    #[serde(default)]
+    pub by: PhantomData<Job>,
 }
 
 #[test]
 fn a_marker_is_null_and_a_path_is_its_text() {
-    let place = json!({ "of": null, "pair": [1, null], "dir": "/a", "root": "b", "up": null });
+    let place = json!({
+        "of": null, "pair": [1, null], "dir": "/a", "root": "b", "up": null, "by": null
+    });
     let with = |key: &str, value: Option<Value>| {
         let mut place = place.clone();
         let members = place.as_object_mut().unwrap();
@@ -113,6 +117,7 @@ fn a_marker_is_null_and_a_path_is_its_text() {
         members.extend(value.map(|value| (key.to_string(), value)));
         from_value::<Place>(place)
     };
+    assert!(with("by", None).is_ok());
     let read = with("up", Some(json!("c"))).ok().unwrap();
     assert_eq!(to_value(&read).unwrap()["up"], "c");
     assert_eq!(
@@ -141,9 +146,10 @@ fn a_marker_is_null_and_a_path_is_its_text() {
     );
     assert_eq!([&properties["dir"], &properties["root"]], [&text, &text]);
     assert_eq!(properties["up"], json!({ "type": ["string", "null"] }));
-    assert_eq!(properties.as_object().unwrap().len(), 5);
+    assert_eq!(properties["by"], json!({ "type": "null", "default": null }));
+    assert_eq!(properties.as_object().unwrap().len(), 6);
     assert_eq!(
         schema["required"],
-        json!(["of", "pair", "dir", "root", "up"])
+        json!(["of", "pair", "dir", "root", "up", "by"])
     );
 }

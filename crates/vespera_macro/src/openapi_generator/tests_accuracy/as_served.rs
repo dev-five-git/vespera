@@ -247,7 +247,7 @@ fn a_marker_is_a_null_of_both_views() {
     let of = |required: Value| {
         json!({
             "type": "object",
-            "properties": { "of": &null, "by": &null },
+            "properties": { "of": &null, "by": { "type": "null", "default": null } },
             "required": required
         })
     };
