@@ -167,16 +167,15 @@ fn temp_file_write_failures_become_other_errors() {
         TypedMultipartError::Other { source } if source == "disk full"
     ));
     let temp = tempfile::NamedTempFile::new().unwrap();
-    // A read-only handle: every write fails.
+    // A read-only handle: every write fails, of one chunk and of several.
     let mut read_only = std::fs::File::open(temp.path()).unwrap();
-    let batch = [axum::body::Bytes::from_static(b"a")];
-    assert!(write_batch(&mut read_only, &batch).is_err());
+    let batch = [b"a".as_slice(), b"bc"].map(axum::body::Bytes::from_static);
+    for chunks in [&batch[..1], &batch[..]] {
+        let error = write_batch(&mut read_only, chunks).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::WriteZero);
+    }
     let mut writable = temp.reopen().unwrap();
-    write_batch(
-        &mut writable,
-        &[batch[0].clone(), axum::body::Bytes::from_static(b"bc")],
-    )
-    .unwrap();
+    write_batch(&mut writable, &batch).unwrap();
     assert_eq!(std::fs::read(temp.path()).unwrap(), b"abc");
 }
 

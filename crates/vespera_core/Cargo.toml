@@ -46,7 +46,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # this crate once (locked by `crates/vespera/tests/build_units.rs`).
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_core = { version = "1.0.230", features = ["alloc"] }
-memchr = "2.8.4"
+memchr = "2.8"
 croner = { version = "5", default-features = false, optional = true }
 chrono-tz = { version = "0.10", optional = true }
 # The engine a pattern is compiled with (`pattern` feature). Full Unicode

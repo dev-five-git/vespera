@@ -25,7 +25,7 @@ use crate::route::StrictValue;
 use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serializer};
 use std::collections::BTreeSet;
-use std::collections::btree_map::{BTreeMap, Entry};
+use std::collections::btree_map::{BTreeMap, Entry, VacantEntry};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -38,8 +38,19 @@ fn is_extension(key: &str) -> bool {
 
 /// The error for a key written twice in one object, worded as serde's derived
 /// reads word theirs.
-fn duplicate<E: Error>(key: &str) -> E {
+pub fn duplicate<E: Error>(key: &str) -> E {
     E::custom(format_args!("duplicate field `{key}`"))
+}
+
+/// The place for `key` in `map`; refused when the map has the key already.
+fn place<V, E: Error>(
+    map: &mut BTreeMap<String, V>,
+    key: String,
+) -> Result<VacantEntry<'_, String, V>, E> {
+    match map.entry(key) {
+        Entry::Vacant(entry) => Ok(entry),
+        Entry::Occupied(entry) => Err(duplicate(entry.key())),
+    }
 }
 
 pub fn serialize<S>(extensions: &Extensions, serializer: S) -> Result<S::Ok, S::Error>
@@ -77,12 +88,7 @@ impl<'de> Visitor<'de> for ExtensionsVisitor {
         while let Some(key) = map.next_key::<String>()? {
             if is_extension(&key) {
                 let value = map.next_value::<StrictValue>()?.0;
-                match extensions.entry(key) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(value);
-                    }
-                    Entry::Occupied(entry) => return Err(duplicate(entry.key())),
-                }
+                place::<_, A::Error>(&mut extensions, key)?.insert(value);
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -199,13 +205,9 @@ impl<'de, V: Deserialize<'de>> Visitor<'de> for UniqueMapVisitor<V> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut entries = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
-            match entries.entry(key) {
-                Entry::Vacant(entry) => {
-                    let value = keyed_value(&mut map, entry.key())?;
-                    entry.insert(value);
-                }
-                Entry::Occupied(entry) => return Err(duplicate(entry.key())),
-            }
+            let entry = place::<_, A::Error>(&mut entries, key)?;
+            let value = keyed_value(&mut map, entry.key())?;
+            entry.insert(value);
         }
         Ok(entries)
     }
@@ -261,16 +263,11 @@ impl<'de> Visitor<'de> for CallbacksVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut callbacks = BTreeMap::new();
         while let Some(name) = map.next_key::<String>()? {
-            match callbacks.entry(name) {
-                // The error names the callback as well as the runtime
-                // expression (the inner Path Item error carries it):
-                // `onEvent: {$url}: ...`.
-                Entry::Vacant(entry) => {
-                    let CallbackObject(callback) = keyed_value(&mut map, entry.key())?;
-                    entry.insert(callback);
-                }
-                Entry::Occupied(entry) => return Err(duplicate(entry.key())),
-            }
+            let entry = place::<_, A::Error>(&mut callbacks, name)?;
+            // The error names the callback as well as the runtime expression
+            // (the inner Path Item error carries it): `onEvent: {$url}: ...`.
+            let CallbackObject(callback) = keyed_value(&mut map, entry.key())?;
+            entry.insert(callback);
         }
         Ok(callbacks)
     }
@@ -307,18 +304,14 @@ impl<'de, V: Deserialize<'de>> Visitor<'de> for ObjectMap<V> {
                 extensions.insert(key);
                 continue;
             }
-            match entries.entry(key) {
-                Entry::Vacant(entry) if self.refuse_reference && entry.key() == "$ref" => {
-                    return Err(A::Error::custom(
-                        "a Reference Object (`$ref`) is not supported as a Callback Object; inline the referenced Callback",
-                    ));
-                }
-                Entry::Vacant(entry) => {
-                    let value = keyed_value(&mut map, entry.key())?;
-                    entry.insert(value);
-                }
-                Entry::Occupied(entry) => return Err(duplicate(entry.key())),
+            if self.refuse_reference && key == "$ref" {
+                return Err(A::Error::custom(
+                    "a Reference Object (`$ref`) is not supported as a Callback Object; inline the referenced Callback",
+                ));
             }
+            let entry = place::<_, A::Error>(&mut entries, key)?;
+            let value = keyed_value(&mut map, entry.key())?;
+            entry.insert(value);
         }
         Ok(entries)
     }

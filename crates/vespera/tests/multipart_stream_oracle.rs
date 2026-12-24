@@ -13,6 +13,7 @@
 #![cfg(feature = "multipart")]
 
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::io::Read;
 
 use futures_util::StreamExt;
@@ -25,7 +26,10 @@ use vespera::axum::{
     http::{Request, StatusCode},
     routing::post,
 };
-use vespera::multipart::{FieldData, TypedMultipart, TypedMultipartWithLimits};
+use vespera::multipart::{
+    FieldData, MeteredField, TryFromFieldWithState, TypedMultipart, TypedMultipartError,
+    TypedMultipartWithLimits,
+};
 use vespera::tempfile::NamedTempFile;
 
 #[derive(Multipart)]
@@ -74,11 +78,36 @@ async fn capped(
     form.answer()
 }
 
+/// A field whose parser takes the first chunk itself, then reads the rest.
+struct Peeked(Vec<u8>);
+
+impl<S: Send + Sync> TryFromFieldWithState<S> for Peeked {
+    async fn try_from_field_with_state(
+        mut field: MeteredField<'_>,
+        _limit_bytes: Option<usize>,
+        _state: &S,
+    ) -> Result<Self, TypedMultipartError> {
+        let mut all = field.chunk().await?.unwrap_or_default().to_vec();
+        all.extend_from_slice(&field.bytes().await?);
+        Ok(Self(all))
+    }
+}
+
+#[derive(Multipart)]
+struct Custom {
+    peeked: Peeked,
+}
+
+async fn custom(TypedMultipart(form): TypedMultipart<Custom>) -> Vec<u8> {
+    form.peeked.0
+}
+
 fn app() -> Router {
     Router::new()
         .route("/form", post(form))
         .route("/limited", post(limited))
         .route("/capped", post(capped))
+        .route("/custom", post(custom))
 }
 
 /// When the frames of a body become ready.
@@ -226,8 +255,11 @@ async fn an_answer_does_not_depend_on_how_the_body_arrives(
 fn parts(parts: &[(&str, &str)]) -> Vec<u8> {
     let mut body = String::new();
     for (name, value) in parts {
-        body +=
-            &format!("--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n");
+        write!(
+            body,
+            "--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        )
+        .expect("written to memory");
     }
     body += "--B--\r\n";
     body.into_bytes()
@@ -256,6 +288,16 @@ async fn limits_hold_to_the_byte(
     #[case] answer: &str,
 ) {
     assert_answer(path, &parts(of), (status, answer)).await;
+}
+
+/// A custom parser that took a chunk itself gets what is left of the field from
+/// `bytes()`: nothing, when that was the only one.
+#[rstest]
+#[case::empty("")]
+#[case::cut_anywhere("a value to cut")]
+#[tokio::test]
+async fn a_parser_reads_on_after_a_chunk_of_its_own(#[case] value: &str) {
+    assert_answer("/custom", &parts(&[("peeked", value)]), (200, value)).await;
 }
 
 /// The built-in 256-byte cap of a number, met with leading zeros.
