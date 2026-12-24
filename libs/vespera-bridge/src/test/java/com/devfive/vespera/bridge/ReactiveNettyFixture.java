@@ -51,8 +51,9 @@ final class ReactiveNettyFixture implements AutoCloseable {
     /**
      * reactor-netty 1.2 (Spring Boot 3) stops reading a connection after a request that came in
      * before the exchange ahead of it had ended and was then answered at once: the request that
-     * follows is never seen, whatever the handler (an ordinary one that answers every other
-     * request from another thread is enough). 1.4 has fixed it.
+     * follows is never seen. Two things bring that about: a client that pipelines, whatever the
+     * handler, and a response completed off the event loop, which the proxy never does. 1.4 has
+     * fixed it.
      */
     private static final boolean STOPS_READING =
             HttpServer.class.getPackage().getImplementationVersion().startsWith("1.2.");
@@ -66,11 +67,20 @@ final class ReactiveNettyFixture implements AutoCloseable {
 
     /** @param beans registers further beans (filters, mappings) before the context starts */
     ReactiveNettyFixture(VesperaReactiveProxyHandler handler, Consumer<AnnotationConfigApplicationContext> beans) {
-        this(beans.andThen(ctx -> ctx.registerBean(VesperaReactiveHandlerMapping.class,
-                () -> new VesperaReactiveHandlerMapping(handler, ProxyPathPatterns.defaults()))));
+        this(beans.andThen(ctx -> registerProxy(ctx, handler)), false);
     }
 
-    /** An application whose every path is served by {@code handler}, an ordinary WebFlux one. */
+    private static void registerProxy(AnnotationConfigApplicationContext ctx, VesperaReactiveProxyHandler handler) {
+        ctx.registerBean(VesperaReactiveHandlerMapping.class,
+                () -> new VesperaReactiveHandlerMapping(handler, ProxyPathPatterns.defaults()));
+    }
+
+    /** The proxy alone, for clients that pipeline: the server reads on where it would stop. */
+    static ReactiveNettyFixture pipelined(VesperaReactiveProxyHandler handler) {
+        return new ReactiveNettyFixture(ctx -> registerProxy(ctx, handler), STOPS_READING);
+    }
+
+    /** An application whose every path is served by {@code handler}, an ordinary WebFlux one; it reads on, too. */
     static ReactiveNettyFixture plain(WebHandler handler) {
         return new ReactiveNettyFixture(ctx -> ctx.registerBean("plain", HandlerMapping.class,
                 () -> new AbstractHandlerMapping() {
@@ -78,17 +88,17 @@ final class ReactiveNettyFixture implements AutoCloseable {
                     protected Mono<?> getHandlerInternal(ServerWebExchange exchange) {
                         return Mono.just(handler);
                     }
-                }));
+                }), STOPS_READING);
     }
 
-    private ReactiveNettyFixture(Consumer<AnnotationConfigApplicationContext> beans) {
+    private ReactiveNettyFixture(Consumer<AnnotationConfigApplicationContext> beans, boolean readsOn) {
         ctx.register(WebFluxConfig.class);
         beans.accept(ctx);
         ctx.refresh();
         HttpServer http = HttpServer.create().host("127.0.0.1").port(0)
                 .childOption(ChannelOption.ALLOCATOR, buffers)
                 .handle(new ReactorHttpHandlerAdapter(WebHttpHandlerBuilder.applicationContext(ctx).build()));
-        server = (STOPS_READING ? http.childObserve(ReactiveNettyFixture::readOn) : http).bindNow();
+        server = (readsOn ? http.childObserve(ReactiveNettyFixture::readOn) : http).bindNow();
     }
 
     /** Asks for the next request after every exchange, which is what {@link #STOPS_READING} forgets. */

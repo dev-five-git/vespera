@@ -359,9 +359,9 @@ class ReactiveNettyOracleTest {
         List<String> differences = new ArrayList<>();
         try (Rust rust = new Rust();
                 VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(4, 64);
-                ReactiveNettyFixture proxy = new ReactiveNettyFixture(new VesperaReactiveProxyHandler(
+                ReactiveNettyFixture proxy = ReactiveNettyFixture.pipelined(new VesperaReactiveProxyHandler(
                         new ReactiveHeaderAppNameResolver("X-Vespera-App"), null, 1 << 20, 0, null, List.of(),
-                        CorsHandling.RUST, rust, Schedulers.parallel(), streaming), ctx -> { });
+                        CorsHandling.RUST, rust, Schedulers.parallel(), streaming));
                 ReactiveNettyFixture plain = ReactiveNettyFixture.plain(new Reference())) {
             for (int connection = 0; connection < 40 && differences.size() < 6; connection++) {
                 try (Connection viaProxy = proxy.connect(); Connection viaPlain = plain.connect()) {

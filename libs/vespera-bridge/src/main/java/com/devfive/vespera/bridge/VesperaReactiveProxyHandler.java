@@ -151,7 +151,10 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     private final String appSelectionHeader;
     private final AppTags appTags;
     final Transport transport;
-    /** Where the buffered response is written once the native future completed (off the Tokio worker). */
+    /**
+     * Where a buffered response is written once the native future completed (off the Tokio worker) when
+     * the server shows no event loop for it ({@link ReactorNettyRequest#eventLoop}).
+     */
     final Scheduler completionScheduler;
     /** Where the blocking native streaming dispatch runs. */
     private final VesperaStreamingExecutor streamingExecutor;

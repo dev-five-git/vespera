@@ -1,7 +1,7 @@
 package com.devfive.vespera.bridge;
 
 import java.util.ArrayDeque;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
@@ -11,11 +11,11 @@ import reactor.core.publisher.Operators;
 
 /**
  * The flush groups of one streamed WebFlux response body
- * ({@code ServerHttpResponse.writeAndFlushWith}): one group per body buffer,
- * each of which releases its buffer if nobody ever takes it.
+ * ({@code ServerHttpResponse.writeAndFlushWith}): one group per body buffer.
+ * A plain {@code Mono.just(buffer)} per group loses buffers, and now and then
+ * a whole stream.
  *
- * <p>A plain {@code Mono.just(buffer)} per group loses buffers. The server
- * writes groups through
+ * <p><strong>Buffers.</strong> The server writes groups through
  * {@code Flux.from(groups).concatMap(group -> group, 32)} (reactor-netty's
  * {@code sendGroups}), so up to 32 groups wait in that operator's queue behind
  * a client that reads slowly. When the client disconnects, or the Rust body
@@ -29,19 +29,26 @@ import reactor.core.publisher.Operators;
  * failed or was cancelled) releases the buffers of the groups nobody
  * subscribed, and a group created after that releases its buffer at once.
  * Not when the writer cancels the group stream: a {@code take(n)} cancels as
- * it passes the last group on, which is then still to be written.
+ * it passes the last group on, which is then still to be written. A subscribed
+ * group hands its buffer over with its one answer, or releases it when it is
+ * cancelled before that, so each buffer is released exactly once on every path.
  *
- * <p>A subscribed group is its own subscription: it hands its buffer over with
- * the first request, or releases it when it is cancelled before that, so each
- * buffer is released exactly once on every path. Two requests may arrive at
- * once: the streaming thread passes the demand there is on to the group it
- * subscribes, while the event loop, which has just written the one before, asks
- * for more. Exactly one of them is answered (a second answer cost a stream one
- * of its events, or stopped it for good).
+ * <p><strong>Requests.</strong> Two threads ask a group at once: the streaming
+ * thread subscribes it and passes on the demand there is, while the event loop,
+ * which has just written the group before, asks for more. {@code sendGroups}
+ * appends a flush marker to each group with {@code Flux.concat}, and that
+ * operator loses the request of the one thread when the other one's request is
+ * answered to the end meanwhile (reactor-core 3.7 to 3.9,
+ * {@code FluxConcatArray.addCapAndGetSubscription}: it adds to the demand of
+ * the marker and asks the group). The marker is then never written, and the
+ * stream stops for good: once in some ten million events of a server under
+ * load. So a request that arrives while the subscriber takes the subscription
+ * is only noted, and answered by the subscribing thread when its subscriber has
+ * returned: nothing is answered while two threads ask.
  */
 final class ReactiveBodyGroups {
-    /** Groups not subscribed yet, oldest first (the writer subscribes them in order). */
-    private final ArrayDeque<Group> waiting = new ArrayDeque<>();
+    /** The groups nobody subscribed yet, oldest first, and older ones not cleared away yet. */
+    private final ArrayDeque<Group> waiting = new ArrayDeque<>(3);
     private boolean closed;
 
     /** The flush group of {@code buffer}; takes over its release. */
@@ -49,7 +56,12 @@ final class ReactiveBodyGroups {
         Group group = new Group(buffer);
         synchronized (this) {
             if (!closed) {
-                waiting.add(group);
+                // The writer subscribes groups in order: the ones it took are the first.
+                Group oldest;
+                while ((oldest = waiting.peekFirst()) != null && oldest.get() != Group.WAITING) {
+                    waiting.pollFirst();
+                }
+                waiting.addLast(group);
                 return group;
             }
         }
@@ -76,76 +88,84 @@ final class ReactiveBodyGroups {
     /** Groups created and not yet subscribed (tests). */
     int waiting() {
         synchronized (this) {
-            return waiting.size();
+            return (int) waiting.stream().filter(group -> group.get() == Group.WAITING).count();
         }
     }
 
-    private void taken(Group group) {
-        synchronized (this) {
-            if (waiting.peekFirst() == group) {
-                waiting.pollFirst();
-            } else {
-                waiting.remove(group);
-            }
-        }
-    }
-
-    /** What a {@link Group} holds once it was answered or cancelled. */
-    private static final Object OVER = new Object();
-
-    /**
-     * Holds its buffer until the single subscription (or {@link #discard()})
-     * takes it, then nothing, and {@link #OVER} from its one answer on.
-     */
-    private final class Group extends AtomicReference<Object> implements Publisher<DataBuffer>, Subscription {
+    /** One buffer, and its own subscription. The value is its state, which only ever grows. */
+    private static final class Group extends AtomicInteger implements Publisher<DataBuffer>, Subscription {
         private static final long serialVersionUID = 1L;
 
+        /** Not subscribed: {@link #close()} releases the buffer. */
+        static final int WAITING = 0;
+        /** The subscriber is taking the subscription. */
+        private static final int SUBSCRIBING = 1;
+        /** Asked for meanwhile: the subscribing thread answers. */
+        private static final int REQUESTED = 2;
+        /** The subscriber has the subscription: whoever asks first answers. */
+        private static final int SUBSCRIBED = 3;
+        /** Answered, cancelled or discarded. */
+        private static final int OVER = 4;
+
+        /** Belongs to whoever set {@link #OVER}. */
+        private transient DataBuffer buffer;
         private transient Subscriber<? super DataBuffer> taker;
 
         Group(DataBuffer buffer) {
-            super(buffer);
+            this.buffer = buffer;
         }
 
         void discard() {
-            Object held = get();
-            if (held instanceof DataBuffer buffer && compareAndSet(held, null)) {
-                DataBufferUtils.release(buffer);
+            if (compareAndSet(WAITING, OVER)) {
+                release();
             }
         }
 
         @Override
         public void subscribe(Subscriber<? super DataBuffer> subscriber) {
-            taken(this);
-            if (taker != null || !(get() instanceof DataBuffer)) {
+            if (!compareAndSet(WAITING, SUBSCRIBING)) {
                 // Discarded, or a second subscription: nothing left to write.
                 Operators.complete(subscriber);
                 return;
             }
             taker = subscriber;
             subscriber.onSubscribe(this);
+            // The usual case first: the demand was there already.
+            if (compareAndSet(REQUESTED, OVER)
+                    || !compareAndSet(SUBSCRIBING, SUBSCRIBED) && compareAndSet(REQUESTED, OVER)) {
+                answer();
+            }
         }
 
         @Override
         public void request(long n) {
-            if (!Operators.validate(n)) {
-                return;
+            if (Operators.validate(n) && !compareAndSet(SUBSCRIBING, REQUESTED) && compareAndSet(SUBSCRIBED, OVER)) {
+                answer();
             }
-            Object held = getAndSet(OVER);
-            if (held == OVER) {
-                return;
-            }
+        }
+
+        private void answer() {
             Subscriber<? super DataBuffer> subscriber = taker;
-            if (held != null) {
-                subscriber.onNext((DataBuffer) held);
-            }
+            DataBuffer written = buffer;
+            // Dead groups wait in the queue for the next one: they keep nothing alive there.
+            taker = null;
+            buffer = null;
+            subscriber.onNext(written);
             subscriber.onComplete();
         }
 
         @Override
         public void cancel() {
-            if (getAndSet(OVER) instanceof DataBuffer buffer) {
-                DataBufferUtils.release(buffer);
+            if (getAndSet(OVER) != OVER) {
+                release();
             }
+        }
+
+        private void release() {
+            DataBuffer unwritten = buffer;
+            taker = null;
+            buffer = null;
+            DataBufferUtils.release(unwritten);
         }
     }
 }

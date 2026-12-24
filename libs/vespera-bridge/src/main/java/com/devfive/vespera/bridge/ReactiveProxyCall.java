@@ -15,10 +15,12 @@ import reactor.util.context.Context;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -41,6 +43,12 @@ import java.util.function.Supplier;
  *   <li>the response write is subscribed ({@link #write}); this object is its
  *       subscriber.</li>
  * </ol>
+ *
+ * <p><strong>Threads.</strong> Whichever thread has the response, it is written
+ * on the event loop of its connection ({@link #subscribeWrite}): the server
+ * would hand every signal of a foreign thread over to that thread anyway, one
+ * by one, and reactor-netty 1.2 (Spring Boot 3) can stop reading a connection
+ * for good when a response is completed on another one.
  *
  * <p>Every failure, a {@link java.lang.Error} included, takes one way out:
  * {@link #fail}, which answers the proxy error ({@link
@@ -391,9 +399,10 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
      * complete when it returns (a handler that never waited) is written on
      * the current thread — the request thread that called
      * {@code dispatchAsync}, never a Tokio worker, since no completion has
-     * run yet — without a thread hop. A pending one is written on the
-     * completion scheduler (the future completes on a Rust Tokio worker:
-     * never run the response build there); {@link #cancel} cancels the native
+     * run yet — without a thread hop. A pending one is built and written on
+     * the event loop of the connection, or on the completion scheduler of a
+     * server without one (the future completes on a Rust Tokio worker: never
+     * run the response build there); {@link #cancel} cancels the native
      * future, which aborts the Rust handler.
      */
     Mono<Void> buffered(byte[] wire) {
@@ -411,7 +420,11 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         if (Hooks.isAutomaticContextPropagationEnabled()) {
             // Only Reactor restores the thread-locals of this subscription around the
             // signal of a foreign thread: let its operators carry the answer.
-            return Mono.fromFuture(result).publishOn(handler.completionScheduler).flatMap(completed -> {
+            Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
+            Mono<byte[]> completion = loop != null
+                    ? Mono.fromFuture(result.thenApplyAsync(Function.identity(), loop))
+                    : Mono.fromFuture(result).publishOn(handler.completionScheduler);
+            return completion.flatMap(completed -> {
                 answer = completed;
                 return ProxyExchange.withMdc(px.requestId, this);
             });
@@ -424,7 +437,7 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         return null;
     }
 
-    /** The pending dispatch ended (on a Tokio worker): go on with it on the completion scheduler. */
+    /** The pending dispatch ended (on a Tokio worker): go on with it where the response is written. */
     @Override
     public void accept(byte[] completed, Throwable failed) {
         if (cancelled()) {
@@ -432,14 +445,19 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         }
         answer = completed;
         failure = failed instanceof CompletionException && failed.getCause() != null ? failed.getCause() : failed;
+        Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
         try {
-            handler.completionScheduler.schedule(this);
+            if (loop != null) {
+                loop.execute(this);
+            } else {
+                handler.completionScheduler.schedule(this);
+            }
         } catch (RejectedExecutionException closed) {
             fail(closed);
         }
     }
 
-    /** The completed dispatch, on the completion scheduler. */
+    /** The completed dispatch, on the event loop or the completion scheduler. */
     @Override
     public void run() {
         Throwable failed = failure;
@@ -470,12 +488,34 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
 
     /** Subscribe the response write; its outcome is the exchange's. */
     void write(Mono<Void> response) {
+        subscribeWrite(response, this);
+    }
+
+    /** Subscribe {@code response} on the event loop of the connection, at once on that thread. */
+    private void subscribeWrite(Mono<Void> response, CoreSubscriber<Void> subscriber) {
+        Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
+        if (loop != null && !ReactorNettyRequest.isCurrentThread(loop)) {
+            try {
+                loop.execute(() -> subscribeHere(response, subscriber));
+                return;
+            } catch (RejectedExecutionException stopped) {
+                // The server is stopping, the connection with it: what is written fails here.
+            }
+        }
+        subscribeHere(response, subscriber);
+    }
+
+    private void subscribeHere(Mono<Void> response, CoreSubscriber<Void> subscriber) {
         try {
-            response.subscribe((Subscriber<Void>) this);
+            response.subscribe((Subscriber<Void>) subscriber);
         } catch (RuntimeException | Error thrown) {
             // Reactor turns what a subscription throws into an error signal, but lets
             // JVM-fatal errors through: this exchange has to be answered all the same.
-            fail(thrown);
+            if (subscriber == this) {
+                fail(thrown);
+            } else {
+                end(thrown);
+            }
         }
     }
 
@@ -554,11 +594,14 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
             // Nobody is there to answer, and the 499 is reported: a failure of what was stopped.
             return;
         }
+        Mono<Void> answered;
         try {
-            handler.fail(out, px, failed).subscribe((Subscriber<Void>) new ErrorWrite(this));
+            answered = handler.fail(out, px, failed);
         } catch (RuntimeException | Error unanswerable) {
             end(unanswerable);
+            return;
         }
+        subscribeWrite(answered, new ErrorWrite(this));
     }
 
     private void stopInputsAndStream() {

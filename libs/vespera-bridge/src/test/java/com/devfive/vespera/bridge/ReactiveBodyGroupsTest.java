@@ -7,14 +7,18 @@ import io.netty.buffer.PooledByteBufAllocator;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.core.io.buffer.NettyDataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
+import reactor.core.CoreSubscriber;
+import reactor.core.publisher.Flux;
 
 /** The one buffer of a flush group: written once, released once, whoever asks for it at the same time. */
 class ReactiveBodyGroupsTest {
@@ -102,6 +106,104 @@ class ReactiveBodyGroupsTest {
                 start.await();
                 assertEquals("1 1 false 0", writer.written + " " + writer.completed + " " + writer.broken
                         + " " + buffer.getNativeBuffer().refCnt(), "round " + round);
+            }
+        } finally {
+            loop.interrupt();
+        }
+    }
+
+    /**
+     * A subscriber that asks while it takes the subscription is answered when it
+     * has returned: until then another thread may still be asking too.
+     */
+    @Test
+    void aRequestMadeWhileTheSubscriptionIsTakenIsAnsweredAfterIt() {
+        NettyDataBuffer buffer = buffer();
+        Writer writer = new Writer() {
+            @Override
+            public void onSubscribe(Subscription subscription) {
+                super.onSubscribe(subscription);
+                subscription.request(1);
+                subscription.request(1);
+                assertEquals("0 0", written + " " + completed);
+            }
+        };
+        new ReactiveBodyGroups().group(buffer).subscribe(writer);
+        assertEquals("1 1 false 0", writer.written + " " + writer.completed + " " + writer.broken
+                + " " + buffer.getNativeBuffer().refCnt());
+
+        NettyDataBuffer unwanted = buffer();
+        Writer leaving = new Writer() {
+            @Override
+            public void onSubscribe(Subscription subscription) {
+                subscription.request(1);
+                subscription.cancel();
+            }
+        };
+        new ReactiveBodyGroups().group(unwanted).subscribe(leaving);
+        assertEquals("0 0 0", leaving.written + " " + leaving.completed + " " + unwanted.getNativeBuffer().refCnt());
+    }
+
+    /**
+     * What reactor-netty does with a group: a flush marker is appended, and the
+     * event loop asks while the streaming thread subscribes. With
+     * {@code Mono.just(buffer)} as the group, {@code Flux.concat} loses the
+     * request of one of them about once in 4000 rounds of this test: the marker
+     * is never written and the stream stands still.
+     */
+    @Test
+    void theMarkerBehindAGroupIsWrittenWhenTwoThreadsAskAtOnce() throws Exception {
+        int rounds = 200_000;
+        AtomicReference<Subscription> handed = new AtomicReference<>();
+        AtomicInteger asked = new AtomicInteger();
+        Thread loop = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                Subscription subscription = handed.getAndSet(null);
+                if (subscription == null) {
+                    Thread.onSpinWait();
+                    continue;
+                }
+                subscription.request(1);
+                asked.incrementAndGet();
+            }
+        });
+        loop.setDaemon(true);
+        loop.start();
+        try {
+            for (int round = 1; round <= rounds; round++) {
+                int delay = round % 32;
+                StringBuffer written = new StringBuffer();
+                Publisher<DataBuffer> group = new ReactiveBodyGroups()
+                        .group(DefaultDataBufferFactory.sharedInstance.wrap(new byte[1]));
+                Flux.<Object>concat(group, Flux.just("marker")).subscribe(new CoreSubscriber<>() {
+                    @Override
+                    public void onSubscribe(Subscription subscription) {
+                        handed.set(subscription);
+                        for (int i = 0; i < delay; i++) {
+                            Thread.onSpinWait();
+                        }
+                        subscription.request(5);
+                    }
+
+                    @Override
+                    public void onNext(Object message) {
+                        written.append(message instanceof DataBuffer ? "buffer " : message + " ");
+                    }
+
+                    @Override
+                    public void onError(Throwable failure) {
+                        written.append(failure);
+                    }
+
+                    @Override
+                    public void onComplete() {
+                        written.append("end");
+                    }
+                });
+                while (asked.get() != round) {
+                    Thread.onSpinWait();
+                }
+                assertEquals("buffer marker end", written.toString(), "round " + round);
             }
         } finally {
             loop.interrupt();

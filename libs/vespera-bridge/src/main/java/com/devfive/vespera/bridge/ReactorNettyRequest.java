@@ -11,9 +11,10 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.concurrent.Executor;
 
 /**
- * The raw header entries of a request served by reactor-netty.
+ * The raw header entries of a request served by reactor-netty, and its connection.
  *
  * <p>Spring's {@code HttpHeaders} view of Netty's headers answers
  * {@code forEach} with a set of the names, then one lookup, one list and one
@@ -23,7 +24,8 @@ import java.util.Map;
  * bound once as method handles, through spring-web's class loader, the one its
  * reactor adapter resolves them with.
  *
- * <p>It is also what tells that the client is gone ({@link #connectionClosed}).
+ * <p>It is also what tells that the client is gone ({@link #connectionClosed})
+ * and which thread the response is written on ({@link #eventLoop}).
  *
  * <p>Package-private: an internal collaborator of the reactive proxy.
  */
@@ -104,14 +106,91 @@ final class ReactorNettyRequest {
      * {@link Disposable} connection.
      */
     static boolean connectionClosed(ServerHttpRequest request) {
-        Object connection;
-        try {
-            connection = ServerHttpRequestDecorator.getNativeRequest(request);
-        } catch (RuntimeException noServer) {
-            // Not a server's request (a mock, somebody's own class).
-            return false;
+        return nativeRequest(request) instanceof Disposable netty && netty.isDisposed();
+    }
+
+    /** The class of a request that refused to show a native one: it is asked once, each refusal is an exception. */
+    private static volatile Class<?> refusing;
+
+    /** What the server gave Spring; {@code null} for a request of no server (a mock, somebody's own class). */
+    private static Object nativeRequest(ServerHttpRequest request) {
+        ServerHttpRequest inner = request;
+        while (inner instanceof ServerHttpRequestDecorator decorator) {
+            inner = decorator.getDelegate();
         }
-        return connection instanceof Disposable netty && netty.isDisposed();
+        if (!(inner instanceof AbstractServerHttpRequest received) || inner.getClass() == refusing) {
+            return null;
+        }
+        try {
+            return received.getNativeRequest();
+        } catch (RuntimeException noServer) {
+            refusing = inner.getClass();
+            return null;
+        }
+    }
+
+    /** The event loop of the connection of {@code request}; {@code null} when its server has none to show. */
+    static Executor eventLoop(ServerHttpRequest request) {
+        Object connection = nativeRequest(request);
+        if (!EventLoop.CONNECTION.isInstance(connection)) {
+            return null;
+        }
+        try {
+            Object channel = (Object) EventLoop.CHANNEL.invokeExact(connection);
+            return (Executor) EventLoop.OF_CHANNEL.invokeExact(channel);
+        } catch (Throwable failure) {
+            throw unchecked(failure);
+        }
+    }
+
+    /** Whether the current thread is that of {@code eventLoop} (one of {@link #eventLoop}). */
+    static boolean isCurrentThread(Executor eventLoop) {
+        try {
+            return (boolean) EventLoop.IS_CURRENT_THREAD.invokeExact(eventLoop);
+        } catch (Throwable failure) {
+            throw unchecked(failure);
+        }
+    }
+
+    /** The way from a native request to the event loop of its connection. */
+    private static final class EventLoop {
+        /** {@code reactor.netty.DisposableChannel}; a class of the bridge's own when anything below is missing. */
+        private static final Class<?> CONNECTION;
+        /** {@code reactor.netty.DisposableChannel#channel()}. */
+        private static final MethodHandle CHANNEL;
+        /** {@code io.netty.channel.Channel#eventLoop()}. */
+        private static final MethodHandle OF_CHANNEL;
+        /** {@code io.netty.util.concurrent.EventExecutor#inEventLoop()}. */
+        private static final MethodHandle IS_CURRENT_THREAD;
+
+        static {
+            Class<?> connection = EventLoop.class;
+            MethodHandle ofConnection = null;
+            MethodHandle ofChannel = null;
+            MethodHandle isCurrentThread = null;
+            try {
+                Class<?> type = Class.forName(
+                        "reactor.netty.DisposableChannel", false, ServerHttpRequest.class.getClassLoader());
+                Method channel = type.getMethod("channel");
+                Method eventLoop = channel.getReturnType().getMethod("eventLoop");
+                MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+                ofConnection = lookup.unreflect(channel)
+                        .asType(MethodType.methodType(Object.class, Object.class));
+                ofChannel = lookup.unreflect(eventLoop)
+                        .asType(MethodType.methodType(Executor.class, Object.class));
+                isCurrentThread = lookup.unreflect(eventLoop.getReturnType().getMethod("inEventLoop"))
+                        .asType(MethodType.methodType(boolean.class, Executor.class));
+                connection = type;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+                // Another server, or a native image without the metadata: responses are
+                // written on the thread that has them.
+                connection = EventLoop.class;
+            }
+            CONNECTION = connection;
+            CHANNEL = ofConnection;
+            OF_CHANNEL = ofChannel;
+            IS_CURRENT_THREAD = isCurrentThread;
+        }
     }
 
     /** Number of header entries of {@link #headers}. */
