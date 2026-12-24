@@ -232,6 +232,17 @@ fn a_parameter_without_a_default_is_any_value() {
     assert_eq!(page["meta"], json!({ "type": "string" }));
 }
 
+/// A type serde converts on its way in and out is the one it is converted
+/// through, on each side as that one is.
+#[test]
+fn a_converted_type_has_the_views_of_the_other() {
+    let asked = r#"#[serde(from = "Decimal", into = "Decimal")] struct Asked { cents: i64 }"#;
+    let text = json!({ "type": "string", "format": "decimal" });
+    let read = json!({ "anyOf": [&text, { "type": "number" }] });
+    let both = json!({ "Asked": &text, "AskedInput": read });
+    assert_eq!(components(&[("Asked", asked)], Used::Both), both);
+}
+
 /// serde writes a `PhantomData` as `null` and asks a request for it, and a
 /// flattened one is no key at all.
 #[test]

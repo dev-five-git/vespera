@@ -16,7 +16,7 @@
 //!   `rename_all(deserialize = ..)` differs from the serialize side,
 //! - the container is documented through a different type per direction
 //!   (`#[serde(into = "A")]` and/or `from` / `try_from = "B"`, see
-//!   `wire_override`),
+//!   `wire_override`), or through one that differs itself like a field's,
 //! - a field's `with` / `serialize_with` / `deserialize_with` codec documents
 //!   a different type per side (without `#[schema(value_type)]`, see
 //!   `codec_differs`: only when the two sides' documented shapes differ),
@@ -324,8 +324,9 @@ fn free_input_name(name: &str, used: &BTreeSet<String>) -> String {
 }
 
 /// The container is documented through a different type per direction
-/// (`#[serde(into = "A")]` without a matching `from` / `try_from`, …).
-fn container_override_differs(item: &ItemFacts<'_>) -> bool {
+/// (`#[serde(into = "A")]` without a matching `from` / `try_from`, …), or through
+/// one whose schema differs per side.
+fn container_override_differs(item: &ItemFacts<'_>, flat: &FlatKinds) -> bool {
     match (
         item.container_override(SerdeSide::Serialize),
         item.container_override(SerdeSide::Deserialize),
@@ -333,6 +334,7 @@ fn container_override_differs(item: &ItemFacts<'_>) -> bool {
         (None, None) => false,
         (Some(output), Some(input)) => {
             output.to_token_stream().to_string() != input.to_token_stream().to_string()
+                || type_view_differs(input, &|path| flat.claims(path))
         }
         _ => true,
     }
@@ -369,7 +371,7 @@ fn codec_differs(field: &FieldFacts<'_>) -> bool {
 /// The type's own attributes make its request view differ. `flat` classifies
 /// the types a flattened member may name (see [`FlatKinds`]).
 fn directly_differs(item: &ItemFacts<'_>, flat: &FlatKinds) -> bool {
-    container_override_differs(item)
+    container_override_differs(item, flat)
         || match &item.members {
             Members::Struct { fields, facts } => struct_differs(item, fields, facts, flat),
             Members::Enum(variants) => enum_differs(item, variants, flat),
