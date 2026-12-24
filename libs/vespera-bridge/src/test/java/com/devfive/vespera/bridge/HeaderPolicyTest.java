@@ -14,7 +14,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -234,8 +236,9 @@ class HeaderPolicyTest {
      */
     @Test
     void manyHeadersAreEnumeratedOnceAndDuplicatesStillMerge() {
+        int many = HeaderPolicy.DUPLICATE_SCAN_LIMIT + 24;
         List<String> names = new ArrayList<>();
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < many; i++) {
             names.add("X-H" + i);
         }
         ScriptedRequest plain = new ScriptedRequest(names);
@@ -244,14 +247,14 @@ class HeaderPolicyTest {
         }
         Map<String, String> headers = HeaderPolicy.collectHeaders(plain);
         assertEquals(1, plain.nameEnumerations, "one getHeaderNames() enumeration");
-        assertEquals(40, headers.size());
+        assertEquals(many, headers.size());
         List<String> keys = new ArrayList<>(headers.keySet());
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < many; i++) {
             assertEquals("x-h" + i, keys.get(i));
             assertEquals("X-H" + i, headers.get("x-h" + i));
         }
 
-        for (int duplicateOf : new int[] {3, 25}) {
+        for (int duplicateOf : new int[] {3, HeaderPolicy.DUPLICATE_SCAN_LIMIT + 9}) {
             List<String> withDup = new ArrayList<>(names);
             withDup.add("x-h" + duplicateOf);
             ScriptedRequest request = new ScriptedRequest(withDup);
@@ -260,6 +263,39 @@ class HeaderPolicyTest {
             }
             assertEquals("X-H" + duplicateOf + ", x-h" + duplicateOf,
                     HeaderPolicy.collectHeaders(request).get("x-h" + duplicateOf));
+        }
+    }
+
+    /**
+     * Every spelling is lower-cased exactly (ASCII letters only), whichever
+     * table answers, and an uncommon one ({@code X-Amzn-Trace-Id}) is copied
+     * once: a later request's own copy of the name gets the same string.
+     */
+    @Test
+    void everySpellingIsLowerCasedExactlyAndAnUncommonOneIsCopiedOnce() {
+        String characters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!#$%&'*+^`|~";
+        Random random = new Random(20261224);
+        for (int i = 0; i < 20_000; i++) {
+            StringBuilder made = new StringBuilder();
+            for (int n = 1 + random.nextInt(i % 8 == 0 ? 90 : 24); n > 0; n--) {
+                made.append(characters.charAt(random.nextInt(characters.length())));
+            }
+            String name = made.toString();
+            String expected = name.toLowerCase(Locale.ROOT);
+            String lower = HeaderPolicy.canonicalLowerHeaderName(name);
+            assertEquals(expected, lower);
+            String again = HeaderPolicy.canonicalLowerHeaderName(new String(name));
+            assertEquals(expected, again);
+            if (!expected.equals(name) && name.length() <= HeaderPolicy.LEARNED_MAX_LENGTH) {
+                assertSame(lower, again, name);
+            }
+        }
+        for (String[] spelling : new String[][] {
+            {"X-Amzn-Trace-Id", "x-amzn-trace-id"}, {"x-AMZN-Trace-ID", "x-amzn-trace-id"},
+            {"X-[\\]", "x-[\\]"}, {"X-{|}", "x-{|}"}, {"X-\u00c4", "x-\u00c4"}, {"X-\u00e4", "x-\u00e4"}}) {
+            for (int i = 0; i < 2; i++) {
+                assertEquals(spelling[1], HeaderPolicy.canonicalLowerHeaderName(new String(spelling[0])));
+            }
         }
     }
 

@@ -1,8 +1,10 @@
 package com.devfive.vespera.bridge;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -100,6 +102,82 @@ class WirePathRetentionTest {
             VesperaWireCodec.encodeRequest(null, "GET", "/a", null, Map.of("accept", "*/*"), null);
         }
         assertEquals(256, VesperaWireCodec.currentHeaderBufferCapacityForTest(), "back to the floor");
+        BridgeThreadState.clear();
+    }
+
+    /**
+     * A shrink runs once the native call is over: the handler ran and its
+     * response is complete, so nothing may fail there. It drops the buffer
+     * (and so allocates nothing, nor keeps anything for a thread that stops);
+     * the next use allocates the size it chose.
+     */
+    @Test
+    void aShrinkAllocatesNothingBeforeTheNextUse() {
+        BridgeThreadState.clear();
+        long[] now = {0};
+        BridgeThreadState state = BridgeThreadState.current();
+        state.clock = () -> now[0];
+        Map<String, String> small = Map.of("cookie", "c".repeat(600));
+        VesperaWireCodec.encodeRequest(null, "GET", "/a", null, Map.of("cookie", "c".repeat(6000)), null);
+        assertEquals(8 * 1024, state.header.capacity());
+        for (int i = 0; i < BridgeThreadState.DECAY_DISPATCHES - 1; i++) {
+            VesperaWireCodec.encodeRequest(null, "GET", "/a", null, small, null);
+        }
+        now[0] += BridgeThreadState.Decay.QUIET_NANOS;
+        VesperaWireCodec.encodeRequest(null, "GET", "/a", null, small, null);
+        assertNull(state.header, "shrunk: dropped, not replaced");
+        VesperaWireCodec.encodeRequest(null, "GET", "/a", null, small, null);
+        assertEquals(2 * 1024, state.header.capacity(), "twice the 650 bytes the quiet period needed, rounded up");
+
+        VesperaWireCodec.encodeRequest(null, "GET", "/a", null, Map.of("cookie", "c".repeat(40_000)), null);
+        assertNull(state.header, "a buffer beyond the retained size is dropped after its one use");
+
+        int floor = WireHeaderStringSupport.SCRATCH_FLOOR;
+        state.releaseScratch(state.acquireScratch(6000, floor), 6000, floor);
+        assertEquals(8 * 1024, state.scratch.length);
+        for (int i = 0; i < BridgeThreadState.DECAY_DISPATCHES - 1; i++) {
+            state.releaseScratch(state.acquireScratch(600, floor), 600, floor);
+        }
+        now[0] += BridgeThreadState.Decay.QUIET_NANOS;
+        state.releaseScratch(state.acquireScratch(600, floor), 600, floor);
+        assertNull(state.scratch, "shrunk: dropped, not replaced");
+        assertFalse(state.scratchInUse);
+        assertEquals(2 * 1024, state.acquireScratch(600, floor).length);
+        BridgeThreadState.clear();
+    }
+
+    /**
+     * The dispatch that ends with a smaller response buffer in the pool still
+     * answers out of the one its response is in, and the next one out of the new.
+     */
+    @Test
+    void everyResponseIsReadFromTheBufferItWasWrittenTo() {
+        BridgeThreadState.clear();
+        long[] now = {0};
+        BridgeThreadState state = BridgeThreadState.current();
+        state.clock = () -> now[0];
+        int uses = 3 * BridgeThreadState.DECAY_DISPATCHES;
+        java.util.Set<Integer> capacities = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < 2 * uses; i++) {
+            byte[] body = new byte[i == 0 ? 200_000 : i < uses ? 20_000 : 100];
+            java.util.Arrays.fill(body, (byte) i);
+            byte[] wire = ServletProxyFakes.wire("", body);
+            ByteBuffer response = VesperaDirectBufferPool.dispatchDirectPooledForBench(
+                    state, null, "GET", "/a", null, sink -> { }, (byte[]) null, true, (in, inLen, out) -> {
+                        capacities.add(out.capacity());
+                        if (out.capacity() < wire.length) {
+                            return -wire.length;
+                        }
+                        out.put(0, wire);
+                        return wire.length;
+                    });
+            byte[] read = new byte[response.remaining()];
+            response.get(read);
+            assertArrayEquals(wire, read, "response " + i);
+            now[0] += BridgeThreadState.Decay.QUIET_NANOS / BridgeThreadState.DECAY_DISPATCHES;
+        }
+        assertEquals(List.of(16 * 1024, 256 * 1024, 64 * 1024), List.copyOf(capacities), "grown, then shrunk");
+        assertEquals(16 * 1024, state.pool[1].capacity(), "and shrunk to the floor");
         BridgeThreadState.clear();
     }
 

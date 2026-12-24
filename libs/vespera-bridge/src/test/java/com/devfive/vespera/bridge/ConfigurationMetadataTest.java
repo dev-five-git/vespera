@@ -125,7 +125,8 @@ class ConfigurationMetadataTest {
     }
 
     /**
-     * Every {@code @ConditionalOnProperty} key on the autoconfiguration classes,
+     * Every key a property condition ({@code @ConditionalOnProperty},
+     * {@link ConditionalOnBoundProperty}) names on the autoconfiguration classes,
      * their methods and member classes — read from bytecode (ASM), because the
      * member classes reference optional Boot 3 / Boot 4 health types that are
      * not all loadable on one classpath.
@@ -140,10 +141,17 @@ class ConfigurationMetadataTest {
             pending.addAll(List.of(metadata.getMemberClassNames()));
             List<MergedAnnotations> annotated = new ArrayList<>();
             annotated.add(metadata.getAnnotations());
-            for (MethodMetadata method : metadata.getAnnotatedMethods(ConditionalOnProperty.class.getName())) {
-                annotated.add(method.getAnnotations());
+            for (Class<?> condition : List.of(ConditionalOnProperty.class, ConditionalOnBoundProperty.class)) {
+                for (MethodMetadata method : metadata.getAnnotatedMethods(condition.getName())) {
+                    annotated.add(method.getAnnotations());
+                }
             }
             for (MergedAnnotations annotations : annotated) {
+                MergedAnnotation<ConditionalOnBoundProperty> bound =
+                        annotations.get(ConditionalOnBoundProperty.class);
+                if (bound.isPresent()) {
+                    out.add(PREFIX + "." + bound.getString("name"));
+                }
                 MergedAnnotation<ConditionalOnProperty> condition = annotations.get(ConditionalOnProperty.class);
                 if (!condition.isPresent()) {
                     continue;
@@ -186,13 +194,14 @@ class ConfigurationMetadataTest {
         Set<String> conditions = conditionalProperties();
         assertTrue(conditions.containsAll(FOREIGN_PROPERTIES), conditions.toString());
         conditions.removeAll(FOREIGN_PROPERTIES);
-        assertTrue(conditions.contains(PREFIX + ".springdoc.mode"), conditions.toString());
+        assertTrue(conditions.containsAll(Set.of(PREFIX + ".springdoc.mode", PREFIX + ".springdoc.enabled",
+                PREFIX + ".multipart-passthrough", PREFIX + ".dispatch-mode")), conditions.toString());
         // Read by VesperaBridgeHealthAutoConfiguration's own Condition (not @ConditionalOnProperty).
         assertNotNull(properties.get(VesperaBridgeHealthAutoConfiguration.ENABLED_PROPERTY),
                 "undocumented " + VesperaBridgeHealthAutoConfiguration.ENABLED_PROPERTY);
         for (String name : conditions) {
             JsonNode property = properties.get(name);
-            assertNotNull(property, "undocumented @ConditionalOnProperty " + name);
+            assertNotNull(property, "undocumented condition on " + name);
             assertFalse(property.path("description").asText().isBlank(), "no description for " + name);
         }
     }

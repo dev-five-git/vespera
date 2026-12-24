@@ -3,6 +3,7 @@ package com.devfive.vespera.bridge;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 
 import java.util.List;
@@ -16,6 +17,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -90,6 +92,15 @@ class PreflightRoutingTest {
     }
 
     private MockMvc mvc(ProxyPathPatterns patterns, boolean subclassWithOwnMethod) {
+        AppNameResolver app = request -> AppNameResolver.DEFAULT_APP;
+        DispatchModeResolver mode = request -> DispatchMode.SYNC;
+        List<DispatchObserver> observers = List.of(events::add);
+        return mvc(patterns, subclassWithOwnMethod
+                ? new SpecialProxy(app, mode, Runnable::run, true, 1024, 1024, null, observers)
+                : new VesperaProxyController(app, mode, Runnable::run, true, 1024, 1024, null, observers));
+    }
+
+    private MockMvc mvc(ProxyPathPatterns patterns, VesperaProxyController proxy) {
         // Close the previous context so a second call in one test does not leak it.
         if (ctx != null) {
             ctx.close();
@@ -99,14 +110,9 @@ class PreflightRoutingTest {
         ctx.setServletContext(new MockServletContext());
         ctx.registerBean(MvcConfig.class);
         ctx.registerBean(JavaController.class);
-        AppNameResolver app = request -> AppNameResolver.DEFAULT_APP;
-        DispatchModeResolver mode = request -> DispatchMode.SYNC;
-        List<DispatchObserver> observers = List.of(events::add);
-        VesperaProxyController proxy = subclassWithOwnMethod
-                ? new SpecialProxy(app, mode, Runnable::run, true, 1024, 1024, null, observers)
-                : new VesperaProxyController(app, mode, Runnable::run, true, 1024, 1024, null, observers);
-        if (subclassWithOwnMethod) {
-            ctx.registerBean(SpecialProxy.class, () -> (SpecialProxy) proxy);
+        ctx.registerBean(VesperaAsyncResponseBodyAdvice.class);
+        if (proxy instanceof SpecialProxy special) {
+            ctx.registerBean(SpecialProxy.class, () -> special);
         } else {
             ctx.registerBean(VesperaProxyController.class, () -> proxy);
         }
@@ -207,6 +213,26 @@ class PreflightRoutingTest {
         // the actual POST goes to Rust, so its preflight does too.
         assertEquals(503, preflight(mvc, "/java/x", "https://a.example", "POST").getStatus());
         assertEquals(2, events.size());
+    }
+
+    /**
+     * The answer of an {@code ASYNC} dispatch is not there yet when
+     * {@code FrameworkServlet.doOptions} looks for an {@code Allow} header, so that
+     * one names every method the servlet knows: Rust's own replaces it.
+     */
+    @Test
+    void anAsyncPreflightSaysWhatRustAllows() throws Exception {
+        MockMvc mvc = mvc(ProxyPathPatterns.defaults(), AsyncAnswerTest.proxy(
+                AsyncAnswerTest.wire(405, "{\"allow\":\"GET,HEAD\",\"x-rust\":\"1\"}", "")));
+        MvcResult started = mvc.perform(options("/users")
+                        .header(HttpHeaders.ORIGIN, "https://a.example")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "PUT"))
+                .andReturn();
+        assertTrue(started.getRequest().isAsyncStarted());
+        MockHttpServletResponse response = mvc.perform(asyncDispatch(started)).andReturn().getResponse();
+        assertEquals(405, response.getStatus());
+        assertEquals(List.of("GET,HEAD"), response.getHeaders(HttpHeaders.ALLOW));
+        assertEquals("1", response.getHeader("x-rust"));
     }
 
     /**

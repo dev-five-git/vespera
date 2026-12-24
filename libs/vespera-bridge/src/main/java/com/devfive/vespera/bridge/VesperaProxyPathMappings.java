@@ -81,12 +81,16 @@ public final class VesperaProxyPathMappings implements SmartInitializingSingleto
         return proxies.size();
     }
 
+    /** {@link VesperaProxyController#proxy}: looked up once, the check below runs per multipart request and preflight. */
+    private static final Method PROXY = VesperaPreflightHandlerMapping.proxyMethod();
+
     static boolean isProxyMethod(HandlerMethod handler) {
-        Class<?> beanType = handler.getBeanType();
         Method method = handler.getMethod();
-        Method proxy = VesperaPreflightHandlerMapping.proxyMethod();
-        return VesperaProxyController.class.isAssignableFrom(beanType)
-                && method.getName().equals(proxy.getName())
-                && java.util.Arrays.equals(method.getParameterTypes(), proxy.getParameterTypes());
+        return VesperaProxyController.class.isAssignableFrom(handler.getBeanType())
+                // The controller's own method, or an override of it in a subclass
+                // (getParameterTypes() copies its array on every call).
+                && (method.equals(PROXY)
+                        || method.getName().equals(PROXY.getName())
+                        && java.util.Arrays.equals(method.getParameterTypes(), PROXY.getParameterTypes()));
     }
 }

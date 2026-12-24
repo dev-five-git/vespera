@@ -181,9 +181,9 @@ class BundledNativeIndexTest {
         try (URLClassLoader loader = classpath(
                 nativeJar("linux-x86_64", "libdemo.so", true),
                 nativeJar("linux-aarch64-musl", "libdemo.so", true))) {
-            VesperaNativeLoader.BundledResource musl = VesperaNativeLoader.resolveBundledResource(
+            VesperaNativeLoader.BundledResource<InputStream> musl = VesperaNativeLoader.resolveBundledResource(
                     List.of("linux-aarch64-musl", "linux-aarch64"), "libdemo.so", loader::getResourceAsStream);
-            try (InputStream in = musl.stream()) {
+            try (InputStream in = musl.found()) {
                 assertEquals("native/linux-aarch64-musl/libdemo.so", musl.path());
                 assertEquals("lib for linux-aarch64-musl", new String(in.readAllBytes(), StandardCharsets.UTF_8));
             }
@@ -229,6 +229,27 @@ class BundledNativeIndexTest {
                 () -> VesperaNativeLoader.loadBundled("absent_lib"));
         assertTrue(error.getMessage().startsWith("Not found in JAR: native/"), error.getMessage());
         assertTrue(error.getMessage().contains(". Host platform is "), error.getMessage());
+    }
+
+    /** A library found on the system path is loaded without the sixty resource lookups the diagnostics take. */
+    @Test
+    void theDiagnosticsAreWorkedOutOnlyWhenTheMessageIsRead() {
+        int[] scans = {0};
+        VesperaNativeLoader.BundledNativeAbsent absent = new VesperaNativeLoader.BundledNativeAbsent(
+                "Not found in JAR: native/x/libdemo.so", () -> {
+                    scans[0]++;
+                    return ". Host platform is x.";
+                });
+        VesperaNativeLoader.loadNativeLibrary("demo", name -> { throw absent; }, name -> { });
+        assertEquals(0, scans[0]);
+
+        String message = assertThrows(UnsatisfiedLinkError.class, () -> VesperaNativeLoader.loadNativeLibrary(
+                "demo", name -> { throw absent; }, name -> { throw new UnsatisfiedLinkError("no demo"); }))
+                .getMessage();
+        assertEquals("Cannot load native library 'demo': Not found in JAR: native/x/libdemo.so. Host platform is x."
+                + " System library path fallback: no demo", message);
+        assertEquals("Not found in JAR: native/x/libdemo.so. Host platform is x.", absent.getMessage());
+        assertEquals(1, scans[0]);
     }
 
     @Test

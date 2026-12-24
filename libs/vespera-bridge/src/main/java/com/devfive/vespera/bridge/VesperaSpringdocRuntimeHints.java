@@ -20,7 +20,8 @@ import org.springframework.util.ClassUtils;
  * invoke the handler either.
  *
  * <p>Merge mode ({@link VesperaOpenApiMerger}) reaches swagger's mapper through
- * {@link SwaggerJson31}'s method handles: {@code Json31#mapper()} and the
+ * {@link SwaggerJson31}'s method handles: {@code Json31#mapper()}
+ * ({@code Json#mapper()} for an OpenAPI 3.0 document) and the
  * {@code ObjectMapper#readValue(byte[], Class)} /
  * {@code ObjectMapper#writeValueAsString(Object)} of whichever Jackson line is
  * present (Jackson 2 for swagger-core 2.2.x, Jackson 3 for swagger-core 3).
@@ -39,9 +40,11 @@ public final class VesperaSpringdocRuntimeHints implements RuntimeHintsRegistrar
 
     /** {@code present} answers whether an optional class is on the classpath. */
     static void registerMergerHints(RuntimeHints hints, Predicate<String> present) {
-        if (present.test(SwaggerJson31.JSON31)) {
-            hints.reflection().registerType(TypeReference.of(SwaggerJson31.JSON31),
-                    type -> type.withMethod("mapper", List.of(), ExecutableMode.INVOKE));
+        for (String json : List.of(SwaggerJson31.JSON31, SwaggerJson31.JSON30)) {
+            if (present.test(json)) {
+                hints.reflection().registerType(TypeReference.of(json),
+                        type -> type.withMethod("mapper", List.of(), ExecutableMode.INVOKE));
+            }
         }
         for (String mapper : SwaggerJson31.MAPPER_TYPES) {
             if (present.test(mapper)) {

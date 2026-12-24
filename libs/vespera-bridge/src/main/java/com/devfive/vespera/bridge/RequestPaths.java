@@ -57,6 +57,39 @@ final class RequestPaths {
      * is returned as is).
      */
     static String stripServletPath(String path, String servletPath, String pathInfo) {
+        return isPlainPrefix(path, servletPath)
+                ? path.substring(servletPath.length())
+                : stripServletPathBySegments(path, servletPath, pathInfo);
+    }
+
+    /**
+     * Whether {@code path} spells the servlet path literally and nothing in it
+     * can decode or resolve into another segment structure (no dot segment, no
+     * {@code %2E} / {@code %2F}): the segment walk would then end the prefix
+     * right behind the servlet path, so practically every request skips it.
+     */
+    private static boolean isPlainPrefix(String path, String servletPath) {
+        int prefix = servletPath.length();
+        if (servletPath.charAt(0) != '/' || servletPath.charAt(prefix - 1) == '/' || servletPath.indexOf('%') >= 0
+                || !path.startsWith(servletPath) || (path.length() > prefix && path.charAt(prefix) != '/')) {
+            return false;
+        }
+        for (int i = 1; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c == '.' && path.charAt(i - 1) == '/') {
+                return false;
+            }
+            if (c == '%' && path.startsWith("2", i + 1) && i + 2 < path.length()) {
+                char low = path.charAt(i + 2);
+                if (low == 'e' || low == 'E' || low == 'f' || low == 'F') {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static String stripServletPathBySegments(String path, String servletPath, String pathInfo) {
         String target = resolve(splitDecoded(servletPath));
         ArrayList<String> stack = new ArrayList<>();
         int boundary = -1;

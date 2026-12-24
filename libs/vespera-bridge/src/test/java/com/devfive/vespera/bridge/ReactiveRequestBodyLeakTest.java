@@ -153,7 +153,9 @@ class ReactiveRequestBodyLeakTest {
         ReactiveTestSupport.FakeTransport transport = new ReactiveTestSupport.FakeTransport();
         MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.post("/echo")
                 .contentLength(6).contentType(MediaType.TEXT_PLAIN).body(body("abc", "def")));
-        ReactivePrincipalResolver failing = ignored -> Mono.error(new IllegalStateException("no principal"));
+        // Not known at once (that refuses the request unread): it fails when it is asked.
+        ReactivePrincipalResolver failing =
+                ignored -> Mono.defer(() -> Mono.error(new IllegalStateException("no principal")));
 
         assertEquals(500, run(proxy(transport, failing, 1024), exchange));
         assertTrue(transport.requests.isEmpty());
@@ -191,12 +193,11 @@ class ReactiveRequestBodyLeakTest {
 
     @Test
     void aReleasedBodyRefusesALateCopyInsteadOfReadingFreedMemory() {
-        ByteBuf buf = Unpooled.copiedBuffer("abc", StandardCharsets.UTF_8);
-        ReactiveRequestBody read = ReactiveRequestBody.of(FACTORY.wrap(buf));
+        ReactiveRequestBody read = ReactiveTestSupport.collect(body("ab", "c"), -1, 1024, 1024).block();
         read.release();
         read.release();
 
-        assertEquals(0, buf.refCnt());
+        assertReleased();
         assertThrows(IllegalStateException.class, () -> read.writeTo(new byte[3], 0));
     }
 }

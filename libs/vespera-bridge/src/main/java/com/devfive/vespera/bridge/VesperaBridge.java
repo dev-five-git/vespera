@@ -141,9 +141,8 @@ public class VesperaBridge {
          * use it at API boundaries that require {@code byte[]}.
          */
         public byte[] bodyBytes() {
-            ByteBuffer view = body.asReadOnlyBuffer();
-            byte[] bytes = new byte[view.remaining()];
-            view.get(bytes);
+            byte[] bytes = new byte[body.remaining()];
+            body.get(body.position(), bytes);
             return bytes;
         }
     }
@@ -173,8 +172,7 @@ public class VesperaBridge {
      */
     public static synchronized void init(String libraryName) {
         Objects.requireNonNull(libraryName, "libraryName");
-        initWith(libraryName, VesperaNativeLoader::loadBundled, System::loadLibrary,
-                () -> VesperaVersions.verify(VesperaBridge::nativeVersion0));
+        initWith(libraryName, InitStep.LOAD_BUNDLED, InitStep.LOAD_SYSTEM, InitStep.VERIFY_VERSION);
     }
 
     /** Seam of {@link #init(String)}: the name is recorded before the version check. */
@@ -199,7 +197,7 @@ public class VesperaBridge {
         loadedLibraryName = libraryName;
         try {
             verify.run();
-            completeLoad(libraryName, VesperaNativeConfig::applyAfterLoad);
+            completeLoad(libraryName, InitStep.APPLY_CONFIG);
         } catch (RuntimeException | Error failure) {
             loadFailure = failure;
             throw failure;
@@ -269,7 +267,7 @@ public class VesperaBridge {
      * {@code vespera.streaming.channelCapacity}) &gt; environment variables
      * ({@code VESPERA_STREAMING_CHUNK_BYTES} /
      * {@code VESPERA_STREAMING_CHANNEL_CAPACITY}) &gt; defaults
-     * (256 KiB chunk, 16 channel slots).
+     * (256 KiB chunk, 4 channel slots).
      *
      * @param chunkBytes per-chunk buffer size for streaming dispatches
      * @param channelCapacity bound of the bidirectional request-body
@@ -398,9 +396,7 @@ public class VesperaBridge {
      * per-request clearing would defeat the hot-path pools.
      */
     public static void clearCurrentThreadBuffers() {
-        VesperaDirectBufferPool.clearCurrentThreadBuffers();
-        VesperaWireCodec.clearCurrentThreadBuffers();
-        WireHeaderReader.clearCurrentThreadBuffers();
+        BridgeThreadState.clear();
     }
 
     // Optional configuration hooks (see VesperaNativeConfig): each returns whether Rust applied the
@@ -746,7 +742,7 @@ public class VesperaBridge {
      *   <li>The wire request is read from absolute offsets
      *       {@code in[0..inLen]}.</li>
      *   <li>Return {@code >= 0}: a complete wire response occupies
-     *       {@code out[0..n]}.  A {@code text/event-stream} gets a {@code 500}
+     *       {@code out[0..n]}.  An open {@code text/event-stream} gets a {@code 500}
      *       naming the streaming mode, body unread (use STREAMING for SSE);
      *       {@code dispatchBytes} / {@code VesperaClient.send} wait for the
      *       whole body (bounded by the buffered cap and dispatch timeout).</li>
@@ -804,7 +800,7 @@ public class VesperaBridge {
      *       out buffer (up to the cap).  <strong>The handler runs
      *       once</strong>, for every method, whatever
      *       {@code retryOnOverflow} says.</li>
-     *   <li>Response beyond the cap, or a {@code text/event-stream}: discarded,
+     *   <li>Response beyond the cap, or an open {@code text/event-stream}: discarded,
      *       {@link BufferTooSmallException} thrown (size may be a lower bound);
      *       the Spring proxy streams it from the stash instead.</li>
      *   <li>{@code retryOnOverflow} only matters without a stash handle:
@@ -849,7 +845,7 @@ public class VesperaBridge {
             Map<String, String> headers,
             byte[] body,
             boolean retryOnOverflow) {
-        BridgeInputChecks.requireRequest(method, path, headers);
+        BridgeInputChecks.requireRequest(method, path);
         return VesperaDirectBufferPool.dispatchDirectPooled(
                 appName, method, path, query, headers, body, retryOnOverflow);
     }
@@ -898,7 +894,7 @@ public class VesperaBridge {
             byte[] body,
             ByteBuffer target) {
         Objects.requireNonNull(target, "target");
-        BridgeInputChecks.requireRequest(method, path, headers);
+        BridgeInputChecks.requireRequest(method, path);
         return VesperaWireCodec.encodeRequestInto(appName, method, path, query, headers, body, target);
     }
 
@@ -931,7 +927,7 @@ public class VesperaBridge {
             String query,
             Map<String, String> headers,
             byte[] body) {
-        BridgeInputChecks.requireRequest(method, path, headers);
+        BridgeInputChecks.requireRequest(method, path);
         return VesperaWireCodec.encodeRequest(null, method, path, query, headers, body);
     }
 
@@ -971,7 +967,7 @@ public class VesperaBridge {
             String query,
             Map<String, String> headers,
             byte[] body) {
-        BridgeInputChecks.requireRequest(method, path, headers);
+        BridgeInputChecks.requireRequest(method, path);
         return VesperaWireCodec.encodeRequest(appName, method, path, query, headers, body);
     }
 

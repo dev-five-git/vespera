@@ -14,6 +14,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,8 +22,12 @@ import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
+import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -39,7 +44,8 @@ import reactor.netty.http.server.HttpServer;
  * (and any {@code Content-Length: 0} request) never subscribes to the request
  * body, while the connection stays reusable; a request that may carry a body
  * — including a length-less one on a protocol that frames bodies itself
- * (HTTP/2) or that cannot be identified — is still read.
+ * (HTTP/2) or that cannot be identified — is still read. The same goes for an
+ * unsafe request, as long as no filter put another request in its place.
  */
 class ReactiveBodylessRequestTest {
 
@@ -114,6 +120,73 @@ class ReactiveBodylessRequestTest {
             assertEquals(2, bodyReads.get());
         }
         assertEquals(7, transport.requests.size(), "every request reached Rust on one connection");
+    }
+
+    /**
+     * A length-less DELETE or POST has no body either (RFC 9112 6.3), but only as
+     * the connection delivered it: a filter that replaces a body drops the length
+     * of the original, so the headers of a request it put in place prove nothing.
+     */
+    @Test
+    void aLengthlessUnsafeRequestIsBodylessOnlyAsItWasReceived() throws Exception {
+        List<Boolean> bodyless = new CopyOnWriteArrayList<>();
+        VesperaReactiveProxyHandler handler = ReactiveTestSupport.handler(transport,
+                new ReactiveHeaderAppNameResolver("X-Vespera-App"), null, 1 << 20, 1 << 20,
+                null, List.of(), CorsHandling.RUST);
+        try (ReactiveNettyFixture app = new ReactiveNettyFixture(handler, beans ->
+                        beans.registerBean("replaceBody", WebFilter.class, () -> (exchange, chain) -> {
+                            ServerHttpRequest request = exchange.getRequest();
+                            if (request.getPath().value().equals("/replaced")) {
+                                request = replaced(request);
+                            }
+                            bodyless.add(ReactiveFormBodySupport.definitelyBodyless(request,
+                                    request.getMethod().name(), request.getHeaders().getContentLength()));
+                            return chain.filter(exchange.mutate().request(request).build());
+                        }));
+                ReactiveNettyFixture.Connection client = app.connect()) {
+            for (String method : List.of("DELETE", "POST", "PUT", "PATCH", "GET")) {
+                assertEquals(200, client.exchange(method + " /a HTTP/1.1\r\nHost: x\r\n"
+                        + "Accept: application/json\r\n\r\n").status());
+                assertEquals("", transport.lastBody());
+            }
+            assertEquals(List.of(true, true, true, true, true), bodyless);
+            bodyless.clear();
+            for (String body : List.of("Content-Length: 3\r\n\r\nabc",
+                    "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")) {
+                assertEquals(200, client.exchange("DELETE /a HTTP/1.1\r\nHost: x\r\n" + body).status());
+                assertEquals("abc", transport.lastBody());
+            }
+            assertEquals(200, client.exchange("POST /replaced HTTP/1.1\r\nHost: x\r\n"
+                    + "Content-Length: 3\r\n\r\nabc").status());
+            assertEquals("another body", transport.lastBody());
+            assertEquals(List.of(false, false, false), bodyless);
+            assertEquals(8, transport.requests.size());
+        }
+    }
+
+    /** What a decompressing or decrypting filter does: another body, the length of the first one dropped. */
+    private static ServerHttpRequest replaced(ServerHttpRequest request) {
+        HttpHeaders headers = new HttpHeaders();
+        request.getHeaders().forEach((name, values) -> {
+            if (!name.equalsIgnoreCase(HttpHeaders.CONTENT_LENGTH)) {
+                headers.addAll(name, values);
+            }
+        });
+        return new ServerHttpRequestDecorator(request) {
+            @Override
+            public HttpHeaders getHeaders() {
+                return headers;
+            }
+
+            @Override
+            public Flux<DataBuffer> getBody() {
+                return DataBufferUtils.join(super.getBody()).flatMapMany(received -> {
+                    DataBufferUtils.release(received);
+                    return Flux.just(DefaultDataBufferFactory.sharedInstance.wrap(
+                            "another body".getBytes(StandardCharsets.US_ASCII)));
+                });
+            }
+        };
     }
 
     @Test

@@ -14,14 +14,18 @@ final class ClientStreamedBody {
     }
 
     /**
-     * Remembers whether the transport touched the request body stream at all,
-     * and the first failure reading it threw (an {@link IOException} or any
+     * The request body stream of one {@link VesperaRequest#body(InputStream, String)}
+     * call. Admits one send at a time ({@link #claim}), remembers whether the
+     * transport touched the stream at all, and the first failure reading it
+     * threw (an {@link IOException} or any
      * {@link RuntimeException}, e.g. {@code UncheckedIOException}): the native
      * side swallows that exception (it only ends the request body with an
      * error, and the handler may still answer 200/400), so the send rethrows it
      * after the dispatch.
      */
     static final class ReadTracking extends java.io.FilterInputStream {
+        /** Whether a send took this body; guarded by this object (sends may run on any executor thread). */
+        private boolean claimed;
         /** Set by any read, skip or close (a close by the native side is a use too). */
         volatile boolean touched;
         volatile Exception readFailure;
@@ -36,6 +40,31 @@ final class ClientStreamedBody {
 
         ReadTracking(InputStream in) {
             super(in);
+        }
+
+        /**
+         * Take the body for one send.
+         *
+         * @throws IllegalStateException when another send has it, or used it up
+         */
+        synchronized void claim() {
+            if (claimed) {
+                throw new IllegalStateException("the InputStream body was already sent");
+            }
+            claimed = true;
+        }
+
+        /**
+         * The send ended. One that never read the body leaves it sendable
+         * again. A stream the native side closed during the dispatch is NOT
+         * re-armed, even one nothing read: {@link #close()} counts as a use. The
+         * dispatch took the stream and closed it when it finished, so a resend
+         * would read a stream the native side has already released.
+         */
+        synchronized void releaseUnread() {
+            if (!touched) {
+                claimed = false;
+            }
         }
 
         @Override
@@ -155,10 +184,16 @@ final class ClientStreamedBody {
             }
         }
 
-        /** {@link #buf} is full: grow the flat array, or move on to a new chunk. */
-        private void makeRoom() {
+        /**
+         * {@link #buf} is full and {@code more} bytes are waiting: grow the flat array, or
+         * move on to a new chunk. The first array is as large as the first write (a body
+         * delivered in one write, the usual one, is stored in its exact size).
+         */
+        private void makeRoom(int more) {
             if (chunks == null && buf.length < FLAT_BYTES) {
-                buf = java.util.Arrays.copyOf(buf, (int) Math.min(FLAT_BYTES, Math.max(8192L, 2L * buf.length)));
+                long doubled = buf.length == 0 ? 0 : Math.max(8192L, 2L * buf.length);
+                buf = java.util.Arrays.copyOf(buf,
+                        (int) Math.min(FLAT_BYTES, Math.max(doubled, (long) count + more)));
                 return;
             }
             if (chunks == null) {
@@ -174,7 +209,7 @@ final class ClientStreamedBody {
         public synchronized void write(int b) {
             admit(1);
             if (count == buf.length) {
-                makeRoom();
+                makeRoom(1);
             }
             buf[count++] = (byte) b;
         }
@@ -185,7 +220,7 @@ final class ClientStreamedBody {
             admit(len);
             while (len > 0) {
                 if (count == buf.length) {
-                    makeRoom();
+                    makeRoom(len);
                 }
                 int n = Math.min(len, buf.length - count);
                 System.arraycopy(b, off, buf, count, n);

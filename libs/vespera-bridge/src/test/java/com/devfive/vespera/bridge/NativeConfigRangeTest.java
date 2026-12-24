@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.InputStream;
 import java.net.URL;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -56,7 +57,7 @@ class NativeConfigRangeTest {
             assertTrue(ttl.set(-1, true), "unset: never applied");
             ttl.applyResolved();
         }));
-        assertEquals(List.of(100L, 600_000L, 30_000L, -1L), handedOver);
+        assertEquals(List.of(100L, 600_000L, 30_000L), handedOver);
 
         // Refused by the native side (already fixed): the "not applied" warning, not a clamp one.
         VesperaNativeConfig.Knob fixed = new VesperaNativeConfig.Knob(
@@ -85,9 +86,27 @@ class NativeConfigRangeTest {
         }
     }
 
-    /** The declared ranges are the Rust ones (crates/vespera_inprocess/src/config/direct_stash.rs). */
+    /** The streaming pair has one native hook, so it is no {@link VesperaNativeConfig.Knob}. */
     @Test
-    void directStashKnobsDeclareTheNativeRanges() {
+    void aClampedStreamingValueIsReportedToo() throws Exception {
+        List<String> clamped = warningsDuring(() -> assertTrue(
+                VesperaNativeConfig.configureStreamingIfSupported(1024, 5000, (chunk, capacity) -> true)));
+        assertEquals(2, clamped.size(), clamped.toString());
+        assertTrue(clamped.get(0).contains("streaming.chunkBytes=1024") && clamped.get(0).contains("4096 is used")
+                && clamped.get(0).contains("vespera.streaming.chunkBytes"), clamped.get(0));
+        assertTrue(clamped.get(1).contains("streaming.channelCapacity=5000")
+                && clamped.get(1).contains("1024 is used"), clamped.get(1));
+
+        assertEquals(List.of(), warningsDuring(() -> {
+            VesperaNativeConfig.configureStreamingIfSupported(0, 0, (chunk, capacity) -> true); // not configured
+            VesperaNativeConfig.configureStreamingIfSupported(4096, 1024, (chunk, capacity) -> true);
+            VesperaNativeConfig.configureStreamingIfSupported(8 << 20, 1, (chunk, capacity) -> true);
+        }));
+    }
+
+    /** The declared ranges are the Rust ones (crates/vespera_inprocess/src/config/direct_stash.rs, ...). */
+    @Test
+    void theKnobsDeclareTheNativeRanges() {
         assertEquals(1, VesperaNativeConfig.DIRECT_STASH_MAX_ENTRIES.clamped(0));
         assertEquals(1 << 20, VesperaNativeConfig.DIRECT_STASH_MAX_ENTRIES.clamped(Long.MAX_VALUE));
         assertEquals(4096, VesperaNativeConfig.DIRECT_STASH_MAX_ENTRIES.clamped(4096));
@@ -95,6 +114,18 @@ class NativeConfigRangeTest {
         assertEquals(Long.MAX_VALUE, VesperaNativeConfig.DIRECT_STASH_MAX_BYTES.clamped(Long.MAX_VALUE));
         assertEquals(100, VesperaNativeConfig.DIRECT_STASH_TTL_MILLIS.clamped(1));
         assertEquals(600_000, VesperaNativeConfig.DIRECT_STASH_TTL_MILLIS.clamped(Long.MAX_VALUE));
+        // Runtime, deadline and admission knobs (runtime.rs, config/limits.rs, runtime/in_flight.rs).
+        assertEquals(1024, VesperaNativeConfig.RUNTIME_WORKER_THREADS.clamped(5000));
+        assertEquals(8192, VesperaNativeConfig.RUNTIME_MAX_BLOCKING_THREADS.clamped(10_000));
+        assertEquals(Duration.ofDays(30).toMillis(),
+                VesperaNativeConfig.DISPATCH_TIMEOUT_MILLIS.clamped(Duration.ofDays(31).toMillis()));
+        assertEquals(1 << 24, VesperaNativeConfig.ASYNC_MAX_IN_FLIGHT.clamped(Integer.MAX_VALUE));
+        assertEquals(1 << 20, VesperaNativeConfig.MAX_REQUEST_PRODUCERS.clamped(Integer.MAX_VALUE));
+        for (VesperaNativeConfig.Knob knob : new VesperaNativeConfig.Knob[] {
+                VesperaNativeConfig.DISPATCH_TIMEOUT_MILLIS, VesperaNativeConfig.ASYNC_MAX_IN_FLIGHT,
+                VesperaNativeConfig.MAX_REQUEST_PRODUCERS}) {
+            assertEquals(0, knob.clamped(0), "0 = off / unlimited: " + knob.label);
+        }
         // A knob without a declared range is never clamped.
         assertEquals(Long.MAX_VALUE, VesperaNativeConfig.MAX_REQUEST_BYTES.clamped(Long.MAX_VALUE));
         assertEquals(0, VesperaNativeConfig.MAX_REQUEST_BYTES.clamped(0));

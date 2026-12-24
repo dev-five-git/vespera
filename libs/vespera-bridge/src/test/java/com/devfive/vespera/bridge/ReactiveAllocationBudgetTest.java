@@ -126,11 +126,11 @@ class ReactiveAllocationBudgetTest {
 
     @Test
     void bufferedGet() throws Exception {
-        net("webflux buffered GET (net of the mock exchange)", 9_400, ReactiveAllocationBudgetTest::get);
+        net("webflux buffered GET (net of the mock exchange)", 8_330, ReactiveAllocationBudgetTest::get);
     }
 
     @Test
     void bufferedPostOfTwoKib() throws Exception {
-        net("webflux buffered POST 2 KiB (net of the mock exchange)", 11_590, ReactiveAllocationBudgetTest::post);
+        net("webflux buffered POST 2 KiB (net of the mock exchange)", 5_500, ReactiveAllocationBudgetTest::post);
     }
 }

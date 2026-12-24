@@ -48,6 +48,10 @@ final class FormBodySupport {
     static final String CONSUMED_MSG = "vespera: the form request body was consumed before the proxy could "
             + "forward it (a servlet Filter drained it without calling getParameter())";
 
+    /** Body of the proxy's {@code 400} for a consumed form body whose parameters the container cannot parse. */
+    static final String UNREADABLE_PARAMETERS_MSG =
+            "the request parameters (query string or form body) could not be parsed";
+
     private static final AtomicBoolean WARNED = new AtomicBoolean();
 
     private FormBodySupport() {}
@@ -113,7 +117,14 @@ final class FormBodySupport {
         if (!shortRead || !mayBeConsumed || !isFormUrlEncoded(request)) {
             return body;
         }
-        byte[] rebuilt = rebuildFromParameters(request);
+        byte[] rebuilt;
+        try {
+            rebuilt = rebuildFromParameters(request);
+        } catch (IllegalStateException unparsable) {
+            // Servlet 6.1: what every parameter method throws for a malformed
+            // query string or form (Tomcat 10.1 ignores the bad parameter).
+            throw new ProxyRejection(HttpStatus.BAD_REQUEST, UNREADABLE_PARAMETERS_MSG);
+        }
         return rebuilt.length > body.length ? rebuilt : body;
     }
 

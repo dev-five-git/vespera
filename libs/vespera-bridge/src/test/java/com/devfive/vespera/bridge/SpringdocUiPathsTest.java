@@ -5,13 +5,22 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.beans.factory.support.RootBeanDefinition;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.mock.env.MockEnvironment;
 
 /** {@link SpringdocUiPaths}: which Swagger UI paths are implicitly excluded from the proxy. */
 class SpringdocUiPathsTest {
+
+    /** {@code MockEnvironment.withProperty} took a {@code String} before Framework 6.2.8, an {@code Object} since. */
+    static MockEnvironment with(Map<String, Object> properties) {
+        MockEnvironment env = new MockEnvironment();
+        env.getPropertySources().addFirst(new MapPropertySource("test", properties));
+        return env;
+    }
 
     @Test
     void defaultPathExcludesTheRedirectAndTheUiResources() {
@@ -23,21 +32,20 @@ class SpringdocUiPathsTest {
 
     @Test
     void customPathKeepsItsParentPrefix() {
-        MockEnvironment env = new MockEnvironment()
-                .withProperty("springdoc.swagger-ui.path", "docs/api/ui.html")
-                .withProperty("springdoc.webjars.prefix", "/assets/");
+        MockEnvironment env = with(Map.of(
+                "springdoc.swagger-ui.path", "docs/api/ui.html", "springdoc.webjars.prefix", "/assets/"));
         assertEquals(List.of("/docs/api/ui.html", "/docs/api/swagger-ui/**"),
                 SpringdocUiPaths.excludes(env, false));
         assertEquals(List.of("/docs/api/ui.html", "/docs/api/swagger-ui/**", "/assets/swagger-ui/**"),
                 SpringdocUiPaths.excludes(env, true));
         assertEquals(List.of("/swagger-ui/**"), SpringdocUiPaths.excludes(
-                new MockEnvironment().withProperty("springdoc.swagger-ui.path", "/"), false));
+                with(Map.of("springdoc.swagger-ui.path", "/")), false));
     }
 
     @Test
     void disabledUiExcludesNothing() {
         assertEquals(List.of(), SpringdocUiPaths.excludes(
-                new MockEnvironment().withProperty("springdoc.swagger-ui.enabled", "false"), false));
+                with(Map.of("springdoc.swagger-ui.enabled", "false")), false));
     }
 
     @Test

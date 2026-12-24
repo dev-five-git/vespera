@@ -4,7 +4,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
-import java.util.regex.Pattern;
 
 /**
  * File-name-safe per-user component of the native extraction base
@@ -26,21 +25,41 @@ final class UserDirectoryName {
     /** Hex characters of the SHA-256 digest appended to a changed name. */
     private static final int DIGEST_HEX_CHARS = 8;
 
-    /** A name ending in a digest suffix, which only a changed name is allowed to carry. */
-    private static final Pattern DIGEST_SUFFIXED = Pattern.compile(".*-[0-9a-f]{8}");
-
     private UserDirectoryName() {}
 
     /** The directory component for {@code userName} (a {@code null} name is the blank name). */
     static String of(String userName) {
         String raw = userName == null ? "" : userName;
-        String safe = raw.trim().replaceAll("[^A-Za-z0-9._-]", "_");
+        String name = raw.trim();
+        StringBuilder safe = new StringBuilder(name.length());
         // "." / ".." must never become a path component, and blank names have none.
-        boolean usable = !safe.isEmpty() && safe.chars().anyMatch(c -> c != '.');
-        if (usable && safe.equals(raw) && !DIGEST_SUFFIXED.matcher(raw).matches()) {
-            return safe;
+        boolean usable = false;
+        for (int i = 0; i < name.length(); i += Character.charCount(name.codePointAt(i))) {
+            char c = name.charAt(i);
+            boolean plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+                    || c == '.' || c == '_' || c == '-';
+            safe.append(plain ? c : '_');
+            usable |= c != '.';
         }
-        return (usable ? safe : "user") + "-" + digest(raw);
+        if (usable && raw.contentEquals(safe) && !endsInDigest(raw)) {
+            return raw;
+        }
+        return (usable ? safe : new StringBuilder("user")).append('-').append(digest(raw)).toString();
+    }
+
+    /** Whether {@code name} ends in a digest suffix, which only a changed name is allowed to carry. */
+    private static boolean endsInDigest(String name) {
+        int digits = name.length() - DIGEST_HEX_CHARS;
+        if (digits < 1 || name.charAt(digits - 1) != '-') {
+            return false;
+        }
+        for (int i = digits; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (!(c >= '0' && c <= '9' || c >= 'a' && c <= 'f')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String digest(String raw) {

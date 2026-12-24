@@ -36,8 +36,10 @@ public final class ExchangePrincipalResolver implements ReactivePrincipalResolve
 
     @Override
     public Mono<VesperaPrincipal> resolvePrincipal(ServerWebExchange exchange) {
+        Mono<Principal> principal = exchange.getPrincipal();
+        // Without authentication an exchange answers the constant Mono.empty(): nothing to map.
         // mapNotNull: an anonymous principal maps to null = empty, without a Mono per request.
-        return exchange.getPrincipal().mapNotNull(toVespera);
+        return principal == Mono.<Principal>empty() ? Mono.empty() : principal.mapNotNull(toVespera);
     }
 
     /** The forwarded principal, or {@code null} for an anonymous one. */

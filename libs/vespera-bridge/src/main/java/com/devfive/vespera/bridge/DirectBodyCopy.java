@@ -51,6 +51,11 @@ final class DirectBodyCopy {
             // Servlet 6.1: the direct buffer went straight to the container.
             return;
         }
+        writeThroughScratch(body, out, state);
+    }
+
+    /** {@link #writeDirectBody(ByteBuffer, OutputStream, BridgeThreadState)} of a direct buffer that {@code out} gets as heap arrays. */
+    static void writeThroughScratch(ByteBuffer body, OutputStream out, BridgeThreadState state) throws IOException {
         byte[] scratch = scratch(state, body.remaining());
         while (body.hasRemaining()) {
             int n = Math.min(body.remaining(), scratch.length);

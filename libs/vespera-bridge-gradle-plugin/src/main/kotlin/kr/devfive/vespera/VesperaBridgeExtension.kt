@@ -98,8 +98,9 @@ abstract class VesperaBridgeExtension @Inject constructor(objects: ObjectFactory
      * subdirectory. Defaults to `<cargoRoot>/target`. Set this when the
      * workspace redirects Cargo output via `CARGO_TARGET_DIR` or a
      * `.cargo/config.toml` `build.target-dir`, so the plugin locates the
-     * cdylib (and, when `autoBuildCargo` is on, directs cargo's output)
-     * at the right place instead of failing on the default `target/`.
+     * cdylib at the right place instead of failing on the default
+     * `target/`. `cargoBuild` always builds into this directory, whatever
+     * those two say.
      */
     abstract val targetDir: DirectoryProperty
 

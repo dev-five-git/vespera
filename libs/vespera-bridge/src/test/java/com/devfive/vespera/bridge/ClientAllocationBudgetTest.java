@@ -2,6 +2,8 @@ package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -19,7 +21,9 @@ import org.junit.jupiter.api.Test;
  *
  * <p>What a request allocates: the request builder and its header / query
  * state, the wire request array (header + body), and the response object over
- * the wire bytes. The response body is not copied.
+ * the wire bytes. The response body is not copied. {@code sendAsync()} adds the
+ * caller's future; a streamed upload has the native side write its response
+ * into Java, into an array of the size of what it writes.
  */
 class ClientAllocationBudgetTest {
 
@@ -69,7 +73,7 @@ class ClientAllocationBudgetTest {
     void getWithHeadersAndQuery() throws Exception {
         Canned transport = new Canned();
         VesperaClient client = new VesperaClient(transport, null);
-        AllocationBudget.assertWithin("client GET with 2 headers + 2 query parameters", 1_320,
+        AllocationBudget.assertWithin("client GET with 2 headers + 2 query parameters", 1_020,
                 () -> status = client.get("/users/42")
                         .header("Accept", "application/json")
                         .header("x-trace-id", "abc-123")
@@ -84,8 +88,70 @@ class ClientAllocationBudgetTest {
     void postOfTwoKibJson() throws Exception {
         Canned transport = new Canned();
         VesperaClient client = new VesperaClient(transport, null);
-        AllocationBudget.assertWithin("client POST 2 KiB JSON", 3_120,
+        AllocationBudget.assertWithin("client POST 2 KiB JSON", 2_920,
                 () -> status = client.post("/items").json(JSON_2K).send().status());
+        assertEquals(200, status);
+    }
+
+    /** A native side that answers {@code sendAsync()} (at once, or on demand) and reads streamed uploads. */
+    private static final class Other implements VesperaClient.Transport {
+        final CompletableFuture<byte[]> answered = CompletableFuture.completedFuture(RESPONSE);
+        final int headerEnd = 4 + ByteBuffer.wrap(RESPONSE).getInt();
+        final byte[] header = java.util.Arrays.copyOf(RESPONSE, headerEnd);
+        final byte[] upload = new byte[8192];
+        boolean later;
+        CompletableFuture<byte[]> running;
+
+        @Override
+        public byte[] dispatch(byte[] wireRequest) {
+            throw new AssertionError("not a synchronous send");
+        }
+
+        @Override
+        public CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest) {
+            running = later ? new AsyncDispatch.ListeningFuture(token -> true) : answered;
+            return running;
+        }
+
+        @Override
+        public byte[] dispatchStreaming(byte[] requestHeader, InputStream in, OutputStream out) throws IOException {
+            while (in.read(upload) >= 0) {
+                // Rust reads the body
+            }
+            out.write(RESPONSE, headerEnd, RESPONSE.length - headerEnd);
+            return header;
+        }
+    }
+
+    @Test
+    void sendAsyncAnsweredAtOnce() throws Exception {
+        VesperaClient client = new VesperaClient(new Other(), null);
+        AllocationBudget.assertWithin("client sendAsync GET, answered at once", 840,
+                () -> status = client.get("/users/42").sendAsync().join().status());
+        assertEquals(200, status);
+    }
+
+    @Test
+    void sendAsyncAnsweredLater() throws Exception {
+        Other transport = new Other();
+        transport.later = true;
+        VesperaClient client = new VesperaClient(transport, null);
+        AllocationBudget.assertWithin("client sendAsync GET, answered later", 880, () -> {
+            CompletableFuture<VesperaResponse> response = client.get("/users/42").sendAsync();
+            transport.running.complete(RESPONSE);
+            status = response.join().status();
+        });
+        assertEquals(200, status);
+    }
+
+    @Test
+    void streamedUploadWithASmallResponse() throws Exception {
+        VesperaClient client = new VesperaClient(new Other(), null);
+        ByteArrayInputStream upload = new ByteArrayInputStream(ServletProxyFakes.json2k());
+        AllocationBudget.assertWithin("client POST of an InputStream", 1_220, () -> {
+            upload.reset();
+            status = client.post("/items").body(upload, "application/json").send().status();
+        });
         assertEquals(200, status);
     }
 }

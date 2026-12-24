@@ -74,6 +74,26 @@ final class ReactiveAccept {
         return (streaming ? STREAMING : 0) | (may || !anyRange ? MAY_STREAM : 0);
     }
 
+    /**
+     * {@link #classify(HttpHeaders)} of a request whose lines were already read:
+     * {@code received} is {@code null} without an {@code Accept}, the
+     * {@link String} of the only line (no second lookup), anything else for
+     * several lines.
+     */
+    static int classify(Object received, HttpHeaders headers) {
+        if (received == null) {
+            return MAY_STREAM;
+        }
+        if (!(received instanceof String line)) {
+            return classify(headers);
+        }
+        if (!simple(line)) {
+            return classifyJoined(headers);
+        }
+        int found = scan(line);
+        return (found & ANY_RANGE) == 0 ? MAY_STREAM : found & (STREAMING | MAY_STREAM);
+    }
+
     /** The old computation, for a line {@link #simple} rejects. */
     static int classifyJoined(HttpHeaders headers) {
         List<String> tokens = headers.getValuesAsList(HttpHeaders.ACCEPT);

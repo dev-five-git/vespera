@@ -40,7 +40,7 @@ import jakarta.servlet.http.HttpServletRequest;
  *   <li>{@link DispatchMode#DIRECT} — unsafe requests
  *       (POST / PUT / PATCH / DELETE) up to the SYNC gate
  *       ({@link #DEFAULT_MAX_SYNC_BYTES}, 256 KiB) on a platform thread
- *       (since 0.9.2; SYNC before).  The proxy's pooled DIRECT path runs
+ *       (since 0.10.0; SYNC before).  The proxy's pooled DIRECT path runs
  *       the handler exactly once for any method: an overflowing response
  *       is fetched or streamed from the native stash, never re-dispatched,
  *       and a stash that cannot take it answers a complete {@code 500}
@@ -184,7 +184,6 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
         // Content-Length is absent (the common shape of GET) — without this,
         // every length-less GET would miss the fast path.
         boolean bodyless = shape.definitelyBodyless;
-        String method = shape.method;
 
         if (acceptsStreaming(acceptValue(request.getHeaders("Accept")))) {
             // SSE / NDJSON: response-stream it so events reach the client as
@@ -195,7 +194,7 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
                     : DispatchMode.BIDIRECTIONAL_STREAMING;
         }
 
-        if (HttpMethods.isSafe(method)) {
+        if (shape.safe) {
             // Safe (GET/HEAD/OPTIONS): DIRECT up to the (larger) DIRECT gate,
             // else stream.  A DIRECT response overflow is fetched or streamed
             // from the native stash (the handler runs once).

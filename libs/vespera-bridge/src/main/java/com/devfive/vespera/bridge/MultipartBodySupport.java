@@ -1,5 +1,6 @@
 package com.devfive.vespera.bridge;
 
+import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
@@ -7,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -39,6 +41,12 @@ final class MultipartBodySupport {
 
     private static final String MULTIPART = "multipart/";
 
+    /**
+     * The shortest multipart body there is ({@code --b--}). Fewer bytes than that are none: at
+     * most the line break behind the last delimiter, which a parser may leave in the stream.
+     */
+    private static final int SHORTEST_BODY = 5;
+
     private static final AtomicBoolean WARNED = new AtomicBoolean();
 
     private MultipartBodySupport() {}
@@ -70,17 +78,33 @@ final class MultipartBodySupport {
     /**
      * Buffered modes, with the servlet stream's state from before the read: an
      * unknown-length (chunked) body whose stream had not ended before the proxy read
-     * it is the client's own, even when it is empty, so it is forwarded like the
-     * bidirectional check does. The post-read rule above would otherwise call that
-     * empty body consumed. A drained stream, or a declared length the body falls short
-     * of, is still rejected.
+     * it is the client's own, even when it is empty, unless the container holds the
+     * parts it parsed from it: a parser stops at the last delimiter, before the last
+     * chunk, and the stream has not ended there either. A drained stream, or a declared
+     * length the body falls short of, is rejected whatever the parts say.
      */
     static void rejectIfConsumed(HttpServletRequest request, RequestShape shape, byte[] body,
             boolean drainedBeforeRead) {
         if (shape.contentLength < 0 && !drainedBeforeRead) {
+            if (body.length < SHORTEST_BODY && !shape.definitelyBodyless && isMultipart(request)
+                    && parsedIntoParts(request)) {
+                throw consumed(request);
+            }
             return;
         }
         rejectIfConsumed(request, shape, body);
+    }
+
+    /**
+     * Whether the container holds parts of a request whose body the proxy just read to its end
+     * without finding one: it parsed the body into them before.
+     */
+    private static boolean parsedIntoParts(HttpServletRequest request) {
+        try {
+            return !request.getParts().isEmpty();
+        } catch (IOException | ServletException | RuntimeException nothingParsed) {
+            return false;
+        }
     }
 
     /**
@@ -107,6 +131,71 @@ final class MultipartBodySupport {
     }
 
     /**
+     * Bidirectional streaming, after {@link #rejectIfConsumed(HttpServletRequest, RequestShape, InputStream)}:
+     * the stream to hand to Rust. A multipart body of undeclared length may be a consumed one
+     * although its stream has not ended yet (see the buffered check above), and asking earlier
+     * would block, or send the client a {@code 100-continue}: that body gets a {@link Watched}
+     * stream, every other one {@code in} itself.
+     */
+    static InputStream watch(HttpServletRequest request, RequestShape shape, InputStream in) {
+        return shape.contentLength < 0 && !shape.definitelyBodyless && isMultipart(request)
+                ? new Watched(request, in) : in;
+    }
+
+    /** The {@code 500} for a body that {@link #watch} found consumed while Rust read it, else {@code null}. */
+    static ResponseStatusException consumedWhileRead(InputStream body) {
+        return body instanceof Watched watched ? watched.consumed : null;
+    }
+
+    /** Fails the read that ends a consumed body, instead of ending an empty one. */
+    private static final class Watched extends InputStream {
+        private final HttpServletRequest request;
+        private final InputStream in;
+        private long read;
+        /** Written by the thread that reads the body, read once the native call returned. */
+        private volatile ResponseStatusException consumed;
+
+        Watched(HttpServletRequest request, InputStream in) {
+            this.request = request;
+            this.in = in;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int value = in.read();
+            count(value < 0 ? -1 : 1);
+            return value;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            return count(in.read(b, off, len));
+        }
+
+        private int count(int count) throws IOException {
+            if (count >= 0) {
+                read += count;
+            } else if (read < SHORTEST_BODY && (consumed != null || parsedIntoParts(request))) {
+                if (consumed == null) {
+                    consumed = MultipartBodySupport.consumed(request);
+                }
+                throw new IOException(CONSUMED_MSG);
+            }
+            return count;
+        }
+
+        @Override
+        public int available() throws IOException {
+            return in.available();
+        }
+
+        @Override
+        public void close() throws IOException {
+            in.close();
+        }
+    }
+
+    /**
      * A request with neither {@code Content-Length} nor {@code Transfer-Encoding}
      * has no body under HTTP/1.x framing, for every method (RFC 9112 6.3). An
      * empty body is then the real one and is forwarded as-is: a body the
@@ -116,11 +205,7 @@ final class MultipartBodySupport {
      * the 500.
      */
     static boolean framedBodyless(HttpServletRequest request, RequestShape shape) {
-        if (shape.contentLength >= 0 || shape.transferEncodingPresent) {
-            return false;
-        }
-        String protocol = request.getProtocol();
-        return protocol != null && protocol.regionMatches(true, 0, "HTTP/1.", 0, 7);
+        return shape.contentLength < 0 && !shape.transferEncodingPresent && RequestShape.isHttp1(request);
     }
 
     private static ResponseStatusException consumed(HttpServletRequest request) {

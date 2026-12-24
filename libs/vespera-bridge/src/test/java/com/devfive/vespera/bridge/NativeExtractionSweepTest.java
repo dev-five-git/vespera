@@ -20,6 +20,8 @@ import java.nio.file.attribute.UserPrincipal;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
+import java.util.Random;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
 /** {@link NativeExtractionSweep}: which fresh directories are removed, and never anything else. */
@@ -55,6 +57,32 @@ class NativeExtractionSweepTest {
         assertFalse(NativeExtractionSweep.isFreshDirName("vespera-native-notes"));
         assertFalse(NativeExtractionSweep.isFreshDirName("vespera-native-"));
         assertFalse(NativeExtractionSweep.isFreshDirName("vespera-native-4711.dll"));
+    }
+
+    /** The sweeps tell names apart without regular expressions: these are the names they mean. */
+    @Test
+    void theNamesASweepConsidersAreTheOnesTheLoaderGives() {
+        Pattern cache = Pattern.compile("vespera-native-[0-9a-f]{16}");
+        Pattern fresh = Pattern.compile("vespera-native-fresh-\\d+|vespera-native-(?!\\d{16}$)\\d+");
+        Pattern legacy = Pattern.compile("vespera-\\d+\\.(dll|so|dylib)");
+        String[] parts = {"vespera-", "vespera-native-", "native-", "fresh-", "1", "22", "0123456789abcdef",
+                "1234567890123456", "12345678", "a", "g", "F", ".", ".dll", ".so", ".dylib", ".tmp", "\u0661", "-", " "};
+        Random random = new Random(20261224);
+        int[] found = new int[3];
+        for (int i = 0; i < 50_000; i++) {
+            StringBuilder text = new StringBuilder(parts[random.nextInt(2)]);
+            for (int n = random.nextInt(4); n > 0; n--) {
+                text.append(parts[random.nextInt(parts.length)]);
+            }
+            String name = text.toString();
+            assertEquals(cache.matcher(name).matches(), NativeCacheSweep.isCacheDirName(name), name);
+            assertEquals(fresh.matcher(name).matches(), NativeExtractionSweep.isFreshDirName(name), name);
+            assertEquals(legacy.matcher(name).matches(), NativeExtractionSweep.isLegacyExtraction(name), name);
+            found[0] += cache.matcher(name).matches() ? 1 : 0;
+            found[1] += fresh.matcher(name).matches() ? 1 : 0;
+            found[2] += legacy.matcher(name).matches() ? 1 : 0;
+        }
+        assertTrue(Math.min(found[0], Math.min(found[1], found[2])) > 100, "the names meet every pattern");
     }
 
     @Test
