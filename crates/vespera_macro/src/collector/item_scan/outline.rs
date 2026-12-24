@@ -56,14 +56,17 @@ pub struct Whole<'a> {
 }
 
 impl Whole<'_> {
-    /// The item, parsed once with the fallback forced: its spans are positions in its own
-    /// text ([`Self::position`]). `None` when it does not parse.
-    pub fn parsed(&self) -> Option<&syn::Item> {
-        let parse = || {
-            let _forced = crate::schema_macro::file_cache::force_fallback();
-            syn::parse_str(self.text).ok()
-        };
-        self.parsed.get_or_init(parse).as_deref()
+    /// What `read` makes of the item, parsed once with the fallback forced: its spans are
+    /// positions in its own text ([`placed`]). `None` when it does not parse.
+    ///
+    /// The fallback stays forced for `read`, and nothing of the item may leave it (as with
+    /// `file_cache::with_fallback_parse`): the text of a type or of a `#[cfg]` is written
+    /// through tokens, which outside of it are the compiler's and panic when they are given
+    /// one of the fallback's.
+    pub fn read<T>(&self, read: impl FnOnce(&syn::Item) -> T) -> Option<T> {
+        let _forced = crate::schema_macro::file_cache::force_fallback();
+        let parsed = self.parsed.get_or_init(|| syn::parse_str(self.text).ok());
+        parsed.as_deref().map(read)
     }
 }
 

@@ -81,15 +81,23 @@ pub fn emit_garde_validate(input: &DeriveInput, checked: &Checked) -> TokenStrea
     }
     // The fields serde reads that have a rule. serde never reads a skipped field (it
     // holds its default): a rule on it would reject every request.
-    let read: Vec<(&syn::Field, &SchemaConstraints)> = data
+    let mut read: Vec<(&syn::Field, &SchemaConstraints)> = Vec::new();
+    let mut unchecked: Vec<TokenStream> = Vec::new();
+    for (field, (constraints, keys)) in data
         .fields
         .iter()
         .zip(checked.fields.iter().zip(&checked.keys))
-        .filter(|(field, (constraints, keys))| {
-            constraints.has_runtime_rule() && !(keys.has(SerdeKeys::SKIP) && skipped_on_read(field))
-        })
-        .map(|(field, (constraints, _))| (field, constraints))
-        .collect();
+    {
+        if constraints.has_runtime_rule() && !(keys.has(SerdeKeys::SKIP) && skipped_on_read(field))
+        {
+            read.push((field, constraints));
+        } else {
+            unchecked.extend(field.ident.as_ref().map(borrowed));
+        }
+    }
+    // The impl reads the other fields too: validating a value uses all of it, so a field
+    // the handler ignores gets no `dead_code` warning because another one has a rule.
+    let unchecked = (!unchecked.is_empty()).then(|| quote! { let _ = (#(#unchecked,)*); });
 
     // Bail with a clear compile error for generic types — supporting
     // them properly would require synthesising `where` bounds based on
@@ -165,6 +173,7 @@ pub fn emit_garde_validate(input: &DeriveInput, checked: &Checked) -> TokenStrea
                 __garde_path: &mut dyn ::core::ops::FnMut() -> ::vespera::__validation::garde::Path,
                 __garde_report: &mut ::vespera::__validation::garde::Report,
             ) {
+                #unchecked
                 #(#checks)*
             }
         }
@@ -185,14 +194,21 @@ fn skipped_on_read(field: &syn::Field) -> bool {
     skip.skip || skip.skip_deserializing
 }
 
+/// `&self.field`: a field is read through `self`, never bound to a name of its own. A
+/// pattern `Self { max }` reads a constant, a static or a unit struct called `max` where
+/// the struct is declared (every column struct a `dsl::*` glob brings in). Its ident takes
+/// the derive's span, so no lint is reported for it.
+#[cfg(feature = "validation")]
+fn borrowed(ident: &syn::Ident) -> TokenStream {
+    let mut member = ident.clone();
+    member.set_span(Span::call_site());
+    quote! { &self.#member }
+}
+
 /// The statements that check the field `ident` (`name` as text), whose errors are
 /// reported under `segment` (`None`: at the parent's path).
 ///
 /// A rule is one call: `field(report, path, "segment", rule::apply(&self.field, args))`.
-/// The field is read through `self`, never bound to a name of its own: a pattern
-/// `Self { max }` reads a constant, a static or a unit struct called `max` where the
-/// struct is declared (every column struct a `dsl::*` glob brings in). Its ident takes
-/// the derive's span, so no lint is reported for it.
 #[cfg(feature = "validation")]
 fn emit_field_checks(
     field: &syn::Field,
@@ -208,9 +224,7 @@ fn emit_field_checks(
         innermost = inner;
         option_layers += 1;
     }
-    let mut member = ident.clone();
-    member.set_span(Span::call_site());
-    let whole = quote! { &self.#member };
+    let whole = borrowed(ident);
     let rules = Rules {
         name,
         span: ident.span(),

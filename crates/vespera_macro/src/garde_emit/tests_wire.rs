@@ -471,6 +471,25 @@ fn what_is_refused_before_the_range_rule(#[case] ty: &str, #[case] order: &[&str
     assert_eq!(out.matches("__validation :: field (").count(), 1, "{out}");
 }
 
+/// A field without a check is borrowed once, so the impl reads the whole value (no
+/// `dead_code` warning for a field the crate reads nowhere else); a checked one is not.
+#[rstest]
+#[case::all_checked("#[schema(minimum = 1)] a: u8", "")]
+#[case::no_rule(
+    "#[schema(minimum = 1)] a: u8, r#type: u8, #[schema(unique_items)] c: Vec<u8>",
+    "let _ = (& self . r#type , & self . c ,) ;"
+)]
+#[case::skipped_by_serde(
+    "a: u8, #[serde(skip)] #[schema(minimum = 1)] b: u8",
+    "let _ = (& self . a , & self . b ,) ;"
+)]
+fn an_unchecked_field_is_read(#[case] fields: &str, #[case] reads: &str) {
+    let out = emit(&format!("struct S {{ {fields} }}"));
+    let (_, body) = out.split_once("garde :: Report ,) {").unwrap();
+    assert_eq!(body.contains("let _"), !reads.is_empty(), "{out}");
+    assert!(body.trim_start().starts_with(reads), "{out}");
+}
+
 /// Every token of the body is the derive's own: a lint of the user's crate has no span to
 /// report, so the impl needs no `allow` (E0453 in a crate that forbids the lint), and no
 /// field is bound to a name of its own (a constant of that name would be the pattern).
@@ -485,7 +504,7 @@ fn no_token_of_the_body_is_the_users() {
             }
         }
     }
-    let src = "struct S {\n #[schema(min_length = 1, pattern = \"^a\", format = \"email\")]\n a: String,\n #[schema(minimum = 1, maximum = 9.5)]\n b: Option<Option<Count>>,\n #[schema(dive, min_items = 1)]\n r#type: Vec<Page>\n}";
+    let src = "struct S {\n #[schema(min_length = 1, pattern = \"^a\", format = \"email\")]\n a: String,\n #[schema(minimum = 1, maximum = 9.5)]\n b: Option<Option<Count>>,\n #[schema(dive, min_items = 1)]\n r#type: Vec<Page>,\n max: u8\n}";
     let emitted = super::tests::emit(&syn::parse_str(src).unwrap());
     let text = emitted.to_string();
     assert!(

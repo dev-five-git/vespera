@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use quote::ToTokens;
+use syn::visit_mut::VisitMut;
 
 use super::ident_name;
 use crate::parser::schema::substitute_type;
@@ -113,7 +114,8 @@ pub struct TypeAlias {
     /// Its type parameters, each with the text of its default. A lifetime shows in no
     /// document.
     pub parameters: Vec<(String, Option<String>)>,
-    /// The text of the type, its names those of the alias's module.
+    /// The text of the type, its names those of the alias's module and its lifetimes those
+    /// a use can give (see [`Lifetimes`]).
     pub target: String,
 }
 
@@ -160,6 +162,20 @@ pub fn type_arguments(arguments: &syn::PathArguments) -> Vec<syn::Type> {
     types.collect()
 }
 
+/// Writes `'static` for each lifetime an alias takes. Where the type it stands for is written
+/// in its place (the assertions of a derive), no other one has a name: a use that is given a
+/// lifetime of its item is left alone there.
+struct Lifetimes<'a>(&'a syn::Generics);
+
+impl VisitMut for Lifetimes<'_> {
+    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
+        let mut taken = self.0.lifetimes().map(|taken| &taken.lifetime);
+        if taken.any(|taken| taken.ident == lifetime.ident) {
+            lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+        }
+    }
+}
+
 impl Alias {
     pub fn read(alias: &syn::ItemType) -> Self {
         let generics = &alias.generics;
@@ -175,7 +191,11 @@ impl Alias {
         if !shown || undecided_cfg(&alias.attrs) || generics.const_params().next().is_some() {
             return Self::Open;
         }
-        let text = |ty: &syn::Type| ty.to_token_stream().to_string();
+        let text = |ty: &syn::Type| {
+            let mut ty = ty.clone();
+            Lifetimes(generics).visit_type_mut(&mut ty);
+            ty.to_token_stream().to_string()
+        };
         let parameters = generics.type_params().map(|parameter| {
             let default = parameter.default.as_ref().map(|(_, ty)| text(ty));
             (ident_name(&parameter.ident), default)
@@ -264,7 +284,8 @@ mod tests {
     #[case::raw("type r#A = r#type::B;", &[], Some("r#type :: B"))]
     #[case::generic("type A<T, E = Error<T>> = Result<T, E>;",
         &[("T", None), ("E", Some("Error < T >"))], Some("Result < T , E >"))]
-    #[case::lifetime("type A<'a, T> = Cow<'a, T>;", &[("T", None)], Some("Cow < 'a , T >"))]
+    #[case::lifetime("type A<'a, T = &'a u8> = Cow<'a, T>;", &[("T", Some("& 'static u8"))], Some("Cow < 'static , T >"))]
+    #[case::lifetime_of_a_pointer("type A<'a> = B<'a, for<'b> fn(&'b u8)>;", &[], Some("B < 'static , for < 'b > fn (& 'b u8) >"))]
     #[case::constant("type A<const N: usize> = [u8; N];", &[], None)]
     #[case::object("type A = dyn Fn() + Send;", &[], None)]
     #[case::pointer("type A = fn(u8) -> u8;", &[], None)]
