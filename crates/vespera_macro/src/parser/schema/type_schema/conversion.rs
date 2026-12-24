@@ -90,20 +90,24 @@ fn unsigned_integer(format: &str, maximum: Option<f64>) -> SchemaRef {
 }
 
 /// Whether `path` is qualified with a crate whose types the builtin table
-/// maps (`chrono::NaiveDate`, `sea_orm::prelude::Decimal`, `std::net::..`),
-/// so a same-named user schema cannot be meant.
+/// maps (`chrono::NaiveDate`, `sea_orm::prelude::Decimal`, `std::net::..`), or
+/// starts with `::` (any other crate's type, `::shared::Page`), so a same-named
+/// user schema cannot be meant.
 ///
 /// Known limitation: the first segment is matched by name alone, so a
 /// crate-local module with one of these names (`mod url;` next to a user
 /// `Url` schema) reads as the external crate. Only the crate's own module
 /// declarations could tell them apart, and this check does not see them (the
-/// `--extern` list is no substitute: it is empty outside rustc).
+/// `--extern` list is no substitute: it is empty outside rustc). A path to
+/// another crate's type is written with a leading `::` before it comes here
+/// when a documented type has its name (`openapi_generator`'s `SharedIdents`).
 pub(in crate::parser::schema) fn is_external_crate_path(path: &syn::Path) -> bool {
-    path.segments.len() > 1
-        && path
-            .segments
-            .first()
-            .is_some_and(|root| is_external_crate_root(&ident_text(&root.ident)))
+    path.leading_colon.is_some()
+        || path.segments.len() > 1
+            && path
+                .segments
+                .first()
+                .is_some_and(|root| is_external_crate_root(&ident_text(&root.ident)))
 }
 
 /// Whether `root` (the first segment of a module-qualified path) names one of
@@ -136,19 +140,30 @@ pub(in crate::parser) fn is_external_crate_root(root: &str) -> bool {
     )
 }
 
-/// Whether a documented component claims the name `path` names: its last
-/// segment is a known component, unless the path is qualified with an
-/// external crate (as for `user_shadowed`). The request view's std-name
-/// heuristics stand aside for such a path.
+/// Whether a documented component claims the name `path` names, so the builtin
+/// table and the request view's std-name heuristics stand aside for it: its
+/// last segment is a known component (`known_ident`), or its module path is
+/// (the only key of an ident two renamed types share), unless the path is
+/// qualified with an external crate.
 fn documented_ident(
     path: &syn::Path,
+    known_ident: bool,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
 ) -> bool {
     !is_external_crate_path(path)
-        && path
-            .segments
-            .last()
-            .is_some_and(|segment| known_schemas.contains(ident_text(&segment.ident).as_str()))
+        && (known_ident
+            || path.segments.len() > 1
+                && crate::parser::schema::lookup_key(path)
+                    .is_some_and(|key| known_schemas.contains(key.as_str())))
+}
+
+/// [`documented_ident`] of a path by itself.
+fn documented_path(
+    path: &syn::Path,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+) -> bool {
+    let known = |last: &syn::PathSegment| known_schemas.contains(ident_text(&last.ident).as_str());
+    documented_ident(path, path.segments.last().is_some_and(known), known_schemas)
 }
 
 /// Check if a type is a primitive Rust type that maps directly to a JSON Schema type.
@@ -220,9 +235,11 @@ fn parse_type_impl(
             // A user `#[derive(Schema)]` type named like a builtin (`Date`,
             // `Decimal`, `StatusCode`, `Ipv4Addr`, ...) keeps its `$ref`,
             // unless the path is qualified with the external crate
-            // (`chrono::DateTime<Utc>`, `rust_decimal::Decimal`).
-            let known_ident = known_schemas.contains(ident_str.as_str());
-            let user_shadowed = known_ident && !is_external_crate_path(path);
+            // (`chrono::DateTime<Utc>`, `rust_decimal::Decimal`). A path
+            // with a leading `::` never names a type of this crate.
+            let known_ident =
+                path.leading_colon.is_none() && known_schemas.contains(ident_str.as_str());
+            let user_shadowed = documented_ident(path, known_ident, known_schemas);
 
             // Handle generic types. A user type named like a builtin takes no
             // builtin shape for its arguments either (`Result<A, B>` of a user
@@ -566,6 +583,7 @@ fn parse_type_impl(
                 Some(key) => (key, true),
                 None if type_name == "Schema"
                     && path.segments.len() > 1
+                    && path.leading_colon.is_none()
                     && !matches!(
                         path.segments[path.segments.len() - 2]
                             .ident
@@ -729,7 +747,7 @@ fn parse_type_impl(
                                     || request_view::mentions_input(concrete_types.iter().copied())
                                     || concrete_types.iter().any(|ty| {
                                         request_view::type_view_differs(ty, &|path: &syn::Path| {
-                                            documented_ident(path, known_schemas)
+                                            documented_path(path, known_schemas)
                                         })
                                     }))
                             {
@@ -756,6 +774,7 @@ fn parse_type_impl(
                                                 &base,
                                                 item,
                                                 &mut schema,
+                                                &|path| documented_path(path, known_schemas),
                                             );
                                             schema
                                         }

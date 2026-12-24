@@ -44,6 +44,31 @@ fn a_types_instances_do_not_depend_on_the_other_types() {
     assert_eq!(schemas(types.into_iter().rev()), built);
 }
 
+/// The default of a field in an instance is its type's: a type of the crate's
+/// own called `Date` or `Time` has none, the builtin of that name has its zero.
+#[test]
+fn an_instance_defaults_no_type_of_the_crate_like_a_builtin() {
+    let page = "struct Page<T> { #[serde(default)] on: Date, #[serde(default)] item: T }";
+    let built = schemas([
+        (
+            "Holder",
+            "struct Holder { date: Page<Date>, time: Page<Time<u8>>, naive: Page<NaiveDate> }",
+        ),
+        ("Page", page),
+        ("Date", "struct Date { year: u8 }"),
+        ("Time", "struct Time<T> { at: T }"),
+    ]);
+    let date = json!({ "$ref": "#/components/schemas/Date" });
+    let number = json!({ "type": "integer", "format": "uint8", "minimum": 0, "maximum": 255 });
+    let time = json!({ "type": "object", "properties": { "at": number }, "required": ["at"] });
+    let naive = json!({ "type": "string", "format": "date", "default": "1970-01-01" });
+    let pages = &built["Holder"]["properties"];
+    for (page, item) in [("date", &date), ("time", &time), ("naive", &naive)] {
+        let fields = &pages[page]["properties"];
+        assert_eq!((&fields["on"], &fields["item"]), (&date, item), "{page}");
+    }
+}
+
 /// `Node_u8` of a crate whose `Holder` names it or the `Part` it flattens.
 fn node(holder: &str, part: &str) -> Value {
     let node = "struct Node<T> { id: String, #[serde(flatten)] part: Part<T> }";

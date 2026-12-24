@@ -1,6 +1,7 @@
 //! Component schema lookup, file-cache indexing, and schema parsing.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
 };
@@ -10,36 +11,37 @@ use vespera_core::schema::schema_name_of_ref;
 use crate::{
     metadata::CollectedMetadata,
     openapi_generator::{
-        defaults::process_default_functions_for,
+        defaults::process_default_functions_in,
         paths::{parallel_filter_map, with_own_instances},
     },
     parser::{
-        parse_enum_to_schema, parse_struct_to_schema,
-        schema::{SerdeSide, registry_keys, request_view},
+        ident_text, parse_enum_to_schema, parse_struct_to_schema,
+        schema::{SerdeSide, attribute_types, generic_instances, registry_keys, request_view},
     },
-    schema_macro::cfg_eval::{compiled_out, undecided_cfg},
 };
 
-/// The `{Name}Input` request-view names for the documented types (see
-/// [`request_view`]). A view can only differ through a `serde` attribute,
-/// a `#[form_data(default)]`, a one-sided `Serialize_repr` /
-/// `Deserialize_repr` derive, a `HashSet` / `BTreeSet` / `Duration` /
-/// `Decimal` type (`request_view::type_view_differs`), an `Option` field
-/// (written as `null`, but optional on input) or an externally tagged enum
-/// mixing unit and data variants (`{"Unit": null}` is also read). When no
-/// documented definition mentions one of them (and none is an `enum`), none is
-/// parsed; otherwise every documented definition is, and only those that
-/// differ get a view name.
+/// The `{Name}Input` request-view names for the documented types a request can
+/// reach (`requested`, see [`request_types`]; no other type is read, so none has
+/// a request view to name, see [`request_view`]). A view can only differ through
+/// a `serde` attribute, a `#[form_data(default)]`, a one-sided
+/// `Serialize_repr` / `Deserialize_repr` derive, a `HashSet` / `BTreeSet` /
+/// `Duration` / `Decimal` type (`request_view::type_view_differs`), an
+/// `Option` field (written as `null`, but optional on input) or an externally
+/// tagged enum mixing unit and data variants (`{"Unit": null}` is also read).
+/// When no definition mentions one of them (and none is an `enum`), none is
+/// parsed; otherwise every one is, and only those that differ get a view name.
 pub(super) fn input_names(
     metadata: &CollectedMetadata,
     known_schema_names: &HashSet<&str>,
     scoped: &[ScopedRustIdent<'_>],
+    requested: &[bool],
 ) -> request_view::InputNames {
-    let documented: Vec<&crate::metadata::StructMetadata> = metadata
-        .structs
-        .iter()
-        .filter(|s| s.include_in_openapi)
-        .collect();
+    let requested = || {
+        let types = metadata.structs.iter().zip(requested);
+        types.filter_map(|(meta, requested)| requested.then_some(meta))
+    };
+    let documented: Vec<&crate::metadata::StructMetadata> =
+        requested().filter(|s| s.include_in_openapi).collect();
     if !documented.iter().any(|s| {
         [
             "serde",
@@ -66,12 +68,14 @@ pub(super) fn input_names(
         .collect();
     // Each type's scoped keys, in `scoped` order (one pass, not one scan of
     // `scoped` per type).
-    let mut scoped_keys: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut scoped_keys: HashMap<&str, Vec<&str>> = documented
+        .iter()
+        .map(|meta| (meta.name.as_str(), Vec::new()))
+        .collect();
     for entry in scoped {
-        scoped_keys
-            .entry(entry.name)
-            .or_default()
-            .extend(entry.keys.iter().map(String::as_str));
+        if let Some(keys) = scoped_keys.get_mut(entry.name) {
+            keys.extend(entry.keys.iter().map(String::as_str));
+        }
     }
     let sources: Vec<request_view::ViewSource<'_>> = documented
         .iter()
@@ -80,15 +84,26 @@ pub(super) fn input_names(
             Some(request_view::ViewSource {
                 name: &meta.name,
                 rust_ident: meta.rust_ident.as_deref(),
-                scoped_keys: scoped_keys
-                    .get(meta.name.as_str())
-                    .cloned()
-                    .unwrap_or_default(),
+                scoped_keys: scoped_keys.remove(meta.name.as_str()).unwrap_or_default(),
                 item: item.as_ref()?,
             })
         })
         .collect();
-    let taken: BTreeSet<String> = known_schema_names.iter().map(ToString::to_string).collect();
+    // The known names the views ask about: those an input could be called, and
+    // those a relation of a requested type stands for (requested itself then).
+    let named = requested().flat_map(|meta| [Some(&meta.name), meta.rust_ident.as_ref()]);
+    let taken: BTreeSet<String> = named
+        .flatten()
+        .map(String::as_str)
+        .filter(|name| known_schema_names.contains(name))
+        .chain(
+            known_schema_names
+                .iter()
+                .copied()
+                .filter(|name| name.contains("Input")),
+        )
+        .map(ToString::to_string)
+        .collect();
     request_view::compute_input_names(&sources, &taken)
 }
 
@@ -140,12 +155,17 @@ pub(super) fn prune_unreferenced_inputs(
     paths: &BTreeMap<String, vespera_core::route::PathItem>,
     generated: &BTreeSet<String>,
 ) {
-    let prunable = |name: &str| generated.contains(name);
-    if !schemas.keys().any(|name| prunable(name)) {
+    let built = || generated.iter().filter(|name| schemas.contains_key(*name));
+    if built().next().is_none() {
         return;
     }
     let reached = reach(schemas, path_refs(paths).request);
-    schemas.retain(|name, _| !prunable(name) || reached.contains(name));
+    let unreached: Vec<&String> = built()
+        .filter(|name| !reached.contains(name.as_str()))
+        .collect();
+    for name in unreached {
+        schemas.remove(name);
+    }
 }
 
 /// The request-view components built for this document: the `{Name}Input`
@@ -186,7 +206,7 @@ pub(super) fn collapse_request_only_inputs(
     paths: &mut BTreeMap<String, vespera_core::route::PathItem>,
     input_names: &request_view::InputNames,
     generated: &BTreeSet<String>,
-) -> syn::Result<()> {
+) {
     // Input component → the component whose request view it is.
     let mut inputs: BTreeMap<&str, &str> = input_names
         .iter()
@@ -201,7 +221,7 @@ pub(super) fn collapse_request_only_inputs(
             .filter_map(|name| Some((name.as_str(), name.strip_suffix(".Input")?))),
     );
     if inputs.is_empty() {
-        return Ok(());
+        return;
     }
     let refs = path_refs(paths);
     let request = reach(schemas, refs.request);
@@ -210,12 +230,11 @@ pub(super) fn collapse_request_only_inputs(
     roots.extend(
         schemas
             .keys()
+            .map(String::as_str)
             .filter(|name| {
-                !request.contains(*name)
-                    && !views.contains(name.as_str())
-                    && !inputs.contains_key(name.as_str())
+                !request.contains(name) && !views.contains(name) && !inputs.contains_key(name)
             })
-            .cloned(),
+            .map(Cow::Borrowed),
     );
     let response = reach(schemas, roots);
     let renames: BTreeMap<String, String> = inputs
@@ -224,39 +243,14 @@ pub(super) fn collapse_request_only_inputs(
         .map(|(input, component)| (input.to_string(), component.to_string()))
         .collect();
     if renames.is_empty() {
-        return Ok(());
+        return;
     }
     for (input, component) in &renames {
         if let Some(schema) = schemas.remove(input) {
             schemas.insert(component.clone(), schema);
         }
     }
-    // A plain-data round-trip through a value tree (cannot fail): the document
-    // is serialised once, its `$ref`s rewritten, and read back as its typed form.
-    // No JSON text is built or parsed in between.
-    let rename = |value: serde_json::Result<serde_json::Value>| {
-        value.map(|mut value| {
-            crate::router_codegen::rewrite_schema_refs(&mut value, &renames);
-            value
-        })
-    };
-    *schemas = rename(serde_json::to_value(&*schemas))
-        .and_then(serde_json::from_value)
-        .map_err(|error| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!("vespera: failed to rename request-only input components: {error}"),
-            )
-        })?;
-    *paths = rename(serde_json::to_value(&*paths))
-        .and_then(serde_json::from_value)
-        .map_err(|error| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!("vespera: failed to rename request-only input paths: {error}"),
-            )
-        })?;
-    Ok(())
+    refs::rename_refs(schemas, paths, &renames);
 }
 
 /// Build schema name and definition lookup maps from metadata.
@@ -281,23 +275,20 @@ pub(super) fn build_schema_lookups<'a>(
     // falls back to the bare ident instead of resolving to the wrong one.
     // Declarations sharing one exact path (`cfg` twins) keep the first one by
     // schema name, as the ident alias does.
-    let mut claims: BTreeMap<&str, BTreeSet<(&str, &str, &str)>> = BTreeMap::new();
+    let mut claims: HashMap<&str, (&ScopedRustIdent<'_>, bool)> =
+        HashMap::with_capacity(scoped.iter().map(|entry| entry.keys.len()).sum());
     for entry in scoped {
         for key in &entry.keys {
-            claims.entry(key.as_str()).or_default().insert((
-                entry.keys[0].as_str(),
-                entry.name,
-                entry.definition,
-            ));
+            let (first, one_path) = claims.entry(key).or_insert((entry, true));
+            *one_path &= first.keys[0] == entry.keys[0];
+            if (entry.name, entry.definition) < (first.name, first.definition) {
+                *first = entry;
+            }
         }
     }
-    for (key, claimed) in claims {
-        let paths: BTreeSet<&str> = claimed.iter().map(|(path, _, _)| *path).collect();
-        if let Some((_, _, definition)) = claimed.iter().next()
-            && paths.len() == 1
-            && !struct_definitions.contains_key(key)
-        {
-            struct_definitions.insert(key, definition);
+    for (key, (first, one_path)) in claims {
+        if one_path && !struct_definitions.contains_key(key) {
+            struct_definitions.insert(key, first.definition);
             known_schema_names.insert(key);
         }
     }
@@ -306,12 +297,22 @@ pub(super) fn build_schema_lookups<'a>(
     // use resolves (the type conversion then emits `$ref: X`, see
     // `component_name` in `parser::schema::type_schema`). A real schema of
     // the same name always wins over an alias. An ident two renamed types
-    // share is resolved in schema-name order (never `metadata.structs` /
-    // storage order); [`check_ambiguous_aliases`] rejects one that is used.
-    for (ident, definitions) in rust_ident_aliases(metadata) {
-        if !struct_definitions.contains_key(ident)
-            && let Some((_, definition)) = definitions.first_key_value()
+    // share is an alias of neither: a use of it is resolved to its declaration
+    // before (`shared_idents`), and one that could not be names no type here,
+    // never the wrong one.
+    let mut aliases: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for struct_meta in &metadata.structs {
+        if let Some(ident) = struct_meta.rust_ident.as_deref()
+            && !struct_definitions.contains_key(ident)
         {
+            aliases
+                .entry(ident)
+                .and_modify(|definition| *definition = None)
+                .or_insert(Some(struct_meta.definition.as_str()));
+        }
+    }
+    for (ident, definition) in aliases {
+        if let Some(definition) = definition {
             struct_definitions.insert(ident, definition);
             known_schema_names.insert(ident);
         }
@@ -333,203 +334,19 @@ pub(super) struct ScopedRustIdent<'a> {
 /// plain types alike: a plain `api::user::User` is what a relative `user::User`
 /// is ambiguous with when a renamed `models::user::User` exists.
 pub(super) fn scoped_rust_idents(metadata: &CollectedMetadata) -> Vec<ScopedRustIdent<'_>> {
+    let mut crate_paths = rust_scope::CratePaths::default();
     metadata
         .structs
         .iter()
         .filter_map(|meta| {
-            let (modules, ident) = rust_scope::crate_path(meta.source_identity.as_deref()?)?;
-            let keys = registry_keys(&modules, &ident);
-            (!keys.is_empty()).then_some(ScopedRustIdent {
-                keys,
+            let (modules, ident) = crate_paths.of(meta.source_identity.as_deref()?)?;
+            Some(ScopedRustIdent {
+                keys: registry_keys(&modules, ident),
                 name: &meta.name,
                 definition: &meta.definition,
             })
         })
         .collect()
-}
-
-/// Rust ident → (schema name → definition) of every `#[schema(name = "..")]`
-/// rename, sorted on both levels so alias resolution is deterministic.
-fn rust_ident_aliases(metadata: &CollectedMetadata) -> BTreeMap<&str, BTreeMap<&str, &str>> {
-    let mut aliases: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
-    for struct_meta in &metadata.structs {
-        if let Some(ident) = struct_meta.rust_ident.as_deref() {
-            aliases
-                .entry(ident)
-                .or_default()
-                .insert(struct_meta.name.as_str(), struct_meta.definition.as_str());
-        }
-    }
-    aliases
-}
-
-/// Whether the document describes the stored route `stored`. A `cfg(test)`
-/// route is mounted only in test builds and is left out of the document, so
-/// its signature cannot make an alias ambiguous for it (round-29
-/// macrorest-5 L2). Stored entries carry no file, so a documented route of
-/// the same name and method keeps the entry.
-fn documented_stored_route(
-    metadata: &CollectedMetadata,
-    stored: &crate::route_impl::StoredRouteInfo,
-) -> bool {
-    let name = stored.fn_name.trim_start_matches("r#");
-    let method = stored.method.as_deref().unwrap_or("get");
-    let documented = metadata.routes.iter().any(|route| {
-        route.function_name.trim_start_matches("r#") == name
-            && route.method.eq_ignore_ascii_case(method)
-    });
-    let test_only = metadata.test_only_routes.iter().any(|test_only| {
-        test_only.function_name.trim_start_matches("r#") == name
-            && (test_only.method.is_empty() || test_only.method.eq_ignore_ascii_case(method))
-    });
-    documented || !test_only
-}
-
-/// Reject a Rust type name that two `#[schema(name = "..")]` renames share
-/// (`mod a { #[schema(name = "A")] struct Foo }` + `mod b { #[schema(name =
-/// "B")] struct Foo }`) when a handler signature, a `responses = [...]` entry
-/// or another schema uses it:
-/// the macro sees only the bare ident, so it cannot tell which `Foo` is meant.
-/// A schema actually NAMED like the ident wins, so it is never ambiguous.
-pub(super) fn check_ambiguous_aliases(
-    metadata: &CollectedMetadata,
-    file_cache: &HashMap<String, syn::File>,
-    route_storage: &[crate::route_impl::StoredRouteInfo],
-) -> syn::Result<()> {
-    let ambiguous: Vec<(&str, Vec<&str>)> = rust_ident_aliases(metadata)
-        .into_iter()
-        .filter(|(ident, names)| {
-            names.len() > 1 && !metadata.structs.iter().any(|s| s.name == *ident)
-        })
-        .map(|(ident, names)| (ident, names.into_keys().collect()))
-        .collect();
-    if ambiguous.is_empty() {
-        return Ok(());
-    }
-    // A route the stored `#[route]` expansion covers contributes its storage
-    // signature (above), never a same-named file fn: the lookup takes the
-    // first fn of that name whatever its cfg, so a `cfg(test)` stub written
-    // before the production route would be read instead (R56-MR2-L1). The
-    // file lookup also skips statically inactive twins.
-    let route_fns = metadata
-        .routes
-        .iter()
-        .filter(|route| {
-            !route_storage.iter().any(|stored| {
-                let name = route.function_name.trim_start_matches("r#");
-                stored.fn_name.trim_start_matches("r#") == name
-                    && route
-                        .method
-                        .eq_ignore_ascii_case(stored.method.as_deref().unwrap_or("get"))
-            })
-        })
-        .flat_map(|route| {
-            file_cache
-                .get(&route.file_path)
-                .map_or_else(Vec::new, |ast| {
-                    file_route_signatures(ast, &route.function_name)
-                })
-        });
-    // `responses = [(404, Foo)]`: the type is read as a return type, so
-    // `mentions_ident` decides by its outer path head (a bare `Foo<crate::b::Bar>`
-    // is a use of `Foo`; a module-qualified `crate::b::Foo<i32>` is not), not
-    // by a substring test over the whole type (R73-MR2-L1).
-    let typed_responses = metadata
-        .routes
-        .iter()
-        .flat_map(|route| route.typed_responses.iter().flatten())
-        .map(|(_, path)| format!("fn __vespera_response() -> {path}"));
-    let sources: Vec<String> = route_storage
-        .iter()
-        .filter(|route| documented_stored_route(metadata, route))
-        .map(|route| route.fn_sig_str.clone())
-        .chain(route_fns)
-        .chain(typed_responses)
-        .chain(metadata.structs.iter().map(|s| s.definition.clone()))
-        .collect();
-    for (ident, names) in ambiguous {
-        let used = sources.iter().any(|source| {
-            // A definition of one of the renamed types names itself.
-            !names.iter().any(|name| {
-                metadata
-                    .structs
-                    .iter()
-                    .any(|s| s.name == *name && s.definition == *source)
-            }) && mentions_ident(source, ident)
-        });
-        if used {
-            return Err(syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!(
-                    "ambiguous type `{ident}`: `#[schema(name = ...)]` registers it as {} — \
-                     the OpenAPI generator cannot tell which one a use of `{ident}` means; \
-                     rename one of the Rust types",
-                    names
-                        .iter()
-                        .map(|name| format!("`{name}`"))
-                        .collect::<Vec<_>>()
-                        .join(" and "),
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The signatures the file lookup reads for the route fn `name` (R57-MR2-L1,
-/// R58-MR2-1). A fn whose cfg the macro cannot decide (`cfg(test)`,
-/// `cfg(not(test))`, `cfg(feature = ..)` with no rustc command line) may be the
-/// one compiled, so such twins are never dropped: the first definitely
-/// compiled-in fn wins when one exists (a `cfg(test)` stub written first is
-/// not read); otherwise every twin that is not statically inactive counts.
-fn file_route_signatures(ast: &syn::File, name: &str) -> Vec<String> {
-    let twins: Vec<&syn::ItemFn> = ast
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Fn(f) if f.sig.ident == name && !compiled_out(&f.attrs) => Some(f),
-            _ => None,
-        })
-        .collect();
-    let signature = |f: &syn::ItemFn| quote::ToTokens::to_token_stream(&f.sig).to_string();
-    twins.iter().find(|f| !undecided_cfg(&f.attrs)).map_or_else(
-        || twins.iter().map(|f| signature(f)).collect(),
-        |f| vec![signature(f)],
-    )
-}
-
-/// Whether a type inside the item / signature `source` names `ident`
-/// (attributes such as `#[derive(vespera::Schema)]` do not count).
-fn mentions_ident(source: &str, ident: &str) -> bool {
-    struct Finder<'a> {
-        ident: &'a str,
-        found: bool,
-    }
-    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
-        fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
-        fn visit_type_path(&mut self, path: &'ast syn::TypePath) {
-            // Only a bare `Foo` (with or without generic arguments, as in
-            // `Foo<i32>`) is ambiguous: a module-qualified path
-            // (`super::user::Schema`, as `schema_type!` relations emit)
-            // names its module and is resolved through it. `Path::get_ident`
-            // is not used because it rejects any path with arguments.
-            self.found |= path.qself.is_none()
-                && path.path.leading_colon.is_none()
-                && path.path.segments.len() == 1
-                && path.path.segments[0].ident == self.ident;
-            syn::visit::visit_type_path(self, path);
-        }
-    }
-    let mut finder = Finder {
-        ident,
-        found: false,
-    };
-    if let Ok(item) = syn::parse_str::<syn::Item>(source) {
-        syn::visit::Visit::visit_item(&mut finder, &item);
-    } else if let Ok(sig) = syn::parse_str::<syn::Signature>(source) {
-        syn::visit::Visit::visit_signature(&mut finder, &sig);
-    }
-    finder.found
 }
 
 /// Build file AST cache — parse each unique route file exactly once.
@@ -663,7 +480,105 @@ impl<'a> FileLookup<'a> {
     }
 }
 
-/// Parse struct and enum definitions into `OpenAPI` component schemas.
+/// The struct or enum a type was stored as.
+fn parse_definition(meta: &crate::metadata::StructMetadata) -> syn::Result<syn::Item> {
+    syn::parse_str(&meta.definition).map_err(|err| {
+        syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!(
+                "failed to parse component schema `{}` metadata: {err}",
+                meta.name
+            ),
+        )
+    })
+}
+
+/// Whether a type `item` names (a field's, or one its attributes give) is the
+/// item itself, by its bare `ident` or `Self`.
+fn names_itself(item: &syn::Item, ident: &str) -> bool {
+    struct Finder<'a> {
+        ident: &'a str,
+        found: bool,
+    }
+    impl syn::visit::Visit<'_> for Finder<'_> {
+        fn visit_attribute(&mut self, attribute: &syn::Attribute) {
+            for ty in attribute_types(std::slice::from_ref(attribute)) {
+                syn::visit::Visit::visit_type(self, &ty);
+            }
+        }
+        fn visit_path(&mut self, path: &syn::Path) {
+            self.found |= path.segments.len() == 1 && {
+                let name = ident_text(&path.segments[0].ident);
+                name == "Self" || name == self.ident
+            };
+            syn::visit::visit_path(self, path);
+        }
+    }
+    let mut finder = Finder {
+        ident,
+        found: false,
+    };
+    syn::visit::Visit::visit_item(&mut finder, item);
+    finder.found
+}
+
+/// Which views of the documented types [`parse_component_schemas`] builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Views {
+    /// The response view of every type, the request view of each type the
+    /// installed input names name.
+    Both,
+    /// Those request views alone.
+    Request,
+}
+
+/// Every component of the document: the response view of each documented type,
+/// and the `{Name}Input` request view of each `requested` one whose view
+/// differs. The input names are left installed (`request_view::snapshot`): the
+/// request bodies of the paths name them.
+///
+/// A candidate whose built request view turns out identical to its response
+/// view is dropped and the request views are built again, until every remaining
+/// input really differs (dropping one can make a referencing type identical).
+/// The response views name no input, so they are built once.
+pub(super) fn build_component_schemas(
+    metadata: &CollectedMetadata,
+    known_schema_names: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+    scoped: &[ScopedRustIdent<'_>],
+    requested: &[bool],
+    file_cache: &HashMap<String, syn::File>,
+) -> syn::Result<BTreeMap<String, vespera_core::schema::Schema>> {
+    let struct_file_index = build_struct_file_index(file_cache);
+    let parse = |views| {
+        parse_component_schemas(
+            metadata,
+            known_schema_names,
+            struct_definitions,
+            file_cache,
+            &struct_file_index,
+            views,
+        )
+    };
+    let mut names = input_names(metadata, known_schema_names, scoped, requested);
+    request_view::install(std::sync::Arc::clone(&names));
+    let mut schemas = parse(Views::Both)?;
+    while let Some(reduced) = without_identical_inputs(&names, &schemas) {
+        let inputs: HashSet<&String> = names.values().collect();
+        schemas.retain(|name, _| !inputs.contains(name));
+        // The request-view instances (`Tree_i32.Input`) go with their views.
+        let mut instances = generic_instances::take_materialized();
+        instances.retain(|name, _| !name.ends_with(".Input"));
+        generic_instances::merge_materialized(instances);
+        request_view::install(std::sync::Arc::clone(&reduced));
+        names = reduced;
+        schemas.extend(parse(Views::Request)?);
+    }
+    Ok(schemas)
+}
+
+/// Parse struct and enum definitions into `OpenAPI` component schemas (the
+/// `views` asked for).
 ///
 /// Only includes structs where `include_in_openapi` is true
 /// (i.e., from `#[derive(Schema)]`, not from cross-file lookup).
@@ -677,6 +592,7 @@ pub(super) fn parse_component_schemas(
     struct_definitions: &HashMap<&str, &str>,
     file_cache: &HashMap<String, syn::File>,
     struct_file_index: &HashMap<String, &str>,
+    views: Views,
 ) -> syn::Result<BTreeMap<String, vespera_core::schema::Schema>> {
     // Parse a definition string and build its schema, applying the
     // default-value pipeline.  `file_ast` is only needed for the
@@ -687,41 +603,46 @@ pub(super) fn parse_component_schemas(
     let build_one = |struct_meta: &crate::metadata::StructMetadata,
                      file_ast: Option<&syn::File>|
      -> syn::Result<Option<Vec<(String, vespera_core::schema::Schema)>>> {
-        let parsed = syn::parse_str::<syn::Item>(&struct_meta.definition).map_err(|err| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!(
-                    "failed to parse component schema `{}` metadata: {err}",
-                    struct_meta.name
-                ),
-            )
-        })?;
+        let parsed = parse_definition(struct_meta)?;
         // A renamed type naming its own Rust ident (`children: Vec<Node>`)
-        // means itself, not whichever same-ident rename the shared alias
-        // resolves to (`mod a` / `mod b` both `Node`).
-        let own_definitions: HashMap<&str, &str>;
-        let struct_definitions = match struct_meta.rust_ident.as_deref() {
+        // means itself, not another type of that ident or name (`mod a` /
+        // `mod b` both `Node`). Only a definition that does so gets lookups of
+        // its own: they are copies.
+        let (own_names, own_definitions): (HashSet<&str>, HashMap<&str, &str>);
+        let (known_schema_names, struct_definitions) = match struct_meta.rust_ident.as_deref() {
             Some(ident)
-                if struct_definitions
-                    .get(ident)
-                    .is_some_and(|definition| *definition != struct_meta.definition) =>
+                if struct_definitions.get(ident).copied() != Some(&struct_meta.definition)
+                    && names_itself(&parsed, ident) =>
             {
+                own_names = known_schema_names.iter().copied().chain([ident]).collect();
                 own_definitions = struct_definitions
                     .iter()
                     .map(|(key, definition)| (*key, *definition))
                     .chain([(ident, struct_meta.definition.as_str())])
                     .collect();
-                &own_definitions
+                (&own_names, &own_definitions)
             }
-            _ => struct_definitions,
+            _ => (known_schema_names, struct_definitions),
         };
         // The functions a `#[serde(default = "fn")]` names resolve in the
         // struct's own inline module (see `rust_scope::default_scope`).
         let scoped = file_ast
             .and_then(|ast| rust_scope::default_scope(ast, struct_meta.source_identity.as_deref()));
+        // The struct's own module (its field types resolve there): only a field
+        // whose default its type gives asks for it.
+        let source_module = std::cell::OnceCell::new();
+        let source_module = || {
+            source_module
+                .get_or_init(|| {
+                    crate::schema_macro::storage_module_path(struct_meta).unwrap_or_default()
+                })
+                .as_slice()
+        };
         // One view of the item: the response view, or (inside
         // `with_request_view`) the request view with deserialize names.
         let build_view = |side: SerdeSide| {
+            #[cfg(test)]
+            VIEWS_BUILT.with(|built| built.borrow_mut().push((struct_meta.name.clone(), side)));
             let mut schema = match &parsed {
                 syn::Item::Struct(struct_item) => {
                     parse_struct_to_schema(struct_item, known_schema_names, struct_definitions)
@@ -732,33 +653,34 @@ pub(super) fn parse_component_schemas(
                 _ => return None,
             };
             if let syn::Item::Struct(struct_item) = &parsed {
-                // The struct's own module (its field types resolve there).
-                let source_module =
-                    crate::schema_macro::storage_module_path(struct_meta).unwrap_or_default();
-                process_default_functions_for(
+                process_default_functions_in(
                     struct_item,
                     scoped.as_deref(),
                     &mut schema,
                     &struct_meta.field_defaults,
                     side,
                     &source_module,
+                    &|_| false,
                 );
             }
             Some(schema)
         };
-        let Some(schema) = with_own_instances(|| build_view(SerdeSide::Serialize)) else {
-            return Ok(None);
-        };
-        let mut views = vec![(struct_meta.name.clone(), schema)];
+        let mut built = Vec::with_capacity(2);
+        if views == Views::Both {
+            let Some(schema) = with_own_instances(|| build_view(SerdeSide::Serialize)) else {
+                return Ok(None);
+            };
+            built.push((struct_meta.name.clone(), schema));
+        }
         // The `{Name}Input` request view, when it differs.
         if let Some(input_name) = request_view::input_name(&struct_meta.name)
             && let Some(input) = with_own_instances(|| {
                 request_view::with_request_view(|| build_view(SerdeSide::Deserialize))
             })
         {
-            views.push((input_name, input));
+            built.push((input_name, input));
         }
-        Ok(Some(views))
+        Ok(Some(built))
     };
 
     // Partition: structs whose file AST is reachable need the
@@ -768,7 +690,10 @@ pub(super) fn parse_component_schemas(
     let file_lookup = FileLookup::new(file_cache);
     let mut ast_backed: Vec<(&crate::metadata::StructMetadata, &syn::File)> = Vec::new();
     let mut parallel_jobs: Vec<&crate::metadata::StructMetadata> = Vec::new();
-    for struct_meta in metadata.structs.iter().filter(|s| s.include_in_openapi) {
+    for struct_meta in metadata.structs.iter().filter(|s| {
+        s.include_in_openapi
+            && (views == Views::Both || request_view::input_name(&s.name).is_some())
+    }) {
         // Use ONLY the struct's own indexed file AST for Priority-2
         // (`#[serde(default = "fn")]`) default extraction.  The former
         // fallback to `metadata.routes.first()`'s AST could resolve a
@@ -918,11 +843,20 @@ fn check_internally_tagged(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test probe: the views built on this thread, in order.
+    pub(super) static VIEWS_BUILT: std::cell::RefCell<Vec<(String, SerdeSide)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 mod refs;
+mod request_types;
 mod rust_scope;
 pub(super) mod shared_idents;
 
 use refs::{path_refs, reach};
+pub(super) use request_types::{handler_parameters, request_types};
 
 #[cfg(test)]
 mod tests;
@@ -934,7 +868,7 @@ mod tests_literal_refs;
 mod tests_identical_inputs;
 
 #[cfg(test)]
-mod tests_default_fn;
+mod tests_instances;
 
 #[cfg(test)]
-mod tests_instances;
+mod tests_default_fn;

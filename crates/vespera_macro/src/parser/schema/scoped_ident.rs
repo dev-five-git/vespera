@@ -2,12 +2,13 @@
 //!
 //! `mod a { #[schema(name = "A")] struct Foo }` and `mod b { #[schema(name =
 //! "B")] struct Foo }` both alias the Rust ident `Foo`; a bare `Foo` cannot
-//! tell them apart (rejected when used, see
-//! `openapi_generator::component_schemas::check_ambiguous_aliases`).
+//! tell them apart (it is resolved through the scope that writes it, or
+//! refused, see `openapi_generator::component_schemas::shared_idents`).
 //!
 //! Every struct with a known declaring module is registered under its full
 //! crate-relative path, `crate::a::b::Foo`, and under each module-suffix of
-//! that path (`b::Foo`, `a::b::Foo`). A reference is looked up the same way:
+//! that path (`b::Foo`, `a::b::Foo`); one at the crate root has no module, so
+//! only the path `crate::Foo`. A reference is looked up the same way:
 //! a `crate::`-anchored path matches only the exact key, a relative one
 //! (`b::Foo` after `use crate::a::b;`) matches a suffix. A key that more than
 //! one declaration claims is never registered, so the reference falls back to
@@ -17,11 +18,11 @@ use super::ident_text::ident_text;
 
 /// The keys a type `ident` declared at crate-relative module path `modules`
 /// is registered under: the exact `crate::m1::..::ident` first, then every
-/// suffix of `m1::..::ident`. Empty for a crate-root type (no module).
+/// suffix of `m1::..::ident`. Only `crate::ident` for a crate-root type.
 #[must_use]
 pub fn registry_keys(modules: &[impl AsRef<str>], ident: &str) -> Vec<String> {
     if modules.is_empty() {
-        return Vec::new();
+        return vec![format!("crate::{ident}")];
     }
     let mut keys = vec![format!(
         "crate::{}::{ident}",
@@ -40,34 +41,31 @@ pub fn registry_keys(modules: &[impl AsRef<str>], ident: &str) -> Vec<String> {
 /// module path (`crate::a::b::Foo` → `crate::a::b::Foo`), relative ones their
 /// module segments as written (`b::Foo`). `self` / `super` segments are
 /// dropped (their meaning needs the referencing module, so the rest is matched
-/// as a suffix). `None` for a path with no module segment.
+/// as a suffix). `None` for a path with no other segment, and for one with a
+/// leading `::`, which names no type of this crate.
 #[must_use]
 pub fn lookup_key(path: &syn::Path) -> Option<String> {
+    if path.leading_colon.is_some() {
+        return None;
+    }
     let mut segments: Vec<String> = path
         .segments
         .iter()
         .map(|segment| ident_text(&segment.ident))
         .collect();
     let ident = segments.pop()?;
-    let anchored = segments.first().is_some_and(|first| first == "crate");
-    if anchored {
-        segments.remove(0);
-    }
     segments.retain(|segment| segment != "self" && segment != "super");
-    if segments.is_empty() {
-        return None;
-    }
-    Some(if anchored {
-        format!("crate::{}::{ident}", segments.join("::"))
-    } else {
-        format!("{}::{ident}", segments.join("::"))
-    })
+    (!segments.is_empty()).then(|| format!("{}::{ident}", segments.join("::")))
 }
 
 /// Lookup key of the type `path` names: its [`lookup_key`] when `registered`
 /// knows that key, else the bare last-segment ident. `None` for a segment-less
-/// path.
+/// path and for one with a leading `::` (another crate's type, whatever its
+/// last segment).
 pub fn definition_key(path: &syn::Path, registered: impl Fn(&str) -> bool) -> Option<String> {
+    if path.leading_colon.is_some() {
+        return None;
+    }
     let ident = ident_text(&path.segments.last()?.ident);
     // A bare ident has no module segment, so no key of its own.
     if path.segments.len() == 1 {
@@ -96,9 +94,10 @@ mod tests {
     #[case::relative("b::Foo", Some("b::Foo"))]
     #[case::anchored("crate::models::b::Foo", Some("crate::models::b::Foo"))]
     #[case::raw_module("r#b::Foo<i32>", Some("b::Foo"))]
-    #[case::crate_root_item("crate::Foo", None)]
+    #[case::crate_root_item("crate::Foo", Some("crate::Foo"))]
     #[case::self_module("self::b::Foo", Some("b::Foo"))]
     #[case::super_module("super::b::Foo", Some("b::Foo"))]
+    #[case::another_crate("::b::Foo", None)]
     fn lookup_keys(#[case] text: &str, #[case] expected: Option<&str>) {
         assert_eq!(lookup_key(&path(text)).as_deref(), expected);
     }
@@ -114,7 +113,7 @@ mod tests {
             ]
         );
         assert_eq!(registry_keys(&["b"], "Foo"), ["crate::b::Foo", "b::Foo"]);
-        assert_eq!(registry_keys(&[] as &[&str], "Foo"), Vec::<String>::new());
+        assert_eq!(registry_keys(&[] as &[&str], "Foo"), ["crate::Foo"]);
     }
 
     /// A registered key is used; anything else falls back to the bare ident.
@@ -124,6 +123,7 @@ mod tests {
     #[case::anchored_other_module("crate::models::b::Foo", Some("Foo"))]
     #[case::unregistered_scope("c::Foo", Some("Foo"))]
     #[case::bare("Foo", Some("Foo"))]
+    #[case::another_crate("::b::Foo", None)]
     fn definition_keys(#[case] text: &str, #[case] expected: Option<&str>) {
         let key = definition_key(&path(text), |key| {
             ["crate::b::Foo", "b::Foo"].contains(&key)

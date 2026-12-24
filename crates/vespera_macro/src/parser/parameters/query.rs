@@ -10,11 +10,12 @@ use vespera_core::{
 
 use super::shared::{
     convert_to_inline_schema, deserialized_instead, deserialized_source, input_rename_all,
-    is_defined_struct, is_known_type, is_primitive_or_like, named_struct_fields,
-    nested_struct_definition, newtype_source, serde_field_name, struct_definition_keyed,
+    is_defined_struct, named_struct_fields, nested_struct_definition, newtype_source,
+    serde_field_name, struct_definition_keyed,
 };
 use crate::{
     parser::{
+        response::Shadows,
         schema::{
             SerdeSide, apply_field_rules, extract_aliases, extract_default, extract_doc_comment,
             extract_field_codec, extract_flatten, extract_serde_skip_flags, parse_struct_to_schema,
@@ -24,7 +25,7 @@ use crate::{
         },
         type_groups::{strip_type_groups, unwrap_option},
     },
-    schema_macro::type_utils::{is_map_type as utils_is_map_type, is_option_type, option_inner},
+    schema_macro::type_utils::{is_option_type, option_inner},
 };
 
 /// `Query<Struct>` / `axum_extra::extract::OptionalQuery<Struct>` → one
@@ -50,9 +51,6 @@ pub(super) fn parse_query_struct_extractor(
     // A `from = "E"` / `transparent` chain ending in a non-struct (an enum)
     // is documented by [`parse_query_extractor`] instead.
     let inner_ty = &deserialized_source(inner_ty, struct_definitions);
-    if utils_is_map_type(inner_ty) {
-        return None;
-    }
     let mut parameters = if let Some(parameters) =
         parse_query_struct_to_parameters(inner_ty, known_schemas, struct_definitions)
     {
@@ -119,11 +117,13 @@ pub(super) fn parse_query_extractor(
     let (inner_ty, optional_query) = query_inner(query_ty)?;
     let optional = outer_optional || optional_query;
     let inner_ty = &deserialized_source(inner_ty, struct_definitions);
-    if utils_is_map_type(inner_ty)
-        || is_primitive_or_like(inner_ty)
-        || !is_known_type(inner_ty, known_schemas, struct_definitions)
-        || is_defined_struct(inner_ty, struct_definitions)
-    {
+    // One of the crate's own, also when it is called `Value` or `Date`: a
+    // scalar, a sequence or a map documents nothing.
+    let shadows = Shadows {
+        known_schemas,
+        struct_definitions,
+    };
+    if !shadows.names_user_type(inner_ty) || is_defined_struct(inner_ty, struct_definitions) {
         return None;
     }
 

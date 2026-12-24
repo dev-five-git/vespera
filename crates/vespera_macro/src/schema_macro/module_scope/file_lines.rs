@@ -59,13 +59,26 @@ pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<
 pub struct FileLines {
     /// Every struct / enum (inline modules included, in source order): its
     /// name, ident line and inline `mod` chain (see [`chain_candidates`]).
-    items: Vec<(String, usize, Vec<String>)>,
+    pub items: Vec<(String, usize, Vec<String>)>,
     /// The inline `mod { .. }` blocks: name, brace line range, children.
     pub(super) mods: Vec<InlineMod>,
     /// Its `mod` items as the module tree walks read them (`declared.rs`).
     pub(super) decls: std::sync::Arc<[declared::ModEntry]>,
-    /// The imports it renames (see [`renamed_imports`]).
-    renamed: Vec<(String, String)>,
+    /// What its `use` items bring in by name, and its `type` aliases.
+    pub imports: Vec<Import>,
+}
+
+/// One name a `use` item or a `type` alias of a file, or of an inline module of
+/// it, binds.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Import {
+    /// The inline `mod`s around the item.
+    pub chain: Vec<String>,
+    /// The path it names, as written (`shared::Row`); a leading `::` is an
+    /// empty first segment. Empty for an alias: its target may take arguments.
+    pub path: Vec<String>,
+    /// The name it binds: `Row`, or `Page` for `shared::Row as Page`.
+    pub name: String,
 }
 
 pub(super) struct InlineMod {
@@ -94,52 +107,74 @@ impl FileLines {
                 })
                 .collect()
         }
-        let mut renamed = Vec::new();
-        collect_renamed(&parsed.items, &mut renamed);
+        let mut imports = Vec::new();
+        collect_imports(&parsed.items, &mut Vec::new(), &mut imports);
         Self {
             items: all_chain_candidates(&parsed.items),
             mods: mods(&parsed.items),
             decls: declared::mod_entries(&parsed.items),
-            renamed,
+            imports,
         }
     }
 }
 
-/// Every `<ident> as <name>` of the `use` items of `items`, inline modules
-/// included, as `(ident, name)`.
-fn collect_renamed(items: &[syn::Item], found: &mut Vec<(String, String)>) {
-    fn of_tree(tree: &syn::UseTree, found: &mut Vec<(String, String)>) {
+/// The [`Import`]s of `items`, inline modules (below `chain`) included. A glob
+/// binds no name of its own.
+fn collect_imports(items: &[syn::Item], chain: &mut Vec<String>, found: &mut Vec<Import>) {
+    fn of_tree(tree: &syn::UseTree, prefix: &[String], bind: &mut dyn FnMut(Vec<String>, String)) {
+        let below = |ident: &syn::Ident| {
+            let ident = ident_name(ident);
+            let named = (ident != "self").then_some(ident);
+            prefix.iter().cloned().chain(named).collect::<Vec<_>>()
+        };
         match tree {
-            syn::UseTree::Path(path) => of_tree(&path.tree, found),
-            syn::UseTree::Group(group) => group.items.iter().for_each(|tree| of_tree(tree, found)),
-            syn::UseTree::Rename(rename) => {
-                found.push((ident_name(&rename.ident), ident_name(&rename.rename)));
+            syn::UseTree::Path(path) => of_tree(&path.tree, &below(&path.ident), bind),
+            syn::UseTree::Group(group) => {
+                for tree in &group.items {
+                    of_tree(tree, prefix, bind);
+                }
             }
-            syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
+            syn::UseTree::Name(name) => {
+                let path = below(&name.ident);
+                let name = path.last().cloned().unwrap_or_default();
+                bind(path, name);
+            }
+            syn::UseTree::Rename(rename) => {
+                bind(below(&rename.ident), ident_name(&rename.rename));
+            }
+            syn::UseTree::Glob(_) => {}
         }
     }
     for item in items {
         match item {
-            syn::Item::Use(item) => of_tree(&item.tree, found),
+            syn::Item::Use(item) => {
+                let root = item.leading_colon.map(|_| String::new());
+                of_tree(&item.tree, root.as_slice(), &mut |path, name| {
+                    let chain = chain.clone();
+                    found.push(Import { chain, path, name });
+                });
+            }
+            syn::Item::Type(alias) => found.push(Import {
+                chain: chain.clone(),
+                path: Vec::new(),
+                name: ident_name(&alias.ident),
+            }),
             syn::Item::Mod(syn::ItemMod {
+                ident,
                 content: Some((_, inner)),
                 ..
-            }) => collect_renamed(inner, found),
+            }) => {
+                chain.push(ident_name(ident));
+                collect_imports(inner, chain, found);
+                chain.pop();
+            }
             _ => {}
         }
     }
 }
 
-/// The imports `file` renames: `("User", "UserModel")` for `use
-/// crate::models::User as UserModel;`, in any `use` of the file or of its
-/// inline modules. Read off the file's cached [`FileLines`] (the one parse the
-/// file's other facets share); none for a file that cannot be read or parsed.
-pub fn renamed_imports(file: &Path) -> Vec<(String, String)> {
-    file_lines(file).map_or_else(Vec::new, |lines| lines.renamed.clone())
-}
-
 /// `file`'s [`FileLines`]; `None` when it cannot be read or parsed.
-pub(super) fn file_lines(file: &Path) -> Option<std::sync::Arc<FileLines>> {
+pub fn file_lines(file: &Path) -> Option<std::sync::Arc<FileLines>> {
     file_cache::line_index(file)
 }
 
@@ -276,32 +311,38 @@ impl<'ast> syn::visit::Visit<'ast> for BodyItems {
 mod tests {
     use super::*;
 
-    /// The renamed imports of a file are its `use .. as ..`s, in groups and in
-    /// inline modules; a plain import, a glob and a cast rename nothing, and a
-    /// file that cannot be read has none.
+    /// The imports of a file are the names its `use` items bind, in groups and
+    /// in inline modules, and those of its `type` aliases; a glob binds none.
     #[test]
-    fn renamed_imports_are_read_off_the_use_items() {
+    fn imports_are_read_off_the_use_items() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.rs");
         std::fs::write(
             &file,
-            "use m::{User as UserModel, r#Z as r#W, self as me, Plain, glob::*};\n\
-             mod inner { use super::User as U; }\n\
-             fn f(len: usize) -> u64 { len as u64 }\n",
+            "use m::{User as UserModel, r#Z as r#W, self as me, n::{self, Plain}, glob::*};\n\
+             mod inner { mod deep { use super::super::User; } use ::k::A as _; }\n\
+             fn f(len: usize) -> u64 { len as u64 }\ntype Id = m::Raw<u8>;\n",
         )
         .unwrap();
         file_cache::bump_epoch();
-        let pair = |source: &str, name: &str| (source.to_owned(), name.to_owned());
+        let lines = file_lines(&file).unwrap();
+        let imports = lines.imports.iter().map(|import| {
+            let chain = import.chain.join("::");
+            format!("{chain}: {} = {}", import.name, import.path.join("::"))
+        });
         assert_eq!(
-            renamed_imports(&file),
+            imports.collect::<Vec<_>>(),
             [
-                pair("User", "UserModel"),
-                pair("Z", "W"),
-                pair("self", "me"),
-                pair("User", "U")
+                ": UserModel = m::User",
+                ": W = m::Z",
+                ": me = m",
+                ": n = m::n",
+                ": Plain = m::n::Plain",
+                "inner::deep: User = super::super::User",
+                "inner: _ = ::k::A",
+                ": Id = ",
             ]
         );
-        let missing = renamed_imports(&dir.path().join("missing.rs"));
-        assert_eq!(missing, Vec::<(String, String)>::new());
+        assert!(file_lines(&dir.path().join("missing.rs")).is_none());
     }
 }

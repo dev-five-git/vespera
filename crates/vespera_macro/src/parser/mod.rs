@@ -1,6 +1,7 @@
 mod extractor_validation;
 mod extractors;
 mod is_keyword_type;
+mod known_names;
 mod operation;
 mod parameters;
 mod path;
@@ -13,6 +14,7 @@ pub use extractor_validation::validate_schema_backed_extractors_with_cache;
 pub use extractors::request_extractor;
 #[cfg(feature = "validation")]
 pub use extractors::validated_payload_type;
+pub use known_names::{is_known_crate, is_known_type_name};
 pub use operation::{
     OperationRouteConfig, build_operation_from_function, check_declared_success_status,
 };

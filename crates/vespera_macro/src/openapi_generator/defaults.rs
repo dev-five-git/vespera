@@ -7,7 +7,7 @@
 //!    (the function variant needs a parsed file AST)
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
@@ -140,31 +140,32 @@ fn note_install(defaults: &StoredDefaults) {
 /// being built: the same `#[schema(default)]` / `#[serde(default)]` defaults
 /// the generic component gets, `#[serde(default = "fn")]` values included —
 /// read from the generic component's stored defaults (installed for the
-/// generation, see [`install_stored_defaults`]).
+/// generation, see [`install_stored_defaults`]). `documented`: whether a path
+/// names a type of the crate's own.
 pub fn instance_defaults(
     generic: &str,
     item: &syn::ItemStruct,
     schema: &mut vespera_core::schema::Schema,
+    documented: &dyn Fn(&syn::Path) -> bool,
 ) {
     let stored = snapshot_stored_defaults();
     let empty = BTreeMap::new();
     // The generic's source module is not at hand here, so its field types
-    // resolve at the call site (as before).
-    let module = crate::schema_macro::call_site_module().unwrap_or_default();
-    process_default_functions_for(
+    // resolve at the call site (as before), where the crate's own `Date` may
+    // be no name: `documented` tells it from the builtin.
+    let module = OnceCell::new();
+    process_default_functions_in(
         item,
         None,
         schema,
         stored.get(generic).unwrap_or(&empty),
         crate::parser::schema::request_view::current_side(),
-        &module,
+        &|| module.get_or_init(|| crate::schema_macro::call_site_module().unwrap_or_default()),
+        documented,
     );
 }
 
-/// [`process_default_functions`] for the `side` view of the struct: the
-/// request (`{Name}Input`) view keys its properties by the deserialize name.
-/// `source_module` is the absolute module (`crate::..`) the struct is
-/// declared in, which its field types resolve in.
+/// [`process_default_functions_in`] with the module at hand.
 pub fn process_default_functions_for(
     struct_item: &syn::ItemStruct,
     file_ast: Option<&syn::File>,
@@ -173,22 +174,58 @@ pub fn process_default_functions_for(
     side: SerdeSide,
     source_module: &[String],
 ) {
+    process_default_functions_in(
+        struct_item,
+        file_ast,
+        schema,
+        stored_defaults,
+        side,
+        &|| source_module,
+        &|_| false,
+    );
+}
+
+/// [`process_default_functions`] for the `side` view of the struct: the
+/// request (`{Name}Input`) view keys its properties by the deserialize name.
+/// `source_module` gives the absolute module (`crate::..`) the struct is
+/// declared in, which its field types resolve in: it is looked up in the
+/// source files, so it is asked for only by a field that takes its type's
+/// default (a bare `#[serde(default)]`). A type `documented` claims has no
+/// default a builtin of its name has.
+pub(super) fn process_default_functions_in<'m>(
+    struct_item: &syn::ItemStruct,
+    file_ast: Option<&syn::File>,
+    schema: &mut vespera_core::schema::Schema,
+    stored_defaults: &BTreeMap<String, serde_json::Value>,
+    side: SerdeSide,
+    source_module: &dyn Fn() -> &'m [String],
+    documented: &dyn Fn(&syn::Path) -> bool,
+) {
     use syn::Fields;
 
-    // Cheap O(field_attrs) precheck: when `stored_defaults` is empty AND no
-    // field carries a `serde` or `schema` attribute, NONE of the three
-    // priority paths below can fire and the `required` demotion stays empty
-    // — so the rest of this function is provably a no-op. The early-return
-    // is observably equivalent to the full walk: the emitted `Schema` stays
-    // byte-identical (the `insta` snapshots in `crates/vespera_macro/src/
-    // snapshots/` are the runtime-neutrality lock).
-    //
-    // Bench fixture (`benches/macro-compile-bench`) has 14 component schemas
-    // and NONE carry `#[serde(default)]` / `#[schema(default)]`, so the
-    // pre-extracted `field_defaults` is empty for all of them — every full
-    // `macro_expand_crate` previously paid ~14 struct-level walks + ~70
-    // per-field iterations of `parse_nested_meta` for pure no-op work.
-    if stored_defaults.is_empty() && !any_field_carries_default_relevant_attr(struct_item) {
+    let Fields::Named(fields_named) = &struct_item.fields else {
+        return;
+    };
+    // Only a field with a stored default, or one of whose attributes names
+    // `default`, has anything to do below: none of the three priorities fires
+    // for another one, and it stays `required` as it is. Most structs have no
+    // such field at all.
+    let fields: Vec<(&syn::Field, String)> = fields_named
+        .named
+        .iter()
+        .filter_map(|field| {
+            let named = field.attrs.iter().any(may_name_default);
+            if !named && stored_defaults.is_empty() {
+                return None;
+            }
+            let name = field.ident.as_ref().map_or_else(
+                || "unknown".to_string(),
+                |i| strip_raw_prefix_owned(i.to_string()),
+            );
+            (named || stored_defaults.contains_key(&name)).then_some((field, name))
+        })
+        .collect();
+    if fields.is_empty() {
         return;
     }
 
@@ -217,20 +254,15 @@ pub fn process_default_functions_for(
     let function_index = file_ast.map(function_index_by_name);
 
     // Process each field in the struct
-    if let Some(properties) = target.properties.as_mut()
-        && let Fields::Named(fields_named) = &struct_item.fields
-    {
-        for field in &fields_named.named {
-            let rust_field_name = field.ident.as_ref().map_or_else(
-                || "unknown".to_string(),
-                |i| strip_raw_prefix_owned(i.to_string()),
-            );
+    if let Some(properties) = target.properties.as_mut() {
+        for (field, rust_field_name) in fields {
             let field_name = extract_field_rename_owned(&field.attrs, side, owner_serializes)
                 .unwrap_or_else(|| rename_field(&rust_field_name, struct_rename_all.as_deref()));
 
             // Recorded before the value priorities below, which may `continue`:
             // the demotion depends on the attribute, not on how the value was found.
-            if extract_default(&field.attrs).is_some() {
+            let serde_default = extract_default(&field.attrs);
+            if serde_default.is_some() {
                 serde_default_fields.insert(field_name.clone());
             }
 
@@ -252,7 +284,7 @@ pub fn process_default_functions_for(
             }
 
             // Priority 2: #[serde(default)] / #[serde(default = "fn")]
-            let default_info = match extract_default(&field.attrs) {
+            let default_info = match serde_default {
                 Some(Some(func_name)) => func_name,
                 Some(None) => {
                     // Simple default (no function): use the type-specific default
@@ -260,8 +292,10 @@ pub fn process_default_functions_for(
                     // `#[derive(Schema)]`, so this fallback only preserves unit
                     // test behaviour when called directly. An `Option<Option<_>>`
                     // documents no default (see `is_option_of_option`).
-                    if let Some(default_value) = utils_get_type_default(&field.ty, source_module)
-                        && !is_option_of_option(&field.ty)
+                    if !is_option_of_option(&field.ty)
+                        && !matches!(&field.ty, syn::Type::Path(ty) if documented(&ty.path))
+                        && let Some(default_value) =
+                            utils_get_type_default(&field.ty, source_module())
                     {
                         set_property_default(properties, &field_name, default_value);
                     }
@@ -306,24 +340,21 @@ fn is_option_of_option(ty: &syn::Type) -> bool {
     option_inner(ty).is_some_and(|inner| option_inner(inner).is_some())
 }
 
-/// Returns `true` if any named field on `struct_item` carries a `#[serde(...)]`
-/// or `#[schema(...)]` attribute — the only attributes that can possibly
-/// trigger any of `process_default_functions`'s three priority paths.
-///
-/// Only inspects the attribute path (an `Ident` comparison) — never calls
-/// `parse_nested_meta`, so this stays O(sum of field attr counts) byte
-/// comparisons. Tuple/unit structs return `false` immediately (matching the
-/// `Fields::Named` branch in the caller).
-fn any_field_carries_default_relevant_attr(struct_item: &syn::ItemStruct) -> bool {
-    let syn::Fields::Named(fields) = &struct_item.fields else {
-        return false;
-    };
-    fields.named.iter().any(|field| {
-        field
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("serde") || attr.path().is_ident("schema"))
-    })
+/// Whether `attribute` can give a field a default: a `#[serde(..)]` or
+/// `#[schema(..)]` whose tokens hold the identifier `default`, at any depth
+/// (what is neither is no default to any reader of the attribute, however the
+/// rest of its list is written).
+fn may_name_default(attribute: &syn::Attribute) -> bool {
+    fn named(tokens: &proc_macro2::TokenStream) -> bool {
+        tokens.clone().into_iter().any(|token| match token {
+            proc_macro2::TokenTree::Ident(ident) => ident == "default" || ident == "r#default",
+            proc_macro2::TokenTree::Group(group) => named(&group.stream()),
+            _ => false,
+        })
+    }
+    let path = attribute.path();
+    (path.is_ident("serde") || path.is_ident("schema"))
+        && matches!(&attribute.meta, syn::Meta::List(list) if named(&list.tokens))
 }
 
 /// Return the object schema that actually carries the struct's fields: the
@@ -818,6 +849,9 @@ pub(super) fn extract_value_from_expr(expr: &syn::Expr) -> Option<serde_json::Va
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fields;
+
 #[cfg(test)]
 mod tests_integer;
 #[cfg(test)]

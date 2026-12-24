@@ -1,4 +1,8 @@
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 use rstest::rstest;
 use tempfile::TempDir;
@@ -17,6 +21,16 @@ fn create_temp_file(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
     let file_path = dir.path().join(filename);
     fs::write(&file_path, content).expect("Failed to write temp file");
     file_path
+}
+
+/// `build_path_items` for a crate without schemas or stored routes.
+fn build(
+    metadata: &CollectedMetadata,
+    files: &HashMap<String, syn::File>,
+) -> syn::Result<super::BuiltPaths> {
+    let (known, definitions) = (HashSet::new(), HashMap::new());
+    let shared = super::SharedIdents::default();
+    super::build_path_items(metadata, &known, &definitions, files, &[], &shared)
 }
 
 /// Build a `RouteMetadata` with the boilerplate-heavy fields defaulted.
@@ -118,14 +132,7 @@ fn duplicate_method_and_path_is_a_compile_error() {
         .routes
         .push(route_meta("GET", "/dup", "second", &route_file_path));
 
-    let err = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect_err("duplicate (GET, /dup) must be rejected");
+    let err = build(&metadata, &file_cache).expect_err("duplicate (GET, /dup) must be rejected");
     let msg = err.to_string();
     assert!(msg.contains("duplicate route"), "unexpected message: {msg}");
     assert!(
@@ -169,14 +176,7 @@ fn duplicate_operation_id_is_a_compile_error(
         ("routes::users", "/users", first_override),
         ("routes::posts", "/posts", second_override),
     ]);
-    let err = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect_err("colliding operationIds must be rejected");
+    let err = build(&metadata, &file_cache).expect_err("colliding operationIds must be rejected");
     insta::assert_snapshot!(format!("duplicate_operation_id_{name}"), err.to_string());
 }
 
@@ -209,14 +209,8 @@ fn colliding_default_operation_ids_are_qualified(
     #[case] expected: &[(&str, &str)],
 ) {
     let (metadata, file_cache) = list_routes(routes);
-    let (paths, _) = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect("colliding default operationIds are qualified, not rejected");
+    let (paths, _) = build(&metadata, &file_cache)
+        .expect("colliding default operationIds are qualified, not rejected");
     let ids: Vec<(&str, &str)> = paths
         .iter()
         .map(|(path, item)| {
@@ -240,14 +234,8 @@ fn qualified_operation_id_collision_is_a_compile_error() {
         ("routes::posts", "/posts", None),
     ]);
     metadata.routes[1].module_path = "routes::users".to_string();
-    let err = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect_err("qualified ids that still collide must be rejected");
+    let err = build(&metadata, &file_cache)
+        .expect_err("qualified ids that still collide must be rejected");
     insta::assert_snapshot!(
         "duplicate_operation_id_after_qualification",
         err.to_string()
@@ -272,14 +260,7 @@ fn distinct_operation_id_override_resolves_collision() {
     let mut posts = route_meta("GET", "/posts", "list", &posts_path);
     posts.operation_id = Some("listPosts".to_string());
     metadata.routes.push(posts);
-    let (paths, _) = super::build_path_items(
-        &metadata,
-        &std::collections::HashSet::new(),
-        &HashMap::new(),
-        &file_cache,
-        &[],
-    )
-    .expect("distinct operationIds are accepted");
+    let (paths, _) = build(&metadata, &file_cache).expect("distinct operationIds are accepted");
     assert_eq!(paths.len(), 2);
 }
 
