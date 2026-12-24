@@ -793,9 +793,11 @@ fn run_parallel<T: Sync, R: Send>(
     let stored_defaults = super::snapshot_stored_defaults();
     // The caller's current-epoch file reads (contents, fingerprints, listings).
     let files = crate::schema_macro::file_cache::share::snapshot();
-    // The line index of each file, derived once for the whole fan-out (the
-    // workers share it; the table is dropped with this call).
-    let lines = std::sync::Arc::new(crate::schema_macro::file_cache::SharedLines::default());
+    // The line index of each file: the ones the caller keeps, any other derived
+    // once for the whole fan-out (the workers share it; the table is dropped with
+    // this call).
+    let lines = crate::schema_macro::file_cache::SharedLines::from_this_thread();
+    let lines = std::sync::Arc::new(lines);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk in jobs.chunks(chunk_size) {

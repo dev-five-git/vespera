@@ -151,6 +151,21 @@ pub fn derived_cutoff<T: PartialEq + 'static>(
     value
 }
 
+/// The `T` this thread keeps of each file, with the content it was derived
+/// from. Whether that content is the current one is not asked.
+pub fn kept<T: 'static>() -> Vec<(PathBuf, Arc<String>, Rc<T>)> {
+    let type_id = TypeId::of::<T>();
+    DERIVED.with(|cache| {
+        let cache = cache.borrow();
+        let of_file = |(path, entries): (&PathBuf, &Vec<(TypeId, Entry)>)| {
+            let (_, entry) = entries.iter().find(|(id, _)| *id == type_id)?;
+            let value = Rc::clone(&entry.value).downcast::<T>().ok()?;
+            Some((path.clone(), Arc::clone(&entry.source), value))
+        };
+        cache.iter().filter_map(of_file).collect()
+    })
+}
+
 /// Record that `path`'s `type_id` value was confirmed in `epoch`.
 fn stamp(path: &Path, type_id: TypeId, epoch: u64) {
     DERIVED.with(|cache| {

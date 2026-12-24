@@ -109,8 +109,9 @@ pub fn line_index(path: &Path) -> Option<Arc<FileLines>> {
 ///
 /// The facet cache is thread-local, so every worker of a fan-out used to derive
 /// the line index of each route file it touched: a route file is parsed about
-/// six times per expansion, once per worker. A fan-out creates one table, its
-/// workers install it ([`install_shared`]), and the first worker to need a file
+/// six times per expansion, once per worker. A fan-out creates one table with
+/// the indexes its caller keeps ([`Self::from_this_thread`]), its workers
+/// install it ([`install_shared`]), and the first worker to need any other file
 /// derives its line index while the others that need it wait for that value.
 ///
 /// A slot is keyed by the path AND the address of the content it was derived
@@ -146,6 +147,25 @@ fn derive_lines(content: &str) -> Option<Arc<FileLines>> {
 }
 
 impl SharedLines {
+    /// A table that starts with the line index this thread keeps of each file:
+    /// a worker that reads the same content (`super::share`) takes it instead of
+    /// parsing the file again.
+    pub fn from_this_thread() -> Self {
+        let kept = super::derived::kept::<Parsed>().into_iter();
+        let slots = kept.map(|(path, content, parsed)| {
+            let lines = parsed.0.as_ref().map(|facets| Arc::clone(&facets.lines));
+            let key = (path, Arc::as_ptr(&content).addr());
+            let slot = Slot {
+                _content: content,
+                lines: OnceLock::from(lines),
+            };
+            (key, Arc::new(slot))
+        });
+        Self {
+            slots: Mutex::new(slots.collect()),
+        }
+    }
+
     /// The line index of `path`'s current content, derived at most once per
     /// content version across the threads holding this table.
     fn lines_of(&self, path: &Path) -> Option<Arc<FileLines>> {
@@ -277,6 +297,43 @@ mod tests {
         assert!(line_index(&temp.path().join("gone.rs")).is_none());
         install_shared(None);
         assert!(line_index(&file).is_some());
+    }
+
+    /// A fan-out starts with the indexes its caller keeps: a worker reading the
+    /// same content parses nothing, an edited file is a content of its own, and
+    /// a file that does not parse is known not to.
+    #[test]
+    fn a_fan_out_starts_with_its_callers_line_indexes() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let file = temp.path().join("a.rs");
+        let bad = temp.path().join("bad.rs");
+        std::fs::write(&file, "pub struct Short;").unwrap();
+        std::fs::write(&bad, "mod {").unwrap();
+        super::super::bump_epoch();
+        let own = line_index(&file).unwrap();
+        assert!(line_index(&bad).is_none());
+        let table = Arc::new(SharedLines::from_this_thread());
+        let filled = |table: &SharedLines| {
+            let slots = table.slots.lock().unwrap();
+            slots
+                .values()
+                .filter(|slot| slot.lines.get().is_some())
+                .count()
+        };
+        assert_eq!(filled(&table), 2);
+        let snapshot = super::super::share::snapshot();
+        let shared = derive_on_worker(&file, &table, &snapshot).unwrap();
+        assert!(Arc::ptr_eq(&own, &shared), "the caller's index");
+        assert!(derive_on_worker(&bad, &table, &snapshot).is_none());
+        assert_eq!(filled(&table), 2, "nothing was derived");
+
+        std::fs::write(&file, "pub struct Edited { pub id: i32 }").unwrap();
+        super::super::bump_epoch();
+        let table = Arc::new(SharedLines::from_this_thread());
+        assert!(super::super::get_file_content(&file).is_some());
+        let snapshot = super::super::share::snapshot();
+        let edited = derive_on_worker(&file, &table, &snapshot).unwrap();
+        assert!(!Arc::ptr_eq(&own, &edited));
     }
 
     /// A derivation that panics leaves its slot empty (`OnceLock` does not
