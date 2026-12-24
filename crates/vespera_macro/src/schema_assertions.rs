@@ -325,8 +325,8 @@ struct Leaves<'s> {
     inherited: &'s [InheritedName],
     /// The leaves found in the type being documented.
     found: Vec<Type>,
-    /// Whether that type holds its leaves inside another one: a container, a tuple, a
-    /// reference.
+    /// Whether that type, or the alias of it being read, holds its leaves inside another one: a
+    /// container, a tuple, a reference.
     within: bool,
     /// How many aliases that type was looked through on the way to where it is being read.
     depth: usize,
@@ -531,9 +531,20 @@ impl<'s> Leaves<'s> {
             let Some(ty) = alias.given(arguments, |_| {}) else {
                 return false;
             };
+            let before = self.found.len();
+            let named_by_the_item = self.depth == 0;
+            if named_by_the_item {
+                self.within = false;
+            }
             self.depth += 1;
             self.read(&ty);
             self.depth -= 1;
+            // A type of the crate alone has the alias for a name; in a body its own may be that
+            // of another type.
+            if named_by_the_item && !self.within && self.found.len() > before {
+                self.found.truncate(before);
+                self.found.push(leaf.clone());
+            }
             return true;
         };
         let Ok(ty) = syn::parse_str::<Type>(&alias.target) else {

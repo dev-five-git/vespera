@@ -102,13 +102,14 @@ fn leaves(text: &str) -> Vec<String> {
 }
 
 /// An alias next to the item: its names are the ones the item sees, so whatever it stands for
-/// can be asserted.
+/// can be asserted. One of a single type of the crate is asserted as it is written.
 #[rstest]
 #[case::scalar("type Id = i64; struct S { a: Id, b: Option<Id>, c: Vec<Id> }", &[])]
 #[case::container("type Items = Vec<Item>; struct S { a: Items }", &["Item"])]
-#[case::a_type_of_the_crate("type One = Item; struct S { a: One }", &["Item"])]
+#[case::a_type_of_the_crate("type One = Item; struct S { a: One, b: Vec<One>, c: Item }", &["One", "One", "Item"])]
+#[case::the_same_in_another("type One = Item; type Two = (One, One); struct S { a: Two, b: One }", &["Item", "Item", "One"])]
 #[case::of_an_alias("type A = B; type B = Option<Item>; struct S { a: A }", &["Item"])]
-#[case::generic("type Paged<T> = Page<T>; struct S { a: Paged<Item> }", &["Page<Item>"])]
+#[case::generic("type Paged<T> = Page<T>; struct S { a: Paged<Item> }", &["Paged<Item>"])]
 #[case::defaults(
     "type D<T, K = String, V = Vec<T>> = (HashMap<K, V>, K); struct S { a: D<Item>, b: D<u8, Item> }",
     &["Item", "Item"]
@@ -118,7 +119,7 @@ fn leaves(text: &str) -> Vec<String> {
 #[case::lifetimes(
     "type Text<'a> = Name<'a>; type Texts<'b, T> = (Vec<Text<'b>>, Pair<'b, T>);\n\
      struct S<'a> { a: Text<'static>, b: Texts<'static, Item>, c: Text<'a>, d: &'a u8 }",
-    &["Name<'static>", "Name<'static>", "Pair<'static,Item>"]
+    &["Text<'static>", "Name<'static>", "Pair<'static,Item>"]
 )]
 #[case::file_alias("use std::collections::HashMap as Map; type A = Map<String, Item>; struct S { a: A }", &["Item"])]
 #[case::serde_json("type A = serde_json::Map<String, Item>; type B = serde_json::Value; struct S { a: A, b: B }", &["Item"])]
@@ -129,6 +130,7 @@ fn leaves(text: &str) -> Vec<String> {
 #[case::around_the_block("type Id = i64; fn f() { struct S { a: Id } }", &[])]
 #[case::nearer_item("type Id = i64; fn f() { struct Id; struct S { a: Id } }", &["Id"])]
 #[case::nearer_import("type Id = i64; fn f() { use other::Id; struct S { a: Id } }", &["Id"])]
+#[case::nearer_item_of_its_type("type A = Item; fn f() { struct Item; struct S { a: A } }", &["A"])]
 #[case::raw("type r#type = i64; struct S { a: r#type }", &[])]
 #[case::value_type("type Id = i64; struct S { #[schema(value_type = Vec<Id>)] a: Opaque }", &[])]
 #[case::conversion("type Raw = Vec<Item>; #[serde(try_from = \"Raw\")] struct S { a: u8 }", &["Item"])]
@@ -150,7 +152,7 @@ fn an_alias_beside_the_item(#[case] text: &str, #[case] expected: &[&str]) {
 #[case::ninth(
     "type A = B; type B = C; type C = D; type D = E; type E = F; type F = G; type G = H; type H = I;\n\
      type I = u8; struct S { a: B, b: A }",
-    &["I"]
+    &["A"]
 )]
 #[case::another_crate("use other::{Id, Tag as T}; struct S { a: Id, b: T, c: other::Id, d: ::other::Id }",
     &["Id", "T", "other::Id", "::other::Id"])]
