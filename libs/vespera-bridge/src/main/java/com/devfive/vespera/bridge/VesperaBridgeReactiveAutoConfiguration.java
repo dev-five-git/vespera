@@ -48,7 +48,8 @@ import org.springframework.context.annotation.ImportRuntimeHints;
  * {@code direct-retry-on-overflow}, {@code async-pool-size} and
  * {@code clear-threadlocals-after-request} do not apply: the reactive proxy
  * always dispatches through the non-blocking async symbol (response
- * streaming for {@code text/event-stream} / NDJSON).
+ * streaming for {@code text/event-stream} / NDJSON), whose first poll the event
+ * loop makes itself with {@code vespera.bridge.reactive-poll-first=true}.
  */
 // Class-name guards: skipped cleanly when WebFlux / Reactor are absent.
 @AutoConfiguration(after = VesperaBridgeCoreAutoConfiguration.class)
@@ -102,7 +103,8 @@ public class VesperaBridgeReactiveAutoConfiguration {
                 props.getRequestId().effectiveHeader(),
                 observers.orderedStream().toList(),
                 props.getCors(),
-                streamingExecutor);
+                streamingExecutor,
+                props.isReactivePollFirst());
     }
 
     /** Routes the proxied URL space ({@code include-patterns} / {@code exclude-patterns}) to the handler. */

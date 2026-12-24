@@ -171,8 +171,8 @@ fn a_callback_may_dispatch_in_every_mode() {
         }
         callers.lock().unwrap().insert(std::thread::current().id());
         for case in inner.cases() {
-            // They wait until no task is alive; the outer dispatch may be one.
-            if case.name.starts_with("async") || case.name.starts_with("poll-first") {
+            // The outer dispatch may be one.
+            if case.waits_for_every_task() {
                 continue;
             }
             let outcome = (case.dispatch)();

@@ -118,6 +118,14 @@ class VesperaBridgeReactiveAutoConfigurationTest {
                         "invalid pattern fails startup, naming the property and the bad entry"));
     }
 
+    @Test
+    void theEventLoopPollsHandlersOnlyWhenAskedTo() {
+        reactive.run(ctx -> assertFalse(ctx.getBean(VesperaReactiveProxyHandler.class).pollFirst));
+        reactive.withPropertyValues("vespera.bridge.reactive-poll-first=true").run(ctx ->
+                assertTrue(ctx.getBean(VesperaReactiveProxyHandler.class).pollFirst));
+        assertFalse(new VesperaReactiveProxyHandler(exchange -> null).pollFirst);
+    }
+
     private static boolean causedByInvalidIncludePattern(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof IllegalArgumentException

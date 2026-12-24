@@ -3,7 +3,6 @@ package com.devfive.vespera.bridge;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -266,11 +265,6 @@ final class ClientStreamedBody {
                 chunkedBytes = 0;
             }
             return buf;
-        }
-
-        /** The body as a read-only view of {@link #array()}. */
-        ByteBuffer view() {
-            return ByteBuffer.wrap(array(), 0, (int) size()).slice().asReadOnlyBuffer();
         }
 
         /** A copy of the body (diagnostics and tests). */

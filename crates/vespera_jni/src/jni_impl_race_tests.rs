@@ -66,29 +66,27 @@ struct Started {
     inline: Option<Vec<u8>>,
 }
 
-/// `AsyncDispatch.dispatch0` / `dispatchPollFirst0`.
-fn start(request: &[u8], poll_first: bool) -> Started {
+fn start(request: &[u8], entry: Entry) -> Started {
+    let (started, thrown) = try_start(request, entry);
+    assert_eq!(thrown, None);
+    started
+}
+
+/// [`start`], and what the native threw.
+fn try_start(request: &[u8], entry: Entry) -> (Started, Option<String>) {
     let future = Arc::new(Watched::default());
-    let ((future_id, token, inline), thrown) = jvm::native_call(|env| {
+    let ((future_id, (inline, token)), thrown) = jvm::native_call(|env| {
         let array = jvm::local_bytes(env, request);
         let (completable, id) = jvm::local(env, &future);
-        if poll_first {
-            let native = symbol!(super::super::park::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatchPollFirst0
-                as (jobject, jbyteArray) -> jbyteArray);
-            let inline = native(env, ptr::null_mut(), completable, array);
-            return (id, 0, jvm::contents(inline));
-        }
-        let native = symbol!(super::super::async_dispatch::Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0
-            as (jobject, jbyteArray) -> jlong);
-        (id, native(env, ptr::null_mut(), completable, array), None)
+        (id, entry.call(env, completable, array))
     });
-    assert_eq!(thrown, None);
-    Started {
+    let started = Started {
         future,
         future_id,
         token,
         inline,
-    }
+    };
+    (started, thrown)
 }
 
 impl Started {
@@ -130,13 +128,13 @@ fn assert_nothing_left() {
 
 /// The shutdown drops the task of a dispatch that never ends: a `503`, and an
 /// inline continuation of the future finds the slot free already.
-fn shutdown_answers_a_pending_dispatch(poll_first: bool) {
-    let pending = start(&wire_to(RACES, "GET", "/never", ""), poll_first);
+fn shutdown_answers_a_pending_dispatch(entry: Entry) {
+    let pending = start(&wire_to(RACES, "GET", "/never", ""), entry);
     assert_eq!(crate::jni_impl::async_in_flight(), 1);
     assert!(shutdown(50));
     assert_eq!(pending.answer(), (503, 0));
     // One begun after it is answered before the call returns.
-    let late = start(&wire("GET", "/ok", ""), poll_first);
+    let late = start(&wire("GET", "/ok", ""), entry);
     assert!(late.inline.is_some() || !late.future.0.lock().unwrap().is_empty());
     assert_eq!(late.answer(), (503, 0));
     assert_nothing_left();
@@ -145,15 +143,81 @@ fn shutdown_answers_a_pending_dispatch(poll_first: bool) {
 #[test]
 fn a_shutdown_answers_a_pending_async_dispatch() {
     if in_racing_child("a_shutdown_answers_a_pending_async_dispatch") {
-        shutdown_answers_a_pending_dispatch(false);
+        shutdown_answers_a_pending_dispatch(Entry::Spawn);
     }
 }
 
 #[test]
 fn a_shutdown_answers_a_pending_poll_first_dispatch() {
     if in_racing_child("a_shutdown_answers_a_pending_poll_first_dispatch") {
-        shutdown_answers_a_pending_dispatch(true);
+        shutdown_answers_a_pending_dispatch(Entry::PollFirst);
     }
+}
+
+#[test]
+fn a_shutdown_answers_a_pending_dispatch_of_an_event_loop() {
+    if in_racing_child("a_shutdown_answers_a_pending_dispatch_of_an_event_loop") {
+        shutdown_answers_a_pending_dispatch(Entry::EventLoop);
+    }
+}
+
+/// A handler that waits for ever, and no memory to hand it over: the event loop
+/// gets an error at once, and nothing of the dispatch is left.
+#[test]
+fn an_event_loop_never_waits_for_a_handler_it_cannot_hand_over() {
+    if !in_racing_child("an_event_loop_never_waits_for_a_handler_it_cannot_hand_over") {
+        return;
+    }
+    let never = wire_to(RACES, "GET", "/never", "");
+    let mut failed = Vec::new();
+    for n in 0.. {
+        jvm::fail_nth(n, 0);
+        let (started, thrown) = try_start(&never, Entry::EventLoop);
+        let Some(call) = jvm::take_fault() else {
+            assert!(cancel(started.token));
+            assert_eq!(started.answer(), (503, 0));
+            break;
+        };
+        let header = started.inline.as_deref().map_or("", |wire| split(wire).0);
+        let ran = header.contains(r#""status":500"#) && header.contains(r#""handler_ran":"true""#);
+        assert!(ran != (thrown.as_deref() == Some(OOM)), "{call}: {header}");
+        assert_eq!((started.token, crate::jni_impl::async_in_flight()), (0, 0));
+        assert_eq!(jvm::pinned(started.future_id), 0);
+        failed.push(call);
+    }
+    assert_eq!(failed, ["NewByteArray", "GetJavaVM", "NewGlobalRef"]);
+    assert_nothing_left();
+}
+
+/// A dispatch of an event loop made inside a Java callback, on the thread of
+/// another dispatch or on a worker, is not polled there: a worker answers it.
+#[test]
+fn a_callback_never_polls_a_dispatch_of_an_event_loop() {
+    if !in_racing_child("a_callback_never_polls_a_dispatch_of_an_event_loop") {
+        return;
+    }
+    let started = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let (nested, ok) = (Arc::clone(&started), wire("GET", "/ok", ""));
+    jvm::on_call(move |method| {
+        // Once per callback: the nested ones have a `complete` as well.
+        let name = method.split('(').next().unwrap().to_owned();
+        let mut nested = nested.lock().unwrap();
+        nested
+            .entry(name)
+            .or_insert_with(|| start(&ok, Entry::EventLoop));
+    });
+    for case in Requests::new().cases() {
+        assert_eq!(case.unhealthy(&(case.dispatch)()), None, "{}", case.name);
+    }
+    let started = std::mem::take(&mut *started.lock().unwrap());
+    let callbacks: Vec<_> = started.keys().map(String::as_str).collect();
+    let all = ["accept", "close", "complete", "flush", "read", "write"];
+    assert_eq!(callbacks, all);
+    for (callback, dispatch) in started {
+        assert!(dispatch.inline.is_none(), "{callback}: polled");
+        assert_eq!(dispatch.answer().0, 200, "{callback}");
+    }
+    assert_nothing_left();
 }
 
 /// Dispatches begun, answered, cancelled and dropped while the runtime shuts
@@ -164,7 +228,8 @@ fn a_shutdown_in_the_middle_answers_every_future_once() {
         return;
     }
     // The runtime is up when the race begins.
-    assert_eq!(start(&wire("GET", "/later", ""), false).answer(), (200, 0));
+    let later = start(&wire("GET", "/later", ""), Entry::Spawn);
+    assert_eq!(later.answer(), (200, 0));
     let stop = Arc::new(AtomicBool::new(false));
     let threads: Vec<_> = (0..6_usize)
         .map(|first| {
@@ -177,8 +242,8 @@ fn a_shutdown_in_the_middle_answers_every_future_once() {
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
-                    let request = if n % 3 == 0 { &never } else { &later };
-                    let started = start(request, n % 2 == 0);
+                    let request = if n % 4 == 0 { &never } else { &later };
+                    let started = start(request, ENTRIES[n % 3]);
                     if n % 5 == 0 {
                         cancel(started.token);
                     }
@@ -214,8 +279,9 @@ fn a_cancel_racing_the_completion_answers_once() {
     });
     let never = wire_to(RACES, "GET", "/never", "");
     let later = wire("GET", "/later", "");
-    for n in 0..1500 {
-        let started = start(if n % 8 == 0 { &never } else { &later }, false);
+    for n in 0..3000 {
+        let entry = [Entry::Spawn, Entry::EventLoop][n / 8 % 2];
+        let started = start(if n % 8 == 0 { &never } else { &later }, entry);
         for _ in 0..(n % 7) * 40 {
             std::hint::spin_loop();
         }
@@ -325,10 +391,8 @@ fn threads_that_come_and_go_leave_nothing_behind() {
                 for n in 0..2 * cases.len() {
                     // Every case, each thread at another one.
                     let case = &cases[(generation + thread + n * 5) % cases.len()];
-                    let poll_first = case.name.starts_with("poll-first");
-                    if poll_first || case.name.starts_with("async") {
-                        // Its `dispatch` waits until no task at all is alive.
-                        let status = start(&requests.later, poll_first).answer().0;
+                    if case.waits_for_every_task() {
+                        let status = start(&requests.later, ENTRIES[n % 3]).answer().0;
                         assert_eq!(status, 200);
                     } else {
                         assert_eq!(case.unhealthy(&(case.dispatch)()), None, "{}", case.name);

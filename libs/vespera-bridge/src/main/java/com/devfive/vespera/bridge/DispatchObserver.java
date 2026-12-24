@@ -7,8 +7,9 @@ package com.devfive.vespera.bridge;
  * response executor for {@link DispatchMode#ASYNC}; by the WebFlux proxy on
  * the event loop of the connection).
  *
- * <p>Keep implementations fast and non-blocking; an exception thrown here is
- * logged and swallowed, never surfaced to the client. When a Micrometer
+ * <p>Keep implementations fast and non-blocking; whatever is thrown here (but
+ * a {@link VirtualMachineError}) is logged and swallowed, never surfaced to
+ * the client, and the other observers are still told. When a Micrometer
  * {@code MeterRegistry} bean exists, {@link MicrometerDispatchObserver} is
  * registered automatically.
  */

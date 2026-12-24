@@ -17,6 +17,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.BiConsumer;
@@ -49,6 +50,15 @@ import java.util.function.Supplier;
  * would hand every signal of a foreign thread over to that thread anyway, one
  * by one, and reactor-netty 1.2 (Spring Boot 3) can stop reading a connection
  * for good when a response is completed on another one.
+ *
+ * <p><strong>Poll first</strong> ({@code vespera.bridge.reactive-poll-first}).
+ * The event loop runs the handler of a buffered request itself up to its first
+ * wait ({@link #pollsHere} tells which ones). The answer of a handler that did
+ * not wait takes the way of any other from there on, only without a Tokio
+ * worker: a task of the loop writes it ({@link #resume}), never the
+ * subscription. So nothing recurses, however many requests are answered at
+ * once, and reactor-netty 1.2 does not stop reading a connection whose client
+ * pipelines, as it does after a request that is answered within its own start.
  *
  * <p>Every failure, a {@link java.lang.Error} included, takes one way out:
  * {@link #fail}, which answers the proxy error ({@link
@@ -427,12 +437,15 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
      * the event loop of the connection, or on the completion scheduler of a
      * server without one (the future completes on a Rust Tokio worker: never
      * run the response build there); {@link #cancel} cancels the native
-     * future, which aborts the Rust handler.
+     * future, which aborts the Rust handler. A dispatch the event loop
+     * {@linkplain #polled polled} itself goes on like a pending one, complete
+     * or not.
      */
     Mono<Void> buffered(byte[] wire) {
         px.reachedRust = true;
-        CompletableFuture<byte[]> result = handler.transport.dispatchAsync(wire);
-        if (result.isDone() && !result.isCompletedExceptionally()) {
+        boolean polls = pollsHere(wire);
+        CompletableFuture<byte[]> result = polls ? polled(wire) : handler.transport.dispatchAsync(wire);
+        if (!polls && result.isDone() && !result.isCompletedExceptionally()) {
             answer = result.join();
             return ProxyExchange.withMdc(px.requestId, this);
         }
@@ -443,8 +456,9 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         }
         if (propagates()) {
             Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
+            Executor writer = polls ? task -> resume(loop, task) : loop;
             Mono<byte[]> completion = loop != null
-                    ? Mono.fromFuture(result.thenApplyAsync(Function.identity(), loop))
+                    ? Mono.fromFuture(result.thenApplyAsync(Function.identity(), writer))
                     : Mono.fromFuture(result).publishOn(handler.completionScheduler);
             return completion.flatMap(completed -> {
                 answer = completed;
@@ -460,6 +474,49 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         return null;
     }
 
+    /** Largest wire request a handler is polled with on the event loop. */
+    static final int POLLED_WIRE_BYTES = 128 * 1024;
+
+    /** How long an event loop runs handlers itself before it has to take up an answer again. */
+    static final long POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
+
+    /**
+     * Whether this thread runs the handler up to its first wait: with
+     * {@code vespera.bridge.reactive-poll-first}, on the event loop of the
+     * connection. Not for a large request, nor for one that may turn out to be a
+     * stream (a saturated pool sent it here): such a handler can keep the loop
+     * for long without waiting. Nor once the handlers polled in this turn of the
+     * loop took {@link #POLL_NANOS} together: HTTP/2 delivers a hundred requests of one
+     * connection at once, and the other connections wait for all of them.
+     */
+    private boolean pollsHere(byte[] wire) {
+        if (!handler.pollFirst || implicitStreaming || wire.length > POLLED_WIRE_BYTES) {
+            return false;
+        }
+        Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
+        return loop != null && ReactorNettyRequest.isCurrentThread(loop)
+                && BridgeThreadState.current().polledNanos < POLL_NANOS;
+    }
+
+    /** Dispatch from the event loop, on the time it has for that, under the MDC: the handler may call Java. */
+    private CompletableFuture<byte[]> polled(byte[] wire) {
+        long started = System.nanoTime();
+        try {
+            return ProxyExchange.withMdc(px.requestId, () -> handler.transport.dispatchOnEventLoop(wire));
+        } finally {
+            BridgeThreadState.current().polledNanos += System.nanoTime() - started;
+        }
+    }
+
+    /** Run {@code task} on {@code loop}; an answer that loop gave itself only after it has read again. */
+    private void resume(Executor loop, Runnable task) {
+        if (handler.pollFirst && ReactorNettyRequest.isCurrentThread(loop)) {
+            ReactorNettyRequest.executeAfterInput(loop, task);
+        } else {
+            loop.execute(task);
+        }
+    }
+
     /** The pending dispatch ended (on a Tokio worker): go on with it where the response is written. */
     @Override
     public void accept(byte[] completed, Throwable failed) {
@@ -471,7 +528,7 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
         try {
             if (loop != null) {
-                loop.execute(this);
+                resume(loop, this);
             } else {
                 handler.completionScheduler.schedule(this);
             }
@@ -483,6 +540,9 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     /** The completed dispatch, on the event loop or the completion scheduler. */
     @Override
     public void run() {
+        if (handler.pollFirst) {
+            BridgeThreadState.current().polledNanos = 0;
+        }
         if (cancelled()) {
             // On its way here: the response may be another's by now (a filter's timeout answers it).
             return;

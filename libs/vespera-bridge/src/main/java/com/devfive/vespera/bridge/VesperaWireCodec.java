@@ -935,6 +935,23 @@ final class VesperaWireCodec {
                 copyValidationErrors(d.validationErrors));
     }
 
+    /**
+     * {@link #decodeResponse} for {@link VesperaClient}, which leaves the body where it is: {@code wire} is a
+     * fresh native result nothing else holds, and most callers read the status or the text of the body, for
+     * which neither a buffer nor a {@link DecodedResponse} is needed.
+     */
+    static VesperaResponse decodeClientResponse(byte[] wire) {
+        int headerLen = readHeaderLength(wire);
+        WireHeaderReader.Decoded d = WireHeaderReader.decode(wire, 4, headerLen);
+        int bodyOffset = 4 + headerLen;
+        return new VesperaResponse(
+                d.status,
+                copyDecodedHeaders(d.headers),
+                copyDecodedMetadata(d.metadata),
+                copyValidationErrors(d.validationErrors),
+                wire, bodyOffset, wire.length - bodyOffset);
+    }
+
     static Map<String, String> copyDecodedMetadata(Map<String, String> metadata) {
         if (metadata == null) {
             return Map.of();

@@ -890,8 +890,8 @@ class VesperaClientTest {
         };
         for (byte[] body : bodies) {
             for (java.nio.charset.Charset charset : charsets) {
-                VesperaResponse response = new VesperaResponse(new VesperaBridge.DecodedResponse(
-                        200, Map.of(), Map.of(), ByteBuffer.wrap(body), null));
+                VesperaResponse response = new VesperaResponse(
+                        200, Map.of(), Map.of(), null, body, 0, body.length);
                 String expected = charset.decode(ByteBuffer.wrap(body).asReadOnlyBuffer()).toString();
                 assertEquals(expected, response.bodyString(charset), charset + " " + java.util.Arrays.toString(body));
             }
@@ -913,5 +913,22 @@ class VesperaClientTest {
         assertEquals("héllo 😀", response.bodyString(), "bodyBytes() is a copy");
         assertEquals("héllo 😀", StandardCharsets.UTF_8.decode(response.body()).toString());
         assertEquals("", VesperaRequest.decode(responseWire(204, "{}", null, "")).bodyString());
+    }
+
+    /** What the client answers and what {@link VesperaBridge#decodeResponse} reads are the same response. */
+    @Test
+    void theLowLevelResponseIsTheDecodedWire() {
+        byte[] wire = responseWire(422, "{\"content-type\":\"application/json\",\"set-cookie\":[\"a=1\",\"b=2\"]}",
+                "[{\"path\":\"name\",\"message\":\"too short\"}]", "{\"héllo\":1}");
+        VesperaResponse response = VesperaRequest.decode(wire);
+
+        assertEquals(VesperaBridge.decodeResponse(wire), response.decoded());
+        assertEquals(1, response.validationErrors().size());
+        assertTrue(response.decoded().body().isReadOnly());
+        assertTrue(response.body().isReadOnly());
+        assertEquals(response.decoded().body(), response.body());
+        assertArrayEquals(response.decoded().bodyBytes(), response.bodyBytes());
+        assertEquals("VesperaResponse{status=422, headerNames=[content-type, set-cookie], bodyBytes=12}",
+                response.toString());
     }
 }

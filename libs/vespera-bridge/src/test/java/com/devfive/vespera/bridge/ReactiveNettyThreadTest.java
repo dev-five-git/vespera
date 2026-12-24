@@ -26,6 +26,7 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.reactive.ServerHttpRequest;
@@ -99,6 +100,8 @@ class ReactiveNettyThreadTest {
     private volatile ServerHttpRequest received;
     /** What a filter makes of the rest of the chain. */
     private BiFunction<ServerWebExchange, Mono<Void>, Mono<Void>> filtered = (exchange, chained) -> chained;
+    /** Whether the event loop polls the handler first, which waits for the thread that answers. */
+    private boolean pollFirst;
 
     /** Outside the proxy: sees the signal the server gets, on the thread it gets it on. */
     private final WebFilter watching = (exchange, chain) -> {
@@ -115,7 +118,7 @@ class ReactiveNettyThreadTest {
     private ReactiveNettyFixture server(VesperaStreamingExecutor streaming) {
         return new ReactiveNettyFixture(new VesperaReactiveProxyHandler(
                 new ReactiveHeaderAppNameResolver("X-Vespera-App"), null, 1 << 20, 8 << 20, null, List.of(),
-                CorsHandling.RUST, rust, Schedulers.parallel(), streaming),
+                CorsHandling.RUST, rust, Schedulers.parallel(), streaming, pollFirst),
                 ctx -> ctx.registerBean("watching", WebFilter.class, () -> watching));
     }
 
@@ -150,11 +153,12 @@ class ReactiveNettyThreadTest {
 
     /** {@code propagated}: with Reactor's automatic context propagation, whose operators carry the answer. */
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void aBufferedAnswerOfAnotherThread(boolean propagated) throws Exception {
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void aBufferedAnswerOfAnotherThread(boolean propagated, boolean polled) throws Exception {
         if (propagated) {
             Hooks.enableAutomaticContextPropagation();
         }
+        pollFirst = polled;
         Response answered = exchange(POST);
         assertEquals("200 buffered", answered.status() + " " + answered.body());
         rust.answer = null;
@@ -226,8 +230,9 @@ class ReactiveNettyThreadTest {
      * fixture finds a buffer nobody released.
      */
     @ParameterizedTest
-    @ValueSource(strings = {"POST", "text/event-stream", "*/*"})
+    @ValueSource(strings = {"POST", "POST polled", "text/event-stream", "*/*"})
     void anAnswerForAClientThatLeft(String how) throws Exception {
+        pollFirst = how.endsWith("polled");
         filtered = (exchange, chained) -> chained.cache();
         CountDownLatch asked = new CountDownLatch(1);
         rust.before = () -> {
@@ -243,7 +248,7 @@ class ReactiveNettyThreadTest {
         try (VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(1, 0);
                 ReactiveNettyFixture server = server(streaming)) {
             try (Connection client = server.connect()) {
-                client.send(how.equals("POST") ? POST : get(how));
+                client.send(how.startsWith("POST") ? POST : get(how));
                 assertTrue(asked.await(10, TimeUnit.SECONDS));
             }
             assertNotNull(ends.poll(10, TimeUnit.SECONDS), "the exchange never ended");
@@ -255,8 +260,9 @@ class ReactiveNettyThreadTest {
      * answers itself a moment later (an error page, a lookup). The response is the filter's.
      */
     @ParameterizedTest
-    @ValueSource(strings = {"POST", "text/event-stream", "*/*"})
+    @ValueSource(strings = {"POST", "POST polled", "text/event-stream", "*/*"})
     void anAnswerThatComesTooLateForAFilter(String how) throws Exception {
+        pollFirst = how.endsWith("polled");
         CompletableFuture<String> patience = new CompletableFuture<>();
         CompletableFuture<Void> page = new CompletableFuture<>();
         filtered = (exchange, chained) -> chained.timeout(Mono.fromFuture(patience),
@@ -278,7 +284,7 @@ class ReactiveNettyThreadTest {
         };
         try (VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(1, 0);
                 ReactiveNettyFixture server = server(streaming); Connection client = server.connect()) {
-            client.send(how.equals("POST") ? POST : get(how));
+            client.send(how.startsWith("POST") ? POST : get(how));
             await(asked);
             SingleThreadEventExecutor loop = (SingleThreadEventExecutor) ReactorNettyRequest.eventLoop(received);
             CountDownLatch blocked = new CountDownLatch(1);

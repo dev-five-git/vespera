@@ -93,6 +93,12 @@ final class BridgeThreadState {
     /** Response-body copy scratch (fixed size); {@code null} until first use. */
     byte[] bodyScratch;
 
+    /**
+     * How long this thread, an event loop, has run handlers itself since it last took up an answer, in
+     * nanoseconds ({@link ReactiveProxyCall#buffered}).
+     */
+    long polledNanos;
+
     /*
      * Native addresses of the pooled direct buffers (DirectStash.address0, one
      * JNI call per buffer allocation), so the resumable DIRECT natives take
