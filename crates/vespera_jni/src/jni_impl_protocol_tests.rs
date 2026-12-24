@@ -928,3 +928,5 @@ fn a_collected_array_is_replaced() {
 
 #[path = "jni_impl_callback_tests.rs"]
 mod callbacks;
+#[path = "jni_impl_race_tests.rs"]
+mod races;
