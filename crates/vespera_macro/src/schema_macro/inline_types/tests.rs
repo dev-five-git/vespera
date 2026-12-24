@@ -216,6 +216,25 @@ fn from_def_belongs_to_is_circular_and_strips_the_relation() {
     assert_eq!(field_names(&result), ["id", "name"]);
 }
 
+/// A plain field of the source's own schema leads back to it as a relation
+/// does: it makes the inline type necessary and is left out of it.
+#[rstest]
+#[case::module_known(quote!(crate::models::user::Schema))]
+#[case::by_name(quote!(super::user::Schema))]
+fn from_def_strips_a_plain_field_of_the_source_schema(
+    #[case] schema_path: proc_macro2::TokenStream,
+) {
+    let result = generate_inline_relation_type_from_def(
+        &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
+        &mut rel("user", "BelongsTo", schema_path),
+        &module_path(&MEMO_MODULE),
+        None,
+        "pub struct Model { pub id: i32, pub last: Option<Box<super::memo::Schema>> }",
+    )
+    .expect("the field leads back to the source");
+    assert_eq!(field_names(&result), ["id"]);
+}
+
 #[test]
 fn from_def_no_circular_reference_returns_none() {
     let model_def = r"pub struct Model {
@@ -590,23 +609,28 @@ fn raw_paths_reroot_and_cfg() {
 
 /// SM35-3-M1: a `schema(value_type = T)` naming a type local to the source
 /// model is re-rooted at that module, so the inline type (emitted at the
-/// call site) resolves it.
-#[test]
-fn schema_value_type_reroots_in_the_inline_type() {
+/// call site) resolves it. So is `Self`, which is the model there and not the
+/// inline type.
+#[rstest]
+#[case::value_type(
+    "#[schema(value_type = Wire, nullable)] pub code: Wire",
+    "# [schema (value_type = crate :: models :: r#type :: Wire , nullable)] \
+     crate :: models :: r#type :: Wire"
+)]
+#[case::own_name(
+    "#[serde(default = \"Self::none\")] pub code: Option<Box<Self>>",
+    "# [serde (default = \"crate::models::r#type::Model::none\")] \
+     Option < Box < crate :: models :: r#type :: Model > >"
+)]
+fn names_of_the_model_reroot_in_the_inline_type(#[case] field: &str, #[case] expected: &str) {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let models_dir = temp_dir.path().join("src").join("models");
     std::fs::create_dir_all(&models_dir).unwrap();
     std::fs::write(
         models_dir.join("type.rs"),
-        r"
-    pub struct Wire;
-    pub struct Model {
-        pub id: i32,
-        #[schema(value_type = Wire, nullable)]
-        pub code: Wire,
-        pub memo: BelongsTo<super::memo::Entity>,
-    }
-    ",
+        format!(
+            "pub struct Wire;\npub struct Model {{ pub id: i32, {field}, pub memo: BelongsTo<super::memo::Entity> }}\n"
+        ),
     )
     .unwrap();
 
@@ -625,11 +649,8 @@ fn schema_value_type_reroots_in_the_inline_type() {
         .iter()
         .find(|field| field.name == "code")
         .expect("the `code` field is carried");
-    let attrs = &code.attrs;
-    assert_eq!(
-        quote!(#(#attrs)*).to_string(),
-        "# [schema (value_type = crate :: models :: r#type :: Wire , nullable)]"
-    );
+    let (attrs, ty) = (&code.attrs, &code.ty);
+    assert_eq!(quote!(#(#attrs)* #ty).to_string(), expected);
 }
 
 #[test]

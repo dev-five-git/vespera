@@ -99,14 +99,11 @@ pub fn stored_item<'a>(
     call_site: Option<&[String]>,
 ) -> Option<(&'a StructMetadata, Vec<String>)> {
     let ident = name.to_string();
-    let (module, ident) = match requested {
-        Some(module) => (module, ident),
+    let (ident, module) = match requested {
+        Some(module) => (ident, module),
         None => match module_scope::resolve_name(std::slice::from_ref(&ident), call_site?) {
-            module_scope::Resolved::Path(mut path) => {
-                let ident = path.pop()?;
-                (path, ident)
-            }
-            module_scope::Resolved::Unknown => (call_site?.to_vec(), ident),
+            module_scope::Resolved::Path(mut path) => (path.pop()?, path),
+            module_scope::Resolved::Unknown => (ident, call_site?.to_vec()),
         },
     };
     let (module, ident) = reexported_item(&module, &ident).unwrap_or((module, ident));
