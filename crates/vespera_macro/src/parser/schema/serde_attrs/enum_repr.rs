@@ -68,7 +68,7 @@ fn extract_string_key(attrs: &[syn::Attribute], key: &str) -> Option<String> {
         if let syn::Expr::Lit(syn::ExprLit {
             lit: syn::Lit::Str(value),
             ..
-        }) = meta.value()?.parse::<syn::Expr>()?
+        }) = crate::parser::parse_value(meta.value()?)?
         {
             found.get_or_insert(value.value());
         }

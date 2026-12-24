@@ -41,6 +41,8 @@ use std::cmp::Ordering;
 
 use syn::{Attribute, Expr, ExprLit, Lit};
 
+use crate::parser::{parse_type, parse_value};
+
 /// Field-level validation / documentation constraints carried by
 /// `#[schema(...)]`.
 ///
@@ -291,7 +293,7 @@ pub fn try_extract_schema_constraints(attrs: &[Attribute]) -> syn::Result<Schema
             } else if meta.path.is_ident("value_type") {
                 // A type, not an expression: `Vec<String>` would not parse
                 // as an `Expr` in the unknown-key branch below.
-                out.value_type = Some(SchemaValueType(meta.value()?.parse()?));
+                out.value_type = Some(SchemaValueType(parse_type(meta.value()?)?));
             } else {
                 // Unknown key — could be a struct-level key like `name`,
                 // `ref`, `nullable`, `default` that lives on the same
@@ -321,7 +323,7 @@ fn parse_usize(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<usize> {
 /// JSON cannot hold (it would be documented as `null`). `upper` tells a maximum
 /// from a minimum for an inexact integer literal ([`outward_bound`]).
 fn parse_f64(meta: &syn::meta::ParseNestedMeta<'_>, key: &str, upper: bool) -> syn::Result<f64> {
-    let expr: Expr = meta.value()?.parse()?;
+    let expr = parse_value(meta.value()?)?;
     let value = expr_to_f64(&expr)?;
     if !value.is_finite() {
         return Err(syn::Error::new_spanned(
@@ -350,7 +352,7 @@ fn parse_checked_f64(
     valid: fn(f64) -> bool,
     expected: &str,
 ) -> syn::Result<f64> {
-    let expr: Expr = meta.value()?.parse()?;
+    let expr = parse_value(meta.value()?)?;
     let value = expr_to_f64(&expr)?;
     if valid(value) {
         return Ok(value);
@@ -483,9 +485,7 @@ fn parse_bool_or_default_true(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Res
 /// complex shapes (objects, arrays) are not supported in attribute form.
 /// (`#[schema(default = ..)]` sets the OpenAPI `default`, not an example.)
 fn parse_example_value(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<serde_json::Value> {
-    let value = meta.value()?;
-    let expr: Expr = value.parse()?;
-    expr_to_json_value(&expr)
+    expr_to_json_value(&parse_value(meta.value()?)?)
 }
 
 fn expr_to_json_value(expr: &Expr) -> syn::Result<serde_json::Value> {

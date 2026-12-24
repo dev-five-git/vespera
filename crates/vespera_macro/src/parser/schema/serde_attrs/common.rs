@@ -4,6 +4,7 @@
 //! to properly generate `OpenAPI` schemas that respect serialization rules.
 
 use super::extract::{walk_attr_keys, walk_serde_keys};
+use crate::parser::{parse_value, type_groups::strip_expr_groups};
 use syn::ext::IdentExt;
 
 /// Extract doc comments from attributes.
@@ -29,7 +30,7 @@ pub fn extract_doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
             && let syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(lit_str),
                 ..
-            }) = &meta_nv.value
+            }) = strip_expr_groups(&meta_nv.value)
         {
             let value = lit_str.value();
             // Strip `" / "` or `"/ "` prefixes that can appear when doc-comment
@@ -228,7 +229,7 @@ pub fn extract_schema_default(attrs: &[syn::Attribute]) -> Option<Option<String>
             return Ok(false);
         }
         let value = if meta.input.peek(syn::Token![=]) {
-            match meta.value()?.parse::<syn::Expr>()? {
+            match parse_value(meta.value()?)? {
                 syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Str(s),
                     ..
@@ -268,7 +269,7 @@ pub fn extract_schema_ref_override(attrs: &[syn::Attribute]) -> Option<(String, 
             // as the main `#[schema]` parser ignores it, and the walk goes on.
             let value = match meta.value() {
                 Ok(value) => matches!(
-                    value.parse::<syn::Expr>()?,
+                    parse_value(value)?,
                     syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(lit), .. }) if lit.value
                 ),
                 Err(_) => true,

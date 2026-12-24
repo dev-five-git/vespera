@@ -1,11 +1,53 @@
 //! Outward rounding of integer literal bounds past 2^53 (`outward_bound`): an
 //! inexact literal never tightens an inclusive `maximum` / `minimum` (sidecar
-//! of `schema_attrs`; `use super::*` semantics).
+//! of `schema_attrs`; `use super::*` semantics). And the values a macro writes.
 
 use rstest::rstest;
 use syn::parse_quote;
 
 use super::*;
+use crate::parser::test_support::{in_group, literals_in_groups};
+
+/// A value that is a fragment of a `macro_rules!` comes in an invisible group,
+/// and says what it says written by hand.
+#[rstest]
+#[case::range("minimum = -5, maximum = 10.5, multiple_of = 0.5")]
+#[case::inexact("minimum = 9007199254740993, maximum = 9007199254740993")]
+#[case::text(r#"min_length = 1, max_length = 2, pattern = "^a$", format = "email""#)]
+#[case::list("min_items = 1, max_items = 2, unique_items = true, dive = true")]
+#[case::flags("exclusive_minimum = true, read_only = false, write_only = true, any = false")]
+#[case::example_text(r#"example = "text""#)]
+#[case::example_integer("example = -3")]
+#[case::example_float("example = -2.5")]
+#[case::example_flag("example = true")]
+#[case::other_keys(r#"name = "N", default = "1", minimum = 1"#)]
+fn a_fragment_says_what_its_tokens_say(#[case] list: &str) {
+    let list: proc_macro2::TokenStream = list.parse().unwrap();
+    let read = |list: proc_macro2::TokenStream| {
+        try_extract_schema_constraints(&[parse_quote!(#[schema(#list)])]).unwrap()
+    };
+    let written = read(list.clone());
+    assert!(!written.is_empty());
+    for signed in [false, true] {
+        assert_eq!(read(literals_in_groups(list.clone(), signed)), written);
+    }
+}
+
+/// The type of a `$t:ty` is not in a group; parentheses are no literal, whoever
+/// writes them.
+#[test]
+fn the_type_of_a_fragment_and_a_literal_in_parentheses() {
+    let ty = in_group(quote::quote!(Vec<u8>));
+    let constraints = extract_schema_constraints(&[parse_quote!(#[schema(value_type = #ty)])]);
+    let Some(SchemaValueType(syn::Type::Path(path))) = constraints.value_type else {
+        panic!("a path");
+    };
+    assert!(path.path.segments[0].ident == "Vec");
+    let number = in_group(quote::quote!((5)));
+    let refused = try_extract_schema_constraints(&[parse_quote!(#[schema(minimum = #number)])]);
+    let message = refused.unwrap_err().to_string();
+    assert_eq!(message, "expected a numeric literal (int or float)");
+}
 
 /// Round 44: `9007199254740993` is halfway between two `f64`s and rounds to
 /// `9007199254740992`, which is below it: a maximum goes up to the next float,

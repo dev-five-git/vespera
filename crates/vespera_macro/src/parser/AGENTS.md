@@ -28,7 +28,7 @@ parser/
 ├── tests_raw_sweep.rs              # Raw-identifier spellings of extractor and keyword names (tests only)
 ├── known_names.rs                  # Every name the parser gives a meaning (extractors, wrappers, response and builtin types): what a renamed import of one is resolved to
 ├── is_keyword_type.rs              # Response keyword types (HeaderMap / StatusCode / CookieJar / Result; used by response.rs)
-├── type_groups.rs                  # Looks through Type::Group / Type::Paren (strip_type_groups, unwrap_option, ungroup_return)
+├── type_groups.rs                  # Looks through Type::Group / Type::Paren (strip_type_groups, unwrap_option, ungroup_return); reads values without the groups of a macro's fragments (parse_value, parse_values, parse_type)
 └── snapshots/                      # insta test snapshots
 ```
 
@@ -139,4 +139,5 @@ not from their defining submodule.
 - **NEVER** hardcode schema names - use `known_schemas` lookup
 - **NEVER** look a path with a leading `::` up by its last segment: it is a type nothing documents (`definition_key` / `lookup_key` answer `None` for it)
 - **NEVER** panic on unknown types - return sensible default
+- **NEVER** read the value of an attribute or macro argument with a bare `parse::<Expr>()` / `parse::<Type>()` - use `parse_value` / `parse_values` / `parse_type` (`type_groups.rs`): a `$n:literal` of a user's macro is a group around the literal. (`LitStr`, `LitInt`, `Ident` and `Path` read through such a group themselves.) `crates/vespera/tests/macro_fragments.rs` writes every argument both ways
 - Serde attributes **MUST** be respected (rename, rename_all, default)

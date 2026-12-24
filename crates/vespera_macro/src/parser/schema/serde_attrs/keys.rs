@@ -284,9 +284,12 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::parser::schema::serde_attrs::{
-        extract::{LIST_WALKS, extract_field_rename_owned, extract_serde_rename_all},
-        extract_rename_all_for,
+    use crate::parser::{
+        schema::serde_attrs::{
+            extract::{LIST_WALKS, extract_field_rename_owned, extract_serde_rename_all},
+            extract_rename_all_for,
+        },
+        test_support::literals_in_groups,
     };
 
     const SIDES: [SerdeSide; 2] = [SerdeSide::Serialize, SerdeSide::Deserialize];
@@ -362,30 +365,42 @@ mod tests {
             .attrs
     }
 
-    /// Every value read off `src` is the one its own extractor returns.
+    /// Every value read off `src` is the one its own extractor returns, also when
+    /// the values in it are fragments of a macro.
     fn agrees_with_the_extractors(src: &str) {
         let attrs = attrs(src);
-        let keys = SerdeKeys::of(&attrs);
-        assert_eq!(keys.skip, extract_serde_skip_flags(&attrs), "{src}");
-        assert_eq!(keys.flatten, extract_flatten(&attrs), "{src}");
-        assert_eq!(keys.untagged, extract_untagged(&attrs), "{src}");
-        assert_eq!(keys.transparent, extract_transparent(&attrs), "{src}");
+        let mut fragments = attrs.clone();
+        for attr in &mut fragments {
+            if let syn::Meta::List(list) = &mut attr.meta {
+                list.tokens = literals_in_groups(list.tokens.clone(), true);
+            }
+        }
+        agree(src, &SerdeKeys::of(&attrs), &attrs);
+        agree(src, &SerdeKeys::of(&attrs), &fragments);
+        agree(src, &SerdeKeys::of(&fragments), &fragments);
+    }
+
+    fn agree(src: &str, keys: &SerdeKeys, attrs: &[syn::Attribute]) {
+        assert_eq!(keys.skip, extract_serde_skip_flags(attrs), "{src}");
+        assert_eq!(keys.flatten, extract_flatten(attrs), "{src}");
+        assert_eq!(keys.untagged, extract_untagged(attrs), "{src}");
+        assert_eq!(keys.transparent, extract_transparent(attrs), "{src}");
         assert_eq!(
             keys.deny_unknown_fields,
-            extract_deny_unknown_fields(&attrs),
+            extract_deny_unknown_fields(attrs),
             "{src}"
         );
-        assert_eq!(keys.skips_none, skips_none_on_output(&attrs), "{src}");
-        assert_eq!(keys.codec, extract_field_codec(&attrs), "{src}");
-        assert_eq!(keys.default, extract_default(&attrs), "{src}");
-        assert_eq!(keys.aliases, extract_aliases(&attrs), "{src}");
-        assert_eq!(keys.tag, extract_tag(&attrs), "{src}");
+        assert_eq!(keys.skips_none, skips_none_on_output(attrs), "{src}");
+        assert_eq!(keys.codec, extract_field_codec(attrs), "{src}");
+        assert_eq!(keys.default, extract_default(attrs), "{src}");
+        assert_eq!(keys.aliases, extract_aliases(attrs), "{src}");
+        assert_eq!(keys.tag, extract_tag(attrs), "{src}");
         assert_eq!(
             keys.enum_repr(),
             enum_repr(
-                extract_tag(&attrs),
-                extract_content(&attrs),
-                extract_untagged(&attrs)
+                extract_tag(attrs),
+                extract_content(attrs),
+                extract_untagged(attrs)
             ),
             "{src}"
         );
@@ -393,31 +408,31 @@ mod tests {
             for owner_serializes in [false, true] {
                 assert_eq!(
                     keys.field_rename(side, owner_serializes),
-                    extract_field_rename_owned(&attrs, side, owner_serializes).as_deref(),
+                    extract_field_rename_owned(attrs, side, owner_serializes).as_deref(),
                     "{src} {side:?} {owner_serializes}"
                 );
             }
             assert_eq!(
                 keys.rename_all(side),
-                extract_rename_all_for(&attrs, side).as_deref(),
+                extract_rename_all_for(attrs, side).as_deref(),
                 "{src} {side:?}"
             );
             assert_eq!(
                 keys.rename_all_fields.get(side),
-                extract_sided_key(&attrs, "rename_all_fields", side).as_deref(),
+                extract_sided_key(attrs, "rename_all_fields", side).as_deref(),
                 "{src} {side:?}"
             );
             assert_eq!(
                 keys.conversion(side)
                     .map(|ty| ty.to_token_stream().to_string()),
-                extract_container_conversion(&attrs, side)
+                extract_container_conversion(attrs, side)
                     .map(|ty| ty.to_token_stream().to_string()),
                 "{src} {side:?}"
             );
         }
         assert_eq!(
             keys.serde_rename_all(SerdeSide::Serialize),
-            extract_serde_rename_all(&attrs).as_deref(),
+            extract_serde_rename_all(attrs).as_deref(),
             "{src}"
         );
     }

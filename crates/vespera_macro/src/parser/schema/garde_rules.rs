@@ -211,8 +211,8 @@ fn parse_length_arg(length: &mut LengthRule, arg: &ParseNestedMeta<'_>) -> syn::
 /// `expr` with the parentheses and invisible groups around a literal removed
 /// (`(2)`, and a `$n:expr` that `macro_rules!` passes as a `None`-delimited
 /// group), so the bound reads the same as the bare literal. `-$n` keeps its
-/// negation. Only the garde readers call this: `#[schema(minimum = ..)]`
-/// keeps rejecting a group with a spanned error.
+/// negation. Only the garde readers call this: `#[schema(minimum = ..)]` takes
+/// no parentheses ([`crate::parser::parse_value`]).
 fn strip_groups(expr: Expr) -> Expr {
     match expr {
         Expr::Group(group) => strip_groups(*group.expr),

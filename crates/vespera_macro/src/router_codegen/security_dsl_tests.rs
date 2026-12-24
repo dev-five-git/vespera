@@ -12,6 +12,47 @@ fn vespera(tokens: proc_macro2::TokenStream) -> syn::Result<AutoRouterInput> {
     syn::parse2::<AutoRouterInput>(tokens)
 }
 
+/// What a `vespera!` that a `macro_rules!` writes is given as fragments, each in an
+/// invisible group, says what it says written by hand.
+#[test]
+fn arguments_are_read_out_of_the_fragments_of_a_macro() {
+    use crate::parser::test_support::{in_group, literals_in_groups};
+
+    let said = |tokens| {
+        let input = process_vespera_input(vespera(tokens).unwrap());
+        let merged: Vec<_> = input
+            .merge
+            .iter()
+            .map(|app| quote::quote!(#app).to_string())
+            .collect();
+        let texts = (input.title, input.version, input.folder_name);
+        let urls = (input.docs_url, input.openapi_file_names, merged);
+        serde_json::to_string_pretty(&(
+            (texts, urls, input.tag_descriptions),
+            (input.servers, input.security_schemes, input.security),
+        ))
+        .unwrap()
+    };
+    let app = quote::quote!(third::App);
+    let arguments = |app: proc_macro2::TokenStream| {
+        quote::quote!(
+            "api", title = "T", version = "1.0", docs_url = "/docs", openapi = ["a.json", "b.json"],
+            servers = [("https://a.example", "A"), "https://b.example", { url = "/c" }],
+            security_schemes = [
+                { name = "bearer", type = "http", scheme = "bearer" },
+                { name = "oauth2", type = "oauth2", flows = {
+                    password = { token_url = "https://a.example/token", scopes = { "read" = "Read" } }
+                } },
+            ],
+            security = ["bearer", ("oauth2", ["read"]), ["bearer", ("oauth2", ["read"])]],
+            tags = [{ name = "users", description = "Users" }],
+            merge = [#app]
+        )
+    };
+    let fragments = literals_in_groups(arguments(in_group(app.clone()).into()), false);
+    assert_eq!(said(fragments), said(arguments(app)));
+}
+
 #[test]
 fn every_flow_kind_parses_with_its_urls_and_scopes() {
     let parsed = flows(quote::quote!(= {

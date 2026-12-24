@@ -308,6 +308,21 @@ fn skip_none_through_a_group_documents_some_only(#[case] ty: syn::Type) {
     assert_eq!(response_x(&item), (json!({"type": "string"}), Value::Null));
 }
 
+/// What such a field writes is the list, so an `inner(..)` rule is about the
+/// value in the `Option`, not about the items of the list.
+#[test]
+fn a_rule_of_the_some_value_is_one_of_what_is_written() {
+    let item = syn::parse_quote! {
+        struct S {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            #[garde(inner(length(min = 1)))]
+            x: Option<Vec<String>>
+        }
+    };
+    let list = json!({"type": "array", "items": {"type": "string"}, "minItems": 1});
+    assert_eq!(response_x(&item), (list, Value::Null));
+}
+
 /// The same for a `value_type` written as a group around the `Option<..>`.
 #[test]
 fn skip_none_value_type_through_a_group_documents_the_some_type() {

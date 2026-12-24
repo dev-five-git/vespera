@@ -1,5 +1,6 @@
 use crate::http::is_http_method;
 use crate::metadata::HeaderParam;
+use crate::parser::parse_values;
 use syn::{LitBool, LitInt, LitStr, bracketed};
 
 pub struct RouteArgs {
@@ -157,7 +158,7 @@ impl RouteArgsBuilder {
     ) -> syn::Result<()> {
         reject_duplicate(self.error_status.as_ref(), ident, "error_status")?;
         input.parse::<syn::Token![=]>()?;
-        let array: syn::ExprArray = input.parse()?;
+        let array = parse_values(input)?;
         validate_error_status_array(&array)?;
         self.error_status = Some(array);
         Ok(())
@@ -170,7 +171,7 @@ impl RouteArgsBuilder {
     ) -> syn::Result<()> {
         reject_duplicate(self.responses.as_ref(), ident, "responses")?;
         input.parse::<syn::Token![=]>()?;
-        let array: syn::ExprArray = input.parse()?;
+        let array = parse_values(input)?;
         validate_responses_array(&array)?;
         self.responses = Some(array);
         Ok(())
@@ -202,7 +203,7 @@ impl RouteArgsBuilder {
     ) -> syn::Result<()> {
         reject_duplicate(self.tags.as_ref(), ident, "tags")?;
         input.parse::<syn::Token![=]>()?;
-        self.tags = Some(input.parse()?);
+        self.tags = Some(parse_values(input)?);
         Ok(())
     }
 
@@ -213,7 +214,7 @@ impl RouteArgsBuilder {
     ) -> syn::Result<()> {
         reject_duplicate(self.security.as_ref(), ident, "security")?;
         input.parse::<syn::Token![=]>()?;
-        self.security = Some(input.parse()?);
+        self.security = Some(parse_values(input)?);
         Ok(())
     }
 

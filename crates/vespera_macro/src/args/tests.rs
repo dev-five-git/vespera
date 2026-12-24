@@ -579,6 +579,67 @@ fn empty_route_arguments_use_all_defaults() {
     assert!(route_args.description.is_none());
 }
 
+/// What the arguments `tokens` of a `#[route]` say.
+fn said(tokens: proc_macro2::TokenStream) -> String {
+    use crate::route_impl::{
+        extract_error_status_codes, extract_tag_strings, extract_typed_responses,
+    };
+
+    let args: RouteArgs = syn::parse2(tokens).unwrap();
+    let texts = [
+        &args.path,
+        &args.operation_id,
+        &args.summary,
+        &args.description,
+        &args.request_example,
+        &args.response_example,
+    ];
+    let texts = texts.map(|text| text.as_ref().map(LitStr::value));
+    let lists = (
+        args.error_status
+            .map(|list| extract_error_status_codes(&list).unwrap()),
+        args.responses
+            .map(|list| extract_typed_responses(&list).unwrap()),
+        args.tags.map(|list| extract_tag_strings(&list).unwrap()),
+        args.security
+            .map(|list| crate::security::parse_security_requirements(&list, "").unwrap()),
+    );
+    format!(
+        "{texts:?} {:?} {lists:?} {:?}",
+        args.success_status, args.headers
+    )
+}
+
+/// The arguments of a handler a `macro_rules!` writes are fragments, each in an
+/// invisible group: they say what they say written by hand.
+#[test]
+fn arguments_are_read_out_of_the_fragments_of_a_macro() {
+    use crate::parser::test_support::{in_group, literals_in_groups};
+    use quote::quote;
+
+    let arguments = quote!(
+        get, path = "/a/{id}", status = 201, tags = ["a", "b"], error_status = [400, 404],
+        responses = [(404, NotFound), (409, crate::errors::Conflict)],
+        security = ["bearer", ("oauth2", ["read", "write"]), ["key", ("oauth2", ["read"])], []],
+        headers = [{ name = "X-Key", required = true, description = "k" }, { name = "X-B" }],
+        operation_id = "id", summary = "s", description = "d",
+        request_example = "{}", response_example = "[]"
+    );
+    assert_eq!(
+        said(literals_in_groups(arguments.clone(), false)),
+        said(arguments)
+    );
+
+    // A type, one entry, and a whole list.
+    let written = said(quote!(responses = [(409, crate::errors::Conflict)]));
+    let conflict = in_group(quote!(crate::errors::Conflict));
+    assert_eq!(said(quote!(responses = [(409, #conflict)])), written);
+    let entry = in_group(quote!((409, #conflict)));
+    assert_eq!(said(quote!(responses = [#entry])), written);
+    let list = in_group(quote!([#entry]));
+    assert_eq!(said(quote!(responses = #list)), written);
+}
+
 /// An unknown `#[route]` key names itself and the accepted keys instead of
 /// syn's generic "expected identifier".
 #[rstest]

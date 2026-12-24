@@ -23,6 +23,18 @@ fn feature_disabled_stand_in_keeps_the_item_and_names_the_feature() {
     assert!(out.ends_with("struct S ;"), "{out}");
 }
 
+/// The arguments of a job a `macro_rules!` writes are fragments, in invisible groups.
+#[test]
+fn arguments_are_read_out_of_the_fragments_of_a_macro() {
+    let arguments = quote!("0 0 * * * *", tz = "Asia/Seoul", overlap = "skip");
+    let arguments = crate::parser::test_support::literals_in_groups(arguments, false);
+    let arguments: CronArgs = syn::parse2(arguments).unwrap();
+    assert_eq!(arguments.expression.value(), "0 0 * * * *");
+    let options = arguments.options();
+    assert_eq!(options.timezone.as_deref(), Some("Asia/Seoul"));
+    assert!(options.skip_overlap);
+}
+
 // ========== Tests for validate_cron_fn ==========
 
 #[test]

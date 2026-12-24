@@ -134,33 +134,34 @@ maps! {
 
 /// Whether a name matches `names`, as a validator reads it.
 fn matcher(names: &Value) -> impl Fn(&str) -> bool {
-    let listed = if let Some(reference) = names.get("$ref") {
+    let reference = names.get("$ref").map(|reference| {
         assert_eq!(reference, "#/components/schemas/Color");
-        Some(json!(["dark-red", "g"]))
-    } else {
+        json!(["dark-red", "g"])
+    });
+    let listed = reference.or_else(|| {
         assert_eq!(names["type"], "string", "{names}");
         names.get("enum").cloned()
-    };
+    });
     let pattern = regex::Regex::new(&pattern_of(names)).unwrap();
-    move |name| match &listed {
-        Some(listed) => listed.as_array().unwrap().contains(&json!(name)),
-        None => pattern.is_match(name),
+    move |name| {
+        let is_listed = |listed: &Value| listed.as_array().unwrap().contains(&json!(name));
+        listed
+            .as_ref()
+            .map_or_else(|| pattern.is_match(name), is_listed)
     }
 }
 
 /// The `pattern` of `names`, or one for its `format`; any text without both.
 fn pattern_of(names: &Value) -> String {
-    let pattern = match names.get("format") {
+    let pattern = match names["format"].as_str() {
         None => names["pattern"].as_str().unwrap_or_default(),
-        Some(format) => match format.as_str().unwrap() {
-            "char" => "^(?s:.)$",
-            "uuid" => "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
-            "date" => r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$",
-            "date-time" => r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$",
-            "ipv4" => r"^(25[0-5]|(2[0-4]|1\d|[1-9]|)\d)(\.(25[0-5]|(2[0-4]|1\d|[1-9]|)\d)){3}$",
-            "ipv6" => r"^[0-9a-f:]*:[0-9a-f:]*(\d+(\.\d+){3})?$",
-            other => panic!("an unexpected format: {other}"),
-        },
+        Some("char") => "^(?s:.)$",
+        Some("uuid") => "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+        Some("date") => r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$",
+        Some("date-time") => r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$",
+        Some("ipv4") => r"^(25[0-5]|(2[0-4]|1\d|[1-9]|)\d)(\.(25[0-5]|(2[0-4]|1\d|[1-9]|)\d)){3}$",
+        Some("ipv6") => r"^[0-9a-f:]*:[0-9a-f:]*(\d+(\.\d+){3})?$",
+        Some(other) => panic!("an unexpected format: {other}"),
     };
     pattern.to_string()
 }
