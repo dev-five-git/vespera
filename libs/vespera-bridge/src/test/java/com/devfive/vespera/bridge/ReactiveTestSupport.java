@@ -11,7 +11,13 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.publisher.MonoSink;
 import reactor.core.scheduler.Schedulers;
+import reactor.util.context.Context;
 
 /** Fake native transport + wire helpers for the WebFlux proxy tests. */
 final class ReactiveTestSupport {
@@ -196,6 +202,39 @@ final class ReactiveTestSupport {
         result.getResponseBody().toIterable().forEach(chunk -> body.write(chunk, 0, chunk.length));
         return new Result(result.getStatus().value(), result.getResponseHeaders(),
                 body.toString(StandardCharsets.UTF_8));
+    }
+
+    /** The body as the proxy collects it, still owning its buffers; cancelling the Mono cancels the read. */
+    static Mono<ReactiveRequestBody> collect(Flux<DataBuffer> body, long declared, long cap, long frameBound) {
+        return Mono.create(sink -> {
+            ReactiveRequestBody reading = new ReactiveRequestBody(reader(sink), declared, cap, frameBound);
+            sink.onCancel(reading::cancel);
+            body.subscribe(reading);
+        });
+    }
+
+    private static ReactiveRequestBody.Reader reader(MonoSink<ReactiveRequestBody> sink) {
+        return new ReactiveRequestBody.Reader() {
+            @Override
+            public void bodyRead(ReactiveRequestBody body) {
+                sink.success(body);
+            }
+
+            @Override
+            public void bodyFailed(Throwable failure) {
+                sink.error(failure);
+            }
+
+            @Override
+            public Context currentContext() {
+                return Context.of(sink.contextView());
+            }
+        };
+    }
+
+    /** {@link #collect} as bytes (the buffers released). */
+    static Mono<byte[]> readBody(ServerHttpRequest request, long declared, long cap, long frameBound) {
+        return collect(request.getBody(), declared, cap, frameBound).map(ReactiveRequestBody::toBytes);
     }
 
     static JsonNode header(byte[] wire) {

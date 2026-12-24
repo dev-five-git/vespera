@@ -17,7 +17,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 /**
  * Keeps the content-addressed extraction cache of {@link VesperaNativeLoader}
@@ -64,8 +63,8 @@ final class NativeCacheSweep {
     /** How long a claim waits for a running sweep before going on without the gate. */
     static final long GATE_WAIT_MILLIS = 2_000;
 
-    private static final Pattern CACHE_DIR =
-            Pattern.compile("vespera-native-[0-9a-f]{" + VesperaNativeLoader.DIGEST_PREFIX_HEX + "}");
+    /** Name of a cache directory up to the {@link VesperaNativeLoader#DIGEST_PREFIX_HEX} digits of the digest. */
+    static final String DIR_PREFIX = "vespera-native-";
 
     /** System property prefix (+ the directory) under which every class loader's copy records a held directory. */
     static final String JVM_HELD_PREFIX = "vespera.native.inUse.";
@@ -186,7 +185,7 @@ final class NativeCacheSweep {
             }
         }
         try {
-            return System.getProperty(JVM_HELD_PREFIX + dir) != null;
+            return System.getProperty(JVM_HELD_PREFIX.concat(dir.toString())) != null;
         } catch (RuntimeException denied) {
             return false;
         }
@@ -204,11 +203,12 @@ final class NativeCacheSweep {
     }
 
     private static void jvmWide(Path dir, boolean held) {
+        String property = JVM_HELD_PREFIX.concat(dir.toString());
         try {
             if (held) {
-                System.setProperty(JVM_HELD_PREFIX + dir, "true");
+                System.setProperty(property, "true");
             } else {
-                System.clearProperty(JVM_HELD_PREFIX + dir);
+                System.clearProperty(property);
             }
         } catch (RuntimeException denied) {
             // This class loader's HELD still knows.
@@ -330,12 +330,11 @@ final class NativeCacheSweep {
             if (exclusive == null) {
                 return 0;
             }
-            List<Path> candidates = new ArrayList<>();
-            try (DirectoryStream<Path> listing = Files.newDirectoryStream(base,
-                    entry -> CACHE_DIR.matcher(entry.getFileName().toString()).matches())) {
-                listing.forEach(candidates::add);
-            }
+            List<Path> candidates = entriesOf(base);
             for (Path dir : candidates) {
+                if (!isCacheDirName(dir.getFileName().toString())) {
+                    continue;
+                }
                 try {
                     if (removeIfUnused(dir, nowMillis, me, unusedMillis)) {
                         removed++;
@@ -350,6 +349,16 @@ final class NativeCacheSweep {
             closeQuietly(gate);
         }
         return removed;
+    }
+
+    static boolean isCacheDirName(String name) {
+        boolean hex = name.startsWith(DIR_PREFIX)
+                && name.length() == DIR_PREFIX.length() + VesperaNativeLoader.DIGEST_PREFIX_HEX;
+        for (int i = DIR_PREFIX.length(); hex && i < name.length(); i++) {
+            char c = name.charAt(i);
+            hex = c >= '0' && c <= '9' || c >= 'a' && c <= 'f';
+        }
+        return hex;
     }
 
     /** One cache directory, under the exclusive gate. */
@@ -391,32 +400,43 @@ final class NativeCacheSweep {
 
     /**
      * Whether {@code dir} is a real directory {@code me} owns that holds only
-     * regular files {@code me} owns, none of them (nor the directory) modified
-     * within {@code unusedMillis}.
+     * regular files {@code me} owns ({@link CurrentUser#owns}), none of them (nor
+     * the directory) modified within {@code unusedMillis}. The age is looked at
+     * first: it spares a directory still in use the lookup of every owner.
      */
     private static boolean unused(Path dir, long nowMillis, UserPrincipal me, long unusedMillis)
             throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (attrs.isSymbolicLink() || attrs.isOther() || !attrs.isDirectory()
-                || !me.equals(Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))) {
+                || nowMillis - attrs.lastModifiedTime().toMillis() < unusedMillis) {
             return false;
         }
-        long lastUsed = attrs.lastModifiedTime().toMillis();
-        for (Path file : entriesOf(dir)) {
+        List<Path> files = entriesOf(dir);
+        for (Path file : files) {
             BasicFileAttributes fileAttrs =
                     Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (!fileAttrs.isRegularFile() || !me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
+            if (!fileAttrs.isRegularFile()
+                    || nowMillis - fileAttrs.lastModifiedTime().toMillis() < unusedMillis) {
                 return false;
             }
-            lastUsed = Math.max(lastUsed, fileAttrs.lastModifiedTime().toMillis());
         }
-        return nowMillis - lastUsed >= unusedMillis;
+        if (!CurrentUser.owns(me, Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))) {
+            return false;
+        }
+        for (Path file : files) {
+            if (!CurrentUser.owns(me, Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static List<Path> entriesOf(Path dir) throws IOException {
         List<Path> entries = new ArrayList<>();
         try (DirectoryStream<Path> listing = Files.newDirectoryStream(dir)) {
-            listing.forEach(entries::add);
+            for (Path entry : listing) {
+                entries.add(entry);
+            }
         } catch (DirectoryIteratorException failed) {
             throw failed.getCause();
         }

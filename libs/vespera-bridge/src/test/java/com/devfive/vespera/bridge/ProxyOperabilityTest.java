@@ -119,6 +119,53 @@ class ProxyOperabilityTest {
         assertEquals("bad id", plain.get("x-request-id"));
     }
 
+    /**
+     * HTTP/2 names the target host in {@code :authority}, which a servlet container only
+     * shows as server name and port: whoever passes the request on has to write the
+     * {@code Host} header itself (RFC 9113 8.3.1). Without one axum's {@code Host}
+     * extractor refused every request that came over HTTP/2.
+     */
+    @Test
+    void anHttp2RequestReachesRustWithTheHostItNames() {
+        for (String[] target : new String[][] {
+            {"https", "443", "api.example.com", "api.example.com"},
+            {"https", "8443", "api.example.com", "api.example.com:8443"},
+            {"https", "80", "api.example.com", "api.example.com:80"},
+            {"http", "80", "api.example.com", "api.example.com"},
+            {"http", "8080", "localhost", "localhost:8080"},
+            {"http", "8080", "[::1]", "[::1]:8080"},
+            {"http", "80", "::1", "[::1]"},
+            {"https", "-1", "api.example.com", "api.example.com"}}) {
+            MockHttpServletRequest request = new MockHttpServletRequest("GET", "/users");
+            request.setProtocol("HTTP/2.0");
+            request.setScheme(target[0]);
+            request.setServerPort(Integer.parseInt(target[1]));
+            request.setServerName(target[2]);
+            request.addHeader("accept", "text/plain");
+            assertEquals(Map.of("accept", "text/plain", "host", target[3]),
+                    collect(VesperaProxyController.requestHeaders(request, null, null)));
+
+            // The client's own header (an h2c upgrade request has one) is not touched.
+            request.addHeader("Host", "own.example");
+            assertEquals(Map.of("accept", "text/plain", "host", "own.example"),
+                    collect(VesperaProxyController.requestHeaders(request, null, null)));
+        }
+        MockHttpServletRequest nameless = new MockHttpServletRequest("GET", "/users");
+        nameless.setProtocol("HTTP/2.0");
+        nameless.setServerName("");
+        assertEquals(Map.of(), collect(VesperaProxyController.requestHeaders(nameless, null, null)));
+    }
+
+    /** HTTP/1.0 may leave the header out: nothing is made up for it. */
+    @Test
+    void anHttp1RequestWithoutAHostStaysWithoutOne() {
+        for (String protocol : new String[] {"HTTP/1.0", "HTTP/1.1", null}) {
+            MockHttpServletRequest request = new MockHttpServletRequest("GET", "/users");
+            request.setProtocol(protocol);
+            assertEquals(Map.of(), collect(VesperaProxyController.requestHeaders(request, null, null)));
+        }
+    }
+
     /** The WebFlux twin: a client address with no usable port is omitted, never ":0". */
     @Test
     void reactiveConnectionFactsOmitAnUnknownPortToo() throws Exception {

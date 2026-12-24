@@ -1,6 +1,8 @@
 package com.devfive.vespera.bridge;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,11 +16,40 @@ import java.util.Map;
 final class WireHeaderDecoder {
     private WireHeaderDecoder() {}
 
+    /** An unflagged header end ({@code ,"metadata":{"version":"..."}}}) and the map it decodes to. */
+    private record Ending(byte[] bytes, Map<String, String> metadata) {}
+
+    /** Longest ending kept in {@link #lastEnding}. */
+    private static final int ENDING_MAX = 64;
+    /**
+     * The ending decoded last. One native library puts the same version into
+     * every response, so its map is built once. Racy by design: the record is
+     * immutable, and any thread's is right for the bytes it holds.
+     */
+    private static Ending lastEnding;
+
     static WireHeaderReader.Decoded decodeRoot(WireHeaderReader r) {
         WireHeaderReader.Decoded out = new WireHeaderReader.Decoded();
-        r.requireObjectStart();
-        r.beginObject();
         int seen = 0;
+        int endingAt = -1;
+        int status = r.openHeaders();
+        if (status != 0) {
+            out.status = status;
+            seen = WireHeaderReader.SEEN_BY_OPEN_HEADERS;
+            out.headers = readHeaders(r);
+            Ending known = lastEnding;
+            if (known != null && r.end - r.pos == known.bytes.length
+                    && WireWords.holds(r.array, r.pos, known.bytes)) {
+                out.metadata = known.metadata;
+                return out;
+            }
+            if (r.end - r.pos <= ENDING_MAX && WireWords.closesUnflagged(r.array, r.pos, r.end)) {
+                endingAt = r.pos;
+            }
+        } else {
+            r.requireObjectStart();
+            r.beginObject();
+        }
         int key;
         while ((key = r.nextRootKey()) != WireHeaderReader.KEY_END) {
             seen = r.rejectDuplicateRootKey(seen, key);
@@ -27,24 +58,7 @@ final class WireHeaderDecoder {
                 case WireHeaderReader.KEY_HEADERS -> {
                     if (r.isObjectStart()) {
                         r.beginObject();
-                        String k;
-                        while ((k = r.nextKeyCanonical()) != null) {
-                            if (out.headers == null) {
-                                // Pre-size for a typical response header
-                                // count (content-type, content-length, …).
-                                out.headers = new LinkedHashMap<>(8);
-                            }
-                            if (r.isArrayStart()) {
-                                r.beginArray();
-                                List<String> list = new ArrayList<>();
-                                while (r.hasNextElement()) {
-                                    list.add(r.readString());
-                                }
-                                out.headers.put(k, list);
-                            } else {
-                                out.headers.put(k, r.readString());
-                            }
-                        }
+                        out.headers = readHeaders(r);
                     } else {
                         r.skipValue();
                     }
@@ -60,7 +74,7 @@ final class WireHeaderDecoder {
                 case WireHeaderReader.KEY_VALIDATION -> {
                     if (r.isArrayStart()) {
                         r.beginArray();
-                        out.validationErrors = new ArrayList<>();
+                        out.validationErrors = new ArrayList<>(4);
                         while (r.hasNextElement()) {
                             if (!r.isObjectStart()) {
                                 // Fixed schema is an array of objects; a
@@ -71,12 +85,12 @@ final class WireHeaderDecoder {
                                 continue;
                             }
                             r.beginObject();
-                            Map<String, Object> entry = new LinkedHashMap<>(4);
+                            Map<String, Object> entry = new WireMembers();
                             String k;
                             while ((k = r.nextKeyCanonical()) != null) {
-                                entry.put(k, r.readPrimitiveValue());
+                                entry = WireMembers.add(entry, k, r.readPrimitiveValue());
                             }
-                            out.validationErrors.add(entry);
+                            out.validationErrors.add(Collections.unmodifiableMap(entry));
                         }
                     } else {
                         r.skipValue();
@@ -88,7 +102,31 @@ final class WireHeaderDecoder {
             }
         }
         r.requireFullyConsumed();
+        if (endingAt >= 0) {
+            lastEnding = new Ending(Arrays.copyOfRange(r.array, endingAt, r.end), out.metadata);
+        }
         return out;
+    }
+
+    /** The members of the entered {@code headers} object, {@code null} when it has none. */
+    private static Map<String, Object> readHeaders(WireHeaderReader r) {
+        Map<String, Object> headers = null;
+        String k;
+        while ((k = r.nextKeyCanonical()) != null) {
+            Object value;
+            if (r.isArrayStart()) {
+                r.beginArray();
+                List<String> list = new ArrayList<>(4);
+                while (r.hasNextElement()) {
+                    list.add(r.readString());
+                }
+                value = Collections.unmodifiableList(list);
+            } else {
+                value = r.readString();
+            }
+            headers = WireMembers.add(headers == null ? new WireMembers() : headers, k, value);
+        }
+        return headers;
     }
 
     /**

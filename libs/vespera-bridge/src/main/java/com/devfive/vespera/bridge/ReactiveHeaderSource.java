@@ -5,9 +5,12 @@ import org.springframework.http.server.reactive.ServerHttpRequest;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.util.HashSet;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 
@@ -20,139 +23,270 @@ import java.util.function.BiConsumer;
  * plus the client's {@code remote_addr} / {@code scheme} and the trusted
  * principal. Servlet-free.
  *
+ * <p>The header lines are read once, when the source is created: on
+ * reactor-netty straight from the received entries
+ * ({@link ReactorNettyRequest}: one iterator), otherwise through
+ * {@code HttpHeaders.forEach} (this object is the visitor).
+ *
  * <p>Package-private: an internal collaborator of the reactive proxy.
  */
-final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
-    private final HttpHeaders headers;
+final class ReactiveHeaderSource implements VesperaBridge.HeaderSource, BiConsumer<String, List<String>> {
+    private static final String CONTENT_LENGTH = "content-length";
+
+    private final ServerHttpRequest request;
     private final String excludedHeader;
     private final String requestIdHeader;
     private final String requestId;
-    private final String remoteAddr;
-    private final String scheme;
-    private final VesperaPrincipal principal;
+    private VesperaPrincipal principal;
     /** Replacement {@code content-length} (a rebuilt form body), or {@code null}. */
-    private final String contentLength;
+    private String contentLength;
 
-    ReactiveHeaderSource(ServerHttpRequest request, String excludedHeader,
-            String requestIdHeader, String requestId, VesperaPrincipal principal) {
-        this(request, excludedHeader, requestIdHeader, requestId, principal, null);
-    }
+    /**
+     * The fields to forward in the order they were first seen, two slots each:
+     * the lower-case name and its value ({@link String}; a
+     * {@link StringBuilder} joining the values of a repeated name).
+     */
+    private Object[] fields;
+    /** Slots of {@link #fields} in use. */
+    private int used;
+    /**
+     * One bit per name in {@link #fields}, picked by its hash: a name whose
+     * bit is clear is new, so the common request compares no two names.
+     */
+    private long seen;
+    /** Where each name is in {@link #fields}, past {@link #DUPLICATE_SCAN_LIMIT} names only. */
+    private Map<String, Integer> index;
+    /** Names the {@code Connection} lines nominate (hop-by-hop for this request), or {@code null}. */
+    private Set<String> connectionTokens;
 
     /**
      * @param excludedHeader  lower-case header to drop (the app selector), or {@code null}
      * @param requestIdHeader lower-case request-id header, or {@code null} when disabled
      * @param requestId       id forwarded under {@code requestIdHeader} (replacing the client's)
-     * @param principal       trusted principal, or {@code null}
-     * @param contentLength   replacement {@code content-length} value, or {@code null}
      */
     ReactiveHeaderSource(ServerHttpRequest request, String excludedHeader,
-            String requestIdHeader, String requestId, VesperaPrincipal principal, String contentLength) {
-        this.contentLength = contentLength;
-        this.headers = request.getHeaders();
+            String requestIdHeader, String requestId) {
+        this.request = request;
         this.excludedHeader = excludedHeader;
         this.requestIdHeader = requestId == null ? null : requestIdHeader;
         this.requestId = requestId;
-        this.remoteAddr = remoteAddr(request.getRemoteAddress());
-        this.scheme = scheme(request);
-        this.principal = principal;
+        Object netty = ReactorNettyRequest.headers(request);
+        if (netty != null) {
+            fields = new Object[2 * ReactorNettyRequest.size(netty)];
+            Iterator<Map.Entry<CharSequence, CharSequence>> lines = ReactorNettyRequest.entries(netty);
+            while (lines.hasNext()) {
+                Map.Entry<CharSequence, CharSequence> line = lines.next();
+                line(line.getKey(), line.getValue());
+            }
+        } else {
+            fields = new Object[2 * TYPICAL_NAMES];
+            request.getHeaders().forEach(this);
+        }
+    }
+
+    /**
+     * What the body read decides: the trusted principal and a replacement
+     * {@code content-length} value ({@code null}: none, the client's own).
+     */
+    ReactiveHeaderSource with(VesperaPrincipal resolved, String replacedContentLength) {
+        principal = resolved;
+        contentLength = replacedContentLength;
+        return this;
     }
 
     @Override
     public void writeTo(VesperaBridge.HeaderSink sink) {
-        headers.forEach(new Emitter(sink, connectionTokens(headers)));
+        Object[] all = fields;
+        for (int i = 0; i < used; i += 2) {
+            String name = (String) all[i];
+            if (!HeaderPolicy.isConnectionNominatedHeader(name, connectionTokens)) {
+                sink.put(name, contentLength != null && name.equals(CONTENT_LENGTH)
+                        ? contentLength : all[i + 1].toString());
+            }
+        }
         if (requestIdHeader != null) {
             sink.put(requestIdHeader, requestId);
         }
     }
 
-    /** Up to this many forwarded names, a repeated name is found by a linear scan (no set). */
-    static final int DUPLICATE_SCAN_LIMIT = HeaderPolicy.DUPLICATE_SCAN_LIMIT;
+    /**
+     * What the client sent for the lower-case {@code name}: {@code null} when
+     * absent (or never forwarded), the {@link String} of its only line, else
+     * the joined lines (not a {@link String}).
+     */
+    Object received(String name) {
+        int at = indexOf(name);
+        return at < 0 ? null : fields[at + 1];
+    }
+
+    /** Up to this many forwarded names, a repeated name is found by a linear scan (no map). */
+    static final int DUPLICATE_SCAN_LIMIT = 64;
+
+    /** Names there is room for before {@link #fields} grows, when their number is not known up front. */
+    private static final int TYPICAL_NAMES = 16;
+
+    /** One received field line (reactor-netty). */
+    private void line(CharSequence rawName, CharSequence rawValue) {
+        HeaderName name = HeaderName.of(rawName);
+        String value = rawValue == null ? "" : rawValue.toString();
+        if (name.hopByHop) {
+            if (name.connection) {
+                connectionTokens = HeaderPolicy.addConnectionTokens(connectionTokens, value);
+            }
+            return;
+        }
+        String lower = name.lower;
+        if (replaced(lower)) {
+            return;
+        }
+        int at = indexOf(lower);
+        if (at < 0) {
+            add(lower, value);
+            return;
+        }
+        Object earlier = fields[at + 1];
+        StringBuilder joined = earlier instanceof StringBuilder builder
+                ? builder : new StringBuilder((String) earlier);
+        fields[at + 1] = joined.append(separator(lower)).append(value);
+    }
 
     /**
-     * The per-request {@code forEach} visitor: filters, de-duplicates and
-     * forwards. A multi-map adapter (e.g. Netty's) may list one name in several
-     * spellings, each mapping to ALL values: the name is forwarded once. The
-     * forwarded lower-case names are remembered in a small array scanned
-     * linearly (an identity hit first: canonical names are shared constants),
-     * and in a set only past {@link #DUPLICATE_SCAN_LIMIT} names.
+     * One name with all its values ({@code HttpHeaders.forEach}). A multi-map
+     * adapter (e.g. Netty's) may list one name in several spellings, each
+     * mapping to ALL values: the name is taken once.
      */
-    private final class Emitter implements BiConsumer<String, List<String>> {
-        private final VesperaBridge.HeaderSink sink;
-        private final Set<String> connectionTokens;
-        private String[] forwarded;
-        private int count;
-        private Set<String> overflow;
+    @Override
+    public void accept(String rawName, List<String> values) {
+        HeaderName name = HeaderName.of(rawName);
+        if (name.hopByHop) {
+            if (name.connection && values != null) {
+                for (String value : values) {
+                    if (value != null) {
+                        connectionTokens = HeaderPolicy.addConnectionTokens(connectionTokens, value);
+                    }
+                }
+            }
+            return;
+        }
+        String lower = name.lower;
+        if (!replaced(lower) && indexOf(lower) < 0) {
+            add(lower, joined(lower, values));
+        }
+    }
 
-        Emitter(VesperaBridge.HeaderSink sink, Set<String> connectionTokens) {
-            this.sink = sink;
-            this.connectionTokens = connectionTokens;
+    /** Whether the client's value never reaches Rust: the app selector, the request id. */
+    private boolean replaced(String lower) {
+        return lower.equals(excludedHeader) || lower.equals(requestIdHeader);
+    }
+
+    /** The slot of {@code lower} in {@link #fields}, or {@code -1}. */
+    private int indexOf(String lower) {
+        if ((seen & 1L << lower.hashCode()) == 0) {
+            return -1;
+        }
+        if (index != null) {
+            Integer at = index.get(lower);
+            return at == null ? -1 : at;
+        }
+        Object[] all = fields;
+        for (int i = 0; i < used; i += 2) {
+            Object other = all[i];
+            // Mostly the same String (HeaderName remembers them).
+            if (other == lower || other.equals(lower)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void add(String lower, Object value) {
+        int at = used;
+        if (at == 2 * DUPLICATE_SCAN_LIMIT) {
+            index = new HashMap<>(4 * DUPLICATE_SCAN_LIMIT);
+            for (int i = 0; i < at; i += 2) {
+                index.put((String) fields[i], i);
+            }
+        }
+        if (index != null) {
+            index.put(lower, at);
+        }
+        if (at == fields.length) {
+            fields = Arrays.copyOf(fields, Math.max(2 * TYPICAL_NAMES, 2 * at));
+        }
+        fields[at] = lower;
+        fields[at + 1] = value;
+        used = at + 2;
+        seen |= 1L << lower.hashCode();
+    }
+
+    /**
+     * What the forwarding needs to know about one header name. The names of
+     * past requests are remembered: Netty parses every name into a new
+     * object, whose {@code toString()} (and its lower-case copy) would
+     * otherwise be made for each header of each request.
+     */
+    private record HeaderName(String lower, boolean hopByHop, boolean connection) {
+        /**
+         * Direct-mapped, one name per slot (a newer name replaces the older
+         * one) of at most {@link #MAX_LENGTH} characters: bounded whatever
+         * names clients send, lock-free. Entries are immutable, so the
+         * unsynchronised reads and writes are safe (a lost write only costs
+         * one more lookup).
+         */
+        private static final HeaderName[] REMEMBERED = new HeaderName[1 << SLOT_BITS];
+
+        static HeaderName of(CharSequence name) {
+            // Cached by the String or Netty's AsciiString; any hash will do, equal names of
+            // different types or spellings may just take two slots.
+            int slot = (name.hashCode() * 0x9E3779B9) >>> (Integer.SIZE - SLOT_BITS);
+            HeaderName remembered = REMEMBERED[slot];
+            if (remembered != null && isLowerCaseOf(remembered.lower, name)) {
+                return remembered;
+            }
+            String text = name.toString();
+            String known = HeaderPolicy.knownLowerHeaderName(text);
+            String lower = known != null ? known : text.toLowerCase(Locale.ROOT);
+            HeaderName fresh = new HeaderName(
+                    lower, HeaderPolicy.isHopByHopResponseHeader(lower), lower.equals("connection"));
+            if (lower.length() <= MAX_LENGTH) {
+                REMEMBERED[slot] = fresh;
+            }
+            return fresh;
         }
 
-        @Override
-        public void accept(String name, List<String> values) {
-            String known = HeaderPolicy.knownLowerHeaderName(name);
-            String lower = known != null ? known : name.toLowerCase(Locale.ROOT);
-            if (HeaderPolicy.isHopByHopResponseHeader(lower)
-                    || HeaderPolicy.isConnectionNominatedHeader(lower, connectionTokens)
-                    || lower.equals(excludedHeader)
-                    || lower.equals(requestIdHeader)
-                    || !firstSighting(lower)) {
-                return;
+        /** Whether {@code name} is {@code lower} but for the case of ASCII letters. */
+        private static boolean isLowerCaseOf(String lower, CharSequence name) {
+            int length = name.length();
+            if (length != lower.length()) {
+                return false;
             }
-            sink.put(lower, contentLength != null && lower.equals("content-length")
-                    ? contentLength : join(lower, values));
-        }
-
-        /** Records {@code lower}; {@code false} when it was already forwarded. */
-        private boolean firstSighting(String lower) {
-            if (overflow != null) {
-                return overflow.add(lower);
-            }
-            String[] seen = forwarded;
-            for (int i = 0; i < count; i++) {
-                String other = seen[i];
-                if (other == lower || other.equals(lower)) {
+            for (int i = 0; i < length; i++) {
+                char c = name.charAt(i);
+                char l = lower.charAt(i);
+                if (c != l && (c < 'A' || c > 'Z' || c + ('a' - 'A') != l)) {
                     return false;
                 }
             }
-            if (count == DUPLICATE_SCAN_LIMIT) {
-                overflow = new HashSet<>(4 * DUPLICATE_SCAN_LIMIT);
-                for (int i = 0; i < count; i++) {
-                    overflow.add(seen[i]);
-                }
-                forwarded = null;
-                return overflow.add(lower);
-            }
-            if (seen == null) {
-                seen = forwarded = new String[DUPLICATE_SCAN_LIMIT];
-            }
-            seen[count++] = lower;
             return true;
         }
     }
 
-    /**
-     * The tokens of every {@code Connection} field line, read raw (as
-     * {@code HttpHeaders.get("connection")} returns them, every spelling of the
-     * name) and fed to the same {@link HeaderPolicy#addConnectionTokens}
-     * tokenizer as before — the token set a full {@code forEach} collected, by
-     * construction — without a second walk over every header. A request without
-     * {@code Connection} costs one allocation-free lookup.
-     */
-    static Set<String> connectionTokens(HttpHeaders headers) {
-        Set<String> tokens = null;
-        List<String> lines = ReactiveHeaderLines.get(headers, "connection");
-        for (int i = 0, n = lines.size(); i < n; i++) {
-            String value = lines.get(i);
-            if (value != null) {
-                tokens = HeaderPolicy.addConnectionTokens(tokens, value);
-            }
-        }
-        return tokens;
-    }
+    /** {@code 1 << SLOT_BITS} names are remembered ({@link HeaderName}). */
+    static final int SLOT_BITS = 8;
+    /** Longest name remembered. */
+    static final int MAX_LENGTH = 64;
 
     /** Joins repeated values per RFC 9110 ({@code "; "} for {@code cookie}, RFC 6265). */
     static String join(String lowerName, List<String> values) {
+        return joined(lowerName, values).toString();
+    }
+
+    private static String separator(String lowerName) {
+        return lowerName.equals("cookie") ? "; " : ", ";
+    }
+
+    /** {@link #join}, as {@link #received} tells it: a {@link String} for at most one value. */
+    private static Object joined(String lowerName, List<String> values) {
         if (values == null || values.isEmpty()) {
             return "";
         }
@@ -160,7 +294,7 @@ final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
             String only = values.get(0);
             return only == null ? "" : only;
         }
-        String separator = lowerName.equals("cookie") ? "; " : ", ";
+        String separator = separator(lowerName);
         // Separator before every value after the first, even when the leading
         // values are empty (HeaderPolicy.joinHeaderValues does the same).
         StringBuilder sb = new StringBuilder();
@@ -172,17 +306,17 @@ final class ReactiveHeaderSource implements VesperaBridge.HeaderSource {
             first = false;
             sb.append(value == null ? "" : value);
         }
-        return sb.toString();
+        return sb;
     }
 
     @Override
     public String remoteAddr() {
-        return remoteAddr;
+        return remoteAddr(request.getRemoteAddress());
     }
 
     @Override
     public String scheme() {
-        return scheme;
+        return scheme(request);
     }
 
     @Override

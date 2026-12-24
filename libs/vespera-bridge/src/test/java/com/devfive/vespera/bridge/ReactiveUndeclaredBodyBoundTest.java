@@ -20,7 +20,7 @@ class ReactiveUndeclaredBodyBoundTest {
 
     @Test
     void aBodyWithinTheFrameBoundIsAggregatedWhole() {
-        byte[] body = ReactiveRequestBody.readBody(
+        byte[] body = ReactiveTestSupport.readBody(
                         MockServerHttpRequest.post("/x").body("1234"), -1, 100, 4)
                 .block();
 
@@ -31,7 +31,7 @@ class ReactiveUndeclaredBodyBoundTest {
     void anUndeclaredBodyLongerThanTheFrameBoundIsRefusedUnderALargerCap() {
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> ReactiveRequestBody.readBody(
+                () -> ReactiveTestSupport.readBody(
                                 MockServerHttpRequest.post("/x").body("12345"), -1, 100, 4)
                         .block());
 
@@ -45,7 +45,7 @@ class ReactiveUndeclaredBodyBoundTest {
         // read is clamped to the frame bound, so the body is refused at the bound.
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> ReactiveRequestBody.readBody(
+                () -> ReactiveTestSupport.readBody(
                                 MockServerHttpRequest.post("/x").body("12345"), 5, 100, 4)
                         .block());
 
@@ -57,7 +57,7 @@ class ReactiveUndeclaredBodyBoundTest {
     void aCapBelowTheFrameBoundStillNamesTheCap() {
         ResponseStatusException e = assertThrows(
                 ResponseStatusException.class,
-                () -> ReactiveRequestBody.readBody(
+                () -> ReactiveTestSupport.readBody(
                                 MockServerHttpRequest.post("/x").body("12345"), -1, 4, 100)
                         .block());
 

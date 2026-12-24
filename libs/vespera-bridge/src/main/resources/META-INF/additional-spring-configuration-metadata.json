@@ -63,7 +63,7 @@
       "values": [
         {
           "value": "smart",
-          "description": "Default since 0.2.0: response-only STREAMING for Accept text/event-stream, application/x-ndjson or application/stream+json; DIRECT for small or bodyless safe requests and, since 0.9.2, small unsafe requests (SYNC for those on a virtual thread); bidirectional streaming for everything else."
+          "description": "Default since 0.2.0: response-only STREAMING for Accept text/event-stream, application/x-ndjson or application/stream+json; DIRECT for small or bodyless safe requests and, since 0.10.0, small unsafe requests (SYNC for those on a virtual thread); bidirectional streaming for everything else."
         },
         {
           "value": "bidirectional-streaming",

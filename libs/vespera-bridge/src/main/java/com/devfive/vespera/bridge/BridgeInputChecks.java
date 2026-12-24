@@ -1,7 +1,6 @@
 package com.devfive.vespera.bridge;
 
 import java.nio.ByteBuffer;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -11,22 +10,13 @@ import java.util.Objects;
  * <p>Every check runs on the Java side <em>before</em> anything is encoded
  * or crosses JNI, so a bad argument surfaces as a plain
  * {@link NullPointerException} / {@link IllegalArgumentException} instead
- * of a malformed wire request or a native fault.
+ * of a malformed wire request or a native fault. Null header keys and values
+ * are the encoder's to reject ({@link VesperaWireCodec#fillHeaderJson}), which
+ * visits them anyway, before anything is dispatched.
  */
 final class BridgeInputChecks {
 
     private BridgeInputChecks() {}
-
-    /** {@link #requireRequest(String, String)} plus non-null header keys and values. */
-    static void requireRequest(String method, String path, Map<String, String> headers) {
-        requireRequest(method, path);
-        if (headers != null) {
-            for (Map.Entry<String, String> header : headers.entrySet()) {
-                Objects.requireNonNull(header.getKey(), "header key");
-                Objects.requireNonNull(header.getValue(), "header value");
-            }
-        }
-    }
 
     /** Non-null method and path; the path must not carry a query string. */
     static void requireRequest(String method, String path) {

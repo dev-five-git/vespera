@@ -8,7 +8,7 @@ import jakarta.servlet.http.HttpServletRequest;
  *
  * <p>The autoconfigured default since vespera-bridge 0.2.0 is
  * {@link SmartDispatchModeResolver}: small bounded requests, safe and
- * (since 0.9.2) unsafe, take {@link DispatchMode#DIRECT} (~2.2 µs) on a
+ * (since 0.10.0) unsafe, take {@link DispatchMode#DIRECT} (~2.2 µs) on a
  * platform thread (on a virtual thread: {@link DispatchMode#STREAMING} for
  * safe, {@link DispatchMode#SYNC} ~3.2 µs for unsafe ones),
  * everything else falls back to

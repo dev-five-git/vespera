@@ -1,21 +1,13 @@
 package com.devfive.vespera.bridge;
 
-import org.reactivestreams.Publisher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.slf4j.MDC;
-import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.core.io.buffer.DataBufferLimitException;
-import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.HttpStatusCode;
 import org.springframework.http.server.reactive.ServerHttpRequest;
-import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebHandler;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
@@ -65,10 +57,9 @@ import java.util.function.Consumer;
  * by the native response-streaming symbol
  * ({@link VesperaBridge#dispatchStreamingWithHeader}) on a dedicated, bounded
  * {@link VesperaStreamingExecutor} (never Reactor's shared
- * {@code boundedElastic}), bridged with backpressure through
- * {@link DataBufferUtils#outputStreamPublisher}: each stream occupies one
+ * {@code boundedElastic}), bridged with backpressure: each stream occupies one
  * streaming thread while it runs, and a client disconnect stops the Rust
- * stream at its next write. When every streaming thread is busy and the
+ * stream at its next write or pause. When every streaming thread is busy and the
  * streaming queue is full ({@code vespera.bridge.reactive-streaming.*}), the
  * request is answered {@code 503} before anything is committed.
  *
@@ -84,7 +75,7 @@ import java.util.function.Consumer;
  * executor is saturated such a request falls back to the buffered path
  * instead of {@code 503}. Like every streamed response (and the servlet
  * proxy's SYNC / DIRECT modes) it is not cancelled while the Rust handler is
- * still working on the header; a disconnect stops it at its next write. A
+ * still working on the header; a disconnect stops it at its next write or pause. A
  * concrete non-streaming {@code Accept} ({@code application/json}) keeps the
  * cancellable buffered path.
  *
@@ -103,16 +94,6 @@ public class VesperaReactiveProxyHandler implements WebHandler {
 
     /** Size of the body chunks a streamed response is split into. */
     static final int STREAM_CHUNK_BYTES = 64 * 1024;
-
-    /**
-     * Buffer size handed to {@code DataBufferUtils.outputStreamPublisher}: its
-     * {@code BufferedOutputStream} passes every write of at least this size
-     * straight through, so the gates' writes (already held and coalesced) are
-     * copied once, into their {@code DataBuffer}, and no chunk-sized array is
-     * allocated per stream. Each write becomes one buffer when it is made, as a
-     * flush made it before: no buffer is ever held back longer.
-     */
-    static final int PUBLISHER_BUFFER_BYTES = 1;
 
     /** Body bytes an implicitly streamed GET holds back for a {@code Content-Length} before streaming. */
     static final int IMPLICIT_BUFFER_BYTES = 1024 * 1024;
@@ -138,7 +119,9 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         @Override
         public CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest) {
             try {
-                return VesperaBridge.dispatch(wireRequest);
+                // The same native dispatch as VesperaBridge.dispatch, with a future that
+                // calls its one listener itself (no whenComplete stage).
+                return AsyncDispatch.dispatchListening(wireRequest);
             } catch (UnsatisfiedLinkError unlinked) {
                 throw notInitialized(unlinked);
             }
@@ -155,21 +138,23 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     };
 
     private final ReactiveAppNameResolver appResolver;
-    final ReactivePrincipalResolver principalResolver;
-    /** Whether no principal is forwarded ({@link ReactivePrincipalResolver#none()}): no principal stage. */
-    private final boolean noPrincipal;
+    /** {@code null} when no principal is forwarded ({@link ReactivePrincipalResolver#none()}). */
+    private final ReactivePrincipalResolver principalResolver;
     final long maxBufferedRequestBytes;
     final long maxBufferedResponseBytes;
     /** Request-id header as configured, or {@code null} when disabled. */
     private final String requestIdHeader;
     /** {@link #requestIdHeader} lower-cased, as forwarded to Rust. */
-    final String requestIdHeaderLower;
+    private final String requestIdHeaderLower;
     private final List<DispatchObserver> observers;
     private final CorsHandling cors;
-    final String appSelectionHeader;
+    private final String appSelectionHeader;
     private final AppTags appTags;
     final Transport transport;
-    /** Where the buffered response is written once the native future completed (off the Tokio worker). */
+    /**
+     * Where a buffered response is written once the native future completed (off the Tokio worker) when
+     * the server shows no event loop for it ({@link ReactorNettyRequest#eventLoop}).
+     */
     final Scheduler completionScheduler;
     /** Where the blocking native streaming dispatch runs. */
     private final VesperaStreamingExecutor streamingExecutor;
@@ -236,9 +221,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                                 Scheduler completionScheduler,
                                 VesperaStreamingExecutor streamingExecutor) {
         this.appResolver = Objects.requireNonNull(appResolver, "appResolver");
-        this.principalResolver = principalResolver == null ? ReactivePrincipalResolver.none() : principalResolver;
         // none() is a non-capturing lambda: one shared instance.
-        this.noPrincipal = this.principalResolver == ReactivePrincipalResolver.none();
+        this.principalResolver = principalResolver == ReactivePrincipalResolver.none() ? null : principalResolver;
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
         this.requestIdHeader = requestIdHeader == null || requestIdHeader.isBlank()
@@ -267,35 +251,25 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         out.exchange = px;
         px.path = pathWithinApplication(request);
         out.applyDefaultRequestId();
-        ReactiveProxyCall call = new ReactiveProxyCall(this, exchange, out, px, method);
-        Mono<Void> flow;
-        String previousMdcId = requestId == null ? null : MDC.get(VesperaProxyController.MDC_REQUEST_ID);
-        if (requestId != null) {
-            MDC.put(VesperaProxyController.MDC_REQUEST_ID, requestId);
-        }
-        try {
-            flow = dispatch(call);
-        } catch (RuntimeException failure) {
-            flow = Mono.error(failure);
-        } finally {
-            if (requestId != null) {
-                ProxyExchange.restoreMdc(previousMdcId);
-            }
-        }
-        // onErrorResume: fail(); doOnCancel: the client went away (499), and a
-        // buffered dispatch still pending in Rust is cancelled (ReactiveProxyCall#run).
-        return flow.onErrorResume(call.fn()).doOnCancel(call);
+        return new ReactiveProxyCall(this, exchange, out, px).assembled();
     }
 
-    /** Resolve, read the body, dispatch; throws synchronously for early rejections. */
-    private Mono<Void> dispatch(ReactiveProxyCall call) {
-        ServerHttpRequest request = call.request;
+    /**
+     * The subscribed request (under its request-id MDC): resolve, check, then
+     * dispatch or ask for the inputs still missing. Answers what
+     * {@link ReactiveProxyCall#start} does; throws for an early rejection.
+     */
+    Mono<Void> dispatch(ReactiveProxyCall call) {
+        ServerHttpRequest request = call.exchange.getRequest();
         ProxyExchange px = call.px;
-        String method = call.method;
-        call.appName = resolveAppName(call.exchange, px);
+        String method = px.method;
+        px.app = resolveAppName(call.exchange, px);
         HttpHeaders requestHeaders = request.getHeaders();
+        ReactiveHeaderSource headers = new ReactiveHeaderSource(
+                request, appSelectionHeader, requestIdHeaderLower, px.requestId);
+        call.headers = headers;
         // Every Accept field line counts (RFC 9110 section 5.3), not just the first.
-        int accept = ReactiveAccept.classify(requestHeaders);
+        int accept = ReactiveAccept.classify(headers.received("accept"), requestHeaders);
         long declared = declaredLength(requestHeaders);
         call.streaming = !"HEAD".equals(method) && (accept & ReactiveAccept.STREAMING) != 0;
         // A bodyless GET that did not ask for a stream may still get one (an
@@ -311,7 +285,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, ProxyErrors.NOT_INITIALIZED);
         }
         if (log.isDebugEnabled()) {
-            log.debug("-> Rust  {} {} app={} mode={}", method, px.path, call.appName, px.mode);
+            log.debug("-> Rust  {} {} app={} mode={}", method, px.path, px.app, px.mode);
         }
         long cap = maxBufferedRequestBytes;
         if (cap > 0 && declared > cap) {
@@ -322,18 +296,16 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         if (declared > VesperaWireCodec.MAX_FRAME_BODY) {
             throw ReactiveRequestBody.declaredAboveSingleArrayBound(declared, cap);
         }
-        String rawQuery = request.getURI().getRawQuery();
-        call.query = rawQuery == null ? "" : rawQuery;
         call.declared = declared;
-        // A provably bodyless request (Content-Length: 0, or a safe HTTP/1.x request with
-        // neither Content-Length nor Transfer-Encoding — the servlet RequestShape rule) never
+        // A provably bodyless request (Content-Length: 0, or an HTTP/1.x request with
+        // neither Content-Length nor Transfer-Encoding, see definitelyBodyless) never
         // subscribes to the body: there is none to read, nothing to recover or guard.
         // Otherwise a WebFilter (Spring Security's CsrfWebFilter) may have consumed a form
         // body through exchange.getFormData(): it is rebuilt from that; a consumed multipart
-        // body cannot be rebuilt (500, never forwarded empty). The joined body buffer is
+        // body cannot be rebuilt (500, never forwarded empty). The body buffers are
         // copied once, straight into the wire, and released right after the encode, or on
         // every other exit (an error, a principal failure, a cancel).
-        return call.start(ReactiveFormBodySupport.definitelyBodyless(request, method, declared), !noPrincipal);
+        return call.start(ReactiveFormBodySupport.definitelyBodyless(request, method, declared), principalResolver);
     }
 
     /** No request body: {@code Content-Length} absent or {@code 0}, no {@code Transfer-Encoding}. */
@@ -367,9 +339,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
 
     private String resolveAppName(ServerWebExchange exchange, ProxyExchange px) {
         try {
-            String app = appResolver.resolveAppName(exchange);
-            px.app = app;
-            return app;
+            return appResolver.resolveAppName(exchange);
         } catch (UnknownAppException unknown) {
             // Reported as AppTags.UNKNOWN; the body never echoes the name.
             px.app = unknown.appName();
@@ -394,9 +364,9 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         return VesperaNativeConfig.MAX_BUFFERED_RESPONSE_BYTES.enforcesAtMost(cap) ? 0 : cap;
     }
 
-    /** Write a complete buffered wire response; {@code onSuccess} reports the outcome. */
-    static Mono<Void> writeBuffered(byte[] wire, ReactiveProxyResponse out, ProxyExchange px,
-            String method, long cap, Consumer<Object> onSuccess) {
+    /** Write a complete buffered wire response. */
+    static Mono<Void> writeBuffered(byte[] wire, ReactiveProxyResponse out, ProxyExchange px, long cap) {
+        String method = px.method;
         int headerLen = VesperaWireCodec.readHeaderLength(wire);
         int bodyOff = 4 + headerLen;
         int bodyLen = wire.length - bodyOff;
@@ -413,131 +383,54 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         out.setContentLength(WireResponseWriter.bufferedContentLength(
                 acc.status, method, bodyLen, acc.declaredContentLength()));
         int toWrite = WireResponseWriter.responsePermitsBody(acc.status, method) ? bodyLen : 0;
-        // out.status() is acc.status (applyWireHeader set it).
-        return out.writeBody(wire, bodyOff, toWrite).doOnSuccess(onSuccess);
+        return out.writeBody(wire, bodyOff, toWrite);
     }
 
     /**
      * Response streaming: the blocking native symbol runs on
-     * {@link #streamingExecutor}; its {@code OutputStream} is bridged to the
-     * response with backpressure (a write blocks until the client demands
-     * more). The Rust header arrives before the first body byte, while the
-     * response is still uncommitted. A saturated executor answers {@code 503}
-     * without dispatching, as does one that drops the queued task unrun
-     * because no streaming thread could start.
+     * {@link #streamingExecutor}, its header and body go to a
+     * {@link ReactiveStreamBody} (what is held, when it streams, backpressure,
+     * memory). A saturated executor answers {@code 503} without dispatching, as
+     * does one that drops the queued task unrun because no streaming thread
+     * could start.
      *
      * <p>{@code implicit} (a bodyless GET that did not ask for a stream): a
      * saturated executor falls back to the buffered path instead of
-     * {@code 503}, and the body is held in Java ({@link SpillingGate}) so an
-     * ordinary response keeps its {@code Content-Length}; it starts streaming
-     * as soon as the Rust body would wait (the native flush hint), grows past
-     * {@code min(maxBufferedResponseBytes, }{@value #IMPLICIT_BUFFER_BYTES}{@code )} bytes; a Rust
-     * event / NDJSON {@code Content-Type} gets the explicit stream's hold
-     * (no {@code Content-Length}).
+     * {@code 503}, and an ordinary response keeps its {@code Content-Length}.
      *
-     * <p>Memory: {@code outputStreamPublisher} gets a {@value #PUBLISHER_BUFFER_BYTES}-byte
-     * buffer, so it neither allocates a chunk-sized array per stream nor copies
-     * a write twice; the gates already hold and coalesce, and Rust coalesces
-     * ready frames, so each gate write becomes one buffer of at most
-     * {@value #STREAM_CHUNK_BYTES} bytes (larger writes are split). With
-     * reactor-netty's {@code sendGroups} prefetch of 32 groups, a stream whose
-     * client stops reading holds at most about 33 such buffers (~2.1 MiB) before
-     * the Rust write blocks.
+     * @return the response write when the executor is saturated, else {@code null}: the stream writes
      */
     Mono<Void> stream(ReactiveProxyCall call, byte[] wire, boolean implicit) {
-        ReactiveProxyResponse out = call.out;
-        ProxyExchange px = call.px;
-        String method = call.method;
         VesperaStreamingExecutor.Reservation slot = streamingExecutor.tryReserve();
         if (slot == null) {
-            return saturated(call, wire, implicit);
+            return saturated(call, wire, implicit, null);
         }
-        ServerHttpResponse response = out.response;
-        long cap = maxBufferedResponseBytes > 0
-                ? Math.min(maxBufferedResponseBytes, IMPLICIT_BUFFER_BYTES) : IMPLICIT_BUFFER_BYTES;
-        Publisher<DataBuffer> body = DataBufferUtils.outputStreamPublisher(sink -> {
-            // The pool dropped the queued task unrun (no thread could start) and ran
-            // it only to fail this body: saturation handling (onErrorResume below).
-            slot.throwIfRejected();
-            ChunkedSink chunks = null;
-            try {
-                // Allocated inside the try: an OutOfMemoryError here must end
-                // the body like any other Error (see the catch below).
-                chunks = new ChunkedSink(sink);
-                BodyGate gate = implicit ? new SpillingGate(chunks, out, method, (int) cap) : new BodyGate(chunks);
-                // Only a task that runs reaches Rust: one cancelled while queued never sets this.
-                px.reachedRust = true;
-                transport.dispatchStreaming(wire, headerBytes -> ProxyExchange.withMdc(px.requestId, () -> {
-                    int headerLen = VesperaWireCodec.readHeaderLength(headerBytes);
-                    HeaderPolicy.ResponseHeaderAccumulator acc = out.applyWireHeader(headerBytes, 4, headerLen, true);
-                    gate.onHeader(acc, method);
-                    px.markRustAnswered(acc.status);
-                    return null;
-                }), gate);
-                gate.finish();
-            } catch (IOException failure) {
-                Error sinkFatal = chunks == null ? null : chunks.fatal;
-                if (sinkFatal != null) {
-                    // A body write died of an Error inside the native call. The
-                    // native side cleared it and reported a plain abort: bring
-                    // the Error back, as if it had been thrown here.
-                    slot.rethrowAfterRun(sinkFatal);
-                    throw new StreamFatal(sinkFatal);
-                }
-                throw new StreamAbort(failure);
-            } catch (Error fatal) {
-                // outputStreamPublisher only catches Exception: an Error (Netty's
-                // OutOfDirectMemoryError from a body write, ...) would leave this thread
-                // with the subscriber never terminated — the exchange would hang and no
-                // observer would run. The unchecked wrapper terminates the body (fail()
-                // answers 500 or aborts the connection); the Error itself is rethrown on
-                // this streaming thread once the publisher has signalled it.
-                slot.rethrowAfterRun(fatal);
-                throw new StreamFatal(fatal);
-            }
-        }, response.bufferFactory(), slot, PUBLISHER_BUFFER_BYTES);
-        // Marks the body as delivered before any later failure reaches fail(): a buffer that
-        // was emitted (flushed) is committed even while the response has not reported it yet.
-        Flux<DataBuffer> emitted = Flux.from(body).doOnNext(buffer -> out.markBodyEmitted());
-        // Only an implicit stream needs the wire again (its saturation fallback buffers it).
-        byte[] fallbackWire = implicit ? wire : null;
-        // One flush group per buffer; a group nobody subscribes (queued behind a
-        // slow client when the write is cancelled or fails) releases its buffer.
-        ReactiveBodyGroups groups = new ReactiveBodyGroups();
-        return response.writeAndFlushWith(emitted.map(groups::group)
-                        // The writer stops taking groups exactly when it cancels this
-                        // subscription (the client is gone) or the body fails; it then
-                        // drops its queued groups. Not tied to the write Mono: a writer
-                        // may complete that before it reads the body.
-                        .doOnCancel(groups::close)
-                        .doOnError(failure -> groups.close()))
-                .doOnSuccess(ignored -> px.complete(out.status(), out.panicked()))
-                // Cancelled / failed before the pool ran the task (never
-                // submitted, or still queued): free the slot and drop the
-                // task, so a disconnected client never reaches Rust.
-                .doFinally(signal -> slot.cancel())
-                // Refused by the pool before Rust ran (closed, or no thread
-                // could start; the slot is already free): saturation handling.
-                .onErrorResume(failure -> failure instanceof RejectedExecutionException && slot.wasRejected(),
-                        failure -> saturated(call, fallbackWire, implicit));
+        ReactiveStreamBody body = new ReactiveStreamBody(call, slot, wire, implicit,
+                maxBufferedResponseBytes > 0
+                        ? (int) Math.min(maxBufferedResponseBytes, IMPLICIT_BUFFER_BYTES) : IMPLICIT_BUFFER_BYTES);
+        call.streaming(body);
+        body.submit();
+        return null;
     }
 
-    /** No streaming thread for this request: implicit streams buffer, explicit ones answer {@code 503}. */
-    private Mono<Void> saturated(ReactiveProxyCall call, byte[] wire, boolean implicit) {
+    /**
+     * No streaming thread for this request: implicit streams buffer, explicit ones answer {@code 503}.
+     *
+     * @param reason the pool's refusal of an admitted stream (closed, no thread could start), for the
+     *               WARN line; {@code null} when every slot is taken
+     */
+    Mono<Void> saturated(ReactiveProxyCall call, byte[] wire, boolean implicit, RejectedExecutionException reason) {
         if (implicit) {
             call.px.mode = DispatchMode.ASYNC;
             return call.buffered(wire);
         }
-        call.px.reachedRust = false;
-        return Mono.error(new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
-                ProxyErrors.STREAMING_SATURATED));
+        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, ProxyErrors.STREAMING_SATURATED, reason);
     }
 
     /**
      * The native streaming symbol failed after it started: normally a
      * {@link VesperaStreamAbortedException} (a panic or a body error after
-     * the Rust header). Unchecked so it can leave the
-     * {@code outputStreamPublisher} body; unwrapped again by {@link #fail}.
+     * the Rust header). Unwrapped again by {@link #fail}.
      */
     static final class StreamAbort extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -554,9 +447,10 @@ public class VesperaReactiveProxyHandler implements WebHandler {
 
     /**
      * A {@link Error} ended the streamed body (thrown by the native dispatch, the
-     * header callback or a body write). Unchecked so that
-     * {@code outputStreamPublisher}, which only catches {@link Exception},
-     * terminates its subscriber; unwrapped again by {@link #fail}.
+     * header callback or a body write). Wrapped because Reactor's operators
+     * throw a JVM-fatal {@link Error} they are signalled instead of passing it
+     * on, which would leave the writer unterminated; unwrapped again by
+     * {@link #fail}.
      */
     static final class StreamFatal extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -629,330 +523,5 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     private static ResponseStatusException notInitialized(UnsatisfiedLinkError unlinked) {
         return new ResponseStatusException(
                 HttpStatus.SERVICE_UNAVAILABLE, ProxyErrors.NOT_INITIALIZED, unlinked);
-    }
-
-    /**
-     * The publisher-side end of a streamed body: splits a write larger than
-     * {@value #STREAM_CHUNK_BYTES} bytes into pieces of at most that size, so
-     * every buffer the publisher emits (one per write, see
-     * {@link #PUBLISHER_BUFFER_BYTES}) and every buffer queued ahead of a slow
-     * client is bounded by it. No copy: each piece is written from the
-     * caller's array. Used by one streaming thread at a time.
-     */
-    static final class ChunkedSink extends OutputStream {
-        private final OutputStream sink;
-        /**
-         * The first {@link Error} a write or flush died of (Netty's
-         * {@code OutOfDirectMemoryError} allocating a body buffer, ...). The
-         * native side calls this stream, clears whatever it throws and reports
-         * a plain stream abort, so the Error is kept here for the caller.
-         */
-        Error fatal;
-
-        ChunkedSink(OutputStream sink) {
-            this.sink = sink;
-        }
-
-        private Error remember(Error error) {
-            if (fatal == null) {
-                fatal = error;
-            }
-            return error;
-        }
-
-        @Override
-        public void write(int b) throws IOException {
-            try {
-                sink.write(b);
-            } catch (Error error) {
-                throw remember(error);
-            }
-        }
-
-        @Override
-        public void write(byte[] b, int off, int len) throws IOException {
-            try {
-                while (len > STREAM_CHUNK_BYTES) {
-                    sink.write(b, off, STREAM_CHUNK_BYTES);
-                    off += STREAM_CHUNK_BYTES;
-                    len -= STREAM_CHUNK_BYTES;
-                }
-                if (len > 0) {
-                    sink.write(b, off, len);
-                }
-            } catch (Error error) {
-                throw remember(error);
-            }
-        }
-
-        @Override
-        public void flush() throws IOException {
-            try {
-                sink.flush();
-            } catch (Error error) {
-                throw remember(error);
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            sink.close();
-        }
-    }
-
-    /**
-     * The explicit-stream body: drops body writes once the Rust header forbids
-     * a body ({@code 204}, {@code 304}, ...) and holds the first body bytes
-     * back until the native flush hint (the Rust body would wait), more than
-     * {@value #STREAM_CHUNK_BYTES} bytes, or the end of the body. Without the
-     * hold, a body that fails before its first flush hint would still reach
-     * the client: {@code outputStreamPublisher} flushes its own buffer when
-     * the failed handler leaves it, which commits Rust's status and headers
-     * before {@link #fail} can answer the proxy {@code 500}. Used by one
-     * streaming thread at a time.
-     */
-    static class BodyGate extends OutputStream {
-        final OutputStream delegate;
-        volatile boolean permitsBody = true;
-        /** Whether body bytes are still held back ({@code false} = pass-through). */
-        private boolean holding = true;
-        /** Held body bytes, allocated on the first held write. */
-        private HeldBytes pending;
-
-        BodyGate(OutputStream delegate) {
-            this.delegate = delegate;
-        }
-
-        void permit(boolean permitsBody) {
-            this.permitsBody = permitsBody;
-        }
-
-        /** The Rust header was applied to the response (before any body byte). */
-        void onHeader(HeaderPolicy.ResponseHeaderAccumulator acc, String method) {
-            permit(WireResponseWriter.responsePermitsBody(acc.status, method));
-        }
-
-        /** Whether body bytes are still held back (test hook). */
-        boolean pending() {
-            return holding;
-        }
-
-        private void release() throws IOException {
-            HeldBytes bytes = pending;
-            pending = null;
-            holding = false;
-            writeHeld(bytes, delegate);
-        }
-
-        /** The native dispatch returned normally: the body is complete. */
-        void finish() throws IOException {
-            release();
-        }
-
-        @Override
-        public void write(int b) throws IOException {
-            write(new byte[] {(byte) b}, 0, 1);
-        }
-
-        @Override
-        public void write(byte[] b, int off, int len) throws IOException {
-            if (!permitsBody || len <= 0) {
-                return;
-            }
-            if (!holding) {
-                delegate.write(b, off, len);
-                return;
-            }
-            pending = hold(pending, b, off, len, STREAM_CHUNK_BYTES, MIN_HOLD_BYTES);
-            if (pending == null) {
-                // Past the limit: release what was held, then this write.
-                holding = false;
-                delegate.write(b, off, len);
-            }
-        }
-
-        /** Smallest hold buffer (a first write below it leaves room for the next ones). */
-        static final int MIN_HOLD_BYTES = 256;
-
-        /**
-         * Append {@code b[off, off+len)} to {@code held} (allocated lazily,
-         * sized to the first write or to {@code capacity}, whichever is
-         * larger), or return {@code null} — after writing
-         * the earlier held bytes to {@link #delegate}, with this write NOT
-         * appended — when the held total would exceed {@code limit}: the
-         * caller then writes {@code b} straight through (no copy of a large
-         * first write into the hold buffer).
-         */
-        final HeldBytes hold(HeldBytes held, byte[] b, int off, int len, int limit, int capacity)
-                throws IOException {
-            int size = held == null ? 0 : held.size();
-            if ((long) size + len > limit) {
-                writeHeld(held, delegate);
-                return null;
-            }
-            if (held == null) {
-                held = new HeldBytes(Math.max(len, capacity));
-            }
-            held.write(b, off, len);
-            return held;
-        }
-
-        /** Write held bytes without the {@code toByteArray()} copy. */
-        static void writeHeld(java.io.ByteArrayOutputStream held, OutputStream to) throws IOException {
-            if (held != null && held.size() > 0) {
-                held.writeTo(to);
-            }
-        }
-
-        @Override
-        public void flush() throws IOException {
-            release();
-            delegate.flush();
-        }
-
-        @Override
-        public void close() throws IOException {
-            delegate.close();
-        }
-    }
-
-    /** A gate's held body bytes: a {@code ByteArrayOutputStream} that reports its capacity. */
-    static final class HeldBytes extends java.io.ByteArrayOutputStream {
-        HeldBytes(int capacity) {
-            super(capacity);
-        }
-
-        int capacity() {
-            return buf.length;
-        }
-    }
-
-    /**
-     * The implicit-streaming body ({@link #stream} with {@code implicit}):
-     * holds the body back so a complete in-memory response is written once
-     * with its {@code Content-Length}, like the buffered path, and switches
-     * to pass-through ("spills") as soon as the response is a stream: the
-     * native flush hint (the Rust body is about to wait — never sent for an
-     * in-memory body) or more than {@code limit} bytes. An event / NDJSON
-     * {@code Content-Type} gets the explicit stream's {@link BodyGate} hold
-     * instead: held up to {@value #STREAM_CHUNK_BYTES} bytes, released on the
-     * flush hint, past that limit or at the end of the body, never with a
-     * {@code Content-Length} — so a stream that fails before its first flush
-     * hint is still answered with the proxy {@code 500}, whatever the client's
-     * {@code Accept}. Used by one streaming thread at a time.
-     */
-    static final class SpillingGate extends BodyGate {
-        private final ReactiveProxyResponse out;
-        private final String method;
-        /** Hold limit: {@code limit}, or {@value #STREAM_CHUNK_BYTES} for a stream {@code Content-Type}. */
-        private int limit;
-        /** Whether the Rust {@code Content-Type} is an event / NDJSON stream (no {@code Content-Length}). */
-        private boolean streamType;
-        private HeaderPolicy.ResponseHeaderAccumulator acc;
-        /** Whether the body is still held back ({@code false} once spilled). */
-        private boolean holding = true;
-        /** Held body bytes, allocated on the first held write. */
-        private HeldBytes held;
-        /**
-         * Initial size of the hold buffer: the Rust {@code Content-Length} when it is declared and
-         * fits the hold limit, so a body that arrives in several writes is copied into a buffer of
-         * its final size instead of one doubled from {@value BodyGate#MIN_HOLD_BYTES} bytes.
-         */
-        private int holdCapacity = MIN_HOLD_BYTES;
-
-        SpillingGate(OutputStream delegate, ReactiveProxyResponse out, String method, int limit) {
-            super(delegate);
-            this.out = out;
-            this.method = method;
-            this.limit = Math.max(0, limit);
-        }
-
-        @Override
-        void onHeader(HeaderPolicy.ResponseHeaderAccumulator acc, String method) {
-            super.onHeader(acc, method);
-            this.acc = acc;
-            for (int i = 0, n = acc.size(); i < n; i++) {
-                if (acc.name(i).equalsIgnoreCase(HttpHeaders.CONTENT_TYPE)
-                        && SmartDispatchModeResolver.isStreamingMediaType(acc.value(i))) {
-                    // A stream: hold like the explicit BodyGate (nothing is held yet).
-                    streamType = true;
-                    limit = STREAM_CHUNK_BYTES;
-                    return;
-                }
-            }
-            long declared = acc.declaredContentLength();
-            if (declared > MIN_HOLD_BYTES && declared <= limit) {
-                holdCapacity = (int) declared;
-            }
-        }
-
-        /** Capacity of the hold buffer, {@code -1} while nothing is held (test hook). */
-        int heldCapacity() {
-            HeldBytes bytes = held;
-            return bytes == null ? -1 : bytes.capacity();
-        }
-
-        /** Whether the body is still held back (test hook). */
-        boolean holding() {
-            return holding;
-        }
-
-        /** The base gate's hold is unused here: report this gate's own state. */
-        @Override
-        boolean pending() {
-            return holding;
-        }
-
-        private void spill() throws IOException {
-            HeldBytes bytes = held;
-            held = null;
-            holding = false;
-            writeHeld(bytes, delegate);
-        }
-
-        @Override
-        public void write(int b) throws IOException {
-            write(new byte[] {(byte) b}, 0, 1);
-        }
-
-        @Override
-        public void write(byte[] b, int off, int len) throws IOException {
-            if (!permitsBody || len <= 0) {
-                return;
-            }
-            if (!holding) {
-                delegate.write(b, off, len);
-                return;
-            }
-            held = hold(held, b, off, len, limit, holdCapacity);
-            if (held == null) {
-                // Past the limit: spilled what was held, now this write.
-                holding = false;
-                delegate.write(b, off, len);
-            }
-        }
-
-        @Override
-        public void flush() throws IOException {
-            // The native flush hint: the Rust body would wait — a stream.
-            spill();
-            delegate.flush();
-        }
-
-        @Override
-        void finish() throws IOException {
-            if (!holding) {
-                return;
-            }
-            HeldBytes bytes = held;
-            held = null;
-            holding = false;
-            int size = bytes == null ? 0 : bytes.size();
-            if (acc != null && !streamType) {
-                out.setContentLength(WireResponseWriter.bufferedContentLength(
-                        acc.status, method, size, acc.declaredContentLength()));
-            }
-            writeHeld(bytes, delegate);
-        }
     }
 }

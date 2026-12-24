@@ -1247,6 +1247,14 @@ jobs:
         shell: bash
         working-directory: libs/vespera-bridge
         run: ./gradlew test publishToMavenLocal --console=plain --no-daemon
+      - name: Test vespera-bridge on the first Spring Boot 3.5 release
+        # The step above ran the suite on the newest one (`testBoot3`), which
+        # has every method a later patch of Spring or Reactor added. One leg:
+        # nothing here depends on the host or the JDK.
+        if: matrix.os == 'ubuntu-latest' && matrix.java == '17'
+        shell: bash
+        working-directory: libs/vespera-bridge
+        run: ./gradlew testBoot3Oldest --console=plain --no-daemon
       - name: Resolve demo dependencies (retried on network errors)
         if: steps.gradle.outputs.cache-hit != 'true'
         shell: bash

@@ -58,21 +58,21 @@ final class BridgeThreadState {
     /** Allocates every pooled direct buffer of this thread (a test seam: counting, failing). */
     java.util.function.IntFunction<ByteBuffer> directAllocator = ALLOCATE_DIRECT;
 
-    /** The wire-header encode buffer; {@code null} until first use. */
+    /** The wire-header encode buffer; {@code null} until first use, and after a shrink until the next one. */
     ExposedByteArrayOutputStream header;
     final Decay headerDecay = new Decay();
 
     /** The pooled response-header reader ({@link WireHeaderReader#applyPooled}); {@code null} until first use. */
     WireHeaderReader reader;
     /**
-     * The pooled response-header accumulator of the DIRECT path (a
+     * The pooled response-header accumulator of the servlet proxy (a
      * {@code HeaderPolicy.ResponseHeaderAccumulator}, typed {@code Object} so
      * this class stays loadable without the servlet API); {@code null} until
      * first use or while lent.
      */
     Object accumulator;
 
-    /** Response-header JSON copy / direct string scratch; {@code null} until first use. */
+    /** Response-header JSON copy / direct string scratch; {@code null} like {@link #header}. */
     byte[] scratch;
     /** Set while {@link #scratch} holds a header being parsed (re-entrant callers get a fresh one). */
     boolean scratchInUse;
@@ -181,11 +181,20 @@ final class BridgeThreadState {
     /** Owner-only: parks so far (the last stamp). */
     private long parks;
     /**
-     * Owner-only: set while a pooled dispatch runs on this thread. Only the
-     * outermost one parks, so a dispatch nested inside another (a test seam or
-     * a future callback) never hands over buffers its caller is still using.
+     * Owner-only: set while a pooled dispatch of this thread uses the buffers,
+     * from the moment its request body is read into them until the native call
+     * is over. Only the outermost one parks, and {@link #forNewDispatch} keeps
+     * a dispatch made meanwhile off them.
      */
     boolean dispatching;
+    /**
+     * Owner-only: set by {@link DirectModeDispatcher} while it writes a response
+     * out of this state's response buffer and scratches: {@link #forNewDispatch}
+     * keeps a dispatch made meanwhile off them, too.
+     */
+    boolean delivering;
+    /** The state of the dispatches {@link #forNewDispatch} kept off this one; {@code null} until the first. */
+    private BridgeThreadState nested;
     /**
      * Whether {@link #sweepEntry} is registered with {@link DirectIdleSweep}.
      * Read and written by the lease holder (owner or sweeper).
@@ -293,8 +302,7 @@ final class BridgeThreadState {
         if (spare == null || current == spare) {
             return 0;
         }
-        forgetAddress(current);
-        p[index] = spare;
+        replace(p, index, spare);
         return (long) current.capacity() - spare.capacity();
     }
 
@@ -322,8 +330,18 @@ final class BridgeThreadState {
         return responseAddress;
     }
 
+    /**
+     * Put {@code buf} into {@link #pool} ({@code p}) instead of the buffer at
+     * {@code index}, and keep nothing that would retain that one. Lease holder
+     * only.
+     */
+    void replace(ByteBuffer[] p, int index, ByteBuffer buf) {
+        forgetAddress(p[index]);
+        p[index] = buf;
+    }
+
     /** Stop caching {@code buf}'s address (the pool replaced it): the cache must not retain it. */
-    void forgetAddress(ByteBuffer buf) {
+    private void forgetAddress(ByteBuffer buf) {
         if (buf == addressedRequest) {
             addressedRequest = null;
             requestAddress = 0;
@@ -332,6 +350,31 @@ final class BridgeThreadState {
             addressedResponse = null;
             responseAddress = 0;
         }
+    }
+
+    /**
+     * The state a pooled dispatch that starts now may use: this one, unless an
+     * earlier dispatch of this thread still needs its buffers. The proxy runs
+     * code that is not its own in between (a request stream while the body is
+     * read into the request buffer; a response wrapper or a commit hook while
+     * the response is written out of the response buffer), and a dispatch made
+     * there would overwrite the outer request or response. It gets a second
+     * state, kept for the next one.
+     */
+    BridgeThreadState forNewDispatch() {
+        return dispatching || delivering ? inner().forNewDispatch() : this;
+    }
+
+    private BridgeThreadState inner() {
+        BridgeThreadState inner = nested;
+        if (inner == null) {
+            inner = new BridgeThreadState();
+            inner.clock = clock;
+            inner.directAllocator = directAllocator;
+            inner.addressResolver = addressResolver;
+            nested = inner;
+        }
+        return inner;
     }
 
     /** This thread's state, created on first use. Callers must not be on a virtual thread. */
@@ -347,6 +390,14 @@ final class BridgeThreadState {
     /** This thread's state, or {@code null} when it has none (never creates one). */
     static BridgeThreadState peek() {
         return CURRENT.get();
+    }
+
+    /**
+     * {@link #peek} for a caller that may run on a virtual thread, where even a
+     * lookup that finds nothing would leave a {@code ThreadLocal} entry behind.
+     */
+    static BridgeThreadState peekPlatform() {
+        return VesperaDirectBufferPool.currentThreadIsVirtual() ? null : CURRENT.get();
     }
 
     /** Drop everything this thread keeps (shutdown / redeploy hooks, tests). */
@@ -366,7 +417,7 @@ final class BridgeThreadState {
         }
         byte[] s = scratch;
         if (s == null || s.length < required) {
-            s = scratch = new byte[Math.max(floor, Decay.powerOfTwoAtLeast(required))];
+            s = scratch = new byte[Math.max(scratchDecay.shrunkTo(floor), Decay.powerOfTwoAtLeast(required))];
         }
         scratchInUse = true;
         return s;
@@ -378,9 +429,10 @@ final class BridgeThreadState {
             return;
         }
         scratchInUse = false;
-        int target = scratchDecay.observe(s.length, used, floor, Integer.MAX_VALUE, clock);
-        if (target != s.length) {
-            scratch = new byte[target];
+        if (scratchDecay.observe(s.length, used, floor, Integer.MAX_VALUE, clock) != s.length) {
+            // The handler ran, its response is being delivered: nothing may
+            // fail here any more, so the smaller one is allocated by its next use.
+            scratch = null;
         }
     }
 
@@ -474,6 +526,11 @@ final class BridgeThreadState {
             shrunk = true;
             lastCapacity = target;
             return target;
+        }
+
+        /** The capacity the last shrink chose for a buffer allocated only when it is next used, else {@code floor}. */
+        int shrunkTo(int floor) {
+            return shrunk ? lastCapacity : floor;
         }
 
         /** The current quiet period in nanoseconds (tests). */

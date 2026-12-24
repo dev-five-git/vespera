@@ -1,6 +1,7 @@
 package kr.devfive.vespera
 
 import org.gradle.api.Action
+import org.gradle.api.DomainObjectSet
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.publish.PublishingExtension
@@ -62,6 +63,12 @@ internal object NativeJars {
         }
     }
 
+    /** Run [action] for every platform, now or later; a Groovy `"linux-${arch}"` is a `GString`, not a `String`. */
+    private fun forEachPlatform(ext: VesperaBridgeExtension, action: (String) -> Unit) {
+        @Suppress("UNCHECKED_CAST")
+        (ext.nativeJarPlatforms as DomainObjectSet<Any>).all(Action<Any> { action(toString()) })
+    }
+
     fun register(project: Project, ext: VesperaBridgeExtension) {
         val aggregate = project.tasks.register(AGGREGATE_TASK, Action<Task> {
             group = "vespera"
@@ -71,8 +78,7 @@ internal object NativeJars {
         val version = project.provider { project.version.toString() }
         val libsDir = project.layout.buildDirectory.dir("libs")
 
-        ext.nativeJarPlatforms.all(Action<String> {
-            val platform = this
+        forEachPlatform(ext) { platform ->
             val os = NativePlatform.osOfPlatformKey(platform, "vespera.nativeJarPlatforms entry")
             // Stage the platform folder and write the digest sidecars there:
             // the jar then packages libraries and sidecars that belong together.
@@ -116,16 +122,15 @@ internal object NativeJars {
                 doFirst(Action<Task> { requireLibrary(platform, dirP.orNull, libFileP.orNull) })
             })
             aggregate.configure(Action<Task> { dependsOn(jar) })
-        })
+        }
 
         project.pluginManager.withPlugin("maven-publish") {
             val publishing = project.extensions.getByType(PublishingExtension::class.java)
-            ext.nativeJarPlatforms.all(Action<String> {
-                val platform = this
+            forEachPlatform(ext) { platform ->
                 val publication = publishing.publications.findByName(PUBLICATION) as MavenPublication?
                     ?: publishing.publications.create(PUBLICATION, MavenPublication::class.java)
                 publication.artifact(project.tasks.named(taskName(platform)))
-            })
+            }
         }
     }
 }

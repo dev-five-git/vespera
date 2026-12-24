@@ -213,6 +213,9 @@ public class VesperaSpringdocProperties {
      * is not in bound form (e.g. {@code [_default]}) is never reported.
      */
     List<String> specPathCollisions(List<String> documented) {
+        if (specPaths.isEmpty()) {
+            return List.of();
+        }
         Set<String> names = new LinkedHashSet<>(documented);
         names.addAll(specPaths.keySet());
         Map<String, Set<String>> byBoundKey = new LinkedHashMap<>();

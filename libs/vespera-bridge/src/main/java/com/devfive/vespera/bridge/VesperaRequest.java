@@ -51,21 +51,21 @@ public final class VesperaRequest {
     private @Nullable StringBuilder query;
     /**
      * Headers in insertion order (lower-case names, one joined value each):
-     * two parallel arrays, allocated on the first header, instead of a
-     * {@code LinkedHashMap} with an entry object per header. A request
-     * carries a handful of headers, so lookups scan them (hash first).
+     * name, value, name, value, … in one array, allocated on the first header,
+     * instead of a {@code LinkedHashMap} with an entry object per header. A
+     * request carries a handful of headers, so lookups scan them (hash first).
      */
-    private String[] headerNames;
-    private String[] headerValues;
-    private int headerCount;
+    private String[] headers;
+    /** Used slots of {@link #headers}: twice the number of headers. */
+    private int headerEnd;
     private String appName;
     private byte[] body = VesperaWireCodec.EMPTY_BODY;
     /** A text body kept as its {@code String} and UTF-8-encoded straight into the wire, or {@code null}. */
     private String bodyText;
     /** The encode-time view of this request (headers, connection facts, text body), made once. */
     private WireView wireView;
-    private InputStream bodyStream;
-    private boolean streamConsumed;
+    /** The streamed body: one object per {@link #body(InputStream, String)} call, shared by the sends made of it. */
+    private ClientStreamedBody.ReadTracking bodyStream;
     private String remoteAddr;
     private String scheme;
     private VesperaPrincipal principal;
@@ -113,9 +113,20 @@ public final class VesperaRequest {
         StringBuilder q = nextQueryPart();
         VesperaClient.percentEncodeTo(q, name);
         if (value != null) {
-            VesperaClient.percentEncodeTo(q.append('='), String.valueOf(value));
+            appendValue(q.append('='), value);
         }
         return this;
+    }
+
+    /** {@code String.valueOf(value)} percent-encoded; the digits of an integer go in without a String. */
+    private static void appendValue(StringBuilder out, Object value) {
+        if (value instanceof Integer i) {
+            out.append(i.intValue());
+        } else if (value instanceof Long l) {
+            out.append(l.longValue());
+        } else {
+            VesperaClient.percentEncodeTo(out, String.valueOf(value));
+        }
     }
 
     /** Append every entry of {@code params} as {@link #query(String, Object)}. */
@@ -165,10 +176,11 @@ public final class VesperaRequest {
         return this;
     }
 
+    /** The slot of {@code lowerName} in {@link #headers} (its value is in the next one), or {@code -1}. */
     private int headerIndex(String lowerName) {
         int hash = lowerName.hashCode();
-        for (int i = 0; i < headerCount; i++) {
-            String n = headerNames[i];
+        for (int i = 0; i < headerEnd; i += 2) {
+            String n = headers[i];
             if (n.hashCode() == hash && n.equals(lowerName)) {
                 return i;
             }
@@ -180,19 +192,17 @@ public final class VesperaRequest {
     private void putHeader(String lowerName, String value) {
         int i = headerIndex(lowerName);
         if (i >= 0) {
-            headerValues[i] = value;
+            headers[i + 1] = value;
             return;
         }
-        if (headerNames == null) {
-            headerNames = new String[8];
-            headerValues = new String[8];
-        } else if (headerCount == headerNames.length) {
-            headerNames = java.util.Arrays.copyOf(headerNames, headerCount * 2);
-            headerValues = java.util.Arrays.copyOf(headerValues, headerCount * 2);
+        if (headers == null) {
+            headers = new String[8];
+        } else if (headerEnd == headers.length) {
+            headers = java.util.Arrays.copyOf(headers, headerEnd * 2);
         }
-        headerNames[headerCount] = lowerName;
-        headerValues[headerCount] = value;
-        headerCount++;
+        headers[headerEnd] = lowerName;
+        headers[headerEnd + 1] = value;
+        headerEnd += 2;
     }
 
     /**
@@ -204,7 +214,7 @@ public final class VesperaRequest {
         String v = checkHeaderValue(value);
         int i = headerIndex(key);
         if (i >= 0) {
-            headerValues[i] = headerValues[i] + (key.equals("cookie") ? "; " : ", ") + v;
+            headers[i + 1] = headers[i + 1] + (key.equals("cookie") ? "; " : ", ") + v;
         } else {
             putHeader(key, v);
         }
@@ -221,12 +231,9 @@ public final class VesperaRequest {
     public VesperaRequest removeHeader(String name) {
         int i = headerIndex(headerName(name));
         if (i >= 0) {
-            int tail = headerCount - i - 1;
-            System.arraycopy(headerNames, i + 1, headerNames, i, tail);
-            System.arraycopy(headerValues, i + 1, headerValues, i, tail);
-            headerCount--;
-            headerNames[headerCount] = null;
-            headerValues[headerCount] = null;
+            System.arraycopy(headers, i + 2, headers, i, headerEnd - i - 2);
+            headers[--headerEnd] = null;
+            headers[--headerEnd] = null;
         }
         return this;
     }
@@ -295,14 +302,14 @@ public final class VesperaRequest {
      * (percent-encoded UTF-8; a {@code null} value sends the bare name).
      */
     public VesperaRequest form(Map<String, ?> fields) {
-        StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder(64);
         Objects.requireNonNull(fields, "fields").forEach((name, value) -> {
             if (sb.length() > 0) {
                 sb.append('&');
             }
             VesperaClient.percentEncodeTo(sb, Objects.requireNonNull(name, "field name"));
             if (value != null) {
-                VesperaClient.percentEncodeTo(sb.append('='), String.valueOf(value));
+                appendValue(sb.append('='), value);
             }
         });
         // Percent-encoded, so ASCII: its UTF-8 encoding is the US-ASCII bytes sent before.
@@ -373,10 +380,8 @@ public final class VesperaRequest {
                     text.codePointAt(in.position()), in.position(), reason));
         }
         encoder.flush(out);
-        out.flip();
-        byte[] bytes = new byte[out.remaining()];
-        out.get(bytes);
-        return bytes;
+        // A single-byte charset fills the buffer exactly: its array is the body.
+        return out.hasRemaining() ? java.util.Arrays.copyOf(out.array(), out.position()) : out.array();
     }
 
     /**
@@ -423,8 +428,7 @@ public final class VesperaRequest {
         if (contentType != null) {
             header("content-type", contentType);
         }
-        this.bodyStream = stream;
-        this.streamConsumed = false;
+        this.bodyStream = new ClientStreamedBody.ReadTracking(stream);
         this.body = VesperaWireCodec.EMPTY_BODY;
         this.bodyText = null;
         return this;
@@ -443,8 +447,10 @@ public final class VesperaRequest {
      *         cases {@link #sendAsync()} completes its future with)
      */
     public VesperaResponse send() {
-        if (bodyStream != null) {
-            return sendStreaming();
+        ClientStreamedBody.ReadTracking stream = bodyStream;
+        if (stream != null) {
+            // Encoded first: a failed encode never touched the body, so it may be sent again.
+            return sendStreaming(transport, encode(VesperaWireCodec.EMPTY_BODY), stream);
         }
         byte[] wire = encodeBuffered();
         byte[] response;
@@ -483,7 +489,10 @@ public final class VesperaRequest {
     /**
      * {@link #sendAsync()} with the response decoded — and dependent stages
      * run — on {@code executor} instead of the Tokio worker. An
-     * {@link InputStream} body runs the blocking {@link #send()} on it.
+     * {@link InputStream} body runs the blocking {@link #send()} on it; the
+     * request sent is the one this method was called on (its method, path,
+     * query, headers and stream are taken before it returns), so the builder
+     * may be changed or reused while the send still waits for a thread.
      * When {@code executor} rejects the decode (a saturated bounded pool), the
      * handler already ran, so the response is not dropped: the decode and the
      * dependent stages run on {@link CompletableFuture#defaultExecutor()} (the
@@ -495,10 +504,21 @@ public final class VesperaRequest {
      */
     public CompletableFuture<VesperaResponse> sendAsync(Executor executor) {
         Objects.requireNonNull(executor, "executor");
-        if (bodyStream != null) {
+        ClientStreamedBody.ReadTracking stream = bodyStream;
+        if (stream != null) {
+            // Encoded here, like a buffered request: the task must not read a
+            // builder its owner may have changed by the time the executor runs it.
+            byte[] header;
+            try {
+                header = encode(VesperaWireCodec.EMPTY_BODY);
+            } catch (IllegalArgumentException e) {
+                return CompletableFuture.failedFuture(e);
+            }
+            VesperaClient.Transport to = transport;
             // The blocking send is its own source: cancelling the caller's future
             // cancels this task (not interrupted; a queued one never runs).
-            CompletableFuture<VesperaResponse> task = CompletableFuture.supplyAsync(this::send, executor);
+            CompletableFuture<VesperaResponse> task =
+                    CompletableFuture.supplyAsync(() -> sendStreaming(to, header, stream), executor);
             return ClientAsyncSend.propagateCancellation(task, task);
         }
         return new ClientAsyncSend(dispatchAsync(), executor).start();
@@ -520,24 +540,15 @@ public final class VesperaRequest {
         }
     }
 
-    private VesperaResponse sendStreaming() {
-        if (streamConsumed) {
-            throw new IllegalStateException("the InputStream body was already sent");
-        }
-        // Encode first: a failed encode never touched the body, so it may be sent again.
-        byte[] header = encode(VesperaWireCodec.EMPTY_BODY);
-        streamConsumed = true;
+    private static VesperaResponse sendStreaming(
+            VesperaClient.Transport transport, byte[] header, ClientStreamedBody.ReadTracking tracked) {
+        tracked.claim();
         ClientStreamedBody.ExposedOutput out =
                 new ClientStreamedBody.ExposedOutput(transport.bufferedResponseCap());
-        ClientStreamedBody.ReadTracking tracked = new ClientStreamedBody.ReadTracking(bodyStream);
         byte[] responseHeader;
         try {
             responseHeader = transport.dispatchStreaming(header, tracked, out);
         } catch (IOException e) {
-            // Same rule as the unchecked branches: a dispatch that failed
-            // before the request body was read leaves it sendable again (unless
-            // the native side closed it, see releaseUnreadStream).
-            releaseUnreadStream(tracked);
             if (out.overflowed) {
                 throw responseOverCap(out, e);
             }
@@ -551,21 +562,19 @@ public final class VesperaRequest {
             }
             throw failure;
         } catch (UnsatisfiedLinkError e) {
-            releaseUnreadStream(tracked);
             throw nativeMissing(e);
         } catch (RuntimeException e) {
-            // e.g. "native library is not initialized": thrown before the
-            // body was touched, so the same request may be sent again.
-            releaseUnreadStream(tracked);
             if (out.overflowed) {
                 throw responseOverCap(out, e);
             }
             throw e;
+        } finally {
+            // A dispatch that failed before the body was read ("native library is not
+            // initialized"), or a response that came back without the handler reading it
+            // (a 401 / 404 answered up front), leaves the stream untouched and open: it
+            // may be sent again, and closing it stays with the caller.
+            tracked.releaseUnread();
         }
-        // A response that came back without the handler reading the body
-        // (a 401 / 404 answered up front) leaves the stream untouched and open:
-        // it may be sent again, and closing it stays with the caller.
-        releaseUnreadStream(tracked);
         if (out.overflowed) {
             // The refused write was the first one: the native side returned
             // the header without a body instead of aborting.
@@ -591,7 +600,7 @@ public final class VesperaRequest {
         // backs this response alone.
         return new VesperaResponse(new DecodedResponse(
                 d.status(), d.headers(), d.metadata(), out.view(), d.validationErrors()),
-                out.array(), 0);
+                out.array(), 0, (int) out.size());
     }
 
     /** Encode this request (with {@code payload} as body) via the shared wire codec. */
@@ -658,8 +667,8 @@ public final class VesperaRequest {
 
         @Override
         public void writeTo(VesperaBridge.HeaderSink sink) {
-            for (int i = 0; i < headerCount; i++) {
-                sink.put(headerNames[i], headerValues[i]);
+            for (int i = 0; i < headerEnd; i += 2) {
+                sink.put(headers[i], headers[i + 1]);
             }
         }
 
@@ -695,9 +704,11 @@ public final class VesperaRequest {
         }
         try {
             // The body view is the tail of `wire` (a fresh native result nothing
-            // else holds), so bodyString() can decode it in place.
+            // else holds), so bodyString() can decode it in place. Its offset is read
+            // from the frame: decoded.body() makes a new view each time.
             DecodedResponse decoded = VesperaWireCodec.decodeResponse(wire);
-            return new VesperaResponse(decoded, wire, wire.length - decoded.body().remaining());
+            int bodyOffset = 4 + VesperaWireCodec.readHeaderLength(wire);
+            return new VesperaResponse(decoded, wire, bodyOffset, wire.length - bodyOffset);
         } catch (RuntimeException e) {
             throw new VesperaClientException("malformed wire response (" + wire.length + " bytes)", e);
         }
@@ -710,19 +721,6 @@ public final class VesperaRequest {
                 + " bytes (vespera.limits.maxBufferedResponseBytes); the handler ran", cause);
     }
 
-    /**
-     * A failed send that never read the body leaves the stream sendable again.
-     * A stream the native side closed during the dispatch is NOT re-armed,
-     * even one nothing read: {@link ClientStreamedBody.ReadTracking#close()} counts as a use. The
-     * dispatch took the stream and closed it when it finished, so a resend
-     * would read a stream the native side has already released.
-     */
-    private void releaseUnreadStream(ClientStreamedBody.ReadTracking tracked) {
-        if (!tracked.touched) {
-            streamConsumed = false;
-        }
-    }
-
     private static VesperaClientException nativeMissing(UnsatisfiedLinkError e) {
         return new VesperaClientException(
                 "vespera native dispatch symbol is unavailable (library not loaded or "
@@ -732,8 +730,9 @@ public final class VesperaRequest {
     // ── Validation ───────────────────────────────────────────────────
 
     private static String headerName(String name) {
-        return requireToken(Objects.requireNonNull(name, "header name"), "header name")
-                .toLowerCase(Locale.ROOT);
+        // The usual spellings ("Accept", "Content-Type") map to a constant: no new String.
+        String known = HeaderPolicy.knownLowerHeaderName(Objects.requireNonNull(name, "header name"));
+        return known != null ? known : requireToken(name, "header name").toLowerCase(Locale.ROOT);
     }
 
     private static String checkHeaderValue(String value) {
@@ -793,6 +792,6 @@ public final class VesperaRequest {
     /** Current header value for {@code name}, or {@code null}. */
     public @Nullable String headerValue(String name) {
         int i = headerIndex(Objects.requireNonNull(name, "name").toLowerCase(Locale.ROOT));
-        return i < 0 ? null : headerValues[i];
+        return i < 0 ? null : headers[i + 1];
     }
 }

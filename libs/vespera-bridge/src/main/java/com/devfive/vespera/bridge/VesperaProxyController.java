@@ -52,7 +52,7 @@ import java.util.function.BiConsumer;
  * <p>The autoconfigured defaults ({@link HeaderAppNameResolver} on
  * {@code X-Vespera-App} + {@link SmartDispatchModeResolver} since
  * 0.2.0) keep the proxy transparent for every payload size while
- * routing small bounded requests (safe, and since 0.9.2 unsafe) through the
+ * routing small bounded requests (safe, and since 0.10.0 unsafe) through the
  * direct-buffer fast path (DIRECT 2.2 µs / SYNC 3.2 µs vs streaming
  * 24.1 µs on a small {@code GET /health}).  Restore the pre-0.2.0
  * bidirectional default with
@@ -73,6 +73,8 @@ public class VesperaProxyController {
     /** Pre-dispatch admission for ASYNC requests, sized to {@link #asyncResponseExecutor}. */
     private final AsyncAdmission asyncAdmission;
     private final DirectModeDispatcher direct;
+    /** The native calls of every mode {@link #direct} does not serve. */
+    private final ProxyNatives natives;
     /** Tests only: a stand-in replaces the native library (see the seam constructor). */
     private final boolean nativeStandIn;
     private final long maxBufferedRequestBytes;
@@ -94,6 +96,8 @@ public class VesperaProxyController {
     private volatile boolean contextClosing;
     /** {@code Access-Control-*} de-duplication mode, or {@code null} (none). */
     private final CorsHandling cors;
+    /** Whether {@link VesperaAsyncResponseBodyAdvice} runs in the context of the last ASYNC request. */
+    private volatile VesperaAsyncResponseBodyAdvice.Registration asyncAdvice;
 
     /** Body of the proxy's own {@code 404} for an app outside {@code exposed-apps}. */
     static final String UNKNOWN_APP_MSG = "vespera app is not exposed by this proxy";
@@ -226,7 +230,26 @@ public class VesperaProxyController {
                            PrincipalResolver principalResolver,
                            DirectModeDispatcher direct,
                            boolean nativeStandIn) {
+        this(appResolver, modeResolver, asyncResponseExecutor, maxBufferedRequestBytes,
+                maxBufferedResponseBytes, requestIdHeader, observers, cors, principalResolver, direct,
+                ProxyNatives.JNI, nativeStandIn);
+    }
+
+    /** Test seam ({@code ServletProxyOracleTest}): {@code natives} stands in for the other modes' native calls. */
+    VesperaProxyController(AppNameResolver appResolver,
+                           DispatchModeResolver modeResolver,
+                           Executor asyncResponseExecutor,
+                           long maxBufferedRequestBytes,
+                           long maxBufferedResponseBytes,
+                           String requestIdHeader,
+                           List<DispatchObserver> observers,
+                           CorsHandling cors,
+                           PrincipalResolver principalResolver,
+                           DirectModeDispatcher direct,
+                           ProxyNatives natives,
+                           boolean nativeStandIn) {
         this.nativeStandIn = nativeStandIn;
+        this.natives = natives;
         this.principalResolver = principalResolver == null ? PrincipalResolver.none() : principalResolver;
         this.cors = cors;
         this.requestIdHeader = requestIdHeader == null || requestIdHeader.isBlank()
@@ -242,6 +265,7 @@ public class VesperaProxyController {
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
         direct.maxBufferedResponseBytes = this.maxBufferedResponseBytes;
+        direct.natives = natives;
         this.appSelectionHeader = appResolver.selectionHeaderName();
         this.appTags = AppTags.forResolver(appResolver);
     }
@@ -273,8 +297,8 @@ public class VesperaProxyController {
                 new ProxyServletResponse(servletResponse, requestIdHeader, requestId, cors);
         response.rawResponse = containerResponse;
         response.containerMayCompress = containerMayCompress;
-        final ProxyExchange exchange =
-                new ProxyExchange(log, observers, appTags, request.getMethod(), requestId);
+        final ProxyHeaderSource exchange = new ProxyHeaderSource(
+                log, observers, appTags, request, appSelectionHeader, requestIdHeaderLower, requestId);
         response.exchange = exchange;
         // Restored (not removed) afterwards: a filter that put its own id
         // logs with it after chain.doFilter.
@@ -299,6 +323,18 @@ public class VesperaProxyController {
                     HttpStatus.SERVICE_UNAVAILABLE, ProxyErrors.NOT_INITIALIZED, unlinked));
             return null;
         } catch (IOException failure) {
+            // Before anything was dispatched only the request body can fail.
+            int ended = exchange.reachedRust ? 0 : ProxyRequestBody.endedByContainer(failure, response);
+            if (ended != 0) {
+                // The client's doing, so no WARN; the container ends the request.
+                log.debug("request body of {} {} could not be read", exchange.method, exchange.path, failure);
+                exchange.complete(ended, false);
+                throw failure;
+            }
+            if (!exchange.reachedRust && !response.isCommitted()) {
+                failWith(response, exchange, failure);
+                return null;
+            }
             exchange.complete(response.isCommitted() ? response.getStatus() : 500,
                     response.panicked(), failure);
             throw failure;
@@ -311,8 +347,8 @@ public class VesperaProxyController {
                     response.panicked(), fatal);
             throw fatal;
         } finally {
-            // Pooled header arrays the response borrowed (DIRECT) go back to
-            // this thread's pool; a no-op for every other mode.
+            // Pooled header arrays the response borrowed go back to this
+            // thread's pool; a no-op when it borrowed none (ASYNC, a virtual thread).
             response.returnWrittenStorage();
             if (requestId != null) {
                 ProxyExchange.restoreMdc(previousMdcId);
@@ -329,9 +365,8 @@ public class VesperaProxyController {
      * response; a failure after the response was committed cannot be
      * rewritten and is rethrown.
      */
-    private static void failWith(
-            ProxyServletResponse response, ProxyExchange exchange, RuntimeException failure)
-            throws IOException {
+    private static <E extends Exception> void failWith(
+            ProxyServletResponse response, ProxyExchange exchange, E failure) throws IOException, E {
         int status;
         String message;
         if (failure instanceof ResponseStatusException rejected) {
@@ -368,7 +403,7 @@ public class VesperaProxyController {
     /**
      * Whether the servlet container may compress responses: a DIRECT body
      * larger than the response buffer is then not handed to it as a direct
-     * {@code ByteBuffer} (see {@link ProxyOutputStream#tryWriteBuffer}). Set
+     * {@code ByteBuffer} (see {@link ProxyServletResponse#writeDirectBody}). Set
      * once by the autoconfiguration, before the first request.
      */
     void containerMayCompress(boolean mayCompress) {
@@ -407,7 +442,7 @@ public class VesperaProxyController {
 
     /** The routing + dispatch body of {@link #proxy}; {@code null} once the response is written. */
     private Object dispatch(HttpServletRequest request, ProxyServletResponse response,
-            ProxyExchange exchange) throws IOException {
+            ProxyHeaderSource exchange) throws IOException {
         // Exactly the built-in class: a subclass may override
         // resolveMode(HttpServletRequest), which the package-private fast
         // path below would bypass. The built-in resolver gets the shape
@@ -434,7 +469,7 @@ public class VesperaProxyController {
         final DispatchMode mode = smartResolver != null
                 ? smartResolver.resolveMode(request, shape, virtualThread)
                 : modeResolver.resolveMode(request);
-        final String method = shape.method;
+        final String method = exchange.method;
         final String query = Objects.toString(request.getQueryString(), "");
         // Adaptive DIRECT-overflow avoidance: a route that overflowed the
         // pooled direct buffer before is streamed up front instead of paying
@@ -474,37 +509,47 @@ public class VesperaProxyController {
                         recordNativeRequest(effectiveMode, requestBody.readAllBytes()));
             }
             exchange.reachedRust = true;
-            dispatchBidirectional(request, response, exchange, appName, method, path, query,
-                    forwardedHeaders(request, null, exchange), requestBody);
+            // With a Transfer-Encoding a Content-Length means nothing (RFC 9112 6.3).
+            dispatchBidirectional(response, exchange, appName, method, path, query,
+                    forwardedHeaders(request, null, exchange), new GatedRequestInputStream(
+                            requestBody, shape.transferEncodingPresent ? -1 : shape.contentLength));
             return null;
         }
         // Every other mode materialises the REQUEST body (STREAMING only
         // streams the response), so all of them honour the same
         // vespera.bridge.max-buffered-request-bytes cap.
+        byte[] body = null;
         if ((effectiveMode != DispatchMode.DIRECT || !virtualThread) && nativeRequestTap == null
                 && ProxyRequestBody.singleCopy(request, shape, maxBufferedRequestBytes,
                         smartResolver != null ? smartResolver.maxSyncBytes()
                                 : SmartDispatchModeResolver.DEFAULT_MAX_SYNC_BYTES)) {
-            if (effectiveMode == DispatchMode.DIRECT) {
-                // Read straight into the pooled direct request buffer, behind
-                // the wire header: no body-sized array (a virtual thread has
-                // no pooled buffers and takes the array path below).
-                direct.dispatch(response, appName, method, path, query,
-                        forwardedHeaders(request, null, exchange), null,
-                        new DirectRequestBody(request, shape, maxBufferedRequestBytes, exchange),
-                        Boolean.FALSE, exchange);
-                return null;
+            try {
+                if (effectiveMode == DispatchMode.DIRECT) {
+                    // Read straight into the pooled direct request buffer, behind
+                    // the wire header: no body-sized array (a virtual thread has
+                    // no pooled buffers and takes the array path below).
+                    direct.dispatch(response, appName, method, path, query,
+                            forwardedHeaders(request, null, exchange), null,
+                            new DirectRequestBody(request, shape, maxBufferedRequestBytes, exchange),
+                            Boolean.FALSE, exchange);
+                    return null;
+                }
+                // A declared, gated length: read the servlet stream straight into
+                // the wire request (one array, no body-sized copy).
+                byte[] wireReq = ProxyRequestBody.encodeWithBody(appName, method, path, query,
+                        forwardedHeaders(request, null, exchange), request, shape, maxBufferedRequestBytes);
+                exchange.reachedRust = true;
+                return dispatchWire(effectiveMode, request, response, exchange, method, wireReq,
+                        virtualThread);
+            } catch (ProxyRequestBody.LongerBody longer) {
+                // A filter's body, longer than declared: sent again with its own length.
+                body = longer.body;
             }
-            // A declared, gated length: read the servlet stream straight into
-            // the wire request (one array, no body-sized copy).
-            byte[] wireReq = ProxyRequestBody.encodeWithBody(appName, method, path, query,
-                    forwardedHeaders(request, null, exchange), request, shape);
-            exchange.reachedRust = true;
-            return dispatchWire(effectiveMode, request, response, exchange, method, wireReq,
-                    virtualThread);
         }
-        final byte[] body = recordNativeRequest(effectiveMode,
-                ProxyRequestBody.readBody(request, shape, maxBufferedRequestBytes));
+        if (body == null) {
+            body = recordNativeRequest(effectiveMode,
+                    ProxyRequestBody.readBody(request, shape, maxBufferedRequestBytes));
+        }
         final VesperaBridge.HeaderSource headers = forwardedHeaders(
                 request, forwardedContentLength(shape, body), exchange);
         exchange.reachedRust = true;
@@ -524,35 +569,28 @@ public class VesperaProxyController {
             boolean virtualThread) throws IOException {
         switch (mode) {
             case ASYNC:
-                // A body without a Rust Content-Type is written by
-                // VesperaAsyncResponseBodyAdvice (no negotiated type).
+                // The answer is written by VesperaAsyncResponseBodyAdvice.
                 VesperaAsyncResponseBodyAdvice.markProxied(request, response);
+                VesperaAsyncResponseBodyAdvice.Registration known = asyncAdvice;
+                VesperaAsyncResponseBodyAdvice.Registration advice =
+                        VesperaAsyncResponseBodyAdvice.registration(request, known);
+                if (advice != known) {
+                    asyncAdvice = advice;
+                }
+                response.startAsync(advice.everywhere());
                 return dispatchAsyncFlow(wireReq, method, response, exchange);
             case STREAMING:
-                streamResponse(response, method, wireReq, exchange);
+                // Status and headers commit through the header callback before
+                // the first body byte.
+                DirectModeDispatcher.StreamSink sink =
+                        new DirectModeDispatcher.StreamSink(natives, response, method, wireReq, null, null);
+                DirectModeDispatcher.streamHeaderFirst(response, exchange, sink, sink);
                 return null;
             case SYNC:
             default:
-                dispatchSyncWire(response, method, wireReq, maxBufferedResponseBytes, virtualThread);
+                dispatchSyncWire(natives, response, method, wireReq, maxBufferedResponseBytes, virtualThread);
                 return null;
         }
-    }
-
-    /**
-     * Response-only streaming of an encoded wire request (the
-     * {@code STREAMING} mode): status and headers commit through the header
-     * callback before the first body byte, as in
-     * {@link DirectModeDispatcher#streamResponse}.
-     */
-    private static void streamResponse(ProxyServletResponse response, String method, byte[] wireReq,
-            ProxyExchange exchange) throws IOException {
-        WireResponseWriter.BodyPermittingOutputStream bodyOut =
-                new WireResponseWriter.BodyPermittingOutputStream(response.getOutputStream(), method);
-        DirectModeDispatcher.HeaderConsumer header = new DirectModeDispatcher.HeaderConsumer(
-                headerBytes -> bodyOut.applyPermitsBody(
-                        WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
-        DirectModeDispatcher.streamHeaderFirst(response, exchange, header,
-                () -> VesperaBridge.dispatchStreamingWithHeader(wireReq, header, bodyOut));
     }
 
     /** Hands {@code body} to the {@link #nativeRequestTap} seam, when a test installed one. */
@@ -621,9 +659,8 @@ public class VesperaProxyController {
      * client address and the {@link PrincipalResolver}'s trusted principal.
      */
     private VesperaBridge.HeaderSource forwardedHeaders(
-            HttpServletRequest request, String contentLength, ProxyExchange exchange) {
-        return new ProxyHeaderSource(request, appSelectionHeader, contentLength,
-                requestIdHeaderLower, exchange.requestId, principalResolver.resolvePrincipal(request));
+            HttpServletRequest request, String contentLength, ProxyHeaderSource exchange) {
+        return exchange.forward(contentLength, principalResolver.resolvePrincipal(request));
     }
 
     /**
@@ -651,13 +688,14 @@ public class VesperaProxyController {
     /**
      * The servlet request stream handed to {@code BIDIRECTIONAL_STREAMING},
      * after checking that a multipart body was not already consumed (see
-     * {@link MultipartBodySupport}).
+     * {@link MultipartBodySupport}; for a chunked one that shows only while it
+     * is read, {@link GatedRequestInputStream#rejection}).
      */
     static InputStream streamingRequestBody(HttpServletRequest request, RequestShape shape)
             throws IOException {
         InputStream in = request.getInputStream();
         MultipartBodySupport.rejectIfConsumed(request, shape, in);
-        return in;
+        return MultipartBodySupport.watch(request, shape, in);
     }
 
     /**
@@ -676,15 +714,15 @@ public class VesperaProxyController {
             HttpServletResponse response,
             String appName, String method, String path, String query,
             VesperaBridge.HeaderSource headers, byte[] body) throws IOException {
-        dispatchSyncWire(response, method,
+        dispatchSyncWire(ProxyNatives.JNI, response, method,
                 VesperaBridge.encodeRequest(appName, method, path, query, headers, body), 0,
                 VesperaDirectBufferPool.currentThreadIsVirtual());
     }
 
-    private static void dispatchSyncWire(HttpServletResponse response, String method, byte[] wireReq,
-            long maxBufferedResponseBytes, boolean virtualThread) throws IOException {
+    private static void dispatchSyncWire(ProxyNatives natives, HttpServletResponse response, String method,
+            byte[] wireReq, long maxBufferedResponseBytes, boolean virtualThread) throws IOException {
         // Parks (instead of pinning the carrier) on a virtual thread.
-        byte[] wireResp = ParkingDispatch.dispatchBytes(wireReq, virtualThread);
+        byte[] wireResp = natives.sync(wireReq, virtualThread);
         rejectOversizedBufferedResponse(wireResp, javaResponseCap(maxBufferedResponseBytes), response);
         WireResponseWriter.writeWireResponse(wireResp, response, method);
     }
@@ -763,7 +801,7 @@ public class VesperaProxyController {
         }
         CompletableFuture<byte[]> nativeResult;
         try {
-            nativeResult = VesperaBridge.dispatch(wireReq);
+            nativeResult = natives.async(wireReq);
         } catch (Throwable failure) {
             // An Error (OutOfMemoryError, LinkageError, ...) releases the
             // permit too: no native result will ever settle it.
@@ -787,25 +825,18 @@ public class VesperaProxyController {
      * {@code response.getOutputStream()}) flow chunk-by-chunk.
      * 1 GiB ↔ 1 GiB transfers run in {@code O(chunk_size)} RAM on
      * both Rust and JVM sides.
+     *
+     * <p>The Rust request producer can be detached while still parked in
+     * {@code read()} (bounded join); the gate {@code requestBody} keeps it off
+     * the servlet stream once the dispatch returned.
      */
     private void dispatchBidirectional(
-            HttpServletRequest request, ProxyServletResponse response, ProxyExchange exchange,
+            ProxyServletResponse response, ProxyExchange exchange,
             String appName, String method, String path, String query,
-            VesperaBridge.HeaderSource headers, InputStream servletBody) throws IOException {
-        byte[] wireHeader = VesperaBridge.encodeRequestHeader(
-                appName, method, path, query, headers);
-        WireResponseWriter.BodyPermittingOutputStream bodyOut =
-                new WireResponseWriter.BodyPermittingOutputStream(response.getOutputStream(), method);
-        // The Rust request producer can be detached while still parked in
-        // read() (bounded join); the gate keeps it off the servlet stream
-        // once the dispatch returned.
-        GatedRequestInputStream requestBody = new GatedRequestInputStream(servletBody);
-        DirectModeDispatcher.HeaderConsumer header = new DirectModeDispatcher.HeaderConsumer(
-                headerBytes -> bodyOut.applyPermitsBody(
-                        WireResponseWriter.applyDecodedHeader(headerBytes, response, method)));
-        DirectModeDispatcher.HeaderFirstStream stream = () ->
-                VesperaBridge.dispatchFullStreamingWithHeader(wireHeader, header, requestBody, bodyOut);
-        streamBidirectional(stream, response, requestBody, exchange, header);
+            VesperaBridge.HeaderSource headers, GatedRequestInputStream requestBody) throws IOException {
+        DirectModeDispatcher.StreamSink sink = new DirectModeDispatcher.StreamSink(natives, response, method,
+                VesperaBridge.encodeRequestHeader(appName, method, path, query, headers), requestBody, null);
+        streamBidirectional(sink, response, requestBody, exchange, sink);
     }
 
     static void streamBidirectional(DirectModeDispatcher.HeaderFirstStream stream,
@@ -825,7 +856,7 @@ public class VesperaProxyController {
      */
     static void streamBidirectional(DirectModeDispatcher.HeaderFirstStream stream,
             ProxyServletResponse response, GatedRequestInputStream requestBody, ProxyExchange exchange,
-            DirectModeDispatcher.HeaderConsumer header) throws IOException {
+            DirectModeDispatcher.HeaderFailures header) throws IOException {
         IOException aborted = null;
         boolean detached;
         try {
@@ -839,6 +870,11 @@ public class VesperaProxyController {
             aborted = failure;
         } finally {
             detached = detachRequestBody(requestBody, response);
+        }
+        RuntimeException rejection = requestBody.rejection();
+        if (rejection != null && !response.isCommitted()) {
+            // Whatever the handler made of the body that failed under it.
+            throw rejection;
         }
         if (aborted == null) {
             response.getOutputStream().flush();
@@ -861,12 +897,12 @@ public class VesperaProxyController {
      * Returns whether a read was still in flight.
      */
     static boolean detachRequestBody(
-            GatedRequestInputStream requestBody, HttpServletResponse response) {
+            GatedRequestInputStream requestBody, ProxyServletResponse response) {
         if (!requestBody.detach()) {
             return false;
         }
         if (!response.isCommitted()) {
-            response.setHeader("Connection", "close");
+            response.closeConnection();
         } else {
             log.debug("request-body read still in flight after a committed bidirectional "
                     + "response; the connection may not be closed proactively");

@@ -196,10 +196,13 @@ class NativeCacheSweepTest {
         Path dir = cacheDir("0000000000000021", LONG_AGO);
         String classpath = codeSource(NativeCacheSweep.class) + File.pathSeparator
                 + codeSource(NativeCacheHolderMain.class);
-        Process child = new ProcessBuilder(
+        ProcessBuilder builder = new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp", classpath,
                 NativeCacheHolderMain.class.getName(), dir.toString(), Long.toString(LONG_AGO.toMillis()))
-                .redirectErrorStream(true).start();
+                .redirectErrorStream(true);
+        // A JVM that is given options this way says so in its first line of output.
+        builder.environment().remove("JAVA_TOOL_OPTIONS");
+        Process child = builder.start();
         try {
             BufferedReader out = new BufferedReader(new InputStreamReader(child.getInputStream()));
             assertEquals("held", out.readLine());

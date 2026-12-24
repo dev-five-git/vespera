@@ -159,7 +159,7 @@ public class VesperaBridgeAutoConfiguration {
      * Autoconfigured default since 0.2.0:
      * {@link SmartDispatchModeResolver} picks per request — DIRECT
      * (pooled direct buffers, no JNI array copies) for small/bodyless
-     * safe requests and (since 0.9.2) small unsafe requests (SYNC for the
+     * safe requests and (since 0.10.0) small unsafe requests (SYNC for the
      * latter on a virtual thread), BIDIRECTIONAL_STREAMING for everything else.
      *
      * <p>The two trade-offs callers accept on the new default:
@@ -273,10 +273,7 @@ public class VesperaBridgeAutoConfiguration {
     }
 
     @Bean
-    @ConditionalOnProperty(
-            prefix = "vespera.bridge",
-            name = "clear-threadlocals-after-request",
-            havingValue = "true")
+    @ConditionalOnBoundProperty(name = "clear-threadlocals-after-request")
     public FilterRegistrationBean<Filter> vesperaBridgeThreadLocalCleanupFilter() {
         FilterRegistrationBean<Filter> registration = new FilterRegistrationBean<>();
         registration.setFilter((ServletRequest request, ServletResponse response, FilterChain chain) -> {
@@ -292,11 +289,7 @@ public class VesperaBridgeAutoConfiguration {
     }
 
     @Bean
-    @ConditionalOnProperty(
-        prefix = "vespera.bridge",
-        name = "controller-enabled",
-        havingValue = "true",
-        matchIfMissing = true)
+    @ConditionalOnBoundProperty(name = "controller-enabled", matchIfMissing = true)
     @ConditionalOnMissingBean
     public VesperaProxyController vesperaProxyController(
             AppNameResolver appResolver,
@@ -338,8 +331,7 @@ public class VesperaBridgeAutoConfiguration {
      */
     @Bean
     @ConditionalOnBean(VesperaProxyController.class)
-    @ConditionalOnProperty(prefix = "vespera.bridge", name = "fast-handler-adapter", havingValue = "true",
-            matchIfMissing = true)
+    @ConditionalOnBoundProperty(name = "fast-handler-adapter", matchIfMissing = true)
     @ConditionalOnMissingBean
     public VesperaProxyHandlerAdapter vesperaProxyHandlerAdapter(
             org.springframework.context.ApplicationContext context,
@@ -368,7 +360,7 @@ public class VesperaBridgeAutoConfiguration {
      */
     @Bean
     @ConditionalOnBean(VesperaProxyController.class)
-    @ConditionalOnProperty(prefix = "vespera.bridge", name = "cors", havingValue = "rust",
+    @ConditionalOnBoundProperty(name = "cors", type = CorsHandling.class, havingValue = "rust",
             matchIfMissing = true)
     @ConditionalOnMissingBean
     public VesperaPreflightHandlerMapping vesperaPreflightHandlerMapping(
@@ -407,8 +399,7 @@ public class VesperaBridgeAutoConfiguration {
      * multipart handling. Static: a {@code BeanPostProcessor}.
      */
     @Bean
-    @ConditionalOnProperty(prefix = "vespera.bridge", name = "multipart-passthrough", havingValue = "true",
-            matchIfMissing = true)
+    @ConditionalOnBoundProperty(name = "multipart-passthrough", matchIfMissing = true)
     public static VesperaProxyMultipartResolver.Installer vesperaProxyMultipartResolverInstaller() {
         return new VesperaProxyMultipartResolver.Installer();
     }

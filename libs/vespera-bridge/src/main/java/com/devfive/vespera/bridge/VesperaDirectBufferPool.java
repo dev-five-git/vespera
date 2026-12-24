@@ -327,24 +327,25 @@ final class VesperaDirectBufferPool {
         int requestTarget = state.requestDecay.observe(
                 requestCap, requestLen, DIRECT_REQUEST_FLOOR, DIRECT_RETAIN_CAPACITY, state.clock);
         if (requestTarget != requestCap) {
-            pool[0] = shrunk(state, pool[0], requestTarget, state.requestFloorSpare);
+            shrink(state, pool, 0, requestTarget, state.requestFloorSpare);
         }
         int responseCap = pool[1].capacity();
         int responseTarget = state.responseDecay.observe(
                 responseCap, responseLen, DIRECT_RESPONSE_FLOOR, DIRECT_RETAIN_CAPACITY, state.clock);
         if (responseTarget != responseCap) {
-            pool[1] = shrunk(state, pool[1], responseTarget, state.responseFloorSpare);
+            shrink(state, pool, 1, responseTarget, state.responseFloorSpare);
         }
     }
 
     /**
-     * The buffer replacing {@code current} after a decay to {@code target}
-     * bytes: this thread's floor spare when it has that size (no allocation),
-     * else a new one. Shrinking is optional, so when direct memory is
-     * exhausted {@code current} is simply kept.
+     * Replace the buffer at {@code index} after a decay to {@code target}
+     * bytes: by this thread's floor spare when it has that size (no
+     * allocation), else by a new one. Shrinking is optional, so when direct
+     * memory is exhausted the buffer is simply kept.
      */
-    private static ByteBuffer shrunk(
-            BridgeThreadState state, ByteBuffer current, int target, ByteBuffer floorSpare) {
+    private static void shrink(
+            BridgeThreadState state, ByteBuffer[] pool, int index, int target, ByteBuffer floorSpare) {
+        ByteBuffer current = pool[index];
         ByteBuffer smaller;
         if (floorSpare != null && floorSpare != current && floorSpare.capacity() == target) {
             smaller = floorSpare;
@@ -352,25 +353,20 @@ final class VesperaDirectBufferPool {
             try {
                 smaller = state.directAllocator.apply(target);
             } catch (OutOfMemoryError directMemoryExhausted) {
-                return current;
+                return;
             }
         }
-        state.forgetAddress(current);
-        return smaller;
+        state.replace(pool, index, smaller);
     }
 
     /** Replace the pooled request buffer by one that holds {@code needed} bytes. */
     private static void growRequest(BridgeThreadState state, ByteBuffer[] pool, int needed) {
-        ByteBuffer grown = state.directAllocator.apply(grownCapacity(DIRECT_REQUEST_FLOOR, needed));
-        state.forgetAddress(pool[0]);
-        pool[0] = grown;
+        state.replace(pool, 0, state.directAllocator.apply(grownCapacity(DIRECT_REQUEST_FLOOR, needed)));
     }
 
     /** Replace the pooled response buffer by one that holds {@code needed} bytes. */
     static void growResponse(BridgeThreadState state, ByteBuffer[] pool, int needed) {
-        ByteBuffer grown = state.directAllocator.apply(grownCapacity(DIRECT_RESPONSE_FLOOR, needed));
-        state.forgetAddress(pool[1]);
-        pool[1] = grown;
+        state.replace(pool, 1, state.directAllocator.apply(grownCapacity(DIRECT_RESPONSE_FLOOR, needed)));
     }
 
     static void clearCurrentThreadBuffers() {
@@ -436,7 +432,7 @@ final class VesperaDirectBufferPool {
             // is not a streaming fallback.
             return dispatchHeap(wireRequest, heapDispatcher);
         }
-        BridgeThreadState state = BridgeThreadState.current();
+        BridgeThreadState state = BridgeThreadState.current().forNewDispatch();
         ByteBuffer[] pool = directPool(state);
         boolean encoded = false;
         try {
@@ -454,7 +450,7 @@ final class VesperaDirectBufferPool {
         }
 
         return dispatchViaPoolRaw(state, pool, wireRequest.length, retryOnOverflow,
-                DirectStash.RESUMABLE, DirectStash.NATIVE, false).asReadOnlyBuffer();
+                DirectStash.RESUMABLE, DirectStash.NATIVE, false, false);
     }
 
     static ByteBuffer dispatchDirectPooled(
@@ -499,7 +495,9 @@ final class VesperaDirectBufferPool {
                 byte[] wire = VesperaWireCodec.assembleWire(hdr.backingArray(), headerLen, bodyBytes);
                 return dispatchHeap(wire, heapDispatcher);
             }
-            BridgeThreadState state = BridgeThreadState.current();
+            // The encoder just looked this thread's state up (not on re-entry).
+            BridgeThreadState state =
+                    (hdr.owner != null ? hdr.owner : BridgeThreadState.current()).forNewDispatch();
             ByteBuffer[] pool = directPool(state);
             boolean encoded = false;
             try {
@@ -516,7 +514,7 @@ final class VesperaDirectBufferPool {
                 }
             }
             return dispatchViaPoolRaw(state, pool, total, retryOnOverflow,
-                    DirectStash.RESUMABLE, DirectStash.NATIVE, false).asReadOnlyBuffer();
+                    DirectStash.RESUMABLE, DirectStash.NATIVE, false, false);
         } finally {
             VesperaWireCodec.shrinkHeaderBufferIfOversized(hdr);
         }
@@ -583,9 +581,11 @@ final class VesperaDirectBufferPool {
             boolean currentThreadIsVirtual,
             HeapDispatcher heapDispatcher,
             boolean keepStash) {
-        ByteBuffer response = dispatchProxyPooled(currentThreadIsVirtual ? null : BridgeThreadState.current(),
-                appName, method, path, query, headers, body, retryOnOverflow, currentThreadIsVirtual,
-                heapDispatcher, DirectStash.RESUMABLE, DirectStash.NATIVE, keepStash);
+        ByteBuffer response = dispatchPooled(
+                currentThreadIsVirtual ? null : BridgeThreadState.current().forNewDispatch(),
+                appName, method, path, query, headers, body != null ? body : VesperaWireCodec.EMPTY_BODY, null,
+                retryOnOverflow, currentThreadIsVirtual,
+                heapDispatcher, DirectStash.RESUMABLE, DirectStash.NATIVE, keepStash, false);
         return response.isReadOnly() ? response : response.asReadOnlyBuffer();
     }
 
@@ -594,8 +594,8 @@ final class VesperaDirectBufferPool {
      * {@code state}'s buffers ({@code null} on a virtual thread, which takes
      * the heap fallback) and returns the response wire positioned at
      * {@code [0, length)} — on the pooled path the pooled response buffer
-     * ITSELF (no read-only view object), valid until this thread's next
-     * dispatch; on the heap fallback the response array wrapped as is.
+     * itself (no object per request), valid until the next dispatch that uses
+     * {@code state}; on the heap fallback the response array wrapped as is.
      * Public callers get a read-only view instead.
      */
     static ByteBuffer dispatchProxyPooled(
@@ -638,7 +638,31 @@ final class VesperaDirectBufferPool {
             DirectDispatcher dispatcher,
             DirectStash.Ops stash,
             boolean keepStash) {
+        return dispatchPooled(state, appName, method, path, query, headers, bodyBytes, source, retryOnOverflow,
+                currentThreadIsVirtual, heapDispatcher, dispatcher, stash, keepStash, true);
+    }
+
+    /** The {@link HeaderSource} dispatch of the proxy ({@code proxied}) and of the public API. */
+    private static ByteBuffer dispatchPooled(
+            BridgeThreadState state,
+            String appName,
+            String method,
+            String path,
+            String query,
+            HeaderSource headers,
+            byte[] bodyBytes,
+            PooledBody source,
+            boolean retryOnOverflow,
+            boolean currentThreadIsVirtual,
+            HeapDispatcher heapDispatcher,
+            DirectDispatcher dispatcher,
+            DirectStash.Ops stash,
+            boolean keepStash,
+            boolean proxied) {
         int bodyLen = source != null ? source.length() : bodyBytes.length;
+        if (state != null) {
+            state = state.forNewDispatch();
+        }
         ExposedByteArrayOutputStream hdr =
                 VesperaWireCodec.fillHeaderJson(state, appName, method, path, query, headers);
         try {
@@ -650,8 +674,18 @@ final class VesperaDirectBufferPool {
                             pooledFallbackReason(currentThreadIsVirtual),
                             total);
                 }
-                byte[] wire = VesperaWireCodec.assembleWire(hdr.backingArray(), headerLen,
-                        source != null ? source.toBytes() : bodyBytes);
+                byte[] body = bodyBytes;
+                if (source != null) {
+                    // The request stream is not ours: an encode it makes must
+                    // not reuse the buffer that holds this header.
+                    hdr.filling = true;
+                    try {
+                        body = source.toBytes();
+                    } finally {
+                        hdr.filling = false;
+                    }
+                }
+                byte[] wire = VesperaWireCodec.assembleWire(hdr.backingArray(), headerLen, body);
                 return dispatchHeapForProxy(wire, heapDispatcher);
             }
             ByteBuffer[] pool = directPool(state);
@@ -666,7 +700,13 @@ final class VesperaDirectBufferPool {
                 } else {
                     ByteBuffer in = pool[0];
                     VesperaWireCodec.assembleInto(hdr.backingArray(), headerLen, VesperaWireCodec.EMPTY_BODY, in);
-                    source.writeTo(in, state);
+                    // Nor may a dispatch it makes reuse the pooled buffers.
+                    state.dispatching = true;
+                    try {
+                        source.writeTo(in, state);
+                    } finally {
+                        state.dispatching = false;
+                    }
                     written = in.position();
                 }
                 requireExpectedWrite(written, total);
@@ -676,7 +716,7 @@ final class VesperaDirectBufferPool {
                     abandon(state, pool);
                 }
             }
-            return dispatchViaPoolRaw(state, pool, total, retryOnOverflow, dispatcher, stash, keepStash);
+            return dispatchViaPoolRaw(state, pool, total, retryOnOverflow, dispatcher, stash, keepStash, proxied);
         } finally {
             VesperaWireCodec.shrinkHeaderBufferIfOversized(hdr);
         }
@@ -691,9 +731,7 @@ final class VesperaDirectBufferPool {
      * watching it, for good.
      */
     private static void abandon(BridgeThreadState state, ByteBuffer[] pool) {
-        if (!state.dispatching) {
-            handOver(state, pool);
-        }
+        handOver(state, pool);
     }
 
     /**
@@ -720,7 +758,7 @@ final class VesperaDirectBufferPool {
     static ByteBuffer dispatchDirectPooledForBench(
             String appName, String method, String path, String query,
             HeaderSource headers, byte[] body, boolean retryOnOverflow, DirectDispatcher dispatcher) {
-        return dispatchDirectPooledForBench(BridgeThreadState.current(), appName, method, path, query,
+        return dispatchDirectPooledForBench(BridgeThreadState.current().forNewDispatch(), appName, method, path, query,
                 headers, body, retryOnOverflow, dispatcher);
     }
 
@@ -783,13 +821,14 @@ final class VesperaDirectBufferPool {
             DirectStash.Ops stash,
             boolean keepStash) {
         return dispatchViaPoolRaw(BridgeThreadState.current(), pool, reqLen, retryOnOverflow,
-                dispatcher, stash, keepStash).asReadOnlyBuffer();
+                dispatcher, stash, keepStash, false);
     }
 
     /**
      * {@link #dispatchViaPool(ByteBuffer[], int, boolean, DirectDispatcher, DirectStash.Ops, boolean)}
-     * returning the buffer that holds the response itself, positioned at
-     * {@code [0, length)}; {@code state} (this thread's) keeps the decay streaks.
+     * at {@code [0, length)}: a new read-only view, or ({@code proxied}) the
+     * pooled buffer itself (no object per request). {@code state} (this
+     * thread's) keeps the decay streaks.
      */
     private static ByteBuffer dispatchViaPoolRaw(
             BridgeThreadState state,
@@ -798,7 +837,8 @@ final class VesperaDirectBufferPool {
             boolean retryOnOverflow,
             DirectDispatcher dispatcher,
             DirectStash.Ops stash,
-            boolean keepStash) {
+            boolean keepStash,
+            boolean proxied) {
         // A caller that kept the pool array across dispatches (the seams) did
         // not come through directPool: take the buffers here too (a no-op when
         // this thread already holds them).
@@ -807,7 +847,6 @@ final class VesperaDirectBufferPool {
         state.dispatching = true;
         boolean recorded = false;
         try {
-            // A previous proxy dispatch left this buffer limited to its response.
             pool[1].clear();
             int n = dispatcher.dispatch(state, pool[0], reqLen, pool[1]);
             if (n == Integer.MIN_VALUE) {
@@ -821,10 +860,9 @@ final class VesperaDirectBufferPool {
             }
             // Captured before the decay below may replace pool[1].
             ByteBuffer response = pool[1];
-            response.limit(n);
             recordDirectPoolUse(state, pool, reqLen, n);
             recorded = true;
-            return response;
+            return (proxied ? response : response.asReadOnlyBuffer()).clear().limit(n);
         } finally {
             if (!recorded) {
                 recordDirectPoolUse(state, pool, reqLen, 0);

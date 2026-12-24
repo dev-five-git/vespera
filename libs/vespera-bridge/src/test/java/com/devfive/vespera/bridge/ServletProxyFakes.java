@@ -86,6 +86,11 @@ final class ServletProxyFakes {
             out.put(0, canned, 0, canned.length);
             return canned.length;
         };
+        return direct(fake);
+    }
+
+    /** The DIRECT mode over {@code fake} instead of the native call. */
+    static DirectModeDispatcher direct(VesperaDirectBufferPool.DirectDispatcher fake) {
         return new DirectModeDispatcher(true, new DirectModeDispatcher.PooledDispatch() {
             @Override
             public ByteBuffer dispatch(String app, String method, String path, String query,
@@ -202,6 +207,11 @@ final class ServletProxyFakes {
         private final BodyStream body;
         private final long contentLength;
         private final String contentType;
+        /** Set together for a servlet mapped below a context path ({@code /shop} + {@code /api/v1/*}). */
+        private String contextPath = "";
+        private String servletPath;
+        private String pathInfo;
+        private jakarta.servlet.http.HttpServletMapping mapping;
 
         Request(String method, String path, String[][] headers, String contentType, byte[] body) {
             super(unsupported(HttpServletRequest.class));
@@ -235,6 +245,22 @@ final class ServletProxyFakes {
             values.put(capitalised.toString(), single);
         }
 
+        /** The same request to a prefix-mapped servlet of an application with a context path. */
+        Request below(String context, String servlet) {
+            contextPath = context;
+            servletPath = servlet;
+            pathInfo = path.substring(context.length() + servlet.length());
+            mapping = new jakarta.servlet.http.HttpServletMapping() {
+                @Override public String getMatchValue() { return pathInfo; }
+                @Override public String getPattern() { return servlet + "/*"; }
+                @Override public String getServletName() { return "dispatcherServlet"; }
+                @Override public jakarta.servlet.http.MappingMatch getMappingMatch() {
+                    return jakarta.servlet.http.MappingMatch.PATH;
+                }
+            };
+            return this;
+        }
+
         /** Make the body readable again for the next request. */
         Request rewind() {
             body.rewind();
@@ -243,10 +269,10 @@ final class ServletProxyFakes {
 
         @Override public String getMethod() { return method; }
         @Override public String getRequestURI() { return path; }
-        @Override public String getContextPath() { return ""; }
-        @Override public String getServletPath() { return path; }
-        @Override public String getPathInfo() { return null; }
-        @Override public jakarta.servlet.http.HttpServletMapping getHttpServletMapping() { return null; }
+        @Override public String getContextPath() { return contextPath; }
+        @Override public String getServletPath() { return servletPath == null ? path : servletPath; }
+        @Override public String getPathInfo() { return pathInfo; }
+        @Override public jakarta.servlet.http.HttpServletMapping getHttpServletMapping() { return mapping; }
         @Override public String getQueryString() { return null; }
         @Override public String getProtocol() { return "HTTP/1.1"; }
         @Override public long getContentLengthLong() { return contentLength; }

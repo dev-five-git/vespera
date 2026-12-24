@@ -6,7 +6,7 @@ package com.devfive.vespera.bridge;
  *
  * <p>The autoconfigured default {@link DispatchModeResolver} since
  * vespera-bridge 0.2.0 is {@link SmartDispatchModeResolver}: small
- * bounded requests, safe and (since 0.9.2) unsafe, take {@link #DIRECT}
+ * bounded requests, safe and (since 0.10.0) unsafe, take {@link #DIRECT}
  * (~2.2 µs) on a platform thread; on a virtual thread the safe ones
  * take {@link #STREAMING} and the unsafe ones {@link #SYNC} (~3.2 µs);
  * everything else falls back to {@link #BIDIRECTIONAL_STREAMING} (~24 µs).  The
@@ -85,7 +85,7 @@ public enum DispatchMode {
      * the DIRECT gate {@code DEFAULT_MAX_DIRECT_BYTES}; the 256 KiB
      * figure is the separate {@link #SYNC} gate) on a platform thread
      * (on a virtual thread it picks response-only {@link #STREAMING}), and
-     * since 0.9.2 for small unsafe requests (POST/PUT/PATCH/DELETE within
+     * since 0.10.0 for small unsafe requests (POST/PUT/PATCH/DELETE within
      * the 256 KiB {@link #SYNC} gate; {@link #SYNC} on a virtual thread).
      * A response that overflows the pooled direct buffer is kept in the
      * native stash and fetched into a grown buffer, or — beyond the pool

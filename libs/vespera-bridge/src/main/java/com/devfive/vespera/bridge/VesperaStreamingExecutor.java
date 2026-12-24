@@ -31,9 +31,12 @@ import java.util.concurrent.locks.ReentrantLock;
  *       committed.</li>
  * </ul>
  *
- * <p>A stream is handed to an idle thread whenever one is waiting; a new
- * thread starts only when none is (up to {@code maxThreads}). Idle threads
- * time out after {@value #KEEP_ALIVE_SECONDS} s; all are
+ * <p>A stream is handed to an idle thread whenever one is waiting, the one
+ * that went idle last; a new thread starts only when none is (up to
+ * {@code maxThreads}). Idle threads time out after
+ * {@value #KEEP_ALIVE_SECONDS} s, also while a few streams keep coming: those
+ * stay on the same few threads instead of taking turns on every thread the
+ * last burst started. All are
  * daemon threads named {@code vespera-streaming-N}. {@link #close()} (called
  * by Spring when the context closes) stops accepting streams and lets the
  * running and queued ones finish.
@@ -152,9 +155,8 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
      * fails (thread exhaustion) and no pool thread is left at all (busy ones
      * still take the queue when their streams end). Its slot is then freed,
      * {@link #wasRejected()} turns {@code true}, and the task is run once on
-     * the rejecting thread so its owner can fail at once:
-     * {@link #throwIfRejected()} (the first thing the proxy's stream body
-     * does) throws the {@link RejectedExecutionException}, which the
+     * the rejecting thread so its owner can fail at once (the first thing the
+     * proxy's stream asks; {@link #rejection()} is the reason), which the
      * proxy answers like a saturated pool instead of waiting for a thread that
      * may never start.
      */
@@ -182,12 +184,9 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             return rejection != null;
         }
 
-        /** Throws the pool's refusal when this stream's task was dropped (run only to fail). */
-        void throwIfRejected() {
-            RejectedExecutionException refused = rejection;
-            if (refused != null) {
-                throw refused;
-            }
+        /** Why the pool refused the task, or {@code null}: {@link #wasRejected()}. */
+        RejectedExecutionException rejection() {
+            return rejection;
         }
 
         /**
@@ -296,8 +295,11 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
      * {@code ThreadPoolExecutor} with {@code core == max} starts a new thread
      * for every task while below the core size, even when idle threads
      * wait, so work rotates through all of them and each one keeps timing
-     * out and being recreated. Here a task goes to a waiting idle thread
-     * first, and a thread starts only when no idle one can take it. All
+     * out and being recreated. Here a task goes to the thread that went idle
+     * last (each waits on its own condition; one shared condition wakes the
+     * longest waiting thread, so any trickle of tasks would keep every thread
+     * of a past burst alive), and a thread starts only when no idle one can
+     * take it. All
      * bookkeeping runs under one lock, so a thread timing out can never
      * strand a queued task. When a thread fails to start and no pool thread
      * is left, the queued tasks are rejected ({@link Task#reject}) instead of
@@ -315,12 +317,14 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         private final ThreadFactory threadFactory;
         private final AtomicInteger seq = new AtomicInteger(1);
         private final ReentrantLock lock = new ReentrantLock();
-        private final Condition available = lock.newCondition();
         private final ArrayDeque<Task> queue = new ArrayDeque<>();
+        /** Waiting threads no task woke yet, the one that went idle last at the end. */
+        private final ArrayDeque<Worker> waiting = new ArrayDeque<>();
         /** Live threads, including the ones still {@link #starting}. */
         private int threads;
-        /** Threads counted in {@link #threads} that have not entered {@link #work()} yet. */
+        /** Threads counted in {@link #threads} that have not entered {@link #work} yet. */
         private int starting;
+        /** Threads inside their wait, woken ones that have not run yet included. */
         private int idle;
         /** Written under the lock; volatile so {@link #isShutdown()} reads it without the lock. */
         private volatile boolean shutdown;
@@ -351,7 +355,11 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
                     threads += spawn;
                     starting += spawn;
                 } else {
-                    available.signal();
+                    Worker last = waiting.pollLast();
+                    if (last != null) {
+                        last.listed = false;
+                        last.woken.signal();
+                    }
                 }
             } finally {
                 lock.unlock();
@@ -372,7 +380,7 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         private void startThread() {
             Throwable failed;
             try {
-                Thread thread = threadFactory.newThread(this::work);
+                Thread thread = threadFactory.newThread(new Worker());
                 thread.setName("vespera-streaming-" + seq.getAndIncrement());
                 thread.setDaemon(true);
                 thread.start();
@@ -415,7 +423,10 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             lock.lock();
             try {
                 shutdown = true;
-                available.signalAll();
+                // They unlist themselves once they run.
+                for (Worker worker : waiting) {
+                    worker.woken.signal();
+                }
             } finally {
                 lock.unlock();
             }
@@ -452,7 +463,19 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             }
         }
 
-        private void work() {
+        /** One pool thread. */
+        private final class Worker implements Runnable {
+            final Condition woken = lock.newCondition();
+            /** Whether it is in {@link #waiting}. */
+            boolean listed;
+
+            @Override
+            public void run() {
+                work(this);
+            }
+        }
+
+        private void work(Worker worker) {
             lock.lock();
             try {
                 starting--;
@@ -462,7 +485,7 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             boolean exitedNormally = false;
             try {
                 Runnable task;
-                while ((task = next()) != null) {
+                while ((task = next(worker)) != null) {
                     try {
                         task.run();
                     } catch (RuntimeException | Error failed) {
@@ -495,7 +518,7 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
         }
 
         /**
-         * A worker left its loop abnormally ({@link #next()} threw): uncount
+         * A worker left its loop abnormally ({@link #next} threw): uncount
          * it and, when queued tasks have no idle thread to take them, start a
          * replacement so they are not stranded (a replacement that fails to
          * start rejects them, see {@link #startThread()}).
@@ -518,8 +541,8 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
             }
         }
 
-        /** The next queued task, or {@code null} when this thread should exit. */
-        private Runnable next() {
+        /** The next queued task, or {@code null} when {@code worker}'s thread should exit. */
+        private Runnable next(Worker worker) {
             lock.lock();
             try {
                 long remaining = keepAliveNanos;
@@ -532,15 +555,22 @@ public final class VesperaStreamingExecutor implements AutoCloseable {
                         threads--;
                         return null;
                     }
+                    waiting.addLast(worker);
+                    worker.listed = true;
                     idle++;
                     try {
-                        remaining = available.awaitNanos(remaining);
+                        remaining = worker.woken.awaitNanos(remaining);
                     } catch (InterruptedException interrupted) {
                         // vespera never interrupts its pool threads: treat
                         // it as the keep-alive expiring.
                         remaining = 0;
                     } finally {
                         idle--;
+                        if (worker.listed) {
+                            // Not woken for a task: the keep-alive, a shutdown.
+                            worker.listed = false;
+                            waiting.remove(worker);
+                        }
                     }
                 }
             } finally {

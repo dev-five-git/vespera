@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
@@ -75,8 +76,7 @@ class BlankBooleanPropertyTest {
 
     @Test
     void blankSpringdocUiEnabledKeepsTheDefaultExcludes() {
-        MockEnvironment env = new MockEnvironment()
-                .withProperty("springdoc.swagger-ui.enabled", "");
+        MockEnvironment env = SpringdocUiPathsTest.with(Map.of("springdoc.swagger-ui.enabled", ""));
         assertEquals(List.of("/swagger-ui.html", "/swagger-ui/**"),
                 SpringdocUiPaths.excludes(env, false));
     }

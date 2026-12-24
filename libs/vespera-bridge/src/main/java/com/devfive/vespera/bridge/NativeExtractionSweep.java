@@ -13,8 +13,6 @@ import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.UserPrincipal;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Best-effort removal of the fresh per-JVM extraction directories a previous
@@ -50,9 +48,6 @@ final class NativeExtractionSweep {
     /** Name prefix of a fresh per-JVM directory ({@code Files.createTempDirectory}). */
     static final String FRESH_PREFIX = "vespera-native-fresh-";
 
-    /** {@code vespera-native-<digits>} (legacy) or {@code vespera-native-fresh-<digits>}. */
-    private static final Pattern FRESH_NAME = Pattern.compile("vespera-native-(fresh-)?(\\d+)");
-
     private NativeExtractionSweep() {
     }
 
@@ -63,17 +58,27 @@ final class NativeExtractionSweep {
     }
 
     /**
-     * Whether {@code name} may be a fresh per-JVM directory and never a
+     * Whether {@code name} may be a fresh per-JVM directory
+     * ({@code vespera-native-fresh-<digits>}, legacy {@code vespera-native-<digits>}) and never a
      * content-addressed cache directory ({@code vespera-native-} followed by
      * {@link VesperaNativeLoader#DIGEST_PREFIX_HEX} hex digits): a legacy
      * digits-only name of exactly that length could be one, so it is kept.
      */
     static boolean isFreshDirName(String name) {
-        Matcher matcher = FRESH_NAME.matcher(name);
-        if (!matcher.matches()) {
-            return false;
+        int legacy = NativeCacheSweep.DIR_PREFIX.length();
+        return name.startsWith(FRESH_PREFIX) && isNumber(name, FRESH_PREFIX.length(), name.length())
+                || name.startsWith(NativeCacheSweep.DIR_PREFIX) && isNumber(name, legacy, name.length())
+                        && name.length() - legacy != VesperaNativeLoader.DIGEST_PREFIX_HEX;
+    }
+
+    /** Whether {@code name} holds digits, and nothing else, from {@code start} to {@code end}. */
+    private static boolean isNumber(String name, int start, int end) {
+        for (int i = start; i < end; i++) {
+            if (name.charAt(i) < '0' || name.charAt(i) > '9') {
+                return false;
+            }
         }
-        return matcher.group(1) != null || matcher.group(2).length() != VesperaNativeLoader.DIGEST_PREFIX_HEX;
+        return start < end;
     }
 
     /**
@@ -124,13 +129,7 @@ final class NativeExtractionSweep {
      */
     static Thread startBackground(Runnable cleanup) {
         try {
-            Thread thread = new Thread(() -> {
-                try {
-                    cleanup.run();
-                } catch (RuntimeException | LinkageError bestEffort) {
-                    // Cleanup is purely opportunistic.
-                }
-            }, THREAD_NAME);
+            Thread thread = new Sweeper(cleanup);
             thread.setDaemon(true);
             thread.setPriority(Thread.MIN_PRIORITY);
             thread.start();
@@ -138,6 +137,24 @@ final class NativeExtractionSweep {
         } catch (RuntimeException | OutOfMemoryError cannotStart) {
             // No thread to spare ("unable to create native thread") or not permitted.
             return null;
+        }
+    }
+
+    private static final class Sweeper extends Thread {
+        private final Runnable cleanup;
+
+        Sweeper(Runnable cleanup) {
+            super(THREAD_NAME);
+            this.cleanup = cleanup;
+        }
+
+        @Override
+        public void run() {
+            try {
+                cleanup.run();
+            } catch (RuntimeException | LinkageError bestEffort) {
+                // Cleanup is purely opportunistic.
+            }
         }
     }
 
@@ -175,8 +192,20 @@ final class NativeExtractionSweep {
         } catch (IOException | SecurityException noCurrentUser) {
             return;
         }
-        cleanupTempDir(tmpDir, nowMillis, me, dir -> Files.newDirectoryStream(dir,
-                entry -> entry.getFileName().toString().startsWith(TMP_ENTRY_PREFIX)));
+        cleanupTempDir(tmpDir, nowMillis, me, new TmpEntries());
+    }
+
+    /** The {@value #TMP_ENTRY_PREFIX}{@code *} entries of a directory. */
+    private static final class TmpEntries implements DirectoryLister, DirectoryStream.Filter<Path> {
+        @Override
+        public DirectoryStream<Path> list(Path dir) throws IOException {
+            return Files.newDirectoryStream(dir, this);
+        }
+
+        @Override
+        public boolean accept(Path entry) {
+            return entry.getFileName().toString().startsWith(TMP_ENTRY_PREFIX);
+        }
     }
 
     /**
@@ -258,7 +287,7 @@ final class NativeExtractionSweep {
     static boolean removeByPath(Path dir, UserPrincipal me, long nowMillis) throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(dir, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (attrs.isSymbolicLink() || attrs.isOther() || !attrs.isDirectory()
-                || !me.equals(Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))
+                || !CurrentUser.owns(me, Files.getOwner(dir, LinkOption.NOFOLLOW_LINKS))
                 || nowMillis - attrs.lastModifiedTime().toMillis() < VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS) {
             return false;
         }
@@ -267,7 +296,8 @@ final class NativeExtractionSweep {
                 Path file = dir.resolve(entry);
                 BasicFileAttributes fileAttrs =
                         Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (fileAttrs.isRegularFile() && me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
+                if (fileAttrs.isRegularFile()
+                        && CurrentUser.owns(me, Files.getOwner(file, LinkOption.NOFOLLOW_LINKS))) {
                     try {
                         Files.deleteIfExists(file);
                     } catch (IOException | SecurityException loaded) {
@@ -297,7 +327,7 @@ final class NativeExtractionSweep {
     /**
      * Best-effort removal of the in-progress copies a JVM killed mid-extraction left in the
      * content-addressed directory {@code dir}: regular files named {@code filename + ".*.tmp"}
-     * (the {@code createTempFile} pattern of {@link VesperaNativeLoader#extractCopy}) that the
+     * (the names {@link VesperaNativeLoader#extractCopy} writes to) that the
      * current user owns and that are older than {@link VesperaNativeLoader#LEGACY_MIN_AGE_MILLIS},
      * so a concurrent JVM's copy still being written is kept. Honours
      * {@code -Dvespera.native.cleanupLegacy=false}. Never throws: the library load must not fail.
@@ -315,12 +345,14 @@ final class NativeExtractionSweep {
 
     /** {@link #sweepOrphanCopies(Path, String, long)} for the owner {@code me}. Returns the delete count. */
     static int sweepOrphanCopies(Path dir, String filename, long nowMillis, UserPrincipal me) {
-        String prefix = filename + ".";
-        try (DirectoryStream<Path> copies = Files.newDirectoryStream(dir,
-                entry -> entry.getFileName().toString().startsWith(prefix)
-                        && entry.getFileName().toString().endsWith(".tmp"))) {
+        String prefix = filename.concat(".");
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir)) {
             int removed = 0;
-            for (Path copy : copies) {
+            for (Path copy : entries) {
+                String name = copy.getFileName().toString();
+                if (!name.startsWith(prefix) || !name.endsWith(".tmp")) {
+                    continue;
+                }
                 try {
                     if (ownedOldRegularFile(copy, me, nowMillis)
                             && Files.deleteIfExists(copy)) {
@@ -337,11 +369,14 @@ final class NativeExtractionSweep {
     }
 
     /**
-     * Legacy (pre content-addressing) extractions were
+     * {@code vespera-<digits>.(dll|so|dylib)}: legacy (pre content-addressing) extractions were
      * {@code Files.createTempFile("vespera-", suffix)} in {@code java.io.tmpdir}.
      */
-    private static final Pattern LEGACY_EXTRACTION =
-            Pattern.compile("vespera-\\d+\\.(dll|so|dylib)");
+    static boolean isLegacyExtraction(String name) {
+        return name.startsWith(TMP_ENTRY_PREFIX)
+                && (name.endsWith(".dll") || name.endsWith(".so") || name.endsWith(".dylib"))
+                && isNumber(name, TMP_ENTRY_PREFIX.length(), name.lastIndexOf('.'));
+    }
 
     /**
      * Best-effort removal of pre content-addressing extractions
@@ -407,7 +442,7 @@ final class NativeExtractionSweep {
     /** Delete {@code file} when it is a legacy extraction {@code me} owns, old enough; never throws. */
     private static boolean deleteLegacy(Path file, UserPrincipal me, long nowMillis) {
         try {
-            return LEGACY_EXTRACTION.matcher(file.getFileName().toString()).matches()
+            return isLegacyExtraction(file.getFileName().toString())
                     && ownedOldRegularFile(file, me, nowMillis)
                     && Files.deleteIfExists(file);
         } catch (IOException | SecurityException inUseOrDenied) {
@@ -424,7 +459,7 @@ final class NativeExtractionSweep {
         BasicFileAttributes attrs = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         return attrs.isRegularFile()
                 && nowMillis - attrs.lastModifiedTime().toMillis() >= VesperaNativeLoader.LEGACY_MIN_AGE_MILLIS
-                && me.equals(Files.getOwner(file, LinkOption.NOFOLLOW_LINKS));
+                && CurrentUser.owns(me, Files.getOwner(file, LinkOption.NOFOLLOW_LINKS));
     }
 
     private static List<Path> namesIn(DirectoryStream<Path> stream) throws IOException {

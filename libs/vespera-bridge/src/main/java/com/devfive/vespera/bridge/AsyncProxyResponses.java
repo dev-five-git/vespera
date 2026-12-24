@@ -40,7 +40,10 @@ final class AsyncProxyResponses {
      * its {@code /error} page instead of the proxy's error shape.
      */
     static DeferredResult<ResponseEntity<?>> newAsyncResult(ProxyServletResponse response) {
-        return new DeferredResult<>(null, () -> asyncTimeoutResponse(response));
+        DeferredResult<ResponseEntity<?>> result =
+                new DeferredResult<>(null, () -> asyncTimeoutResponse(response));
+        response.answeredBy(result);
+        return result;
     }
 
     /**
@@ -208,7 +211,7 @@ final class AsyncProxyResponses {
             });
             // A settle that failed before completing the exchange still reports its 500 once;
             // complete() is idempotent, and a result that was already set is not reported again.
-            if (result.setResult(ProxyErrors.entity(500, "vespera: async response failed"))) {
+            if (result.setResult(errorAnswer(ProxyErrors.entity(500, "vespera: async response failed"), response))) {
                 exchange.complete(500, response.panicked());
             }
         } finally {
@@ -217,17 +220,28 @@ final class AsyncProxyResponses {
     }
 
     static ResponseEntity<?> asyncTimeoutResponse(ProxyServletResponse response) {
-        ResponseEntity<byte[]> entity = ProxyErrors.entity(
-                HttpStatus.SERVICE_UNAVAILABLE.value(), "vespera: async dispatch timed out");
-        String idHeader = response == null ? null : response.requestIdHeader();
+        return errorAnswer(ProxyErrors.entity(
+                HttpStatus.SERVICE_UNAVAILABLE.value(), "vespera: async dispatch timed out"), response);
+    }
+
+    /**
+     * {@code error} as the ASYNC result: for the advice to write
+     * ({@link AsyncAnswer}), or — no advice — with the request id echoed for
+     * Spring to write.
+     */
+    private static ResponseEntity<?> errorAnswer(ResponseEntity<byte[]> error, ProxyServletResponse proxied) {
+        if (proxied != null && proxied.adviceWrites()) {
+            return AsyncAnswer.error(error);
+        }
+        String idHeader = proxied == null ? null : proxied.requestIdHeader();
         if (idHeader == null) {
-            return entity;
+            return error;
         }
         // Builder only: HttpHeaders' copy methods differ between Spring 6 and 7.
-        return ResponseEntity.status(entity.getStatusCode())
-                .headers(entity.getHeaders())
-                .header(idHeader, response.requestId())
-                .body(entity.getBody());
+        return ResponseEntity.status(error.getStatusCode())
+                .headers(error.getHeaders())
+                .header(idHeader, proxied.requestId())
+                .body(error.getBody());
     }
 
     /**
@@ -268,16 +282,7 @@ final class AsyncProxyResponses {
      * other mode's proxy errors.
      */
     static ResponseEntity<?> asyncFailureToResponse(Throwable ex, ProxyServletResponse proxied) {
-        ResponseEntity<?> entity = asyncFailureToResponse(ex);
-        String idHeader = proxied == null ? null : proxied.requestIdHeader();
-        if (idHeader == null) {
-            return entity;
-        }
-        // Builder only: HttpHeaders' copy methods differ between Spring 6 and 7.
-        return ResponseEntity.status(entity.getStatusCode())
-                .headers(entity.getHeaders())
-                .header(idHeader, proxied.requestId())
-                .body(entity.getBody());
+        return errorAnswer(asyncFailureToResponse(ex), proxied);
     }
 
     /**
@@ -297,7 +302,7 @@ final class AsyncProxyResponses {
         }
     }
 
-    static ResponseEntity<?> asyncFailureToResponse(Throwable ex) {
+    static ResponseEntity<byte[]> asyncFailureToResponse(Throwable ex) {
         if (isRejectedExecution(ex)) {
             return ProxyErrors.entity(HttpStatus.SERVICE_UNAVAILABLE.value(),
                     "vespera: async response executor saturated");
@@ -353,14 +358,17 @@ final class AsyncProxyResponses {
      * defeating the cap and risking OOM / GC pressure. Runs on the async
      * response executor (NOT the Tokio completion thread), or, when the executor
      * refuses the task before claiming it, on the completing thread (see buildOn),
-     * so the cap check stays off the native worker on the normal path. The body
-     * is a zero-copy view
+     * so the cap check stays off the native worker on the normal path. The
+     * answer keeps {@code wire} itself, no copy of its body: an
+     * {@link AsyncAnswer} for the advice, or — no advice — a complete entity
      * ({@link WireResponseWriter#buildAsyncResponseEntityFromWire}).
      */
     static ResponseEntity<?> buildCappedAsyncResponseEntity(
             byte[] wire, String method, long maxBufferedResponseBytes,
             ProxyServletResponse response) {
         VesperaProxyController.rejectOversizedBufferedResponse(wire, maxBufferedResponseBytes, response);
-        return WireResponseWriter.buildAsyncResponseEntityFromWire(wire, method, response);
+        return response != null && response.adviceWrites()
+                ? AsyncAnswer.rust(wire, method, response)
+                : WireResponseWriter.buildAsyncResponseEntityFromWire(wire, method, response);
     }
 }

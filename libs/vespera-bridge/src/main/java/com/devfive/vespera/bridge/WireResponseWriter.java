@@ -106,21 +106,26 @@ final class WireResponseWriter {
      * {@link HeaderPolicy#addServletResponseHeaders}, which honours those
      * tokens and drops the proxy-owned {@code content-length}. The status is
      * set AFTER the whole header is parsed (apply() returns it, default 500).
-     */
-    private static HeaderPolicy.ResponseHeaderAccumulator applyWireHeaderToResponse(
-            byte[] wire, int off, int len, HttpServletResponse response) {
-        HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
-        acc.status = WireHeaderReader.apply(wire, off, len, acc);
-        return commitHeader(acc, response);
-    }
-
-    /**
-     * {@code state} non-null (the DIRECT proxy path): the accumulator and the
-     * reader come from this thread's pool, so the caller must
+     *
+     * <p>{@code state} non-null (this platform thread's): the accumulator and
+     * the reader come from its pool, so the caller must
      * {@link HeaderPolicy.ResponseHeaderAccumulator#giveBack} the result.
      */
     private static HeaderPolicy.ResponseHeaderAccumulator applyWireHeaderToResponse(
+            byte[] wire, int off, int len, HttpServletResponse response, BridgeThreadState state) {
+        HeaderPolicy.ResponseHeaderAccumulator acc = state != null
+                ? HeaderPolicy.ResponseHeaderAccumulator.borrow(state)
+                : new HeaderPolicy.ResponseHeaderAccumulator();
+        acc.status = WireHeaderReader.applyPooled(state, wire, off, len, acc);
+        return commitHeader(acc, response);
+    }
+
+    /** The same for a response in a buffer: the DIRECT path, whose heap fallback wraps an array. */
+    private static HeaderPolicy.ResponseHeaderAccumulator applyWireHeaderToResponse(
             ByteBuffer wire, int off, int len, HttpServletResponse response, BridgeThreadState state) {
+        if (wire.hasArray()) {
+            return applyWireHeaderToResponse(wire.array(), wire.arrayOffset() + off, len, response, state);
+        }
         if (state == null) {
             HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
             acc.status = WireHeaderReader.apply(wire, off, len, acc);
@@ -128,7 +133,7 @@ final class WireResponseWriter {
         }
         HeaderPolicy.ResponseHeaderAccumulator acc = HeaderPolicy.ResponseHeaderAccumulator.borrow(state);
         int end = off + len;
-        if (!wire.hasArray() && end <= WireHeaderStringSupport.DIRECT_STRING_SCRATCH_MAX) {
+        if (end <= WireHeaderStringSupport.DIRECT_STRING_SCRATCH_MAX) {
             // One absolute bulk copy of the header JSON into this thread's
             // scratch, then the array reader: no per-byte bounds-checked
             // get(i), and each String is built straight from the scratch (one
@@ -161,7 +166,7 @@ final class WireResponseWriter {
     }
 
     /**
-     * Sibling of {@link #applyWireHeaderToResponse(byte[], int, int, HttpServletResponse)}
+     * Sibling of {@link #applyWireHeaderToResponse(byte[], int, int, HttpServletResponse, BridgeThreadState)}
      * that emits into a Spring {@link HttpHeaders} — used by
      * {@link #buildAsyncResponseEntityFromWire} on the ASYNC dispatch path, with
      * the same hop-by-hop / content-length / Connection-nominated filtering.
@@ -204,13 +209,18 @@ final class WireResponseWriter {
     static void writeWireResponse(byte[] wire, HttpServletResponse response, String method)
             throws IOException {
         int headerLen = VesperaWireCodec.readHeaderLength(wire);
+        BridgeThreadState state = BridgeThreadState.peekPlatform();
         HeaderPolicy.ResponseHeaderAccumulator acc =
-                applyWireHeaderToResponse(wire, 4, headerLen, response);
+                applyWireHeaderToResponse(wire, 4, headerLen, response, state);
         int bodyOff = 4 + headerLen;
         int bodyLen = wire.length - bodyOff;
+        int status = acc.status;
         setServletContentLength(response, bufferedContentLength(
-                acc.status, method, bodyLen, acc.declaredContentLength()));
-        if (responsePermitsBody(acc.status, method) && bodyLen > 0) {
+                status, method, bodyLen, acc.declaredContentLength()));
+        if (state != null) {
+            acc.giveBack(state);
+        }
+        if (responsePermitsBody(status, method) && bodyLen > 0) {
             response.getOutputStream().write(wire, bodyOff, bodyLen);
         }
     }
@@ -259,8 +269,12 @@ final class WireResponseWriter {
         if (state != null) {
             acc.giveBack(state);
         }
+        if (!responsePermitsBody(status, method)) {
+            wireResp.position(wireResp.limit()); // nobody reads it
+            return 0;
+        }
         wireResp.position(bodyOff);
-        return responsePermitsBody(status, method) ? bodyLen : 0;
+        return bodyLen;
     }
 
     // ── Streaming header callback ─────────────────────────────────────────
@@ -278,12 +292,17 @@ final class WireResponseWriter {
                                       HttpServletResponse response,
                                       String method) {
         int headerLen = VesperaWireCodec.readHeaderLength(headerBytes);
+        BridgeThreadState state = BridgeThreadState.peekPlatform();
         HeaderPolicy.ResponseHeaderAccumulator acc =
-                applyWireHeaderToResponse(headerBytes, 4, headerLen, response);
-        if (isHead(method) && responseStatusPermitsBody(acc.status)) {
+                applyWireHeaderToResponse(headerBytes, 4, headerLen, response, state);
+        int status = acc.status;
+        if (isHead(method) && responseStatusPermitsBody(status)) {
             setServletContentLength(response, acc.declaredContentLength());
         }
-        return responsePermitsBody(acc.status, method);
+        if (state != null) {
+            acc.giveBack(state);
+        }
+        return responsePermitsBody(status, method);
     }
 
     // ── Async (ResponseEntity) ────────────────────────────────────────────

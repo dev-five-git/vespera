@@ -1,6 +1,7 @@
 package kr.devfive.vespera
 
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
@@ -47,7 +48,7 @@ abstract class CargoBuildTask : DefaultTask() {
     @get:Input
     abstract val triples: ListProperty<String>
 
-    /** `CARGO_TARGET_DIR` override, when `vespera.targetDir` is set. */
+    /** `CARGO_TARGET_DIR` of every build: the directory `bundleNativeLib` reads the library from. */
     @get:Input
     @get:Optional
     abstract val cargoTargetDir: Property<String>
@@ -96,27 +97,44 @@ abstract class CargoBuildTask : DefaultTask() {
             null
         }
     } catch (e: Exception) {
-        logger.warn("vespera: `cargo metadata` failed ({}); using crateName as the `cargo build -p` spec " +
-            "(set vespera.packageName to skip the lookup)", e.toString())
+        // Cargo could not be started: `cargo build`, next, fails with what to do about it.
+        logger.info("vespera: `cargo metadata` failed ({}); using crateName as the `cargo build -p` spec", e.toString())
         null
     }
 
     @TaskAction
     fun build() {
         if (!workingDirectory.isPresent) {
-            throw org.gradle.api.GradleException(
+            throw GradleException(
                 "vespera.autoBuildCargo needs vespera.cargoRoot: the directory `cargo build` runs in " +
                     "(the Cargo workspace or package root). vespera.targetDir only says where the " +
                     "built library is read from.",
             )
         }
         val dir = workingDirectory.get().asFile
+        if (!dir.isDirectory) {
+            throw GradleException(
+                "vespera.cargoRoot ($dir) is not a directory: `cargo build` runs in the Cargo workspace or package root.",
+            )
+        }
         val targetDir = cargoTargetDir.orNull
         plannedCommands().forEach { cmd ->
-            execOperations.exec {
-                workingDir = dir
-                commandLine(cmd)
-                if (targetDir != null) environment("CARGO_TARGET_DIR", targetDir)
+            try {
+                execOperations.exec {
+                    workingDir = dir
+                    commandLine(cmd)
+                    if (targetDir != null) environment("CARGO_TARGET_DIR", targetDir)
+                }
+            } catch (e: GradleException) {
+                // Without a cause Cargo ran and failed: its own output says why.
+                val reason = generateSequence(e.cause) { it.cause }.lastOrNull() ?: throw e
+                throw GradleException(
+                    "`cargo` could not be started: ${reason.message}\n" +
+                        "Install Rust (https://rustup.rs) and make sure that `cargo` is on the PATH Gradle sees: an " +
+                        "IDE, or a Gradle daemon started earlier, may still have the old one (`gradlew --stop` ends " +
+                        "the daemons). Or build the cdylib yourself and set vespera.autoBuildCargo = false.",
+                    e,
+                )
             }
         }
     }

@@ -3,6 +3,8 @@ package com.devfive.vespera.bridge;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 class UserDirectoryNameTest {
@@ -46,6 +48,29 @@ class UserDirectoryNameTest {
         // The blank fallback is "user-" + the digest of "" (e3b0c442); a pristine name with that suffix must differ.
         assertNotEquals(UserDirectoryName.of(""), UserDirectoryName.of("user-e3b0c442"));
         assertEquals("svc-app_1.x", UserDirectoryName.of("svc-app_1.x"), "a plain name without the suffix stays");
+    }
+
+    /** The rule of the class comment, in regular expressions (which a start is spared). */
+    private static String specified(String raw) throws Exception {
+        String safe = raw.trim().replaceAll("[^A-Za-z0-9._-]", "_");
+        boolean usable = safe.matches(".*[^.].*");
+        return usable && safe.equals(raw) && !raw.matches(".*-[0-9a-f]{8}") ? raw
+                : (usable ? safe : "user") + "-"
+                        + LoaderTestSupport.sha256Hex(raw.getBytes(StandardCharsets.UTF_8)).substring(0, 8);
+    }
+
+    @Test
+    void everyNameGetsTheDirectoryTheRuleNames() throws Exception {
+        String[] parts = {"a", "f", "g", "Z", "0", "9", ".", "_", "-", "-0123abcd", "-0123ABCD", "-0123abc",
+                " ", "\t", "\n", "\0", "\\", "/", ":", "@", "é", "한", "\uD83D\uDE00", "\uD83D", "\uDE00"};
+        Random random = new Random(20261224);
+        for (int i = 0; i < 20_000; i++) {
+            StringBuilder name = new StringBuilder();
+            for (int n = random.nextInt(6); n > 0; n--) {
+                name.append(parts[random.nextInt(parts.length)]);
+            }
+            assertEquals(specified(name.toString()), UserDirectoryName.of(name.toString()));
+        }
     }
 
     @Test

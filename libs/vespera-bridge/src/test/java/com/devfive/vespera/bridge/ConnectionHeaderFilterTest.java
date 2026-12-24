@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
@@ -52,10 +53,13 @@ class ConnectionHeaderFilterTest {
         {{"Connection", "X-AAA, x-aaa, X-aAa"}, {"x-aaa", "1"}, {"X-Bbb", "2"}},
     };
 
+    private static final String[] POOL = {"Accept", "Cookie", "Connection", "Content-Length", "X-Forwarded-For",
+        "Keep-Alive", "TE", "Host"};
+
     /** Up to the scan window, past it (overflow set), with the nominated name first or last. */
     private static List<String[][]> allCases() {
         List<String[][]> cases = new ArrayList<>(List.of(CASES));
-        for (int fillers : new int[] {HeaderPolicy.DUPLICATE_SCAN_LIMIT, 40}) {
+        for (int fillers : new int[] {40, HeaderPolicy.DUPLICATE_SCAN_LIMIT, HeaderPolicy.DUPLICATE_SCAN_LIMIT + 24}) {
             List<String[]> first = new ArrayList<>();
             List<String[]> last = new ArrayList<>();
             first.add(new String[] {"X-Early", "1"});
@@ -70,6 +74,27 @@ class ConnectionHeaderFilterTest {
             last.add(new String[] {"x-filler-3", "dup"});
             cases.add(first.toArray(String[][]::new));
             cases.add(last.toArray(String[][]::new));
+        }
+        // Any number of names (below and past the window), any of them repeated in any spelling.
+        Random random = new Random(20261224);
+        for (int n = 0; n < 400; n++) {
+            String[][] rows = new String[random.nextInt(n % 4 == 0 ? 2 * HeaderPolicy.DUPLICATE_SCAN_LIMIT : 24)][];
+            int distinct = 1 + random.nextInt(4 * rows.length + 4);
+            for (int i = 0; i < rows.length; i++) {
+                String name = POOL[random.nextInt(POOL.length)];
+                if (random.nextInt(4) != 0) {
+                    name = "X-" + Integer.toString(random.nextInt(distinct) * 7919, 36);
+                }
+                name = switch (random.nextInt(4)) {
+                    case 0 -> name.toLowerCase(Locale.ROOT);
+                    case 1 -> name.toUpperCase(Locale.ROOT);
+                    default -> name;
+                };
+                String value = name.equalsIgnoreCase("connection") && i > 0
+                        ? rows[random.nextInt(i)][0] + ", keep-alive" : "v" + random.nextInt(3);
+                rows[i] = new String[] {name, value};
+            }
+            cases.add(rows);
         }
         return cases;
     }

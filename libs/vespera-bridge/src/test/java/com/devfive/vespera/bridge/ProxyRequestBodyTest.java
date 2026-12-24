@@ -9,10 +9,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import jakarta.servlet.ReadListener;
 import jakarta.servlet.ServletInputStream;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
 import java.io.ByteArrayInputStream;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -87,7 +90,7 @@ class ProxyRequestBodyTest {
             assertTrue(ProxyRequestBody.singleCopy(request, shape, 0, 256 * 1024));
 
             byte[] wire = ProxyRequestBody.encodeWithBody("admin", "POST", "/items", "a=1",
-                    VesperaProxyController.requestHeaders(request, null, null), request, shape);
+                    VesperaProxyController.requestHeaders(request, null, null), request, shape, 0);
             byte[] expected = VesperaBridge.encodeRequest("admin", "POST", "/items", "a=1",
                     VesperaProxyController.requestHeaders(request, null, null), body);
             assertArrayEquals(expected, wire, "size " + size);
@@ -102,10 +105,45 @@ class ProxyRequestBodyTest {
         RequestShape shape = RequestShape.from(request);
         ResponseStatusException rejected = assertThrows(ResponseStatusException.class,
                 () -> ProxyRequestBody.encodeWithBody(null, "POST", "/items", "",
-                        VesperaProxyController.requestHeaders(request, null, null), request, shape));
+                        VesperaProxyController.requestHeaders(request, null, null), request, shape, 0));
         assertEquals(400, rejected.getStatusCode().value());
         assertEquals("request body ended after 10 of the declared 32 bytes", rejected.getReason());
         assertEquals(0, rejected.getStackTrace().length, "client-triggerable: no stack captured");
+    }
+
+    /**
+     * A filter's stream may go on behind the declared length: the whole body then, for the
+     * array path to forward with its own length, still under the cap. The container's own
+     * stream ends there and is not read again.
+     */
+    @Test
+    void aBodyLongerThanDeclaredIsReadToItsEnd() throws Exception {
+        AtomicInteger probes = new AtomicInteger();
+        MockHttpServletRequest container = post("application/json", bytes(300), 32, probes);
+        HttpServletRequest filtered = new HttpServletRequestWrapper(container);
+        RequestShape shape = RequestShape.from(filtered);
+        for (long cap : new long[] {0, 300, 1000, Long.MAX_VALUE}) {
+            ProxyRequestBody.LongerBody longer = assertThrows(ProxyRequestBody.LongerBody.class,
+                    () -> encode(filtered, shape, cap));
+            assertArrayEquals(bytes(300), longer.body);
+            assertArrayEquals(bytes(300), ProxyRequestBody.readBody(filtered, shape, cap));
+        }
+        for (long cap : new long[] {32, 33, 299}) {
+            for (Executable read : new Executable[] {
+                () -> encode(filtered, shape, cap), () -> ProxyRequestBody.readBody(filtered, shape, cap)}) {
+                ResponseStatusException rejected = assertThrows(ResponseStatusException.class, read);
+                assertEquals(413, rejected.getStatusCode().value());
+                assertTrue(rejected.getReason().contains("more than " + cap + " bytes"), rejected.getReason());
+            }
+        }
+        assertArrayEquals(bytes(32), ProxyRequestBody.readBody(container, shape, 0));
+        byte[] wire = encode(container, shape, 0);
+        assertArrayEquals(bytes(32), Arrays.copyOfRange(wire, wire.length - 32, wire.length));
+    }
+
+    private static byte[] encode(HttpServletRequest request, RequestShape shape, long cap) throws Exception {
+        return ProxyRequestBody.encodeWithBody(null, "POST", "/items", "",
+                VesperaProxyController.requestHeaders(request, null, null), request, shape, cap);
     }
 
     @Test

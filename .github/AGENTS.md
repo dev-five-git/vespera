@@ -9,7 +9,8 @@
 # StreamingBufferGcStressTest: a child JVM under -Xmx64m -Xcheck:jni streaming
 # through the weakly held >64 KiB arrays under System.gc() pressure, with the
 # JNI global / weak reference balance read from -Xlog:oopstorage+ref);
-# the JDK 17 legs also run the vespera-bridge-gradle-plugin test suite.
+# the JDK 17 legs also run the vespera-bridge-gradle-plugin test suite, and
+# ubuntu's the bridge suite on Spring Boot 3.5.0 (`testBoot3Oldest`).
 # It is also the coverage for `crates/vespera_jni`, which tarpaulin excludes
 # (`#![cfg(not(tarpaulin_include))]`) because its symbols need a live JVM.
 # See .github/workflows/CI.yml

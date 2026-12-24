@@ -52,6 +52,51 @@ class VesperaStreamingExecutorTest {
         }
     }
 
+    /**
+     * The threads a burst started time out although a few streams keep coming:
+     * they are served by the thread that went idle last, not by all of them in
+     * turn (which kept every thread, and what it holds, for good).
+     */
+    @Test
+    void threadsOfAPastBurstTimeOutWhileATrickleOfStreamsGoesOn() throws Exception {
+        int burst = 8;
+        try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(
+                burst, 0, TimeUnit.MILLISECONDS.toNanos(600))) {
+            CountDownLatch release = new CountDownLatch(1);
+            CountDownLatch started = new CountDownLatch(burst);
+            for (int i = 0; i < burst; i++) {
+                executor.tryReserve().executor().execute(() -> {
+                    started.countDown();
+                    try {
+                        release.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            assertEquals(burst, executor.threadCount());
+            release.countDown();
+
+            java.util.Set<Thread> used = new java.util.HashSet<>();
+            long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_000);
+            while (System.nanoTime() < end) {
+                // The previous stream's thread is idle again before the next one comes.
+                awaitCondition(() -> executor.idleThreadCount() == executor.threadCount(), "idle");
+                AtomicReference<Thread> worker = new AtomicReference<>();
+                CountDownLatch ran = new CountDownLatch(1);
+                executor.tryReserve().executor().execute(() -> {
+                    worker.set(Thread.currentThread());
+                    ran.countDown();
+                });
+                assertTrue(ran.await(5, TimeUnit.SECONDS));
+                used.add(worker.get());
+                TimeUnit.MILLISECONDS.sleep(20);
+            }
+            assertEquals(1, executor.threadCount(), "the threads of the burst are gone; used: " + used);
+        }
+    }
+
     @Test
     void admitsThreadsPlusQueuedStreamsThenRejects() throws Exception {
         try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(1, 1)) {
@@ -500,11 +545,10 @@ class VesperaStreamingExecutorTest {
             VesperaStreamingExecutor.Reservation second = executor.tryReserve();
             AtomicReference<Throwable> secondFailure = new AtomicReference<>();
             second.executor().execute(() -> {
-                try {
-                    second.throwIfRejected();
+                if (second.wasRejected()) {
+                    secondFailure.set(second.rejection());
+                } else {
                     ran.incrementAndGet();
-                } catch (RejectedExecutionException refused) {
-                    secondFailure.set(refused);
                 }
             });
             assertEquals(2, executor.queuedTaskCount(), "queued behind the in-flight start");
@@ -514,7 +558,7 @@ class VesperaStreamingExecutorTest {
             assertNull(submitFailure.get(), "execute() must not throw the thread-start failure");
 
             // Each dropped task runs once, on the rejecting thread, flagged rejected, so its
-            // owner can fail at once (the proxy's stream body throws throwIfRejected()).
+            // owner can fail at once (the proxy's stream asks wasRejected() first).
             awaitCondition(() -> rejectedRuns.get() == 1 && secondFailure.get() != null,
                     "both dropped tasks ran once as rejections");
             assertTrue(secondFailure.get().getCause() instanceof OutOfMemoryError,
@@ -705,5 +749,38 @@ class VesperaStreamingExecutorTest {
         assertTrue(executor.isClosed());
         assertNull(executor.tryReserve());
         assertEquals(0, executor.inUse(), "a refused reservation takes no permit");
+    }
+
+    /** Runs one stream whose task holds a wire-request-sized array; returns the only (weak) way to it. */
+    private static java.lang.ref.WeakReference<byte[]> runAStreamHoldingItsRequest(
+            VesperaStreamingExecutor executor) throws InterruptedException {
+        byte[] wireRequest = new byte[1 << 20];
+        CountDownLatch ran = new CountDownLatch(1);
+        executor.tryReserve().executor().execute(() -> {
+            wireRequest[0]++;
+            ran.countDown();
+        });
+        assertTrue(ran.await(5, TimeUnit.SECONDS));
+        return new java.lang.ref.WeakReference<>(wireRequest);
+    }
+
+    /**
+     * A worker waiting for its next stream keeps nothing of the last one. That
+     * stream's task holds the wire request (an uploaded body included) and the whole
+     * exchange, and stayed reachable from the parked thread for up to the keep-alive.
+     */
+    @Test
+    void aParkedWorkerDoesNotRetainTheStreamItServed() throws Exception {
+        try (VesperaStreamingExecutor executor = new VesperaStreamingExecutor(1, 1)) {
+            java.lang.ref.WeakReference<byte[]> wireRequest = runAStreamHoldingItsRequest(executor);
+            awaitCondition(() -> executor.idleThreadCount() == 1, "the worker is parked");
+            long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+            while (wireRequest.get() != null && System.nanoTime() < deadline) {
+                System.gc();
+                Thread.sleep(10);
+            }
+            assertEquals(1, executor.threadCount(), "the same worker is still parked");
+            assertNull(wireRequest.get(), "the parked worker pins the last stream's request");
+        }
     }
 }

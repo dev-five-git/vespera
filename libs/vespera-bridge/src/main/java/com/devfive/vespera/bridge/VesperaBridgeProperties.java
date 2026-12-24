@@ -120,7 +120,7 @@ public class VesperaBridgeProperties {
      *       they stream the response instead (the pooled buffers bind to
      *       the virtual thread; the parking SYNC alternative needs a custom
      *       resolver); small unsafe requests
-     *       (POST/PUT/PATCH/DELETE) take DIRECT too since 0.9.2
+     *       (POST/PUT/PATCH/DELETE) take DIRECT too since 0.10.0
      *       (heap-buffered SYNC on a virtual thread); everything else
      *       falls back to bidirectional streaming.  Measured 2.2 µs
      *       (DIRECT) / 3.2 µs (SYNC) vs 24.1 µs (bidirectional) on
@@ -922,8 +922,9 @@ public class VesperaBridgeProperties {
          * {@code VESPERA_MAX_BUFFERED_RESPONSE_BYTES} or a programmatic
          * {@code configureLimits}, before or after {@code init}, including a
          * value an earlier context already forwarded): Rust then stops collecting an oversized
-         * SYNC / ASYNC response before it is allocated on either heap. A
-         * blank environment value counts as absent, as it does on the Rust side.
+         * SYNC / ASYNC response before it is allocated on either heap. An
+         * environment value the Rust side ignores (blank, {@code 64MiB},
+         * {@code -1}) counts as absent.
          */
         void apply(long bridgeResponseCap) {
             apply(bridgeResponseCap, System::getenv);
@@ -931,10 +932,9 @@ public class VesperaBridgeProperties {
 
         /** {@link #apply(long)} with the environment read through {@code env} (tests). */
         void apply(long bridgeResponseCap, UnaryOperator<String> env) {
-            String nativeCapEnv = env.apply("VESPERA_MAX_BUFFERED_RESPONSE_BYTES");
             if (maxBufferedResponseBytes == null && bridgeResponseCap >= 0
                     && !VesperaNativeConfig.MAX_BUFFERED_RESPONSE_BYTES.explicitlyConfigured()
-                    && (nativeCapEnv == null || nativeCapEnv.isBlank())) {
+                    && VesperaNativeConfig.responseCapVariable(env) < 0) {
                 VesperaBridge.configureLimits(-1, -1, bridgeResponseCap);
             }
             if (workerThreads != null || maxBlockingThreads != null) {

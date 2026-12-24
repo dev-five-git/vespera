@@ -17,7 +17,8 @@ import java.nio.ByteBuffer;
  * consumed-body recovery of {@link ProxyRequestBody#readBody}); every other
  * body is read into an array as before. A body that ends before its declared
  * length is answered {@code 400} and nothing is dispatched, exactly as on the
- * array path.
+ * array path; one that goes on behind it is handed to that path
+ * ({@link ProxyRequestBody.LongerBody}).
  *
  * <p>The paths that need the body as an array get one from {@link #toBytes()}:
  * the heap fallback (a request larger than the pool cap) reads it then, and a
@@ -84,13 +85,21 @@ final class DirectRequestBody implements VesperaDirectBufferPool.PooledBody {
         }
         int at = target.position();
         int read;
+        byte[] longer = null;
         try (InputStream in = request.getInputStream()) {
             read = DirectBodyCopy.readInto(in, target, length, state);
+            if (read == length) {
+                longer = ProxyRequestBody.pastDeclared(request, in, length, cap);
+            }
         } catch (IOException failure) {
             throw new ReadFailure(failure);
         }
         if (read < length) {
             throw ProxyRequestBody.shortBody(read, length);
+        }
+        if (longer != null) {
+            target.get(at, longer, 0, length);
+            throw new ProxyRequestBody.LongerBody(longer);
         }
         written = target;
         writtenAt = at;
@@ -113,6 +122,9 @@ final class DirectRequestBody implements VesperaDirectBufferPool.PooledBody {
                 body = ProxyRequestBody.readBody(request, shape, cap);
             } catch (IOException failure) {
                 throw new ReadFailure(failure);
+            }
+            if (body.length != length) {
+                throw new ProxyRequestBody.LongerBody(body);
             }
             reached();
         }

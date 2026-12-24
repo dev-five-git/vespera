@@ -241,4 +241,85 @@ class VesperaClientAsyncTest {
         failing.last.completeExceptionally(inner);
         assertSame(inner, assertThrows(ExecutionException.class, out::get).getCause());
     }
+
+    // ── An InputStream body on an executor: what the queued send transmits ──
+
+    /** Records each streamed send: the header-only wire request and the body bytes it pulled. */
+    private static final class StreamRecording implements VesperaClient.Transport {
+        final List<String> targets = new CopyOnWriteArrayList<>();
+        final List<String> bodies = new CopyOnWriteArrayList<>();
+
+        @Override
+        public byte[] dispatchStreaming(byte[] header, InputStream in, OutputStream out) throws java.io.IOException {
+            com.fasterxml.jackson.databind.JsonNode sent = ReactiveTestSupport.header(header);
+            targets.add(sent.get("path").asText() + " part=" + sent.path("headers").path("x-part").asText("-")
+                    + " app=" + sent.path("app").asText("-"));
+            bodies.add(new String(in.readAllBytes(), java.nio.charset.StandardCharsets.US_ASCII));
+            return wire(200, "");
+        }
+
+        @Override
+        public byte[] dispatch(byte[] wireRequest) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static InputStream ascii(String body) {
+        return new java.io.ByteArrayInputStream(body.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    }
+
+    /**
+     * The request {@code sendAsync(executor)} was called on is the request that is sent:
+     * a builder changed (or reused for the next part) while the send still waits for a pool
+     * thread must not reach into it. A buffered request always behaved that way (it is
+     * encoded before the call returns); a streamed one was read when the pool got to it,
+     * so both parts went out as the second one.
+     */
+    @Test
+    void aBuilderReusedAfterSendAsyncDoesNotChangeTheQueuedUpload() throws Exception {
+        StreamRecording transport = new StreamRecording();
+        List<Runnable> queued = new ArrayList<>();
+        VesperaRequest upload = new VesperaClient(transport, "files").post("/parts")
+                .header("x-part", "1").body(ascii("first"), null);
+        CompletableFuture<VesperaResponse> first = upload.sendAsync(queued::add);
+        upload.header("x-part", "2").query("last", true).app("other").body(ascii("second"), null);
+        CompletableFuture<VesperaResponse> second = upload.sendAsync(queued::add);
+        upload.header("x-part", "3").body("not a stream", "text/plain");
+
+        assertEquals(2, queued.size());
+        queued.forEach(Runnable::run);
+
+        assertEquals(200, first.get(5, TimeUnit.SECONDS).status());
+        assertEquals(200, second.get(5, TimeUnit.SECONDS).status());
+        assertEquals(List.of("/parts part=1 app=files", "/parts?last=true part=2 app=other"), transport.targets);
+        assertEquals(List.of("first", "second"), transport.bodies);
+    }
+
+    /** One stream is sent once, however many sends were queued for it, and a send that never ran did not use it. */
+    @Test
+    void aStreamQueuedTwiceIsSentOnceAndACancelledSendLeavesItSendable() {
+        StreamRecording transport = new StreamRecording();
+        List<Runnable> queued = new ArrayList<>();
+        VesperaRequest upload = new VesperaClient(transport, null).post("/parts").body(ascii("once"), null);
+        assertTrue(upload.sendAsync(queued::add).cancel(false));
+        CompletableFuture<VesperaResponse> sent = upload.sendAsync(queued::add);
+        CompletableFuture<VesperaResponse> again = upload.sendAsync(queued::add);
+        assertThrows(RejectedExecutionException.class, () -> upload.sendAsync(task -> {
+            throw new RejectedExecutionException("full");
+        }));
+
+        queued.forEach(Runnable::run);
+
+        assertEquals(200, sent.join().status());
+        assertEquals(List.of("once"), transport.bodies);
+        java.util.concurrent.CompletionException refused =
+                assertThrows(java.util.concurrent.CompletionException.class, again::join);
+        assertInstanceOf(IllegalStateException.class, refused.getCause());
+        assertTrue(refused.getCause().getMessage().contains("already sent"), refused.getCause().getMessage());
+    }
 }

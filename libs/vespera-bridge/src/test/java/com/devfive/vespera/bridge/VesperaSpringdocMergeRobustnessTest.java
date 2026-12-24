@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.swagger.v3.oas.models.Components;
@@ -15,6 +16,7 @@ import io.swagger.v3.oas.models.Paths;
 import io.swagger.v3.oas.models.links.Link;
 import io.swagger.v3.oas.models.media.Schema;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -178,6 +180,33 @@ class VesperaSpringdocMergeRobustnessTest {
         assertFalse(VesperaOpenApiMerger.isFatal(new StackOverflowError()));
         assertTrue(VesperaOpenApiMerger.isFatal(new OutOfMemoryError()));
         assertTrue(VesperaOpenApiMerger.isFatal(new InternalError()));
+    }
+
+    /** {@code count} types, each referring to the next one; {@code format} is that of the last. */
+    private static byte[] chain(int count, String format) {
+        StringBuilder json = new StringBuilder("{\"openapi\": \"3.1.0\", \"components\": {\"schemas\": {");
+        for (int i = 0; i < count; i++) {
+            json.append("\"S").append(i).append("\": {\"properties\": {\"next\": {\"$ref\": \"#/components/schemas/S")
+                    .append(i + 1).append("\"}}},");
+        }
+        return bytes(json.append("\"S").append(count).append("\": {\"format\": \"").append(format)
+                .append("\"}}}}").toString());
+    }
+
+    /**
+     * Only the last type differs, so each of the others is renamed because the one after it was:
+     * comparing them all again after every rename took a minute for these.
+     */
+    @Test
+    void aRenameIsCarriedThroughALongChainOfTypes() {
+        OpenAPI doc = SwaggerJson31.read(chain(4000, "java"), OpenAPI.class);
+        assertTimeoutPreemptively(Duration.ofSeconds(20),
+                () -> merger(app -> chain(4000, "rust"), List.of("_default")).customise(doc));
+        Map<String, Schema> schemas = doc.getComponents().getSchemas();
+        assertEquals(2 * 4001, schemas.size());
+        assertEquals("#/components/schemas/vespera_S1",
+                ((Schema<?>) schemas.get("vespera_S0").getProperties().get("next")).get$ref());
+        assertEquals("rust", schemas.get("vespera_S4000").getFormat());
     }
 
     /**
