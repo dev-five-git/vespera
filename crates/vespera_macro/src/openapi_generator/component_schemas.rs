@@ -267,8 +267,12 @@ pub(super) fn build_schema_lookups<'a>(
     metadata: &'a CollectedMetadata,
     scoped: &'a [ScopedRustIdent<'a>],
 ) -> (HashSet<&'a str>, HashMap<&'a str, &'a str>) {
-    let mut known_schema_names = HashSet::with_capacity(metadata.structs.len());
-    let mut struct_definitions = HashMap::with_capacity(metadata.structs.len());
+    // Room for the module-path keys below too: a table that grows hashes every
+    // key it holds again, and there are three more of them per type.
+    let scoped_keys: usize = scoped.iter().map(|entry| entry.keys.len()).sum();
+    let capacity = metadata.structs.len() + scoped_keys;
+    let mut known_schema_names = HashSet::with_capacity(capacity);
+    let mut struct_definitions = HashMap::with_capacity(capacity);
 
     for struct_meta in &metadata.structs {
         struct_definitions.insert(struct_meta.name.as_str(), struct_meta.definition.as_str());
@@ -282,7 +286,7 @@ pub(super) fn build_schema_lookups<'a>(
     // Declarations sharing one exact path (`cfg` twins) keep the first one by
     // schema name, as the ident alias does.
     let mut claims: HashMap<&str, (&ScopedRustIdent<'_>, bool)> =
-        HashMap::with_capacity(scoped.iter().map(|entry| entry.keys.len()).sum());
+        HashMap::with_capacity(scoped_keys);
     for entry in scoped {
         for key in &entry.keys {
             let (first, one_path) = claims.entry(key).or_insert((entry, true));
