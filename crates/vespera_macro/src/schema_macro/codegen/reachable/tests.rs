@@ -253,6 +253,25 @@ fn takes_what_the_schema_depends_on(
     }
 }
 
+/// A walk that opens many of the types takes the others too, unread.
+#[rstest]
+#[case::short(60, false)]
+#[case::long(80, true)]
+fn a_long_walk_takes_every_type(#[case] opened: usize, #[case] takes_all: bool) {
+    let types = 0..opened;
+    let fields: Vec<_> = types.clone().map(|n| format!("f{n}: T{n}")).collect();
+    let others: Vec<_> = types.map(|n| format!("struct T{n} {{ no: u8 }}")).collect();
+    let source = format!(
+        "struct Asked {{ #[serde(flatten)] {} }} struct Other {{ no: u8 }} {}",
+        fields.join(", "),
+        others.join(" ")
+    );
+    let (_dir, storage) = stored(&[("lib.rs".to_string(), source)]);
+    let taken = reachable_types(&storage["Asked"], "Asked", &storage).structs;
+    assert_eq!(taken.iter().any(|ty| ty.name == "Other"), takes_all);
+    assert_eq!(taken.len(), opened + 1 + usize::from(takes_all));
+}
+
 /// A type stored without a source position, or by the hash of its tokens, is in
 /// no module: only its names reach it.
 #[rstest]

@@ -386,8 +386,10 @@ cargo insta review
   derive a name from another one, needs its rule there.
   `reachable_types_answer_as_the_whole_storage` holds generated type sets
   against the whole storage. A call in a crate of 960 stored types copied,
-  sorted and indexed all of them before: 32 720 allocations, now about 1600,
-  and a twentieth of the time.
+  sorted and indexed all of them before: 32 720 allocations and 63 Mcycles, now
+  about 1600 and 4. A walk that opens a good part of the types ends and takes
+  all of them (a type that names every other one: 4 % more cycles than before,
+  25 % without that end).
 - Filesystem I/O happens at compile time (can affect IDE)
 - FILE LINE INDEX IS SHARED ACROSS A PARALLEL FAN-OUT (cycle 2 round 2): the `FileLines` facet (the line index that `storage_module_path` and the module walks read) is `Send + Sync` (`Arc`, not `Rc`) and `file_cache::SharedLines` holds one slot per (path, content allocation) for the life of one `run_parallel` call (`openapi_generator/paths.rs`; the table is dropped with the fan-out). Each worker installs it (`file_cache::install_shared`) and `file_cache::line_index` derives a file's index once for all of them (the others wait on that slot). Before, the thread-local facet cache made every worker derive the index of each route file it touched (about 126 derivations of 20 files on the rich 500-route stress app). A file edit is a new content allocation, hence a new slot; nothing outlives the fan-out. Measured on `gen-stress-app.ps1 -Routes 500 -Rich` (cold miss, 3 interleaved rounds): `openapi component schemas` median 1.22 s -> 0.96 s, `vespera!` total 2.75 s -> 2.48 s. Not shared yet: the other facets (`FnIndex`, `GatedItems`, `AmbiguousHandlers`) are still per thread, and `storage_hash` (about 0.65 s cold) is a separate serial stage. A `file_cache::Shared` table keyed by `storage_module_path` results measured no gain earlier because workers still derived the index before the table was consulted: share the input (the index), not the output.
 

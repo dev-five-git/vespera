@@ -51,8 +51,16 @@ pub fn reachable_types(
     for text in written_by_codecs.chain([ty, &requested.definition]) {
         reach.read(text);
     }
-    while let Some(definition) = reach.unread.pop() {
+    // Reading a definition costs a third of what a type left out saves: a walk
+    // through a good part of the crate ends, and takes the rest unread.
+    for _ in 0..64 + storage.len() / 8 {
+        let Some(definition) = reach.unread.pop() else {
+            break;
+        };
         reach.read(definition);
+    }
+    if !reach.unread.is_empty() {
+        reach.take_all();
     }
     let mut types = CollectedMetadata::new();
     types.structs = reach.found.into_values().cloned().collect();
@@ -129,13 +137,17 @@ impl<'a> Reach<'a> {
                         .iter()
                         .any(|esc| text.contains(esc)) =>
                 {
-                    let all = self.storage.values();
-                    self.found.extend(all.map(|entry| (&*entry.name, entry)));
+                    self.take_all();
                 }
                 _ => {}
             }
             self.ask(module, word);
         }
+    }
+
+    fn take_all(&mut self) {
+        let all = self.storage.values();
+        self.found.extend(all.map(|entry| (&*entry.name, entry)));
     }
 
     /// Takes every type `ident`, written after the path segment `module`
