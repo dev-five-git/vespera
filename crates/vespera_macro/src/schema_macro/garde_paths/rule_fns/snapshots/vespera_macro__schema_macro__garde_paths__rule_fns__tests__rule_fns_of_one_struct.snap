@@ -8,6 +8,7 @@ pub (crate) fn __vespera_garde_several_1(& usize, & & & Limits) = check_path
 pub (crate) fn __vespera_garde_several_2(& usize, & & & Limits) = checks :: at_most (N)
 pub (crate) fn __vespera_garde_reads_the_context_1(& usize, & & & Limits) = | _ , _ | Ok (())
  fn __vespera_garde_items_0(& T, & & & Limits) = | v : & T , _ : & Limits | one (v)
+ fn __vespera_garde_items_1(& T, & & & Limits) = | v , _ | one (v)
  fn __vespera_garde_items_2(& Vec < T >, & & & Limits) = | v : & Vec < T >, _ | all (v)
 pub (crate) fn __vespera_garde_type_0(& & 'a str, & & & Limits) = | v : && str , _ : & Limits | named (v)
 pub (crate) fn __vespera_garde_type_1(& char, & & & Limits) = | v : & char , _ : & Limits | letter (v)
@@ -42,7 +43,7 @@ pub struct Shapes<'a, T: Clone, const N: usize> {
     #[garde(
         inner(
             custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_items_0),
-            custom(|v, _|one(v))
+            custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_items_1)
         ),
         custom(<crate::models::Shapes<'static, User, 3>>::__vespera_garde_items_2)
     )]

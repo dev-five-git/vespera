@@ -486,11 +486,7 @@ pub fn generate_schema_type_code(
                 }));
             }
             if rule_fns {
-                // The field's type before `partial` wraps it: what garde hands a rule.
-                let plain: &dyn quote::ToTokens =
-                    wrapped_inner_ty.as_ref().map_or(&*field_ty, |ty| ty);
-                let source = &input.source_type;
-                name_rule_fns(&mut carried.other, source, &source_field_ident, plain);
+                name_rule_fns(&mut carried.other, &input.source_type, &source_field_ident);
             }
             any_deprecated |= carried.deprecated;
             let cfg_serde = carried.cfg_serde_attrs();

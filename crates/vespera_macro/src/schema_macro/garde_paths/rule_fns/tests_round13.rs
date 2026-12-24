@@ -1,6 +1,5 @@
-//! Cycle 2 round 13: which literal is a marker, the marker that asks for a
-//! closure over the DTO's own field, and which fields are asked how their
-//! functions are named.
+//! Cycle 2 round 13: which literal is a marker, the marker that carries an
+//! annotation, and which fields are asked how their functions are named.
 
 use std::cell::RefCell;
 
@@ -9,69 +8,48 @@ use super::tests_round10::marked_as;
 use super::*;
 
 /// The `#[garde(..)]` attributes of `text`'s first field once the markers of
-/// the field `field` are named for the source `Src` and the type `Vec<u8>`.
+/// the field `field` are named for the source `Src`.
 fn named(text: &str, field: &str) -> Vec<String> {
     let item = item(text);
     let mut attrs = item.fields.iter().next().unwrap().attrs.clone();
     let (source, field): (syn::Type, syn::Ident) =
         (syn::parse_quote!(Src), syn::parse_str(field).unwrap());
-    name_rule_fns(&mut attrs, &source, &field, &quote!(Vec<u8>));
+    name_rule_fns(&mut attrs, &source, &field);
     attrs.iter().map(|attr| quote!(#attr).to_string()).collect()
 }
 
 /// A marker is the name of a function of the field it stands on,
-/// `__vespera_garde_<field>_<n>`, alone or asking for a closure (`" &"`).
-/// Any other string of a rule is the user's, however it starts: one that
-/// was copied beside a marked rule was read as a name too, so a string that
-/// is no identifier was a panic of the macro (`Ident::new`) and one that is
-/// became a path to a function nobody wrote (E0599).
+/// `__vespera_garde_<field>_<n>`, alone in its `custom(..)`, or with the type
+/// a closure repeats after a space. Any other string of a rule is the user's,
+/// however it starts: one that was copied beside a marked rule was read as a
+/// name too, so a string that is no identifier was a panic of the macro
+/// (`Ident::new`) and one that is became a path to a function nobody wrote
+/// (E0599). Where it stands decides (final round): the very name of a
+/// function of the field, handed to a function of the user's, became that
+/// path as well.
 #[test]
 fn a_marker_is_a_function_name_of_its_field() {
     let text = r#"struct S {
-        #[garde(custom("__vespera_garde_n_0"), inner(custom("__vespera_garde_n_12 &")))]
-        #[garde(custom(|v, _| check(
-            v,
-            "__vespera_garde_ no identifier",
-            "__vespera_garde_m_0",
-            "__vespera_garde_n_x",
-            "__vespera_garde_n_",
-            "__vespera_garde_n",
-            "__vespera_garde_n_1_0",
-            "__vespera_garde_n_0 & ",
-            "__vespera_garde_n_1&",
-            "__vespera_garde_n_0 & &",
-            " __vespera_garde_n_0",
-            r"__vespera_garde_n_0"
-        )))]
+        #[garde(custom("__vespera_garde_n_0"), inner(custom("__vespera_garde_n_12 & Vec < u8 >")))]
+        #[garde(custom("__vespera_garde_ no identifier"), custom("__vespera_garde_m_0"))]
+        #[garde(custom("__vespera_garde_n_x"), custom("__vespera_garde_n_"), custom("__vespera_garde_n"))]
+        #[garde(custom("__vespera_garde_n_1_0"), custom("__vespera_garde_n_1&"), custom(" __vespera_garde_n_0"))]
+        #[garde(custom(r"__vespera_garde_n_0"), custom("__vespera_garde_n_0" "x"), custom())]
+        #[garde(custom(|v, _| check(v, "__vespera_garde_n_0")), custom(reject("__vespera_garde_n_1")))]
         n: usize,
     }"#;
     let closure = "| __vespera_value : & Vec < u8 > , __vespera_context | \
                    { (< Src > :: __vespera_garde_n_12) (__vespera_value , __vespera_context) }";
     let copied = quote! {
-        #[garde(custom(|v, _| check(
-            v,
-            "__vespera_garde_ no identifier",
-            "__vespera_garde_m_0",
-            "__vespera_garde_n_x",
-            "__vespera_garde_n_",
-            "__vespera_garde_n",
-            "__vespera_garde_n_1_0",
-            "__vespera_garde_n_0 & ",
-            "__vespera_garde_n_1&",
-            "__vespera_garde_n_0 & &",
-            " __vespera_garde_n_0",
-            r"__vespera_garde_n_0"
-        )))]
+        #[garde(custom("__vespera_garde_ no identifier"), custom("__vespera_garde_m_0"))]
+        #[garde(custom("__vespera_garde_n_x"), custom("__vespera_garde_n_"), custom("__vespera_garde_n"))]
+        #[garde(custom("__vespera_garde_n_1_0"), custom("__vespera_garde_n_1&"), custom(" __vespera_garde_n_0"))]
+        #[garde(custom(r"__vespera_garde_n_0"), custom("__vespera_garde_n_0" "x"), custom())]
+        #[garde(custom(|v, _| check(v, "__vespera_garde_n_0")), custom(reject("__vespera_garde_n_1")))]
     };
-    assert_eq!(
-        named(text, "n"),
-        [
-            format!(
-                "# [garde (custom (< Src > :: __vespera_garde_n_0) , inner (custom ({closure})))]"
-            ),
-            copied.to_string(),
-        ]
-    );
+    let first =
+        format!("# [garde (custom (< Src > :: __vespera_garde_n_0) , inner (custom ({closure})))]");
+    assert_eq!(named(text, "n").join(" "), format!("{first} {copied}"));
     // The name is the field's without its `r#`, as the derive writes it.
     let raw = r#"struct S { #[garde(custom("__vespera_garde_type_0"), custom("__vespera_garde_r#type_0"))] r#type: usize }"#;
     assert_eq!(
@@ -80,13 +58,11 @@ fn a_marker_is_a_function_name_of_its_field() {
             "# [garde (custom (< Src > :: __vespera_garde_type_0) , custom (\"__vespera_garde_r#type_0\"))]"
         ]
     );
-    // Nothing to name: no name is written.
-    let mut none: [syn::Attribute; 0] = [];
-    name_rule_fns(
-        &mut none,
-        &syn::parse_quote!(Src),
-        &syn::parse_quote!(n),
-        &quote!(u8),
+    // A type that is no tokens is none.
+    let broken = r#"struct S { #[garde(custom("__vespera_garde_n_0 (")) ] n: usize }"#;
+    assert_eq!(
+        named(broken, "n"),
+        ["# [garde (custom (< Src > :: __vespera_garde_n_0))]"]
     );
 }
 
@@ -102,10 +78,21 @@ fn a_string_of_a_rule_without_a_function_is_no_marker() {
         #[garde(skip)]
         pub m: usize,
     }"#;
-    let marked = marked_as(text, Take::Forwarded { wrapped: true });
+    let marked = marked_as(text, Take::Forwarded);
     assert_eq!(
         marked,
-        r#"# [garde (custom ("__vespera_garde_n_0 &") , custom (| v , _ | peer (v , m , "__vespera_garde_ no identifier" , "__vespera_garde_n_1")))]"#
+        r#"# [garde (custom ("__vespera_garde_n_0") , custom (| v , _ | peer (v , m , "__vespera_garde_ no identifier" , "__vespera_garde_n_1")))]"#
+    );
+    // Nor is one in the list of a field whose markers carry annotations.
+    let text = r#"#[derive(vespera::Schema)] struct S {
+        #[garde(inner(custom(|v: &u8, _| ok(v))), custom(|v, _| peer(v, m, "__vespera_garde_n_0")))]
+        pub n: Bytes,
+        #[garde(skip)]
+        pub m: usize,
+    }"#;
+    assert_eq!(
+        marked_as(text, Take::Forwarded),
+        r#"# [garde (inner (custom ("__vespera_garde_n_0 & u8")) , custom (| v , _ | peer (v , m , "__vespera_garde_n_0")))]"#
     );
 }
 
@@ -122,7 +109,7 @@ fn only_a_field_with_a_function_is_asked() {
                 #[garde(inner(custom(|v: &u8, _: &()| check(v))))] pub v: Vec<u8> }";
     for (take, marked) in [
         (Take::Named, true),
-        (Take::Forwarded { wrapped: true }, true),
+        (Take::Forwarded, true),
         (Take::No, false),
     ] {
         let asked = RefCell::new(Vec::new());
@@ -140,9 +127,9 @@ fn only_a_field_with_a_function_is_asked() {
 /// A SeaORM model as it is written (its `#[sea_orm(..)]` below the one
 /// derive that lists SeaORM's and vespera's, its fields carrying their own
 /// `#[sea_orm(..)]`) is read from its text: the functions are named, not
-/// copied. Round 12 took `sea_orm` out of the names that are inert ABOVE a
-/// derive; only that position, which SeaORM's own documentation does not
-/// use, sends the rules to the walker.
+/// copied. Above the derives (round 12 took `sea_orm` out of the names that
+/// are inert there) it is the helper of SeaORM's own derive (final round),
+/// and a name any crate may give a macro of its where no derive declares it.
 #[test]
 fn a_sea_orm_model_as_it_is_written_names_its_functions() {
     let fields = "{ #[sea_orm(primary_key)] pub id: i32, \
@@ -162,10 +149,11 @@ fn a_sea_orm_model_as_it_is_written_names_its_functions() {
         "#[derive({derives})] #[derive(vespera::Schema)] #[sea_orm(table_name = \"user\")]"
     );
     assert_eq!(marked(&two), (true, named.to_string()));
-    // Above the derive of `Schema` the text does not say whose the name is.
     let above = format!("#[sea_orm(table_name = \"user\")] #[derive({derives}, vespera::Schema)]");
+    assert_eq!(marked(&above), (true, named.to_string()));
+    let other = "#[sea_orm(table_name = \"user\")] #[derive(Clone, vespera::Schema)]";
     assert_eq!(
-        marked(&above),
+        marked(other),
         (false, "# [garde (custom (check))]".to_string())
     );
 }
