@@ -8,7 +8,7 @@
 use syn::{ReturnType, Type, visit_mut::VisitMut};
 
 /// `ty` with every [`Type::Group`] / [`Type::Paren`] wrapper removed.
-pub(super) fn strip_type_groups(mut ty: &Type) -> &Type {
+pub fn strip_type_groups(mut ty: &Type) -> &Type {
     while let Type::Group(syn::TypeGroup { elem, .. }) | Type::Paren(syn::TypeParen { elem, .. }) =
         ty
     {

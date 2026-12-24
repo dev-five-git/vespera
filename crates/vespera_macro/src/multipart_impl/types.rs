@@ -1,8 +1,10 @@
 use syn::Type;
 
+use crate::parser::strip_type_groups;
+
 /// Extract the first generic type argument from a type like `Option<T>` or `Vec<T>`.
 pub(super) fn extract_inner_generic(ty: &Type) -> Option<Type> {
-    let Type::Path(type_path) = ty else {
+    let Type::Path(type_path) = strip_type_groups(ty) else {
         return None;
     };
     let segment = type_path.path.segments.last()?;
@@ -29,9 +31,10 @@ pub fn is_vec_type(ty: &Type) -> bool {
     matches_type_name(ty, &["Vec", "std::vec::Vec", "alloc::vec::Vec"])
 }
 
-/// Check if a type's path matches any of the given names.
+/// Check if a type's path matches any of the given names. A `$t:ty` fragment
+/// of a `macro_rules!` arrives in an invisible group and is the type it wraps.
 fn matches_type_name(ty: &Type, names: &[&str]) -> bool {
-    let path = match ty {
+    let path = match strip_type_groups(ty) {
         Type::Path(type_path) if type_path.qself.is_none() => &type_path.path,
         _ => return false,
     };
@@ -203,6 +206,20 @@ mod tests {
         assert!(!is_vec_type(&ty));
         let ty: syn::Type = syn::parse_str("String").unwrap();
         assert!(!is_vec_type(&ty));
+    }
+
+    #[test]
+    fn a_macro_rules_type_fragment_is_the_type_it_wraps() {
+        let fragment = |ty: &str| {
+            let tokens = proc_macro2::Group::new(proc_macro2::Delimiter::None, ty.parse().unwrap());
+            syn::parse2::<Type>(quote!(#tokens)).unwrap()
+        };
+        let option = fragment("Option<String>");
+        assert!(matches!(option, Type::Group(_)));
+        assert!(is_option_type(&option));
+        assert!(is_vec_type(&fragment("Vec<String>")));
+        let inner = extract_inner_generic(&option).unwrap();
+        assert_eq!(quote!(#inner).to_string(), "String");
     }
 
     #[test]

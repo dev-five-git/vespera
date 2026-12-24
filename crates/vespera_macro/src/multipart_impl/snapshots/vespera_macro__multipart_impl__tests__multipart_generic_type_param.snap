@@ -1,6 +1,5 @@
 ---
 source: crates/vespera_macro/src/multipart_impl/mod.rs
-assertion_line: 599
 expression: derive_pretty(src)
 ---
 impl<
@@ -75,14 +74,16 @@ where
                 }
             }
         }
-        let value = value
-            .ok_or(vespera::multipart::TypedMultipartError::MissingField {
+        let std::option::Option::Some(value) = value else {
+            return std::result::Result::Err(vespera::multipart::TypedMultipartError::MissingField {
                 field_name: std::string::String::from("value"),
-            })?;
-        let name = name
-            .ok_or(vespera::multipart::TypedMultipartError::MissingField {
+            });
+        };
+        let std::option::Option::Some(name) = name else {
+            return std::result::Result::Err(vespera::multipart::TypedMultipartError::MissingField {
                 field_name: std::string::String::from("name"),
-            })?;
+            });
+        };
         std::result::Result::Ok(Self { value, items, name })
     }
 }

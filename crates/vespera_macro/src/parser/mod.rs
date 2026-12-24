@@ -30,6 +30,7 @@ pub use schema::{
     extract_rename_all, extract_rename_all_for, extract_skip, parse_enum_to_schema,
     parse_struct_to_schema, rename_field, strip_raw_prefix_owned, validate_enum_for_schema,
 };
+pub use type_groups::strip_type_groups;
 
 // One `to_string` per ident (raw prefix stripped), shared with the schema
 // converter; see `schema::ident_text`.

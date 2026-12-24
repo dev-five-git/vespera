@@ -1,6 +1,5 @@
 ---
 source: crates/vespera_macro/src/multipart_impl/mod.rs
-assertion_line: 480
 expression: derive_pretty(src)
 ---
 impl<
@@ -43,10 +42,11 @@ impl<
                 }
             }
         }
-        let data = data
-            .ok_or(vespera::multipart::TypedMultipartError::MissingField {
+        let std::option::Option::Some(data) = data else {
+            return std::result::Result::Err(vespera::multipart::TypedMultipartError::MissingField {
                 field_name: std::string::String::from("upload"),
-            })?;
+            });
+        };
         std::result::Result::Ok(Self { data })
     }
 }
