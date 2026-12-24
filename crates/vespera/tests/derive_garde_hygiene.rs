@@ -84,6 +84,7 @@ fn user(id: i64, name: &str) -> columns::User {
 }
 
 /// Fields called like the impl's own parameters and like the names it once bound.
+#[allow(clippy::option_option)]
 #[derive(vespera::Schema)]
 struct Named {
     #[schema(min_length = 1)]
@@ -185,6 +186,7 @@ fn a_deprecated_field_is_validated_without_a_warning() {
 mod outdated {
     /// Read by old clients.
     #[deprecated(note = "use `Current`")]
+    #[allow(clippy::use_self)] // the name again, not `Self`
     #[derive(vespera::Schema)]
     pub struct Old {
         #[schema(min_length = 1)]
