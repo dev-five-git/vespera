@@ -115,6 +115,11 @@ fn leaves(text: &str) -> Vec<String> {
 )]
 #[case::shapes("type A<'a> = &'a [Item]; type B = (Item, [Other; 2]); struct S { a: A<'static>, b: B }",
     &["Item", "Item", "Other"])]
+#[case::lifetimes(
+    "type Text<'a> = Name<'a>; type Texts<'b, T> = (Vec<Text<'b>>, Pair<'b, T>);\n\
+     struct S<'a> { a: Text<'static>, b: Texts<'static, Item>, c: Text<'a>, d: &'a u8 }",
+    &["Name<'static>", "Name<'static>", "Pair<'static,Item>"]
+)]
 #[case::file_alias("use std::collections::HashMap as Map; type A = Map<String, Item>; struct S { a: A }", &["Item"])]
 #[case::serde_json("type A = serde_json::Map<String, Item>; type B = serde_json::Value; struct S { a: A, b: B }", &["Item"])]
 #[case::parameter_of_the_struct("type Id = i64; struct S<Id> { a: Id, b: Vec<Id> }", &[])]

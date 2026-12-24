@@ -24,6 +24,29 @@ struct User {
     names: Names,
 }
 
+/// Aliases that take a lifetime. What each stands for is asserted at the top of the file, where
+/// the names of their lifetimes mean nothing (E0261).
+type Text<'a> = Borrowed<'a>;
+type Texts<'a, T = Text<'a>> = (Vec<Text<'a>>, Option<T>);
+
+#[derive(Schema)]
+struct Borrowed<'a> {
+    text: std::borrow::Cow<'a, str>,
+}
+
+#[derive(Schema)]
+struct Page {
+    title: Text<'static>,
+    lines: Texts<'static>,
+}
+
+/// The lifetime of the item itself, through the same aliases.
+#[derive(Schema)]
+struct Excerpt<'a> {
+    title: Text<'a>,
+    lines: Texts<'a>,
+}
+
 fn in_a_function() -> usize {
     type Row = (Id, String);
     type Rows<T = Row> = Vec<T>;
