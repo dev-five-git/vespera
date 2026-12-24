@@ -41,6 +41,8 @@ final class AsyncAnswer extends ResponseEntity<byte[]> {
     private final HttpHeaders forSpring = new HttpHeaders();
     /** Whether {@link #getHeaders()} carries {@link #STAND_IN_TYPE}, which must not reach the client. */
     final boolean typeStandsIn;
+    /** Whether that is because Spring cannot use the {@code Content-Type} Rust did send. */
+    final boolean typeRefused;
 
     private AsyncAnswer(int status, byte[] wire, int bodyOff, String method,
             HeaderPolicy.ResponseHeaderAccumulator head, String error, String contentType) {
@@ -50,7 +52,8 @@ final class AsyncAnswer extends ResponseEntity<byte[]> {
         this.method = method;
         this.head = head;
         this.error = error;
-        this.typeStandsIn = contentType == null;
+        this.typeStandsIn = !usable(contentType);
+        this.typeRefused = typeStandsIn && contentType != null;
         forSpring.set(HttpHeaders.CONTENT_TYPE, typeStandsIn ? STAND_IN_TYPE : contentType);
     }
 
@@ -68,7 +71,7 @@ final class AsyncAnswer extends ResponseEntity<byte[]> {
         if (head.handlerRan) {
             proxied.markHandlerRan();
         }
-        return new AsyncAnswer(head.status, wire, 4 + headerLen, method, head, null, usableType(head));
+        return new AsyncAnswer(head.status, wire, 4 + headerLen, method, head, null, contentTypeOf(head));
     }
 
     /** One of the proxy's own errors ({@link ProxyErrors#entity}). */
@@ -77,8 +80,8 @@ final class AsyncAnswer extends ResponseEntity<byte[]> {
                 new String(error.getBody(), StandardCharsets.UTF_8), ProxyErrors.CONTENT_TYPE);
     }
 
-    /** Rust's {@code Content-Type} when Spring can parse it as a concrete type, else {@code null}. */
-    private static String usableType(HeaderPolicy.ResponseHeaderAccumulator head) {
+    /** Rust's {@code Content-Type}, or {@code null}. */
+    private static String contentTypeOf(HeaderPolicy.ResponseHeaderAccumulator head) {
         String type = null;
         for (int i = 0, n = head.size(); i < n; i++) {
             if (head.name(i).equalsIgnoreCase(HttpHeaders.CONTENT_TYPE)) {
@@ -86,10 +89,15 @@ final class AsyncAnswer extends ResponseEntity<byte[]> {
                 type = head.value(i);
             }
         }
+        return type;
+    }
+
+    /** Whether Spring can parse {@code type} as a concrete type. */
+    private static boolean usable(String type) {
         try {
-            return type != null && MediaType.parseMediaType(type).isConcrete() ? type : null;
+            return type != null && MediaType.parseMediaType(type).isConcrete();
         } catch (InvalidMediaTypeException unparsable) {
-            return null;
+            return false;
         }
     }
 

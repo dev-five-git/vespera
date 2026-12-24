@@ -142,16 +142,18 @@ public final class VesperaAsyncResponseBodyAdvice implements ResponseBodyAdvice<
         if (!ownBody || marker == null) {
             return body;
         }
+        HttpServletResponse servletOut = null;
+        String rawContentType = null;
         if (marker instanceof ProxyServletResponse proxied) {
             HttpHeaders validators = proxied.takeDeferredValidators(body);
             if (validators != null) {
                 // A Content-Type Spring cannot parse goes on the servlet
                 // response itself: ServletServerHttpResponse parses its
                 // headers' Content-Type when it writes them.
-                String rawContentType = validators.getFirst(HttpHeaders.CONTENT_TYPE);
-                if (rawContentType != null && response instanceof ServletServerHttpResponse servletOut) {
+                rawContentType = validators.getFirst(HttpHeaders.CONTENT_TYPE);
+                if (rawContentType != null && response instanceof ServletServerHttpResponse spring) {
                     validators = WireResponseWriter.withoutContentType(validators);
-                    servletOut.getServletResponse().setHeader(HttpHeaders.CONTENT_TYPE, rawContentType);
+                    servletOut = spring.getServletResponse();
                 }
                 HttpHeaders out = response.getHeaders();
                 validators.forEach(out::addAll);
@@ -160,6 +162,10 @@ public final class VesperaAsyncResponseBodyAdvice implements ResponseBodyAdvice<
         try {
             // getBody() commits the entity's status and headers as they are.
             OutputStream out = response.getBody();
+            if (servletOut != null) {
+                // Not before: the Spring of Boot 3.5.0 parses that one then too.
+                servletOut.setHeader(HttpHeaders.CONTENT_TYPE, rawContentType);
+            }
             if (body instanceof byte[] bytes) {
                 out.write(bytes);
             } else {
@@ -186,6 +192,11 @@ public final class VesperaAsyncResponseBodyAdvice implements ResponseBodyAdvice<
             servlet.setContentType(filterType);
         }
         try {
+            if (answer.typeRefused) {
+                // The Spring of Boot 3.5.0 parses the type the response has when it lets
+                // its headers go: now, while Rust's, which it refuses, is not there yet.
+                spring.flush();
+            }
             answer.writeTo(proxied.forDispatch(servlet));
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
