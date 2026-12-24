@@ -14,7 +14,8 @@ use http_body::Body as HttpBody;
 use http_body_util::BodyExt;
 
 use crate::bounded::{
-    Deadline, Prefetched422, prefetch_422_body, response_too_large_wire, timeout_wire,
+    Deadline, Prefetched422, prefetch_422_body, response_alloc_failed_wire,
+    response_too_large_wire, timeout_wire,
 };
 use crate::config::max_buffered_response_bytes;
 use crate::envelope::ResponseMetadata;
@@ -166,6 +167,34 @@ impl PendingDirectResponse {
         }
     }
 
+    /// Stop a write whose next frame `tail` does not fit: keep what `out`
+    /// holds (`..written`, header and body so far, in ONE exact-size copy),
+    /// `tail` as is and the unread rest of the body.
+    ///
+    /// The copy is up to `out` large, so it is fallible: no memory for it is
+    /// the buffered path's `500`, not an abort of the host process.
+    fn keep(
+        out: &mut [u8],
+        written: usize,
+        header_len: usize,
+        tail: Bytes,
+        body: Body,
+        prefers_streaming: bool,
+    ) -> ResumableDirectWrite {
+        let mut head = Vec::new();
+        if head.try_reserve_exact(written).is_err() {
+            return Self::materialized(response_alloc_failed_wire(written)).copy_into(out);
+        }
+        head.extend_from_slice(&out[..written]);
+        ResumableDirectWrite::Overflow(Self::with_body(
+            head,
+            header_len,
+            tail,
+            body,
+            prefers_streaming,
+        ))
+    }
+
     /// Body bytes already read (after the header).
     fn prefix_len(&self) -> usize {
         (self.head.len() - self.header_len).saturating_add(self.tail.len())
@@ -215,7 +244,8 @@ impl PendingDirectResponse {
     /// response when `out` is still too small.  At most one body frame
     /// beyond `out` is read per call.  A configured
     /// [`crate::dispatch_timeout`] bounds the call (expiry → `504` wire), a
-    /// body error yields a `500` wire response.
+    /// body error or no memory for what is to be kept yields a `500` wire
+    /// response.
     pub async fn write_into(self, out: &mut [u8]) -> ResumableDirectWrite {
         let done = Deadline::start()
             .run(pin!(self.write_into_inner(&mut *out)))
@@ -272,16 +302,14 @@ impl PendingDirectResponse {
                         dst.copy_from_slice(&data);
                         written += data.len();
                     } else {
-                        // Keep everything produced so far for the next call:
-                        // what `out` holds (exact-size copy) and the frame
-                        // that did not fit (as is).
-                        return ResumableDirectWrite::Overflow(Self::with_body(
-                            out[..written].to_vec(),
+                        return Self::keep(
+                            out,
+                            written,
                             header_len,
                             data,
                             body,
                             self.prefers_streaming,
-                        ));
+                        );
                     }
                 }
                 Some(Err(_)) => {
@@ -568,16 +596,14 @@ pub fn finish_resumable(
                         dst.copy_from_slice(&data);
                         written += data.len();
                     } else {
-                        // Stop draining: keep what was produced (header and body
-                        // so far in ONE exact-size copy, the frame that did not
-                        // fit as is) and the unread rest of the body.
-                        return ResumableDirectWrite::Overflow(PendingDirectResponse::with_body(
-                            out[..written].to_vec(),
+                        return PendingDirectResponse::keep(
+                            out,
+                            written,
                             header_total,
                             data,
                             body,
                             false,
-                        ));
+                        );
                     }
                 }
                 // Response body aborted mid-stream. Nothing has been committed to

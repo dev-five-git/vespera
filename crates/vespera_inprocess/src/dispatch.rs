@@ -265,6 +265,22 @@ fn case_variant_header_name(headers: &HashMap<String, String>) -> Option<String>
     repeated.pop_first()
 }
 
+/// Copy a request body the caller only lends, for the request that owns it.
+///
+/// Fallible, like the copies of the JNI and C ABI layers: a body too large for
+/// the memory left is refused with `413`, where an infallible copy would abort
+/// the host process.  An empty body allocates nothing.
+fn copy_body(body: &[u8]) -> Result<Bytes, (u16, String)> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(body.len()).map_err(|_| {
+        let len = body.len();
+        let msg = format!("request body of {len} bytes could not be allocated");
+        (413, msg)
+    })?;
+    copy.extend_from_slice(body);
+    Ok(Bytes::from(copy))
+}
+
 /// Build the request of a text-envelope dispatch and route it, or answer the
 /// envelope refusing it.
 ///
@@ -421,8 +437,9 @@ fn envelope_serialization_fallback() -> String {
 /// return the serialised [`ResponseEnvelope`] JSON.
 ///
 /// This borrows the envelope and copies its body, the one field the
-/// request keeps.  Callers that already own a [`RequestEnvelope`] should
-/// prefer [`dispatch_owned`] to skip the copy.
+/// request keeps (no memory for that copy → `413`).  Callers that already
+/// own a [`RequestEnvelope`] should prefer [`dispatch_owned`] to skip the
+/// copy.
 pub async fn dispatch(router: Router, envelope: &RequestEnvelope) -> String {
     let result = dispatch_typed(router, envelope).await;
     // Room for the whole text, which `serde_json::to_string` grows into from
@@ -446,7 +463,10 @@ pub async fn dispatch(router: Router, envelope: &RequestEnvelope) -> String {
 /// See [`dispatch`] for the body copy; prefer [`dispatch_owned`]
 /// when the envelope is already owned.
 pub async fn dispatch_typed(router: Router, envelope: &RequestEnvelope) -> ResponseEnvelope {
-    let body = Bytes::copy_from_slice(envelope.body.as_bytes());
+    let body = match copy_body(envelope.body.as_bytes()) {
+        Ok(body) => body,
+        Err(refusal) => return refusal_envelope(refusal),
+    };
     let future = match route_envelope(router, envelope, body, envelope.principal.clone()) {
         Ok(future) => future,
         Err(refusal) => return refusal,
@@ -515,7 +535,8 @@ fn route_owned_envelope(
 /// * malformed path / query or header name / value → 400
 /// * no app registered under the requested name → 404
 /// * unknown HTTP method → 405
-/// * request above [`crate::max_request_bytes`] → 413
+/// * request above [`crate::max_request_bytes`], or a borrowed body that
+///   cannot be copied for lack of memory → 413
 /// * more than [`crate::MAX_REQUEST_HEADERS`] request headers → 431
 /// * response body error, or response above
 ///   [`crate::max_buffered_response_bytes`] → 500
@@ -893,7 +914,8 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
     let body = if body_bytes.is_empty() {
         Body::empty()
     } else {
-        Body::from(Bytes::copy_from_slice(body_bytes))
+        let copy = copy_body(body_bytes).map_err(|(status, msg)| error_wire(status, &msg))?;
+        Body::from(copy)
     };
 
     // Borrowed path: `input` is not owned, so there is no request-lifetime
