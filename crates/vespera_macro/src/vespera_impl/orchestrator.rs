@@ -714,3 +714,6 @@ mod tests_outputs;
 
 #[cfg(test)]
 mod tests_trust;
+
+#[cfg(test)]
+mod tests_edits;
