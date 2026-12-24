@@ -1,6 +1,9 @@
 package com.devfive.vespera.bridge;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,6 +43,9 @@ final class VesperaWireCodec {
         '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
     };
     private static final int WIRE_VERSION = 1;
+    /** The {@code int} view of a wire array's length prefix. */
+    private static final VarHandle BIG_ENDIAN_INT =
+            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
     /** Shared empty request body — avoids a {@code new byte[0]} per call. */
     static final byte[] EMPTY_BODY = new byte[0];
     private static final int HEADER_INITIAL_CAPACITY = 256;
@@ -224,10 +230,6 @@ final class VesperaWireCodec {
      * {@link VesperaProxyController} write/build paths, so the bounds contract
      * can never drift between the (previously duplicated) call sites.
      *
-     * <p>The prefix is read from absolute bytes (big-endian, order-independent),
-     * never {@code ByteBuffer.getInt} which honours the buffer's current byte
-     * order.
-     *
      * @return the header JSON length {@code N} (so the body is {@code wire[4+N..]})
      * @throws IllegalArgumentException if {@code wire} is shorter than the
      *     4-byte prefix, or the decoded length is negative or overflows the frame
@@ -238,8 +240,7 @@ final class VesperaWireCodec {
                     "wire response too short: "
                             + (wire == null ? "null" : wire.length + " bytes"));
         }
-        int headerLen = ((wire[0] & 0xFF) << 24) | ((wire[1] & 0xFF) << 16)
-                | ((wire[2] & 0xFF) << 8) | (wire[3] & 0xFF);
+        int headerLen = (int) BIG_ENDIAN_INT.get(wire, 0);
         if (headerLen < 0 || 4L + headerLen > wire.length) {
             throw new IllegalArgumentException(
                     "wire header_len " + headerLen
@@ -251,8 +252,8 @@ final class VesperaWireCodec {
     /**
      * {@link ByteBuffer} sibling of {@link #readHeaderLength(byte[])} — decodes
      * the u32 BE header-length prefix from absolute bytes {@code 0..4} of
-     * {@code wire} (honouring neither the buffer's position nor its byte order),
-     * validating against {@code wire.limit()}.
+     * {@code wire} (whatever the buffer's position and its byte order, which
+     * {@link ByteBuffer#getInt(int)} honours), validating against {@code wire.limit()}.
      *
      * @return the header JSON length {@code N}
      * @throws IllegalArgumentException if the buffer is shorter than the 4-byte
@@ -263,10 +264,10 @@ final class VesperaWireCodec {
         if (limit < 4) {
             throw new IllegalArgumentException("wire response too short: " + limit + " bytes");
         }
-        int headerLen = ((wire.get(0) & 0xFF) << 24)
-                | ((wire.get(1) & 0xFF) << 16)
-                | ((wire.get(2) & 0xFF) << 8)
-                | (wire.get(3) & 0xFF);
+        int headerLen = wire.getInt(0);
+        if (wire.order() != ByteOrder.BIG_ENDIAN) {
+            headerLen = Integer.reverseBytes(headerLen);
+        }
         if (headerLen < 0 || 4L + headerLen > limit) {
             throw new IllegalArgumentException(
                     "wire header_len " + headerLen + " overflows response (" + limit + " bytes)");
@@ -355,7 +356,6 @@ final class VesperaWireCodec {
     private static final byte[] PREFIX_OPTIONS = prefixWithMethod("OPTIONS");
     private static final byte[] PREFIX = ExposedByteArrayOutputStream.ascii("{\"v\":" + WIRE_VERSION + ",\"method\":");
     private static final byte[] PATH_KEY = ExposedByteArrayOutputStream.ascii(",\"path\":");
-    private static final byte[] HEADERS_KEY = ExposedByteArrayOutputStream.ascii(",\"headers\":{");
     private static final byte[] APP_KEY = ExposedByteArrayOutputStream.ascii(",\"app\":\"");
     private static final byte[] REMOTE_ADDR_KEY = ExposedByteArrayOutputStream.ascii(",\"remote_addr\":\"");
     private static final byte[] SCHEME_KEY = ExposedByteArrayOutputStream.ascii(",\"scheme\":\"");
@@ -440,19 +440,12 @@ final class VesperaWireCodec {
         buf.filling = true;
         try {
             beginHeaderJson(buf, method, path, query);
-            if (headers != null && !headers.isEmpty()) {
-                buf.putBytes(HEADERS_KEY);
-                boolean first = true;
-                for (Map.Entry<String, String> e : headers.entrySet()) {
-                    if (!first) {
-                        buf.put(',');
-                    }
-                    first = false;
-                    writeJsonString(buf, Objects.requireNonNull(e.getKey(), "header key"));
-                    buf.put(':');
-                    writeJsonString(buf, Objects.requireNonNull(e.getValue(), "header value"));
+            if (headers != null) {
+                buf.headersStarted = false;
+                headers.forEach(buf);
+                if (buf.headersStarted) {
+                    buf.put('}');
                 }
-                buf.put('}');
             }
             finishHeaderJson(buf, normalizedAppName);
             return buf;
@@ -707,7 +700,7 @@ final class VesperaWireCodec {
             return new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
         }
         if (buf == null || buf.capacity() > HEADER_RETAIN_CAPACITY) {
-            buf = new ExposedByteArrayOutputStream(HEADER_INITIAL_CAPACITY);
+            buf = new ExposedByteArrayOutputStream(state.headerDecay.shrunkTo(HEADER_INITIAL_CAPACITY));
             buf.owner = state;
             state.header = buf;
         } else {
@@ -738,13 +731,12 @@ final class VesperaWireCodec {
             return;
         }
         int capacity = buf.capacity();
-        int target = capacity > HEADER_RETAIN_CAPACITY
-                ? HEADER_INITIAL_CAPACITY
-                : owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE, owner.clock);
-        if (target != capacity) {
-            ExposedByteArrayOutputStream smaller = new ExposedByteArrayOutputStream(target);
-            smaller.owner = owner;
-            owner.header = smaller;
+        if (capacity > HEADER_RETAIN_CAPACITY
+                || owner.headerDecay.observe(capacity, buf.length(), HEADER_INITIAL_CAPACITY, Integer.MAX_VALUE,
+                        owner.clock) != capacity) {
+            // The handler may have run already: nothing may fail here any
+            // more, so the smaller buffer is allocated by the next encode.
+            owner.header = null;
         }
     }
 
@@ -801,9 +793,9 @@ final class VesperaWireCodec {
         if (query instanceof String q) {
             writeJsonStringBody(out, q);
         } else {
-            // A builder (VesperaRequest's query): escaped straight from its
-            // chars, no toString() copy per request.
-            for (int i = 0, n = query.length(); i < n; i++) {
+            // A builder (VesperaRequest's query, percent-encoded): copied
+            // straight from its chars, no toString() copy per request.
+            for (int i = out.putVerbatimStart(query), n = query.length(); i < n; i++) {
                 char c = query.charAt(i);
                 if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
                     out.put(c);
@@ -826,12 +818,17 @@ final class VesperaWireCodec {
      * bench and {@code wire_contract.rs}).
      */
     static void writeJsonStringBody(ExposedByteArrayOutputStream out, String s) {
+        if (!out.putLatin1JsonBody(s)) {
+            writeWideJsonStringBody(out, s);
+        }
+    }
+
+    /** {@link #writeJsonStringBody} for a string with chars above {@code U+00FF}. */
+    private static void writeWideJsonStringBody(ExposedByteArrayOutputStream out, String s) {
         // Accumulate runs of verbatim ASCII chars ([0x20, 0x80) minus " and \)
         // and flush each run as ONE bulk write through putAsciiSlice, instead
         // of paying a per-char bound check via put(int). Mirrors the Rust-side
-        // wire/header_write.rs::write_json_string bulk-run amortisation. The
-        // escape / UTF-8 slow path lives in writeEscaped, so this loop stays
-        // small enough for the JIT to inline at every call site.
+        // wire/header_write.rs::write_json_string bulk-run amortisation.
         int n = s.length();
         int runStart = 0;
         for (int i = 0; i < n; i++) {
@@ -950,36 +947,20 @@ final class VesperaWireCodec {
 
     /**
      * The decoded headers as a read-only view of the decoder's own map (no
-     * copy; nobody else holds it), in wire order; multi-value lists are
-     * wrapped read-only in place.
+     * copy; nobody else holds it), in wire order; the decoder wrapped the
+     * multi-value lists read-only.
      */
     private static Map<String, Object> copyDecodedHeaders(Map<String, Object> headers) {
         if (headers == null || headers.isEmpty()) {
             return Map.of();
         }
-        if (!(headers instanceof java.util.LinkedHashMap)) {
-            return Map.copyOf(headers);
-        }
-        for (Map.Entry<String, Object> e : headers.entrySet()) {
-            if (e.getValue() instanceof java.util.List<?> list) {
-                e.setValue(java.util.Collections.unmodifiableList(list));
-            }
-        }
-        return java.util.Collections.unmodifiableMap(headers);
+        return headers instanceof WireMembers || headers instanceof java.util.LinkedHashMap
+                ? java.util.Collections.unmodifiableMap(headers) : Map.copyOf(headers);
     }
 
+    /** The decoder's list, immutable; its entries are read-only views (not {@code Map.copyOf}: a value may be null). */
     private static java.util.List<Map<String, Object>> copyValidationErrors(
             java.util.List<Map<String, Object>> validationErrors) {
-        if (validationErrors == null) {
-            return null;
-        }
-        java.util.ArrayList<Map<String, Object>> copy = new java.util.ArrayList<>(validationErrors.size());
-        for (Map<String, Object> error : validationErrors) {
-            // Not Map.copyOf: an entry may carry a null (JSON null, or a nested
-            // value the decoder does not materialise), which Map.copyOf rejects
-            // with an NPE that surfaced as "malformed wire".
-            copy.add(java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(error)));
-        }
-        return java.util.List.copyOf(copy);
+        return validationErrors == null ? null : java.util.List.copyOf(validationErrors);
     }
 }

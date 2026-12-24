@@ -1,8 +1,6 @@
 package com.devfive.vespera.bridge;
 
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -39,13 +37,16 @@ final class WireHeaderReader {
         WireHeaderStringSupport.clearCurrentThreadBuffers();
     }
 
-    // Not final: a pooled reader ({@link #applyPooled}) is re-bound per parse.
-    private ByteBuffer buf;
-    private byte[] array;
-    private int pos;
-    private int end;
-    /** This thread's direct-buffer string scratch, fetched on the first direct string. */
-    private byte[] directScratch;
+    private final ByteBuffer buf;
+    // Not final: a pooled reader ({@link #borrow}) is re-bound per parse.
+    // Package-private (as pos / end) for WireStringDecoder and WireHeaderDecoder.
+    byte[] array;
+    int pos;
+    int end;
+    /** The string scratch of this parse ({@link #stringScratch}), looked up on its first use. */
+    private byte[] scratch;
+    /** The thread state this reader is pooled in; {@code null} for an unpooled one. */
+    private BridgeThreadState owner;
     /** Set while a pooled reader parses (a re-entrant parse gets a fresh reader). */
     private boolean inUse;
     /** Non-canonical keys a pooled reader has seen ({@link WireHeaderStringSupport#learnedKey}). */
@@ -66,28 +67,54 @@ final class WireHeaderReader {
     }
 
     /**
-     * {@link #apply(byte[], int, int, BiConsumer)} with {@code state}'s pooled
-     * reader (one per thread, re-bound per parse) instead of a new one.
+     * {@code state}'s pooled reader (one per thread, re-bound per parse), or a
+     * new one while that is parsing or without a {@code state}. Pair with
+     * {@link #release()}.
      */
-    static int applyPooled(BridgeThreadState state, byte[] buf, int off, int len,
-            BiConsumer<String, String> headerSink) {
-        WireHeaderReader r = state.reader;
-        if (r == null) {
-            r = state.reader = new WireHeaderReader(buf, off, len);
-        } else if (r.inUse) {
-            return apply(buf, off, len, headerSink);
+    private static WireHeaderReader borrow(BridgeThreadState state, byte[] buf, int off, int len) {
+        WireHeaderReader r = state == null ? null : state.reader;
+        if (r == null || r.inUse) {
+            WireHeaderReader fresh = new WireHeaderReader(buf, off, len);
+            if (state == null || r != null) {
+                return fresh;
+            }
+            r = state.reader = fresh;
+            r.owner = state;
         } else {
             r.array = buf;
             r.pos = off;
             r.end = off + len;
         }
         r.inUse = true;
+        return r;
+    }
+
+    private void release() {
+        inUse = false;
+        array = null;
+        scratch = null;
+    }
+
+    /**
+     * {@link #apply(byte[], int, int, BiConsumer)} with {@code state}'s pooled
+     * reader ({@code null}: with a new one).
+     */
+    static int applyPooled(BridgeThreadState state, byte[] buf, int off, int len,
+            BiConsumer<String, String> headerSink) {
+        WireHeaderReader r = borrow(state, buf, off, len);
         try {
             return applyInner(r, headerSink);
         } finally {
-            r.inUse = false;
-            r.array = null;
+            r.release();
         }
+    }
+
+    /**
+     * Whether {@link #array} is this thread's own scratch copy of the header:
+     * nobody reads a byte of it again once the cursor is past it.
+     */
+    boolean ownsArray() {
+        return owner != null && array == owner.scratch;
     }
 
     /**
@@ -105,14 +132,36 @@ final class WireHeaderReader {
         return applyInner(new WireHeaderReader(buf, off, len), headerSink);
     }
 
+    /**
+     * Consume the {@code {"v":1,"status":NNN,"headers":{} every Rust response
+     * header begins with and return {@code NNN}; {@code 0}, with nothing
+     * consumed, when this one begins differently (or is not in an array).
+     */
+    int openHeaders() {
+        int status = array != null ? WireWords.openedStatus(array, pos, end) : 0;
+        if (status != 0) {
+            pos += WireWords.OPENING_LENGTH;
+        }
+        return status;
+    }
+
     /** Shared tokenizer body of both {@code apply} overloads (default status {@code 500}). */
     private static int applyInner(
             WireHeaderReader r,
             BiConsumer<String, String> headerSink) {
-        int status = 500;
-        r.requireObjectStart();
-        r.beginObject();
         int seen = 0;
+        int status = r.openHeaders();
+        if (status != 0) {
+            seen = SEEN_BY_OPEN_HEADERS;
+            r.applyHeaders(headerSink);
+            if (WireWords.closesUnflagged(r.array, r.pos, r.end)) {
+                return status;
+            }
+        } else {
+            status = 500;
+            r.requireObjectStart();
+            r.beginObject();
+        }
         int key;
         while ((key = r.nextRootKey()) != KEY_END) {
             seen = r.rejectDuplicateRootKey(seen, key);
@@ -121,24 +170,7 @@ final class WireHeaderReader {
                 case KEY_HEADERS -> {
                     if (r.isObjectStart()) {
                         r.beginObject();
-                        String k;
-                        // Canonical keys reuse one shared String per common
-                        // header name (content-type, content-length, …) —
-                        // the same allocation-free path decode() uses, so
-                        // the per-request DIRECT/streaming apply() no longer
-                        // allocates a fresh key String for each header.
-                        while ((k = r.nextKeyCanonical()) != null) {
-                            boolean contentLength = k == WireHeaderStringSupport.CONTENT_LENGTH
-                                    && headerSink instanceof WireHeaderSinks.ContentLengthSink;
-                            if (r.isArrayStart()) {
-                                r.beginArray();
-                                while (r.hasNextElement()) {
-                                    r.deliver(k, contentLength, headerSink);
-                                }
-                            } else {
-                                r.deliver(k, contentLength, headerSink);
-                            }
-                        }
+                        r.applyHeaders(headerSink);
                     } else {
                         r.skipValue();
                     }
@@ -165,6 +197,26 @@ final class WireHeaderReader {
         }
         r.requireFullyConsumed();
         return status;
+    }
+
+    /**
+     * Deliver the members of the entered {@code headers} object. Common names
+     * are shared Strings ({@link #nextKeyCanonical}), not one per response.
+     */
+    private void applyHeaders(BiConsumer<String, String> headerSink) {
+        String k;
+        while ((k = nextKeyCanonical()) != null) {
+            boolean contentLength = k == WireHeaderStringSupport.CONTENT_LENGTH
+                    && headerSink instanceof WireHeaderSinks.ContentLengthSink;
+            if (isArrayStart()) {
+                beginArray();
+                while (hasNextElement()) {
+                    deliver(k, contentLength, headerSink);
+                }
+            } else {
+                deliver(k, contentLength, headerSink);
+            }
+        }
     }
 
     /** Hand the next header value of {@code key} to {@code sink}. */
@@ -274,7 +326,12 @@ final class WireHeaderReader {
     }
 
     static Decoded decode(byte[] buf, int off, int len) {
-        return WireHeaderDecoder.decodeRoot(new WireHeaderReader(buf, off, len));
+        WireHeaderReader r = borrow(BridgeThreadState.peekPlatform(), buf, off, len);
+        try {
+            return WireHeaderDecoder.decodeRoot(r);
+        } finally {
+            r.release();
+        }
     }
 
     private void skipWs() {
@@ -292,7 +349,7 @@ final class WireHeaderReader {
         return pos < end ? byteAt(pos) : -1;
     }
 
-    private int byteAt(int index) {
+    int byteAt(int index) {
         return array != null ? array[index] & 0xFF : buf.get(index) & 0xFF;
     }
 
@@ -308,7 +365,7 @@ final class WireHeaderReader {
         return cur();
     }
 
-    private IllegalArgumentException err(String what) {
+    IllegalArgumentException err(String what) {
         return new IllegalArgumentException("wire header JSON: " + what + " at offset " + pos);
     }
 
@@ -432,6 +489,8 @@ final class WireHeaderReader {
     // by length + bytes like the rest.
     static final int KEY_METADATA = 2;
     static final int KEY_VALIDATION = 3;
+    /** {@link #rejectDuplicateRootKey} state after {@link #openHeaders}. */
+    static final int SEEN_BY_OPEN_HEADERS = 1 << KEY_STATUS | 1 << KEY_HEADERS;
 
     /**
      * Advance past the next root member key WITHOUT allocating a String for
@@ -570,11 +629,11 @@ final class WireHeaderReader {
         // Fast path: a plain run of ASCII bytes (no escape, no byte
         // >= 0x80) — the overwhelmingly common shape for header names /
         // values — is one shared common value or one bulk String
-        // construction, skipping the escape / UTF-8 decoder (kept in
-        // readStringSlow so this method stays small enough to inline).
+        // construction, skipping the escape / UTF-8 decoder (kept out of
+        // this method so it stays small enough to inline).
         int simpleLen = simpleAsciiRun(pos);
         if (simpleLen < 0) {
-            return readStringSlow();
+            return WireStringDecoder.read(this);
         }
         String common = array != null
                 ? WireHeaderStringSupport.commonValue(array, pos, simpleLen)
@@ -582,58 +641,6 @@ final class WireHeaderReader {
         String s = common != null ? common : readAsciiString(pos, simpleLen);
         pos += simpleLen + 1; // consume the run + the closing quote
         return s;
-    }
-
-    /** The escape / UTF-8 decoding path of {@link #readString()} ({@code pos} just past the opening quote). */
-    private String readStringSlow() {
-        StringBuilder sb = new StringBuilder(Math.min(end - pos, 256));
-        while (pos < end) {
-            int b = byteAt(pos++);
-            if (b == '"') {
-                return sb.toString();
-            }
-            if (b == '\\') {
-                if (pos >= end) {
-                    throw err("dangling escape");
-                }
-                int e = byteAt(pos++);
-                switch (e) {
-                    case '"' -> sb.append('"');
-                    case '\\' -> sb.append('\\');
-                    case '/' -> sb.append('/');
-                    case 'b' -> sb.append('\b');
-                    case 'f' -> sb.append('\f');
-                    case 'n' -> sb.append('\n');
-                    case 'r' -> sb.append('\r');
-                    case 't' -> sb.append('\t');
-                    case 'u' -> appendUnicodeEscape(sb);
-                    default -> throw err("bad escape");
-                }
-            } else if (b < 0x80) {
-                sb.append((char) b);
-            } else if (b < 0xE0) {
-                if (b < 0xC2) {
-                    throw err("bad UTF-8");
-                }
-                sb.append((char) (((b & 0x1F) << 6) | nextCont()));
-            } else if (b < 0xF0) {
-                int c1 = nextContByte();
-                if ((b == 0xE0 && c1 < 0xA0) || (b == 0xED && c1 >= 0xA0)) {
-                    throw err("bad UTF-8");
-                }
-                sb.append((char) (((b & 0x0F) << 12) | ((c1 & 0x3F) << 6) | nextCont()));
-            } else if (b < 0xF5) {
-                int c1 = nextContByte();
-                if ((b == 0xF0 && c1 < 0x90) || (b == 0xF4 && c1 > 0x8F)) {
-                    throw err("bad UTF-8");
-                }
-                int cp = ((b & 0x07) << 18) | ((c1 & 0x3F) << 12) | (nextCont() << 6) | nextCont();
-                sb.appendCodePoint(cp);
-            } else {
-                throw err("bad UTF-8");
-            }
-        }
-        throw err("unterminated string");
     }
 
     /**
@@ -733,13 +740,23 @@ final class WireHeaderReader {
         if (buf.hasArray() || len > WireHeaderStringSupport.DIRECT_STRING_SCRATCH_MAX) {
             return WireHeaderStringSupport.readAsciiString(buf, start, len);
         }
-        // A direct buffer: the thread's string scratch, looked up once per
-        // parse (again only to grow it) instead of once per string.
-        byte[] scratch = directScratch;
-        if (scratch == null || scratch.length < len) {
-            scratch = directScratch = WireHeaderStringSupport.directStringScratch(len);
+        return WireHeaderStringSupport.readAsciiString(buf, start, len, stringScratch(len));
+    }
+
+    /**
+     * At least {@code required} bytes to copy or decode one string through:
+     * the thread's string scratch (an unpooled reader over an array does not
+     * look for one), fetched once per parse and again only to grow it.
+     */
+    byte[] stringScratch(int required) {
+        byte[] s = scratch;
+        if (s == null || s.length < required) {
+            s = scratch = required > WireHeaderStringSupport.DIRECT_STRING_SCRATCH_MAX || array != null && owner == null
+                    ? new byte[required]
+                    : owner != null ? WireHeaderStringSupport.stringScratch(owner, required)
+                            : WireHeaderStringSupport.directStringScratch(required);
         }
-        return WireHeaderStringSupport.readAsciiString(buf, start, len, scratch);
+        return s;
     }
 
     /**
@@ -752,19 +769,14 @@ final class WireHeaderReader {
     private int simpleAsciiRun(int from) {
         byte[] a = array;
         if (a != null) {
-            for (int p = from; p < end; p++) {
-                int b = a[p];
-                if (b == '"') {
-                    return p - from;
-                }
-                // Negative = a byte >= 0x80.
-                if (b == '\\' || b < 0) {
-                    return -1;
-                }
-            }
-            return -1;
+            int p = WireWords.plainEnd(a, from, end);
+            return p < end && a[p] == '"' ? p - from : -1;
         }
-        for (int p = from; p < end; p++) {
+        int p = from;
+        while (p <= end - 8 && WireWords.isPlain(buf.getLong(p))) {
+            p += 8;
+        }
+        for (; p < end; p++) {
             int b = buf.get(p) & 0xFF;
             if (b == '"') {
                 return p - from;
@@ -774,63 +786,6 @@ final class WireHeaderReader {
             }
         }
         return -1;
-    }
-
-    private int nextCont() {
-        return nextContByte() & 0x3F;
-    }
-
-    private int nextContByte() {
-        if (pos >= end) {
-            throw err("truncated UTF-8");
-        }
-        int b = byteAt(pos++);
-        if ((b & 0xC0) != 0x80) {
-            throw err("bad UTF-8 continuation");
-        }
-        return b;
-    }
-
-    private char readHex4() {
-        if (pos + 4 > end) {
-            throw err("truncated unicode escape");
-        }
-        int v = 0;
-        for (int k = 0; k < 4; k++) {
-            int d = byteAt(pos++);
-            int h;
-            if (d >= '0' && d <= '9') {
-                h = d - '0';
-            } else if (d >= 'a' && d <= 'f') {
-                h = d - 'a' + 10;
-            } else if (d >= 'A' && d <= 'F') {
-                h = d - 'A' + 10;
-            } else {
-                throw err("bad hex digit");
-            }
-            v = (v << 4) | h;
-        }
-        return (char) v;
-    }
-
-    private void appendUnicodeEscape(StringBuilder sb) {
-        char c = readHex4();
-        if (Character.isHighSurrogate(c)) {
-            if (pos + 6 > end || byteAt(pos) != '\\' || byteAt(pos + 1) != 'u') {
-                throw err("unpaired unicode surrogate");
-            }
-            pos += 2;
-            char low = readHex4();
-            if (!Character.isLowSurrogate(low)) {
-                throw err("unpaired unicode surrogate");
-            }
-            sb.appendCodePoint(Character.toCodePoint(c, low));
-            return;
-        }
-        if (Character.isLowSurrogate(c)) {
-            throw err("unpaired unicode surrogate");
-        }
-        sb.append(c);
     }
 
     int readStatusCode() {
