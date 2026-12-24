@@ -23,6 +23,7 @@ fn new_crate() -> Crate {
     let users = folder.join("users.rs");
     fs::write(&users, "pub async fn list() {}\n").unwrap();
     let routes = vec![StoredRouteInfo {
+        fn_name: "list".to_owned(),
         file_path: Some(users.display().to_string()),
         ..StoredRouteInfo::default()
     }];
@@ -459,6 +460,24 @@ fn the_key_covers_the_types_sharing_a_rust_name() {
         "nothing shared: no definition is keyed"
     );
     assert_ne!(key(true, "pub struct Page ;"), apart);
+}
+
+/// Which handlers are stored is part of the key: a `--cfg` or an attribute
+/// macro can change it, no file does.
+#[test]
+fn the_key_covers_the_stored_handlers() {
+    let krate = new_crate();
+    let key = |fn_name: &str, own_test_only: bool| {
+        let route = StoredRouteInfo {
+            fn_name: fn_name.to_owned(),
+            own_test_only,
+            ..krate.routes[0].clone()
+        };
+        record_key(&HashMap::new(), &[route], &krate.folder, &[])
+    };
+    assert_eq!(key("list", false), key("list", false));
+    assert_ne!(key("list", false), key("find", false));
+    assert_ne!(key("list", false), key("list", true));
 }
 
 /// Which stored type stands where is part of the key: two types that swapped

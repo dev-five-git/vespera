@@ -7,19 +7,20 @@
 //! the route folder's `mod` table (`collector::module_table_hash`), how the type
 //! names several documented types share resolve
 //! (`openapi_generator::shared_ident_key`) and the alias-expanded signatures of
-//! the handlers `#[route]` has not stored yet
-//! (`route_impl::unstored_signatures`). They read most files of the crate, so an
-//! expansion that changed none of them takes the hash off its record. One that
-//! did computes it again, from a walk over each file's text
-//! (`collector::item_scan`): the usual edit leaves its value as it was.
+//! the files a handler is documented off that no `#[route]` stored
+//! (`collector::documented_off_file`, `route_impl::unstored_signatures`). They
+//! read most files of the crate, so an expansion that changed none of them takes
+//! the hash off its record. One that did computes it again, from a walk over
+//! each file's text (`collector::item_scan`): the usual edit leaves its value as
+//! it was.
 //!
 //! Their combined hash is persisted to `<cache file>.verdicts` with what it was
 //! computed from:
 //!
-//! - the key: the stored types' identities and the route files it classifies,
-//!   the route folder and the files scanned in it,
-//!   the manifest and working directories, the cfg feature set and the macro
-//!   build ([`record_key`]);
+//! - the key: the stored types' identities, the stored handlers with their
+//!   files, the route folder and the files scanned in it, the manifest and
+//!   working directories, the cfg feature set and the macro build
+//!   ([`record_key`]);
 //! - every file it read, with that file's fingerprint and content hash (a
 //!   missing file as missing), every directory listing it read, and every path
 //!   it canonicalized with the answer (the inputs `file_cache` recorded for
@@ -48,7 +49,7 @@ use crate::metadata::StructMetadata;
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::file_cache::{self, FileFingerprint, Parts, PlainDep, profile};
 
-use super::stable_hash::{StableHasher, feed_opt_str, feed_str, feed_strs};
+use super::stable_hash::{StableHasher, feed_opt_str, feed_str};
 
 /// On-disk layout version of the record.
 const FORMAT: u32 = 3;
@@ -207,23 +208,14 @@ fn compute(
     let structs: Vec<&StructMetadata> = schema_storage.values().collect();
     crate::openapi_generator::shared_ident_key(&structs, Some((route_files, route_storage)))
         .hash(&mut hasher);
-    // The handlers `#[route]` has not stored yet are documented from their
-    // files, their return-type aliases expanded through definitions outside
-    // the route folder (`route_impl::unstored_signatures`). Only a file this
-    // build documents from is asked: the alias lookup makes every source file
-    // an input of the record (see the module docs), and a module behind a
-    // `cfg` that is off is unstored in every build.
-    let cwd = file_cache::current_dir();
-    let stored: std::collections::HashSet<String> = route_storage
-        .iter()
-        .filter_map(|route| route.file_path.as_deref())
-        .map(|file| crate::collector::route_file_key(Path::new(file), &cwd))
-        .collect();
-    crate::route_impl::unstored_signatures(route_files, |file| {
-        stored.contains(&crate::collector::route_file_key(file, &cwd))
-            || crate::collector::undocumented_route_file(folder_path, route_files, file)
-    })
-    .hash(&mut hasher);
+    // The handlers no `#[route]` stored are documented off their files, their
+    // return-type aliases expanded through definitions outside the route folder.
+    // Only a file with such a handler is asked: the alias lookup makes every
+    // source file an input of the record (see the module docs).
+    for file in crate::collector::documented_off_file(folder_path, route_files, route_storage) {
+        let signatures = crate::route_impl::unstored_signatures(&[file], |_| false);
+        (file, signatures).hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -268,7 +260,7 @@ fn feed_path(hasher: &mut StableHasher, path: &Path) {
 }
 
 /// Everything the hash depends on besides the files it reads: what it
-/// classifies (the stored types' identities, the stored route files), the route
+/// classifies (the stored types' identities, the stored handlers), the route
 /// folder, the directories paths are resolved against, the cfg feature
 /// set and the macro build.
 fn record_key(
@@ -314,13 +306,20 @@ fn record_key(
         feed_str(&mut hasher, name);
         feed_opt_str(&mut hasher, schema_storage[name].source_identity.as_deref());
     }
-    let mut files: Vec<&str> = route_storage
+    let mut handlers: Vec<(&str, &str, bool)> = route_storage
         .iter()
-        .filter_map(|route| route.file_path.as_deref())
+        .filter_map(|route| {
+            let file = route.file_path.as_deref()?;
+            Some((file, route.fn_name.as_str(), route.own_test_only))
+        })
         .collect();
-    files.sort_unstable();
-    files.dedup();
-    feed_strs(&mut hasher, files.iter().copied());
+    handlers.sort_unstable();
+    hasher.write_u64(handlers.len() as u64);
+    for (file, name, test_only) in handlers {
+        feed_str(&mut hasher, file);
+        feed_str(&mut hasher, name);
+        hasher.write_u8(u8::from(test_only));
+    }
     // The types sharing a Rust name and the definitions naming one (none in
     // the usual crate): which of them a bare use means is part of the hash.
     let structs: Vec<&StructMetadata> = schema_storage.values().collect();

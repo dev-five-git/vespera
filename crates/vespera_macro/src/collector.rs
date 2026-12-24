@@ -11,10 +11,12 @@ mod module_scope;
 mod module_tree;
 mod path_scan;
 pub mod test_scope;
+mod unstored;
 
 pub use file_facts::{inline_modules_at, may_name, renamed_imports, route_file};
 pub use item_scan::{document_hash, job_file};
 pub use path_scan::{fingerprints_from_scan, scan_route_folder};
+pub use unstored::documented_off_file;
 
 use crate::{
     error::{MacroResult, err_call_site},
@@ -229,15 +231,17 @@ fn record_test_only_routes(
     metadata
         .test_only_routes
         .extend(stored_test_only_routes(file_path, stored_routes, &verdicts));
-    if !file_test_only {
-        metadata.documented_twins.extend(production_twin_routes(
-            file,
-            (file_path, base_path, module_path),
-            &defs,
-            stored_routes,
-            &verdicts,
-        ));
+    // No build has a `not(test)` handler of a test-only file.
+    if file_test_only {
+        return;
     }
+    metadata.documented_twins.extend(production_twin_routes(
+        file,
+        (file_path, base_path, module_path),
+        &defs,
+        stored_routes,
+        &verdicts,
+    ));
     metadata.documented_twins.extend(unstored_not_test_routes(
         file,
         (file_path, base_path, module_path),
@@ -710,20 +714,6 @@ fn unloadable_route_file(file: &Path) -> String {
     }
 }
 
-/// Whether this build documents nothing from the route file `file` (of the
-/// scan `files`) itself: it cannot be read, declares no `#[route]` fn, or its
-/// declaration chain or inner attributes carry a `#[cfg(..)]` the build
-/// cannot count on (its routes are mounted under that gate and never
-/// documented, see `production_gated_route_file`).
-pub fn undocumented_route_file(folder_path: &Path, files: &[&Path], file: &Path) -> bool {
-    let Some(facts) = file_facts::of(file).filter(|facts| !facts.route_fns.is_empty()) else {
-        return true;
-    };
-    let segments = file_to_segments(file.strip_prefix(folder_path).unwrap_or(file), folder_path);
-    let chain = module_tree::ModuleTable::shared(folder_path, files).cfg_predicates(&segments);
-    !module_scope::undecided_cfgs([chain, facts.inner_cfgs.clone()].concat()).is_empty()
-}
-
 /// The hash of the `mod` table of the route folder `folder_path` (see
 /// `ModuleTable::digest`) for the scanned `route_files`, which the route-cache
 /// key covers.
@@ -906,6 +896,7 @@ pub fn collect_metadata_from_files<'a>(
             // #[derive(Schema)] already extracts serde(default = "fn") values
             // into SCHEMA_STORAGE.field_defaults (Priority 0 in process_default_functions)
         } else {
+            let before = (metadata.routes.len(), metadata.documented_twins.len());
             let parsed = route_file(file);
             if !module_cfg.is_empty() {
                 // Never registered by `#[route]` and declared behind
@@ -930,6 +921,7 @@ pub fn collect_metadata_from_files<'a>(
                         &module_cfg,
                     );
                 }
+                unstored::leave_out_test_only(&mut metadata, before, file, &mut test_scope);
                 continue;
             }
             let file_ast = parsed.ok_or_else(|| err_call_site(unloadable_route_file(file)))?;
@@ -959,6 +951,7 @@ pub fn collect_metadata_from_files<'a>(
                 file_ast,
                 &[],
             );
+            unstored::leave_out_test_only(&mut metadata, before, file, &mut test_scope);
         }
     }
 

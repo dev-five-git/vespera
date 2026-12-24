@@ -148,6 +148,7 @@ pub async fn ⟦list¦find⟧(⟦¦Json(_user): Json<crate::models::User>⟧) ->
 }
 
 ⟦¦#[cfg(test)]
+¦#[cfg(not(test))]
 ⟧#[vespera::route(⟦delete¦put⟧, path = "/{id}")]
 pub async fn change(_id: Path<⟦u32¦u64⟧>) ⟦{}¦-> Json<Page> { todo!() }⟧
 
@@ -181,7 +182,7 @@ mod tests {
 pub async fn stats() -> Json<⟦u8¦u16⟧> { todo!() }
 #[cfg(⟦not(test)¦not(feature = "extra")⟧)]
 #[vespera::route(get)]
-pub async fn stats() -> Json<String> { todo!() }
+pub async fn stats() -> ⟦Json¦crate::util::Reply⟧<String> { todo!() }
 "#,
     ),
     (
@@ -481,6 +482,18 @@ impl Edited {
         text
     }
 
+    /// Let the place of `file` that can read `reading` read it.
+    fn choose(&mut self, file: &str, reading: &str) {
+        let file = SOURCES.iter().position(|(path, _)| *path == file).unwrap();
+        for (place, (_, readings)) in places(SOURCES[file].1).0.iter().enumerate() {
+            if let Some(chosen) = readings.iter().position(|it| *it == reading) {
+                self.state[file][place] = chosen;
+                return;
+            }
+        }
+        panic!("no place reads {reading}");
+    }
+
     /// Change one place somewhere; a place near its first reading more often,
     /// so most states expand.
     fn edit(&mut self) {
@@ -517,9 +530,11 @@ impl Edited {
                 let age = SystemTime::now().duration_since(*before);
                 age.is_ok_and(|age| age < Duration::from_millis(1_500))
             });
+            // Drawn whatever the clock says: a seed is one sequence of edits.
+            let (same, aged) = (self.random.one_in(2), self.random.one_in(2));
             match racy {
-                Some(before) if self.random.one_in(2) => set_mtime(&path, before),
-                _ if self.random.one_in(2) => self.age(&path),
+                Some(before) if same => set_mtime(&path, before),
+                _ if aged => self.age(&path),
                 _ => {}
             }
         }
@@ -680,22 +695,17 @@ fn compare_unstored(seed: u64, steps: usize) {
 /// `vespera!`: the one of this build is documented, of `test` twins the
 /// production one.
 #[rstest::rstest]
-#[case::test_twins(0, false, "string")]
-#[case::feature_off(1, false, "string")]
-#[case::feature_on(1, true, "integer")]
+#[case::test_twins(["test", "not(test)"], false, "string")]
+#[case::feature_off(["feature = \"extra\"", "not(feature = \"extra\")"], false, "string")]
+#[case::feature_on(["feature = \"extra\"", "not(feature = \"extra\")"], true, "integer")]
 fn twin_handlers_not_stored_yet_are_documented(
-    #[case] gate: usize,
+    #[case] gates: [&str; 2],
     #[case] extra: bool,
     #[case] documented: &str,
 ) {
     let mut krate = Edited::new(0);
-    let admin = SOURCES
-        .iter()
-        .position(|(path, _)| *path == "src/routes/admin.rs");
-    for (place, (_, readings)) in places(SOURCES[admin.unwrap()].1).0.iter().enumerate() {
-        if readings.concat().contains("test") {
-            krate.state[admin.unwrap()][place] = gate;
-        }
+    for gate in gates {
+        krate.choose("src/routes/admin.rs", gate);
     }
     krate.write();
     let mode = Mode {
@@ -707,6 +717,58 @@ fn twin_handlers_not_stored_yet_are_documented(
     let document: serde_json::Value = serde_json::from_str(&document).unwrap();
     let answer = &document["paths"]["/admin"]["get"]["responses"]["200"]["content"];
     assert_eq!(answer["application/json"]["schema"]["type"], documented);
+}
+
+/// `#[cfg(test)] mod routes;` in the crate root: no production build has a
+/// handler of the folder, so no build documents one, a `not(test)` one
+/// included, whether `#[route]` stored them before the `vespera!` ran or not.
+/// An edit of the gate is seen though it is in no route file.
+#[rstest::rstest]
+#[case::plain(false, false)]
+#[case::stored(true, false)]
+#[case::not_stored_yet(true, true)]
+fn a_test_only_route_folder_is_not_documented(#[case] test: bool, #[case] first: bool) {
+    let mut krate = Edited::new(0);
+    krate.choose("src/routes/users.rs", "#[cfg(not(test))]\n");
+    let mode = Mode {
+        test,
+        first,
+        ..PLAIN
+    };
+    let mut paths = |folder: &str| {
+        krate.choose("src/lib.rs", folder);
+        krate.write();
+        let (router, document, _) = build(krate.dir.path(), "target-kept", mode);
+        assert!(router.unwrap().contains("users :: list"));
+        let document: serde_json::Value = serde_json::from_str(&document).unwrap();
+        document["paths"].as_object().unwrap().len()
+    };
+    assert_eq!(paths("pub mod routes;"), 3);
+    assert_eq!(paths("#[cfg(test)]\npub mod routes;"), 0);
+    assert_eq!(paths("pub mod routes;"), 3);
+}
+
+/// The test build documents a `not(test)` handler off its file, the alias it
+/// returns expanded: an edit of the alias, which no stored entry and no route
+/// file shows, is seen.
+#[test]
+fn the_alias_of_a_handler_the_test_build_leaves_out_is_an_input() {
+    let mut krate = Edited::new(0);
+    krate.choose("src/routes/admin.rs", "crate::util::Reply");
+    let mode = Mode {
+        test: true,
+        ..PLAIN
+    };
+    let mut document = |alias: &str| {
+        krate.choose("src/util.rs", alias);
+        krate.write();
+        let kept = build(krate.dir.path(), "target-kept", mode);
+        let scratch = build(krate.dir.path(), "target-none", mode);
+        assert_eq!(kept.1, scratch.1, "{alias}");
+        kept.1
+    };
+    let before = document("Result<Json<T>, Problem>");
+    assert_ne!(document("Json<T>"), before);
 }
 
 /// `cargo test` writes the `openapi.json` `cargo build` writes.
@@ -752,14 +814,7 @@ fn each_state(seed: u64, steps: usize, compare: impl Fn(&Path, Mode, &str)) {
 fn settled(mode: Mode, shared: bool) -> Edited {
     let mut krate = Edited::new(0);
     if !shared {
-        let models = SOURCES
-            .iter()
-            .position(|(path, _)| *path == "src/models.rs");
-        let (places, _) = places(SOURCES[models.unwrap()].1);
-        let second = places
-            .iter()
-            .position(|(_, readings)| readings.contains(&"/* Out. */"));
-        krate.state[models.unwrap()][second.unwrap()] = 1;
+        krate.choose("src/models.rs", "/* Out. */");
     }
     for (file, (path, _)) in SOURCES.iter().enumerate() {
         let (path, text) = (krate.dir.path().join(path), krate.text(file));
