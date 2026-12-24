@@ -43,7 +43,7 @@ use syn::{Item, punctuated::Punctuated};
 
 use super::test_scope::is_test_only_predicate;
 use crate::{
-    route::extract_route_info,
+    route::{check_route_by_meta, extract_route_info},
     schema_macro::{
         cfg_eval::{Predicate, statically_active, statically_false, without_and_with_test},
         file_cache,
@@ -73,7 +73,9 @@ pub(super) fn undecided_cfgs(mut cfgs: Vec<String>) -> Vec<String> {
 /// compiled: its `#[cfg(..)]`s, and the `cfg(q)`s of its `cfg_attr(p, ..)`s
 /// as `any(not(p), q)` (the compiler keeps the item under that; a statically
 /// true `p` leaves `q`, a statically false one contributes nothing). A
-/// `cfg_attr` without a `cfg` (`cfg_attr(p, derive(..))`) gates nothing.
+/// `cfg_attr(p, route(..))` gates the handler by `p`: without the attribute
+/// the fn is no handler. Any other `cfg_attr` (`cfg_attr(p, derive(..))`)
+/// gates nothing.
 pub(super) fn cfg_predicates(attrs: &[syn::Attribute]) -> Vec<String> {
     let mut predicates = Vec::new();
     for attr in attrs {
@@ -212,8 +214,8 @@ fn cfg_attr_paths(attrs: &[syn::Attribute], decided: bool) -> Vec<(Predicate, St
 }
 
 /// Pushes the `cfg(q)` predicates of `cfg_attr(predicate, metas..)` into
-/// `out`, nested `cfg_attr(inner, ..)`s included (under `all(predicate,
-/// inner)`).
+/// `out`, and `predicate` itself for a `route(..)` among `metas`; nested
+/// `cfg_attr(inner, ..)`s included (under `all(predicate, inner)`).
 fn cfg_attr_predicates(
     predicate: &Predicate,
     metas: &Punctuated<syn::Meta, syn::Token![,]>,
@@ -223,6 +225,10 @@ fn cfg_attr_predicates(
         return;
     }
     for meta in metas {
+        if check_route_by_meta(meta) {
+            out.push(predicate.to_token_stream().to_string());
+            continue;
+        }
         let syn::Meta::List(list) = meta else {
             continue;
         };

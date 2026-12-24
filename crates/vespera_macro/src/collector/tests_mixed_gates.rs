@@ -141,9 +141,9 @@ impl Crate {
     }
 }
 
-/// The route files with, for every gate `i`, a handler behind it beside an
-/// ungated one (`g<i>.rs`) and an ungated handler of a module behind it
-/// (`m<i>.rs`).
+/// The route files with, for every gate `i`, a handler behind it and a fn that
+/// is a handler only behind it beside an ungated handler (`g<i>.rs`), and an
+/// ungated handler of a module behind it (`m<i>.rs`).
 fn files_of(gates: &[Gate]) -> Vec<(String, String)> {
     let mut root = String::new();
     let mut files = Vec::new();
@@ -154,7 +154,8 @@ fn files_of(gates: &[Gate]) -> Vec<(String, String)> {
             format!("g{index}.rs"),
             format!(
                 "#[route(get)] pub async fn open() {{}}\n\
-                 #[cfg({gate})]\n#[route(get, path = \"/gated\")]\npub async fn gated() {{}}\n"
+                 #[cfg({gate})]\n#[route(get, path = \"/gated\")]\npub async fn gated() {{}}\n\
+                 #[cfg_attr({gate}, route(get, path = \"/attr\"))]\npub async fn attr() {{}}\n"
             ),
         ));
         files.push((
@@ -180,6 +181,7 @@ fn stored_in(dir: &Path, gates: &[Gate], build: Build) -> Vec<StoredRouteInfo> {
         entries.push(stored(format!("g{index}.rs"), "open", None));
         if gate.holds(build) {
             entries.push(stored(format!("g{index}.rs"), "gated", Some("/gated")));
+            entries.push(stored(format!("g{index}.rs"), "attr", Some("/attr")));
             entries.push(stored(format!("m{index}.rs"), "list", None));
         }
     }
@@ -193,14 +195,18 @@ fn gate_at<'a>(gates: &'a [Gate], path: &str) -> Option<&'a Gate> {
         return Some(&gates[index(module)]);
     }
     path.strip_prefix("/g")
-        .and_then(|rest| rest.strip_suffix("/gated"))
+        .and_then(|rest| {
+            rest.strip_suffix("/gated")
+                .or_else(|| rest.strip_suffix("/attr"))
+        })
         .map(|digits| &gates[index(digits)])
 }
 
-/// Every gate above, on a handler and on a module: the document lists exactly
-/// the routes a production build serves on every platform, in a production
-/// and in a test build, read off the stored entries and off the files. And
-/// each build mounts exactly what it compiles, each route once.
+/// Every gate above, on a handler, on its `#[route]` (`cfg_attr`) and on a
+/// module: the document lists exactly the routes a production build serves on
+/// every platform, in a production and in a test build, read off the stored
+/// entries and off the files. And each build mounts exactly what it compiles,
+/// each route once.
 #[test]
 fn the_document_is_what_a_production_build_serves() {
     let gates = gates();
@@ -212,7 +218,13 @@ fn the_document_is_what_a_production_build_serves() {
                 .iter()
                 .enumerate()
                 .filter(|(_, gate)| gate.served_in_production())
-                .flat_map(|(index, _)| [format!("/g{index}/gated"), format!("/m{index}")]),
+                .flat_map(|(index, _)| {
+                    [
+                        format!("/g{index}/gated"),
+                        format!("/g{index}/attr"),
+                        format!("/m{index}"),
+                    ]
+                }),
         )
         .collect();
 
@@ -275,6 +287,7 @@ fn the_document_is_what_a_production_build_serves() {
                     [
                         format!("/g{index}"),
                         format!("/g{index}/gated"),
+                        format!("/g{index}/attr"),
                         format!("/m{index}"),
                     ]
                 })

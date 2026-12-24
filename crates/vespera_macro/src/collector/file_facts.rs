@@ -283,7 +283,7 @@ impl RouteFn {
         if test_scope::attrs_test_harness(&function.attrs) {
             return None;
         }
-        let mut route_info = crate::route::extract_route_info(&function.attrs)?;
+        let mut route_info = crate::route::conditional_route_info(&function.attrs)?;
         let custom_path = route_info.path.take();
         Some(Self {
             name: function.sig.ident.to_string(),

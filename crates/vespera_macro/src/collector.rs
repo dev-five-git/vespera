@@ -17,7 +17,7 @@ use crate::{
     error::{MacroResult, err_call_site},
     file_utils::{file_to_segments, normalize_display_path, normalize_path_key},
     metadata::{CfgRoute, CollectedMetadata, RouteMetadata},
-    route::{doc_summary_and_description, extract_route_info, has_deprecated_attr},
+    route::{conditional_route_info, doc_summary_and_description, has_deprecated_attr},
     route_impl::StoredRouteInfo,
     schema_macro::cfg_eval::without_and_with_test,
 };
@@ -400,7 +400,7 @@ fn push_parsed_routes(
         if test_scope::attrs_test_harness(&fn_item.attrs) {
             continue;
         }
-        let Some(route_info) = extract_route_info(&fn_item.attrs) else {
+        let Some(route_info) = conditional_route_info(&fn_item.attrs) else {
             continue;
         };
         let mut cfg = module_cfg.to_vec();
@@ -556,7 +556,7 @@ fn production_route(
                 if fn_item.sig.ident.to_string().trim_start_matches("r#") == name
                     && !test_scope::fn_test_only(&fn_item.attrs) =>
             {
-                let route_info = extract_route_info(&fn_item.attrs)?;
+                let route_info = conditional_route_info(&fn_item.attrs)?;
                 let sig = crate::route_impl::stored_signature_in(
                     &fn_item.sig,
                     Some(file),
