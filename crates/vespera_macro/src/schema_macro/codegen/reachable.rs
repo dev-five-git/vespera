@@ -21,8 +21,9 @@
 //! `vespera!`. Opened are the requested definition, a generic one (its fields
 //! are inlined for the arguments), and every type found once a text has a
 //! `#[serde(flatten)]` field or is an enum (what a flattened field or a tagged
-//! payload names is merged in, through any number of definitions) or names a type
-//! in the keys of a map (what they are in JSON is read off it).
+//! payload names is merged in, through any number of definitions) or names a type,
+//! or a parameter of its own, in the keys of a map (what they are in JSON is read
+//! off it).
 //!
 //! The document reads a name before the conversion does: one several types have
 //! is the one its module means, and a `type` alias or a renaming import is the
@@ -46,7 +47,7 @@ use quote::ToTokens as _;
 use crate::collector::{AliasNames, alias_names};
 use crate::metadata::{CollectedMetadata, StructMetadata};
 use crate::openapi_generator::SharedIdents;
-use crate::parser::schema::wire_override::CODEC_TABLE;
+use crate::parser::schema::{is_builtin_openapi_type, wire_override::CODEC_TABLE};
 use crate::schema_macro::call_site_module;
 use crate::schema_macro::crate_layout::{call_site_file, crate_layout};
 use crate::schema_macro::module_scope::inline_chain_in;
@@ -211,9 +212,6 @@ impl<'a> Reach<'a> {
             }
             match word {
                 "flatten" | "enum" => self.open_all(),
-                "HashMap" | "BTreeMap" if self.names_a_type(first_argument(after)) => {
-                    self.open_all();
-                }
                 "Schema" | "Entity" if !module.is_empty() => self.ask_by_convention(module),
                 // `#[serde(into = "\u{55}ser")]`: an escape can spell a letter,
                 // or stand for nothing inside a name (a line's end).
@@ -225,6 +223,12 @@ impl<'a> Reach<'a> {
                     self.take_all();
                 }
                 _ if self.passed_on.contains(word) => self.take_all(),
+                "HashMap" | "BTreeMap" => {
+                    let keys = first_argument(after);
+                    if self.names_a_type(keys) || names_a_parameter(keys, text, own) {
+                        self.open_all();
+                    }
+                }
                 _ => {}
             }
             self.ask(module, word);
@@ -337,10 +341,22 @@ fn rust_ident(entry: &StructMetadata) -> &str {
     entry.rust_ident.as_ref().unwrap_or(&entry.name)
 }
 
-/// Whether `entry` has type parameters: its Rust name is followed by a `<`.
+/// Whether `entry` has type parameters.
 fn is_generic(entry: &StructMetadata) -> bool {
-    let mut after = entry.definition.split(rust_ident(entry)).skip(1);
+    has_parameters(&entry.definition, rust_ident(entry))
+}
+
+/// Whether `own` has type parameters in its `definition`: a `<` follows it.
+fn has_parameters(definition: &str, own: &str) -> bool {
+    let mut after = definition.split(own).skip(1);
     after.any(|text| text.trim_start().starts_with('<'))
+}
+
+/// Whether the `keys` of a map in the `definition` of `own` may be what a parameter
+/// of it stands for: a name that is no type the conversion knows.
+fn names_a_parameter(keys: &str, definition: &str, own: &str) -> bool {
+    has_parameters(definition, own)
+        && words(keys, &[true; 256]).any(|(_, word, _)| !is_builtin_openapi_type(word))
 }
 
 /// The text of the first argument of a type, `after` its name: ` < K ` of

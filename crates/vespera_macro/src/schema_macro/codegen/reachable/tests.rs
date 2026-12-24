@@ -215,6 +215,23 @@ fn without(types: &CollectedMetadata, name: &str) -> CollectedMetadata {
     &[("lib.rs", "struct Asked { by: BTreeMap<String, User> } struct User { card: Card } struct Card { no: u8 }")],
     "Asked User"
 )]
+#[case::map_key_of_a_parameter(
+    "Asked<Key>",
+    &[("lib.rs", "struct Asked<T> { by: HashMap<T, u8> } struct Key(Inner); struct Inner(u8);")],
+    "Asked Inner Key"
+)]
+#[case::map_key_of_an_instance(
+    "Asked",
+    &[("lib.rs", "struct Asked { page: Page<Key> } struct Page<K, V = u8> { by: Vec<BTreeMap<K, V>> } \
+       struct Key(Inner); struct Inner(u8);")],
+    "Asked Inner Key Page"
+)]
+#[case::map_value_of_a_parameter(
+    "Asked<User>",
+    &[("lib.rs", "struct Asked<T> { by: HashMap<String, T>, of: BTreeMap<Uuid, T> } struct User { card: Card } \
+       struct Card { no: u8 }")],
+    "Asked User"
+)]
 #[case::renamed(
     "Asked",
     &[
@@ -364,6 +381,11 @@ fn schema_macro(call: &str, storage: &HashMap<String, StructMetadata>) -> serde_
     ("lib.rs", "mod a; mod b; use a::User as UserModel; use b::Again; struct Asked { by: UserModel, before: Vec<Again> }"),
     ("a.rs", "struct User { no: u8 }"),
     ("b.rs", "pub use crate::a::User as Again;"),
+])]
+#[case::renamed_to_a_map(&[
+    ("lib.rs", "mod a; mod b; use a::Registry as HashMap; struct Asked { by: HashMap<Key, u8> } struct Key(u8);"),
+    ("a.rs", "struct Registry<K, V> { of: Vec<(K, V)>, by: crate::b::User }"),
+    ("b.rs", "struct User { no: u8 }"),
 ])]
 #[case::imported_twin(&[
     ("lib.rs", "mod a; mod b; use b::User; struct Asked { by: User, of: a::User }"),
@@ -670,10 +692,10 @@ fn definition(choices: &mut Choices, planned: &[Planned], index: usize) -> Strin
 }
 
 /// Over generated type sets (shared Rust names, modules of one name, generics,
-/// cycles, flattening, tagged enums, conversions, relations) every struct gets
-/// the schema all types give it, their names read as the document reads them, and
-/// leaving out one of the taken types often does not: the comparison sees a missing
-/// rule.
+/// cycles, flattening, keys of maps, tagged enums, conversions, relations) every
+/// struct gets the schema all types give it, their names read as the document reads
+/// them, and leaving out one of the taken types often does not: the comparison sees
+/// a missing rule.
 #[test]
 fn reachable_types_answer_as_the_whole_storage() {
     let [schemas, in_storage, taken, needed] = compare_as_in_rustc(1..=24);
@@ -745,9 +767,16 @@ fn compare(seeds: std::ops::RangeInclusive<u64>) -> [usize; 4] {
                 schema_of(own, read.unwrap_or(&ty), types)
             };
             let named_as = ty.to_token_stream().to_string();
-            let (every, read) = read_by_the_document(all.clone(), &named_as);
-            let schema = schema_in(&every, read.as_ref());
             let (types, read) = resolved_types(asked, &ty, &storage);
+            // All but the namesakes of `asked` that nothing names, which are not
+            // taken (`a_type_does_not_take_its_namesakes`).
+            let mut every = all.clone();
+            every.structs.retain(|ty| {
+                rust_ident(ty) != rust_ident(asked)
+                    || types.structs.iter().any(|taken| taken.name == ty.name)
+            });
+            let (every, read_in_every) = read_by_the_document(every, &named_as);
+            let schema = schema_in(&every, read_in_every.as_ref());
             assert_eq!(
                 schema_in(&types, read.as_ref()),
                 schema,
