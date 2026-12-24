@@ -238,31 +238,35 @@ pub fn declarations_of(
     items: &[syn::Item],
     place: impl Fn(LineColumn) -> LineColumn,
 ) -> Vec<Declaration> {
-    struct Finder<F>(Vec<Declaration>, F);
-    impl<F: Fn(LineColumn) -> LineColumn> Finder<F> {
-        fn record(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute], is_struct: bool) {
-            let position = (self.1)(ident.span().start());
-            let declaration = Declaration::new(is_struct, &ident.to_string(), position, |visit| {
-                for_each_derive(attrs, visit);
-            });
-            self.0.push(declaration);
-        }
-    }
-    impl<'ast, F: Fn(LineColumn) -> LineColumn> syn::visit::Visit<'ast> for Finder<F> {
-        fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-            self.record(&item.ident, &item.attrs, false);
-            syn::visit::visit_item_enum(self, item);
-        }
-        fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-            self.record(&item.ident, &item.attrs, true);
-            syn::visit::visit_item_struct(self, item);
-        }
-    }
     let mut finder = Finder(Vec::new(), place);
     for item in items {
         syn::visit::Visit::visit_item(&mut finder, item);
     }
     finder.0
+}
+
+/// The declarations [`declarations_of`] has found, and its `place`.
+struct Finder<F>(Vec<Declaration>, F);
+
+impl<F: Fn(LineColumn) -> LineColumn> Finder<F> {
+    fn record(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute], is_struct: bool) {
+        let position = (self.1)(ident.span().start());
+        let declaration = Declaration::new(is_struct, &ident.to_string(), position, |visit| {
+            for_each_derive(attrs, visit);
+        });
+        self.0.push(declaration);
+    }
+}
+
+impl<'ast, F: Fn(LineColumn) -> LineColumn> syn::visit::Visit<'ast> for Finder<F> {
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        self.record(&item.ident, &item.attrs, false);
+        syn::visit::visit_item_enum(self, item);
+    }
+    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        self.record(&item.ident, &item.attrs, true);
+        syn::visit::visit_item_struct(self, item);
+    }
 }
 
 /// Whether a `#[derive(..)]` among `attrs` names `name` (see [`for_each_derive`]).

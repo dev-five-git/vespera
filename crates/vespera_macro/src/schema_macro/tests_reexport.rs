@@ -153,3 +153,26 @@ fn a_source_of_a_private_module_has_its_types(#[case] files: &[(&str, &str)]) {
         "{tokens}"
     );
 }
+
+/// The same of a constant and of a function, which a second `use` hands on.
+#[test]
+fn a_source_of_a_private_module_has_its_values() {
+    let user = "pub const LEN: usize = 4;\n\
+         pub fn seed() -> [u8; LEN] { [1; LEN] }\n\
+         pub struct Model { #[serde(default = \"seed\")] pub seed: [u8; LEN] }\n";
+    let files = [
+        (
+            "models.rs",
+            "mod entities;\npub use entities::{LEN, Model, seed};\n",
+        ),
+        (
+            "models/entities.rs",
+            "mod user;\npub use user::{LEN, Model, seed};\n",
+        ),
+        ("models/entities/user.rs", user),
+    ];
+    let tokens = dto("crate::models::Model", &files).unwrap();
+    for named in ["\"crate::models::seed\"", "[u8 ; crate :: models :: LEN]"] {
+        assert!(tokens.contains(named), "{tokens}");
+    }
+}

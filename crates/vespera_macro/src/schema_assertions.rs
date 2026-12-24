@@ -536,13 +536,13 @@ impl<'s> Leaves<'s> {
             self.depth -= 1;
             return true;
         };
-        let Ok(ty) = syn::parse_str::<Type>(&alias.target) else {
-            return false;
-        };
         let none = HashSet::new();
         let mut there = Leaves::new(&none, &site);
         (there.depth, there.expansions) = (self.depth + 1, self.expansions);
-        there.read(&ty);
+        // The text is one of a type.
+        if let Ok(ty) = syn::parse_str::<Type>(&alias.target) {
+            there.read(&ty);
+        }
         self.expansions = there.expansions;
         // The names of another module cannot be written here. A type of the crate alone has
         // the alias for a name; of one inside another type only what the use gives it does.
@@ -550,13 +550,15 @@ impl<'s> Leaves<'s> {
             let called = |name: &str| matches!(found, Type::Path(ty) if ty.path.is_ident(name));
             alias.parameters.iter().position(|(name, _)| called(name))
         };
-        match there.found.as_slice() {
-            [own] if !there.within && parameter(own).is_none() => self.found.push(leaf.clone()),
-            found => {
-                let given = found.iter().filter_map(parameter);
-                let given = given.filter_map(|at| arguments.get(at));
-                given.for_each(|argument| self.walk_into(argument));
-            }
+        if let [own] = there.found.as_slice()
+            && !there.within
+            && parameter(own).is_none()
+        {
+            self.found.push(leaf.clone());
+        } else {
+            let given = there.found.iter().filter_map(parameter);
+            let given = given.filter_map(|at| arguments.get(at));
+            given.for_each(|argument| self.walk_into(argument));
         }
         true
     }

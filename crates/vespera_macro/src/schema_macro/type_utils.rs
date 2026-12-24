@@ -554,27 +554,31 @@ impl TypeResolver<'_> {
         if self.generic_params.contains(&name) {
             return quote! { #ident #args };
         }
-        if let Some(scope) = self.scope {
-            if let Some(import) = scope.import_in(&name, Namespace::Type) {
-                if first_named(import) == Some("sea_orm")
-                    && let Some(converted) = self.alias(&name, &segment.arguments, true)
-                {
-                    return converted;
-                }
-                return self.imported(ident, &name, import, &args);
+        let import = self
+            .scope
+            .and_then(|scope| scope.import_in(&name, Namespace::Type));
+        if let Some(import) = import {
+            if first_named(import) == Some("sea_orm")
+                && let Some(converted) = self.alias(&name, &segment.arguments, true)
+            {
+                return converted;
             }
-            if scope.defines(&name, Namespace::Type) {
-                return self.local_item(scope, &name, ident, &args);
-            }
+        } else if let Some(scope) = self.scope
+            && scope.defines(&name, Namespace::Type)
+        {
+            return self.local_item(scope, &name, ident, &args);
         }
-        // A crate-internal glob naming it (`use crate::types::*;` defining
-        // `Value`) wins over the alias, like an explicit import does.
+        // A name the source module imports is the crate path it resolves to (also through
+        // a glob-imported first segment). A crate-internal glob naming it (`use
+        // crate::types::*;` defining `Value`) wins over the alias, as the import does.
+        // Refused when the call site cannot read that path (R41-SM3-02).
         if let Resolved::Path(path) = resolve_name(std::slice::from_ref(&name), self.module) {
             let path = match readable_path(ident, path, Namespace::Type, self.call_site) {
                 Ok(path) => path,
                 Err(refusal) => return refusal,
             };
-            if first_named(&path) == Some("sea_orm")
+            if import.is_none()
+                && first_named(&path) == Some("sea_orm")
                 && let Some(converted) = self.alias(&name, &segment.arguments, true)
             {
                 return converted;
@@ -695,30 +699,6 @@ impl TypeResolver<'_> {
             _ => Some(first),
         };
         root.is_some_and(|root| ALIAS_CRATES.contains(&root.as_str()))
-    }
-
-    /// A name the source module imports, emitted as the crate path it resolves
-    /// to (also through a glob-imported first segment, `resolve_name`), or as
-    /// the import itself when it resolves to no crate path. Refused when the
-    /// call site cannot read that path (R41-SM3-02).
-    fn imported(
-        &self,
-        ident: &syn::Ident,
-        name: &str,
-        import: &[String],
-        args: &TokenStream,
-    ) -> TokenStream {
-        let path = match resolve_name(&[name.to_string()], self.module) {
-            Resolved::Path(path) => path,
-            Resolved::Unknown => import.to_vec(),
-        };
-        match readable_path(ident, path, Namespace::Type, self.call_site) {
-            Ok(path) => {
-                let path = path_tokens(&path);
-                quote! { #path #args }
-            }
-            Err(refusal) => refusal,
-        }
     }
 
     /// A name the source module defines itself, emitted through the module path
