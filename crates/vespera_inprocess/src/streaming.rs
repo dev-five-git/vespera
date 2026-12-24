@@ -486,27 +486,32 @@ where
     let hf = Delivery::HeaderFirst;
     // The tail hands the header over by value; this public variant lends it.
     let mut on_header = lend_header(on_header);
-    // Owned wire path (zero-copy URI + header values, Content-Type
-    // defaulting for a non-empty body).
-    let (status, headers, metadata, body) =
-        match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
-            Ok(response) => response,
-            Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, wire),
-        };
-
-    reported(
-        emit_header_then_stream_body(
-            status,
-            headers,
-            metadata,
-            body,
-            &mut deadline,
-            &mut on_header,
-            &mut on_chunk,
-            Delivery::HeaderFirst,
-        )
-        .await,
-    )
+    let refused = 'refused: {
+        // Owned wire path (zero-copy URI + header values, Content-Type
+        // defaulting for a non-empty body).
+        let (status, headers, metadata, body) =
+            match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
+                Ok(response) => response,
+                // Out of the `match`, whose scrutinee is the handler's future:
+                // a handler that ran out of time, and what it holds, is gone
+                // before its `504` is handed to a client that may be slow.
+                Err(wire) => break 'refused wire,
+            };
+        return reported(
+            emit_header_then_stream_body(
+                status,
+                headers,
+                metadata,
+                body,
+                &mut deadline,
+                &mut on_header,
+                &mut on_chunk,
+                hf,
+            )
+            .await,
+        );
+    };
+    pre_header_error(hf, &mut on_header, &mut on_chunk, refused)
 }
 
 /// **Bidirectional streaming dispatch** — both request and response

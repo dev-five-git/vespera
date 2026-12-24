@@ -193,10 +193,20 @@ impl PendingDirectResponse {
     /// body error or no memory for what is to be kept yields a `500` wire
     /// response.
     pub async fn write_into(self, out: &mut [u8]) -> ResumableDirectWrite {
-        let done = Deadline::start()
-            .run(pin!(self.write_into_inner(&mut *out)))
-            .await;
-        done.unwrap_or_else(|| Self::materialized(timeout_wire()).copy_into(out))
+        // What goes wrong here is the answer of the overflowing dispatch.
+        #[cfg(feature = "tracing")]
+        let span = self.span.clone();
+        let done = {
+            let write = pin!(self.write_into_inner(&mut *out));
+            #[cfg(feature = "tracing")]
+            let write = pin!(crate::obs::in_span(&span, write));
+            Deadline::start().run(write).await
+        };
+        done.unwrap_or_else(|| {
+            #[cfg(feature = "tracing")]
+            let _span = crate::obs::reenter(&span);
+            Self::materialized(timeout_wire()).copy_into(out)
+        })
     }
 
     /// Copy the known bytes (header + body read so far) into `out`, or
@@ -275,9 +285,9 @@ impl PendingDirectResponse {
             }
         });
         // The outcome is reported inside the overflowing dispatch's span,
-        // as for every streaming mode (`obs::in_span`).
+        // as for every streaming mode (`obs::stream_in_span`).
         #[cfg(feature = "tracing")]
-        let tail = crate::obs::in_span(&self.span, tail);
+        let tail = crate::obs::stream_in_span(&self.span, tail);
         tail.await
     }
 }
