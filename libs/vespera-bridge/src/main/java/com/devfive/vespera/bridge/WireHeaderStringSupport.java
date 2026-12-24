@@ -63,6 +63,22 @@ final class WireHeaderStringSupport {
         CANONICAL_BY_LEN[32] = new String[] {"access-control-allow-credentials"};
     }
 
+    /** The ASCII bytes of {@link #CANONICAL_BY_LEN}, for {@link WireWords#holds}. */
+    private static final byte[][][] CANONICAL_BYTES_BY_LEN = new byte[CANONICAL_BY_LEN.length][][];
+
+    static {
+        for (int len = 0; len < CANONICAL_BY_LEN.length; len++) {
+            String[] row = CANONICAL_BY_LEN[len];
+            if (row != null) {
+                byte[][] bytes = new byte[row.length][];
+                for (int i = 0; i < row.length; i++) {
+                    bytes[i] = row[i].getBytes(StandardCharsets.US_ASCII);
+                }
+                CANONICAL_BYTES_BY_LEN[len] = bytes;
+            }
+        }
+    }
+
     /** Every canonical name, for tests (row {@code n} must hold only {@code n}-byte names). */
     static String[][] canonicalNamesByLength() {
         return CANONICAL_BY_LEN;
@@ -80,7 +96,7 @@ final class WireHeaderStringSupport {
      * byte compares that usually fail on the first byte).
      */
     private static final String[][] COMMON_VALUES_BY_LEN = new String[32][];
-    /** The ASCII bytes of {@link #COMMON_VALUES_BY_LEN}, compared with the vectorised {@code Arrays.equals}. */
+    /** The ASCII bytes of {@link #COMMON_VALUES_BY_LEN}, for {@link WireWords#holds}. */
     private static final byte[][][] COMMON_VALUE_BYTES_BY_LEN = new byte[32][][];
 
     static {
@@ -119,10 +135,8 @@ final class WireHeaderStringSupport {
         }
         byte[][] candidates = COMMON_VALUE_BYTES_BY_LEN[len];
         if (candidates != null) {
-            byte first = buf[start];
             for (int i = 0; i < candidates.length; i++) {
-                byte[] candidate = candidates[i];
-                if (candidate[0] == first && java.util.Arrays.equals(buf, start, start + len, candidate, 0, len)) {
+                if (WireWords.holds(buf, start, candidates[i])) {
                     return COMMON_VALUES_BY_LEN[len][i];
                 }
             }
@@ -241,30 +255,29 @@ final class WireHeaderStringSupport {
         }
     }
 
+    // Below: ISO_8859_1, not US_ASCII, for bytes the caller knows are ASCII. The
+    // String is the same, and its constructor does not scan for others first.
+
     static String readAsciiString(ByteBuffer buf, int start, int len) {
         if (buf.hasArray()) {
-            return new String(
-                    buf.array(),
-                    buf.arrayOffset() + start,
-                    len,
-                    StandardCharsets.US_ASCII);
+            return readAsciiString(buf.array(), buf.arrayOffset() + start, len);
         }
         if (len <= DIRECT_STRING_SCRATCH_MAX) {
             return readAsciiString(buf, start, len, directStringScratch(len));
         }
         byte[] tmp = new byte[len];
         buf.get(start, tmp, 0, len);
-        return new String(tmp, StandardCharsets.US_ASCII);
+        return readAsciiString(tmp, 0, len);
     }
 
     /** A direct-buffer string of at most {@code scratch.length} bytes, copied through {@code scratch}. */
     static String readAsciiString(ByteBuffer buf, int start, int len, byte[] scratch) {
         buf.get(start, scratch, 0, len);
-        return new String(scratch, 0, len, StandardCharsets.US_ASCII);
+        return readAsciiString(scratch, 0, len);
     }
 
     static String readAsciiString(byte[] buf, int start, int len) {
-        return new String(buf, start, len, StandardCharsets.US_ASCII);
+        return new String(buf, start, len, StandardCharsets.ISO_8859_1);
     }
 
     static String canonicalKey(ByteBuffer buf, int start, int len) {
@@ -279,8 +292,9 @@ final class WireHeaderStringSupport {
     static String canonicalKey(byte[] buf, int start, int len) {
         String[] candidates = canonicalCandidates(len);
         if (candidates == null) return null;
-        for (String candidate : candidates) {
-            if (regionEquals(buf, start, candidate)) return candidate;
+        byte[][] bytes = CANONICAL_BYTES_BY_LEN[len];
+        for (int i = 0; i < bytes.length; i++) {
+            if (WireWords.holds(buf, start, bytes[i])) return candidates[i];
         }
         return null;
     }
@@ -349,17 +363,20 @@ final class WireHeaderStringSupport {
      * nested parse between two strings cannot disturb it.
      */
     static byte[] directStringScratch(int required) {
-        if (VesperaDirectBufferPool.currentThreadIsVirtual()) {
-            return new byte[required];
-        }
-        BridgeThreadState state = BridgeThreadState.current();
+        return VesperaDirectBufferPool.currentThreadIsVirtual()
+                ? new byte[required] : stringScratch(BridgeThreadState.current(), required);
+    }
+
+    /** {@link #directStringScratch} for a caller that holds this thread's {@code state}. */
+    static byte[] stringScratch(BridgeThreadState state, int required) {
         if (state.scratchInUse) {
             return new byte[required];
         }
         byte[] scratch = state.scratch;
         if (scratch == null || scratch.length < required) {
             scratch = state.scratch = new byte[Math.min(DIRECT_STRING_SCRATCH_MAX,
-                    Math.max(SCRATCH_FLOOR, BridgeThreadState.Decay.powerOfTwoAtLeast(required)))];
+                    Math.max(state.scratchDecay.shrunkTo(SCRATCH_FLOOR),
+                            BridgeThreadState.Decay.powerOfTwoAtLeast(required)))];
         }
         return scratch;
     }
