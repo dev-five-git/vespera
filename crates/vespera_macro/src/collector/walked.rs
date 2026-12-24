@@ -119,13 +119,12 @@ pub(super) fn push_unwritten_routes(
             && !crate::cron_impl::writes_nested_route(place.file, name)
     });
     let unwritten: Vec<&StoredRouteInfo> = unwritten.collect();
-    if place.gates.is_empty() {
+    // Not asked for none: what tells their twins may take a parse of the file.
+    if !unwritten.is_empty() && place.gates.is_empty() {
         twins::record_stored_test_only_routes(metadata, place, false, &unwritten);
         push_stored_routes(metadata, place, &unwritten);
-        return;
-    }
-    for stored in unwritten {
-        metadata.cfg_routes.push(CfgRoute {
+    } else {
+        let gated = unwritten.into_iter().map(|stored| CfgRoute {
             cfg: place.gates.to_vec(),
             path: build_route_path(place.base_path, stored.custom_path.as_deref()),
             method: stored.method.clone().unwrap_or_else(|| "get".to_owned()),
@@ -134,6 +133,7 @@ pub(super) fn push_unwritten_routes(
             file_path: place.file_path.to_owned(),
             deprecated: stored.deprecated,
         });
+        metadata.cfg_routes.extend(gated);
     }
 }
 
@@ -156,10 +156,8 @@ pub(super) fn push_unstored_routes(
         return;
     };
     let stored = unraw(stored.iter().map(|stored| &stored.fn_name));
-    for handler in &facts.route_fns {
-        if stored.contains(handler.name.trim_start_matches("r#")) {
-            continue;
-        }
+    let is_stored = |it: &&RouteFn| stored.contains(it.name.trim_start_matches("r#"));
+    for handler in facts.route_fns.iter().filter(|it| !is_stored(it)) {
         match Served::behind(&place.gates_of(handler)) {
             Served::OutsideTests => metadata.documented_twins.push(place.route(handler)),
             Served::Always if place.is_call_site => metadata.routes.push(place.route(handler)),

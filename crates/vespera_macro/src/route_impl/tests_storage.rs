@@ -1,6 +1,7 @@
 //! ROUTE_STORAGE population tests: the records `process_route_attribute` stores
 //! for `vespera!` (kept out of `route_impl.rs` for the 1000-line cap).
 
+use proc_macro2::{TokenStream, TokenTree};
 use quote::quote;
 
 use super::*;
@@ -46,10 +47,8 @@ fn test_route_storage_populated_by_process_route_attribute() {
     assert!(stored.fn_sig_str.contains("get_user_test_storage"));
 }
 
-/// The handler's own `#[cfg(test)]` reaches `process_route_attribute` on the
-/// item (the attribute macro sees the cfg it kept), so the stored entry records
-/// it as `own_test_only`; a handler without one is recorded as production
-/// (round-45 MR1-M1).
+/// A `#[cfg(test)]` on the item is recorded as `own_test_only`; a handler
+/// without one is recorded as production (round-45 MR1-M1).
 #[test]
 fn test_route_storage_records_the_own_cfg_test_of_the_handler() {
     let test_stub = quote!(
@@ -75,6 +74,36 @@ fn test_route_storage_records_the_own_cfg_test_of_the_handler() {
     };
     assert_eq!(own_test_only("own_cfg_test_stub_route"), Some(true));
     assert_eq!(own_test_only("own_cfg_production_route"), Some(false));
+}
+
+/// rustc hides a `#[cfg(..)]` that holds from the macros after it, so the text
+/// around the handler tells whether only a test build has it: its own `cfg`, or
+/// the one of the macro call that writes it.
+#[test]
+fn a_hidden_cfg_test_of_the_handler_is_read_off_the_file() {
+    const NAME: &str = "hidden_cfg_route";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("users.rs");
+    let text = format!(
+        "#[cfg(not(test))]\npub async fn {NAME}() {{}}\n\
+         #[cfg(test)]\npub async fn {NAME}() {{}}\n\
+         handlers!({NAME});\n#[cfg(test)]\nhandlers!({NAME});\n"
+    );
+    std::fs::write(&file, &text).unwrap();
+    let _call_site = crate::schema_macro::crate_layout::test_call_site::set(file);
+    let tokens: TokenStream = text.parse().unwrap();
+    let tokens = tokens.into_iter().flat_map(|token| match token {
+        TokenTree::Group(group) => group.stream(),
+        token => token.into(),
+    });
+    let names = tokens.filter(|token| token.to_string() == NAME);
+    let verdicts = names.map(|name| {
+        process_route_attribute(quote!(get), quote!(pub async fn #name() {})).unwrap();
+        let storage = current_crate_routes();
+        let stored = storage.iter().find(|stored| stored.fn_name == NAME);
+        stored.unwrap().own_test_only
+    });
+    assert_eq!(verdicts.collect::<Vec<_>>(), [false, true, false, true]);
 }
 
 #[test]

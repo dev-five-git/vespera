@@ -155,7 +155,7 @@ fn a_handler_in_a_body_is_left_alone() {
 fn a_test_handler_the_text_does_not_show_is_not_documented(#[case] beside: &str) {
     let folder = Folder::new(
         "pub mod users;\n",
-        &format!("handlers!(#[cfg(test)] list);\n{beside}"),
+        &format!("#[cfg(test)]\nhandlers!(list);\n{beside}"),
     );
     let storage = [StoredRouteInfo {
         own_test_only: true,
