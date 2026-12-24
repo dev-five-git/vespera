@@ -235,6 +235,7 @@ struct Paginated<T: Schema> {
 `schema_type!` has first-class support for SeaORM models. Relation fields are converted automatically:
 
 ```rust
+#[sea_orm::model]
 #[derive(Clone, Debug, DeriveEntityModel)]
 #[sea_orm(table_name = "memos")]
 pub struct Model {
@@ -242,8 +243,10 @@ pub struct Model {
     pub id: i32,
     pub title: String,
     pub user_id: i32,
-    pub user: BelongsTo<super::user::Entity>,      // → Option<Box<UserSchema>>
-    pub comments: HasMany<super::comment::Entity>,  // → Vec<CommentSchema>
+    #[sea_orm(belongs_to, from = "user_id", to = "id")]
+    pub user: BelongsTo<super::user::Entity>,      // → Box<UserSchema>
+    #[sea_orm(has_many)]
+    pub comments: HasMany<super::comment::Entity>,  // → Vec<CommentSchema>, only when picked
     pub created_at: DateTimeWithTimeZone,           // → chrono::DateTime<FixedOffset>
 }
 
@@ -264,11 +267,11 @@ vespera::schema_type!(Schema from Model, name = "MemoSchema");
     </TableRow>
     <TableRow>
       <TableCell>`BelongsTo<Entity>`</TableCell>
-      <TableCell>`Option<Box<Schema>>`</TableCell>
+      <TableCell>`Box<Schema>`; `Option<Box<Schema>>` when the `from` column is an `Option`</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`HasMany<Entity>`</TableCell>
-      <TableCell>`Vec<Schema>`</TableCell>
+      <TableCell>`Vec<Schema>`, only when `pick`ed</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`DateTimeWithTimeZone`</TableCell>

@@ -640,6 +640,7 @@ Json(model.into())  // Easy conversion!
 
 ```rust
 // src/models/memo.rs
+#[sea_orm::model]
 #[derive(Clone, Debug, DeriveEntityModel)]
 #[sea_orm(table_name = "memo")]
 pub struct Model {
@@ -648,7 +649,9 @@ pub struct Model {
     pub title: String,
     pub user_id: i32,
     pub status: MemoStatus,                      // Custom enum
-    pub user: BelongsTo<super::user::Entity>,    // → Option<Box<UserSchema>>
+    #[sea_orm(belongs_to, from = "user_id", to = "id")]
+    pub user: BelongsTo<super::user::Entity>,    // → Box<UserSchema>
+    #[sea_orm(has_many)]
     pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema> only when picked
     pub created_at: DateTimeWithTimeZone,        // → chrono::DateTime<FixedOffset>
 }
@@ -673,7 +676,7 @@ vespera::schema_type!(Schema from Model, name = "MemoSchema");
 | SeaORM Type | Generated Type | Notes |
 |-------------|---------------|-------|
 | `HasOne<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` | Based on FK nullability |
-| `BelongsTo<Entity>` | `Option<Box<Schema>>` | Always optional |
+| `BelongsTo<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` | Optional when the `from` column is an `Option` |
 | `HasMany<Entity>` | `Vec<Schema>` | Only when `pick`ed; excluded otherwise |
 | `DateTimeWithTimeZone` | `vespera::chrono::DateTime<FixedOffset>` | No SeaORM import needed |
 | Custom enums | `crate::module::EnumName` | Auto-resolved to absolute path |
@@ -848,7 +851,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 | Aspect | Normal Mode | Multipart Mode |
 |--------|------------|----------------|
 | Derives | `Serialize`, `Deserialize` | `Multipart` |
-| Struct attrs | `#[serde(rename_all=...)]` | None |
+| Struct attrs | `#[serde(rename_all=...)]` | `#[serde(rename_all=...)]`, read by the `Multipart` derive |
 | Field attrs | `#[serde(...)]` preserved | `#[form_data(...)]` preserved |
 | Relation fields | Included (BelongsTo/HasOne) | **Skipped** (can't represent in forms) |
 | `From` impl | Auto-generated | **Not generated** |

@@ -1035,6 +1035,7 @@ Fields with database defaults automatically get `default` values in the generate
 ```rust
 use sea_orm::entity::prelude::*;
 
+#[sea_orm::model]
 #[derive(Clone, Debug, DeriveEntityModel)]
 #[sea_orm(table_name = "memos")]
 pub struct Model {
@@ -1042,8 +1043,10 @@ pub struct Model {
     pub id: i32,
     pub title: String,
     pub user_id: i32,
-    pub user: BelongsTo<super::user::Entity>,     // → Option<Box<UserSchema>>
-    pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema>
+    #[sea_orm(belongs_to, from = "user_id", to = "id")]
+    pub user: BelongsTo<super::user::Entity>,     // → Box<UserSchema>
+    #[sea_orm(has_many)]
+    pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema>, only when `pick`ed
 }
 
 // Generates Schema with proper relation types
@@ -1055,8 +1058,8 @@ vespera::schema_type!(Schema from Model, name = "MemoSchema");
 | SeaORM Type | Generated Schema Type |
 |-------------|----------------------|
 | `HasOne<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` |
-| `BelongsTo<Entity>` | `Option<Box<Schema>>` |
-| `HasMany<Entity>` | `Vec<Schema>` |
+| `BelongsTo<Entity>` | `Box<Schema>`; `Option<Box<Schema>>` when the `from` column is an `Option` |
+| `HasMany<Entity>` | `Vec<Schema>`, only when `pick`ed |
 | `DateTimeWithTimeZone` | `chrono::DateTime<FixedOffset>` |
 
 **Circular Reference Handling:** When schemas reference each other (e.g., User ↔ Memo), the macro automatically detects and handles circular references by inlining fields to prevent infinite recursion.
@@ -1138,7 +1141,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 
 When `multipart` is enabled:
 - Derives `Multipart` instead of `Serialize`/`Deserialize`
-- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` and the container's `default`; `#[serde(rename_all = "...")]` is emitted with the effective strategy
+- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` / `alias` and the container's `default` / `deny_unknown_fields`; `#[serde(rename_all = "...")]` is emitted with the effective strategy
 - Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`, so the schema does not require them)
 - Preserves `#[form_data(...)]` attributes from source struct
 - Skips SeaORM relation fields (nested objects can't be represented in multipart forms)
@@ -1165,6 +1168,7 @@ A rule is copied instead, with the paths it names re-rooted at the source module
 | `ignore` | Skip Schema derive (bare keyword, no value) |
 | `multipart` | Derive `Multipart` instead of serde (bare keyword) |
 | `omit_default` | Auto-omit fields with DB defaults: `primary_key`, `default_value`, `default_expr` (bare keyword) |
+| `relation_adapters` | Replace a `HasOne` / `BelongsTo` relation by an adapter DTO: `relation_adapters = [("user", UserInArticle)]` |
 
 ---
 
