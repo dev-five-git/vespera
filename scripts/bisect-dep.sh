@@ -25,7 +25,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 4 ]; then
-  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,${ /^#/!q; s/^# \{0,1\}//p; }' "$0" >&2
   exit 2
 fi
 crate=$1 good=$2 bad=$3

@@ -11,8 +11,7 @@ documentation = "https://docs.rs/vespera_macro"
 readme.workspace = true
 keywords = ["openapi", "axum", "proc-macro", "swagger", "vespera"]
 categories = ["web-programming::http-server", "development-tools::procedural-macro-helpers"]
-# Contributor notes for coding agents, not part of the crate.
-exclude = ["AGENTS.md", "CLAUDE.md", "src/**/AGENTS.md"]
+exclude.workspace = true
 
 [lib]
 proc-macro = true

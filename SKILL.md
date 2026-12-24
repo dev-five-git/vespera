@@ -515,7 +515,7 @@ schema_type!(UserDTO from crate::models::user::Model, rename = [("id", "user_id"
 schema_type!(UserPatch from crate::models::user::Model, partial);
 
 // Partial updates (specific fields only)
-schema_type!(UserPatch from crate::models::user::Model, partial = ["name", "email"]);
+schema_type!(UserContactPatch from crate::models::user::Model, partial = ["name", "email"]);
 
 // Auto-omit fields with DB defaults (auto-increment primary_key, default_value = "...", default_expr = "...")
 schema_type!(CreatePostRequest from crate::models::post::Model, omit_default);
@@ -546,12 +546,17 @@ When defining Schema in the same file as Model (common for SeaORM entities):
 
 ```rust
 // In src/models/user.rs
+use serde::{Deserialize, Serialize};
+
 pub struct Model {
     pub id: i32,
     pub name: String,
     pub status: UserStatus,  // Custom enum - auto-resolved to absolute path
 }
 
+// The generated type derives Clone, Serialize, Deserialize and Schema: so must
+// the types of its fields.
+#[derive(Clone, Serialize, Deserialize, vespera::Schema)]
 pub enum UserStatus { Active, Inactive }
 
 // ✅ CORRECT: Same-file reference - use `name` for OpenAPI schema name
@@ -584,7 +589,7 @@ The macro reads the source file at compile time - no special annotations needed 
 
 ### Auto-Generated From Impl
 
-When `add` is NOT used and the source has no relation fields (and every source field is readable from the call site), `schema_type!` generates a `From` impl for easy conversion:
+When `add` is NOT used and the new type keeps no relation fields (and every source field is readable from the call site), `schema_type!` generates a `From` impl for easy conversion:
 
 ```rust
 // This:
@@ -604,7 +609,7 @@ let model: Model = db.find_user(id).await?;
 Json(model.into())  // Easy conversion!
 ```
 
-**Note:** `From` is NOT generated when `add` is used (can't auto-populate added fields), or when the source has relation fields (HasOne / BelongsTo / HasMany). A SeaORM source with relations gets instead `async fn from_model(model, db: &DatabaseConnection) -> Result<Self, DbErr>`, which loads the relations: `UserResponse::from_model(model, &db).await?`.
+**Note:** `From` is NOT generated when `add` is used (can't auto-populate added fields), or when the new type keeps relation fields (HasOne / BelongsTo, a `pick`ed HasMany). From a SeaORM model such a type gets instead `async fn from_model(model, db: &DatabaseConnection) -> Result<Self, DbErr>`, which loads the relations: `MemoResponse::from_model(model, &db).await?`.
 
 ### Parameters
 
@@ -640,7 +645,11 @@ Json(model.into())  // Easy conversion!
 
 ```rust
 // src/models/memo.rs
-#[derive(Clone, Debug, DeriveEntityModel)]
+use sea_orm::entity::prelude::*;
+use serde::{Deserialize, Serialize};
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "memo")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -648,12 +657,16 @@ pub struct Model {
     pub title: String,
     pub user_id: i32,
     pub status: MemoStatus,                      // Custom enum
-    pub user: BelongsTo<super::user::Entity>,    // → Option<Box<UserSchema>>
-    pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema> only when picked
     pub created_at: DateTimeWithTimeZone,        // → chrono::DateTime<FixedOffset>
+    #[sea_orm(belongs_to, from = "user_id", to = "id")]
+    pub user: BelongsTo<super::user::Entity>,    // → Box<UserSchema>
+    #[sea_orm(has_many)]
+    pub comments: HasMany<super::comment::Entity>, // → left out unless picked
 }
 
-#[derive(EnumIter, DeriveActiveEnum, Serialize, Deserialize, vespera::Schema)]
+#[derive(
+    Clone, Debug, PartialEq, EnumIter, DeriveActiveEnum, Serialize, Deserialize, vespera::Schema,
+)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "memo_status")]
 pub enum MemoStatus {
     #[sea_orm(string_value = "draft")]
@@ -666,15 +679,16 @@ pub enum MemoStatus {
 
 // Generates Schema with proper types - no imports needed!
 vespera::schema_type!(Schema from Model, name = "MemoSchema");
+
+impl ActiveModelBehavior for ActiveModel {}
 ```
 
 **Automatic Type Conversions:**
 
 | SeaORM Type | Generated Type | Notes |
 |-------------|---------------|-------|
-| `HasOne<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` | Based on FK nullability |
-| `BelongsTo<Entity>` | `Option<Box<Schema>>` | Always optional |
-| `HasMany<Entity>` | `Vec<Schema>` | Only when `pick`ed; excluded otherwise |
+| `HasOne<Entity>` / `BelongsTo<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` | Optional when there may be no related row: the key column (`from = ".."`) is an `Option`, the key is on the other table (`has_one`), or the field is a `BelongsTo<Option<Entity>>` |
+| `HasMany<Entity>` | `Vec` of the entity's columns, without its own relations | Only when `pick`ed; excluded otherwise |
 | `DateTimeWithTimeZone` | `vespera::chrono::DateTime<FixedOffset>` | No SeaORM import needed |
 | Custom enums | `crate::module::EnumName` | Auto-resolved to absolute path |
 
@@ -684,7 +698,7 @@ vespera::schema_type!(Schema from Model, name = "MemoSchema");
 
 **Required Logic:** the response view requires every field serde writes (`Option<T>` included — it is written as `null`, with a nullable type); `skip_serializing_if` fields are not required (with `Option::is_none` / `#[skip_serializing_none]` the type is also not nullable — `null` is never written) and `skip_serializing` fields are absent. Request views make `Option<T>` and `#[serde(default)]` fields optional.
 
-**Request views (`{Name}Input`):** when serde reads a type differently than it writes it (`#[serde(default)]` on a field or the container, one-sided `skip_deserializing` / `skip_serializing`, `rename(deserialize = ..)` / `rename_all(deserialize = ..)` differing from the serialize side, a container `into` / `from` / `try_from` documented through a different type per direction, a `with` / `serialize_with` / `deserialize_with` codec whose documented shape differs between the two sides (a well-known or string codec documents its shape on the side it changes, so the request view differs only when the response and request shapes differ; see the serde table row above), an `Option` read by a custom deserializer (required in requests), a `HashSet` / `BTreeSet` (`uniqueItems` is response-only), a `Decimal` (request also accepts a JSON number), a `std::time::Duration` (request also accepts a `[secs, nanos]` array), or a field type that itself has an input view), request bodies (`Json` / `Form` / `TypedMultipart`) reference an extra `{Name}Input` component: defaulted fields are optional, `skip_deserializing` fields are absent, keys use the deserialize name. `{Name}` stays the response view. Nothing extra is emitted when both views are identical or no request body uses the type; a type only request bodies reach (no response, directly or transitively) keeps its name — `{Name}` is then its request view, no `{Name}Input`. `#[schema(name = "X")]` gives `XInput`; if that name is taken, `XInput2`, `XInput3`, ….
+**Request views (`{Name}Input`):** when serde reads a type differently than it writes it (`#[serde(default)]` on a field or the container, one-sided `skip_deserializing` / `skip_serializing`, `rename(deserialize = ..)` / `rename_all(deserialize = ..)` differing from the serialize side, a container `into` / `from` / `try_from` documented through a different type per direction, a `with` / `serialize_with` / `deserialize_with` codec whose documented shape differs between the two sides (a well-known or string codec documents its shape on the side it changes, so the request view differs only when the response and request shapes differ; see the serde table row above), an `Option<T>` field (required and nullable in responses, optional in requests; required in both when a custom deserializer reads it), a `HashSet` / `BTreeSet` (`uniqueItems` is response-only), a `Decimal` (request also accepts a JSON number), a `std::time::Duration` (request also accepts a `[secs, nanos]` array), or a field type that itself has an input view), request bodies (`Json` / `Form` / `TypedMultipart`) reference an extra `{Name}Input` component: defaulted fields are optional, `skip_deserializing` fields are absent, keys use the deserialize name. `{Name}` stays the response view. Nothing extra is emitted when both views are identical or no request body uses the type; a type only request bodies reach (no response, directly or transitively) keeps its name — `{Name}` is then its request view, no `{Name}Input`. `#[schema(name = "X")]` gives `XInput`; if that name is taken, `XInput2`, `XInput3`, ….
 
 ### Same-File Relation Adapters
 
@@ -747,20 +761,24 @@ Rules:
 // ============================================
 // src/models/user.rs (SeaORM entity)
 // ============================================
-#[derive(Clone, Debug, DeriveEntityModel, Serialize, Deserialize)]
+use sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "users")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub name: String,
     pub email: String,
-    pub status: UserStatus,
     pub password_hash: String,  // Never expose!
     pub created_at: DateTimeWithTimeZone,
 }
 
 // ✅ Same-file: use `name` parameter for OpenAPI schema name
-vespera::schema_type!(Schema from Model, name = "UserSchema");
+vespera::schema_type!(Schema from Model, name = "UserSchema", omit = ["password_hash"]);
+
+impl ActiveModelBehavior for ActiveModel {}
 
 // ============================================
 // src/routes/users.rs (Route handlers)
@@ -848,7 +866,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 | Aspect | Normal Mode | Multipart Mode |
 |--------|------------|----------------|
 | Derives | `Serialize`, `Deserialize` | `Multipart` |
-| Struct attrs | `#[serde(rename_all=...)]` | None |
+| Struct attrs | `#[serde(rename_all = ...)]`, default `camelCase` | The same from the macro or the source; with neither the raw field names |
 | Field attrs | `#[serde(...)]` preserved | `#[form_data(...)]` preserved |
 | Relation fields | Included (BelongsTo/HasOne) | **Skipped** (can't represent in forms) |
 | `From` impl | Auto-generated | **Not generated** |
@@ -898,8 +916,8 @@ mod routes;
 // Basic - scans "routes" folder by default
 vespera::export_app!(ThirdApp);
 
-// Custom directory
-vespera::export_app!(ThirdApp, dir = "api");
+// Or a custom directory (one export per name and crate)
+// vespera::export_app!(ThirdApp, dir = "api");
 ```
 
 Generates:

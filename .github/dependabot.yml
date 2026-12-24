@@ -67,7 +67,7 @@ updates:
         update-types:
           ['version-update:semver-minor', 'version-update:semver-major']
 
-  # Bun workspace (root package.json + apps/*, single bun.lock).
+  # Bun workspace (root package.json + apps/* + e2e/*, single bun.lock).
   - package-ecosystem: bun
     directory: /
     schedule:
@@ -81,9 +81,12 @@ updates:
         update-types: [minor, patch]
 
   # GitHub Actions — every action is pinned to a full commit SHA with the
-  # tag in a trailing comment; Dependabot bumps both together.
+  # tag in a trailing comment; Dependabot bumps both together. `/` covers
+  # .github/workflows only, not the composite actions.
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
       day: monday

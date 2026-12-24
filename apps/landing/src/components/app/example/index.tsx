@@ -128,6 +128,7 @@ export function ExampleImage({
       bottom="0px"
       h="100%"
       left={['39px', null, null, '76px']}
+      loading="lazy"
       pos="absolute"
       right="0px"
       src={selectedExample?.imageUrl}

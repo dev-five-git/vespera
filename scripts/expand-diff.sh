@@ -60,7 +60,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --each) each=1 ;;
     --sample) shift; sample="$1" ;;
-    -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,${ /^#/!q; s/^# \{0,1\}//p; }' "$0"; exit 0 ;;
     *) crates+=("$1") ;;
   esac
   shift

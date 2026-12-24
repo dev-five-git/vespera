@@ -11,7 +11,7 @@ documentation = "https://docs.rs/vespera"
 readme.workspace = true
 keywords = ["openapi", "axum", "swagger", "api", "web"]
 categories = ["web-programming::http-server", "development-tools"]
-exclude = ["AGENTS.md", "CLAUDE.md"]
+exclude.workspace = true
 
 [package.metadata.docs.rs]
 # Document every feature-gated item (`cron`, `jni`, `inprocess`, …) and
@@ -168,7 +168,7 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
-uuid = "1.29.3"
+uuid = "1.30.0"
 tower = { version = "0.5.3", features = ["util"] }
 # `tracing` builds only: the unit-test subscriber (`src/tracing_probe.rs`) that
 # records the diagnostics a real subscriber receives. Same spec and features as

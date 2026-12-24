@@ -41,7 +41,7 @@ export function Header() {
           </Link>
 
           <Flex alignItems="center" display={['none', null, null, 'flex']}>
-            <Link href="/documentation">
+            <Link href="/documentation/overview">
               <Menu value="/documentation">Documentation</Menu>
             </Link>
             <Link href="/about-us">

@@ -21,7 +21,7 @@ schema_type!(UpdateUserRequest from crate::models::user::Model, pick = ["name"],
 
 ### Auto-Generated From Impl
 
-When `add` is NOT used, the source has no relation fields, and every source field is readable from the call site, a `From` impl is generated automatically. A SeaORM model that has relation fields gets an async `from_model(model, &DatabaseConnection)` instead:
+When `add` is NOT used, the new type keeps no relation fields, and every source field is readable from the call site, a `From` impl is generated automatically. A type that keeps relation fields of a SeaORM model gets an async `from_model(model, &DatabaseConnection)` instead:
 
 ```rust
 schema_type!(UserResponse from crate::models::user::Model, omit = ["password_hash"]);
@@ -62,7 +62,7 @@ schema_type!(UserResponse from crate::models::user::Model, omit = ["password_has
 schema_type!(UserPatch from User, partial);
 
 // Only specific fields become Option<T>
-schema_type!(UserPatch from User, partial = ["name", "email"]);
+schema_type!(UserContactPatch from User, partial = ["name", "email"]);
 ```
 
 ### Omit Database Defaults
@@ -70,7 +70,11 @@ schema_type!(UserPatch from User, partial = ["name", "email"]);
 `omit_default` drops database-generated fields: the auto-increment primary key (the model's single primary key, when it is `auto_increment` or, with no setting, its type is not `String` / `Uuid`) and any field with `#[sea_orm(default_value = "...")]` or `#[sea_orm(default_expr = "...")]`. A `String` or `Uuid` primary key is kept unless it sets `auto_increment = true`. Perfect for create DTOs:
 
 ```rust
-#[derive(DeriveEntityModel)]
+// src/models/post.rs
+use sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "posts")]
 pub struct Model {
     #[sea_orm(primary_key)]             // omitted
@@ -81,6 +85,9 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
 }
 
+impl ActiveModelBehavior for ActiveModel {}
+
+// src/routes/posts.rs
 // Generated struct only has: title, content
 schema_type!(CreatePostRequest from crate::models::post::Model, omit_default);
 
@@ -107,6 +114,8 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 
 When `multipart` is enabled:
 - Derives `Multipart` instead of `Serialize`/`Deserialize`
+- Emits `#[serde(rename_all = "...")]` with the macro's `rename_all` or the source's; with neither, the fields keep their raw names (not `camelCase`)
+- Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`)
 - Preserves `#[form_data(...)]` attributes from the source struct
 - Skips SeaORM relation fields
 - Does not generate a `From` impl
@@ -151,7 +160,7 @@ The adapter is opt-in: `relation_adapters = [("field", AdapterStruct)]` names th
 | `clone` | Control Clone derive (default: `true`) |
 | `partial` | Make fields optional: `partial` or `partial = ["field1"]` |
 | `name` | Custom OpenAPI schema name (same-file references only) |
-| `rename_all` | Serde rename strategy: `rename_all = "camelCase"` |
+| `rename_all` | Serde rename strategy: `rename_all = "camelCase"`. Default: the source's `#[serde(rename_all)]`, else `"camelCase"` |
 | `relation_adapters` | Replace a HasOne / BelongsTo relation by a wrapper type: `relation_adapters = [("field", Wrapper)]` |
 | `ignore` | Skip Schema derive (bare keyword) |
 | `multipart` | Derive `Multipart` instead of serde (bare keyword) |
@@ -200,8 +209,8 @@ mod routes;
 // Scans "routes" folder by default
 vespera::export_app!(MyApp);
 
-// Or with a custom directory
-vespera::export_app!(MyApp, dir = "api");
+// Or a custom directory (one export per name and crate)
+// vespera::export_app!(MyApp, dir = "api");
 ```
 
 Generates:

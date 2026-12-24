@@ -13,7 +13,7 @@ mod models;
 mod routes;
 // A route file of the route folder that `routes/mod.rs` does not declare: this
 // `#[path]` declaration loads it, so its handler is `crate::path_declared::..`
-// (served at `/path-module`, see `tests/integration_path_module.rs`).
+// (served at `/path-module`, see `tests/integration/path_module.rs`).
 #[path = "routes/path_module.rs"]
 mod path_declared;
 
