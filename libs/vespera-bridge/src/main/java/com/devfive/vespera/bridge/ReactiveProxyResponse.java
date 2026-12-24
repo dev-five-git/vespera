@@ -10,7 +10,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Locale;
 
 /**
  * The WebFlux response side of {@link VesperaReactiveProxyHandler} — the
@@ -35,9 +34,6 @@ final class ReactiveProxyResponse {
     private final String requestIdHeader;
     private final String requestId;
     private final CorsHandling cors;
-    /** Lower-case names of headers taken from the Rust response (allocated with the first one). */
-    private String[] written;
-    private int writtenCount;
     private boolean upstreamRequestId;
     /** Status the proxy set (Rust's or its own), for observers. */
     private volatile int status = 200;
@@ -105,7 +101,11 @@ final class ReactiveProxyResponse {
      */
     HeaderPolicy.ResponseHeaderAccumulator applyWireHeader(byte[] wire, int off, int len) {
         HeaderPolicy.ResponseHeaderAccumulator acc = new HeaderPolicy.ResponseHeaderAccumulator();
-        acc.status = WireHeaderReader.apply(wire, off, len, acc);
+        // This thread's reader (event loop, scheduler or streaming thread): it also
+        // knows the application's own header names after the first response.
+        acc.status = VesperaDirectBufferPool.currentThreadIsVirtual()
+                ? WireHeaderReader.apply(wire, off, len, acc)
+                : WireHeaderReader.applyPooled(BridgeThreadState.current(), wire, off, len, acc);
         applied = acc;
         notAdded = null;
         notAddedCount = 0;
@@ -114,7 +114,7 @@ final class ReactiveProxyResponse {
         status = acc.status;
         for (int i = 0, n = acc.size(); i < n; i++) {
             String name = acc.name(i);
-            if (forwarded(name, acc) && !addUpstreamHeader(name, acc.value(i))) {
+            if (forwarded(name, acc) && !addUpstreamHeader(acc, i)) {
                 markNotAdded(i);
             }
         }
@@ -126,17 +126,6 @@ final class ReactiveProxyResponse {
         }
         headerApplied = true;
         return acc;
-    }
-
-    /**
-     * {@link #applyWireHeader(byte[], int, int)}. {@code resettable} is kept
-     * for the callers that name their intent: every applied header can be
-     * discarded exactly, at no cost when it is not (no header snapshot, no
-     * lookup per header).
-     */
-    HeaderPolicy.ResponseHeaderAccumulator applyWireHeader(byte[] wire, int off, int len,
-            boolean resettable) {
-        return applyWireHeader(wire, off, len);
     }
 
     /** Whether the Rust header {@code name} reaches the response (not hop-by-hop / proxy-owned). */
@@ -165,23 +154,40 @@ final class ReactiveProxyResponse {
         return false;
     }
 
+    /** Whether entry {@code index} of {@code acc} is a header {@code name} that went into the response. */
+    private boolean added(HeaderPolicy.ResponseHeaderAccumulator acc, int index, String name) {
+        String rustName = acc.name(index);
+        return rustName.equalsIgnoreCase(name) && forwarded(rustName, acc) && !wasNotAdded(index);
+    }
+
+    /** Whether one of the first {@code count} entries of {@code acc} already put {@code name} there. */
+    private boolean addedBefore(HeaderPolicy.ResponseHeaderAccumulator acc, int count, String name) {
+        for (int i = 0; i < count; i++) {
+            if (added(acc, i, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
-     * Add one Rust response header, honouring the request-id echo and CORS
-     * ownership. Returns whether the value went into the response
-     * ({@code false}: Spring owns that CORS header and Rust's copy is dropped).
+     * Add entry {@code index} of the Rust response header, honouring the
+     * request-id echo and CORS ownership. Returns whether the value went into
+     * the response ({@code false}: Spring owns that CORS header and Rust's copy
+     * is dropped).
      */
-    boolean addUpstreamHeader(String name, String value) {
+    private boolean addUpstreamHeader(HeaderPolicy.ResponseHeaderAccumulator acc, int index) {
+        String name = acc.name(index);
+        String value = acc.value(index);
         HttpHeaders headers = response.getHeaders();
-        String lower = name.toLowerCase(Locale.ROOT);
         if (requestIdHeader != null && requestIdHeader.equalsIgnoreCase(name) && !upstreamRequestId) {
             // The first upstream request-id value replaces the pre-set echo.
             upstreamRequestId = true;
             headers.set(name, value);
-            markWritten(lower);
             return true;
         }
-        if (cors != null && lower.startsWith(CORS_PREFIX)
-                && !wasWritten(lower) && headers.getFirst(name) != null) {
+        if (cors != null && name.regionMatches(true, 0, CORS_PREFIX, 0, CORS_PREFIX.length())
+                && !addedBefore(acc, index, name) && headers.getFirst(name) != null) {
             // Spring (a CorsWebFilter, Spring Security cors()) or another filter
             // already set this header.
             if (cors == CorsHandling.SPRING) {
@@ -200,36 +206,10 @@ final class ReactiveProxyResponse {
                 }
             });
             headers.set(name, value);
-            markWritten(lower);
             return true;
         }
         headers.add(name, value);
-        markWritten(lower);
         return true;
-    }
-
-    /** Whether Rust already wrote the lower-case header {@code lower}. */
-    private boolean wasWritten(String lower) {
-        String[] names = written;
-        for (int i = 0; i < writtenCount; i++) {
-            if (names[i].equals(lower)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** Remember that Rust wrote {@code lower} (once per name). */
-    private void markWritten(String lower) {
-        if (wasWritten(lower)) {
-            return;
-        }
-        if (written == null) {
-            written = new String[8];
-        } else if (writtenCount == written.length) {
-            written = Arrays.copyOf(written, writtenCount * 2);
-        }
-        written[writtenCount++] = lower;
     }
 
     /**
@@ -255,8 +235,6 @@ final class ReactiveProxyResponse {
         notAdded = null;
         notAddedCount = 0;
         replaced = null;
-        written = null;
-        writtenCount = 0;
         if (upstreamRequestId) {
             upstreamRequestId = false;
             applyDefaultRequestId();
@@ -270,11 +248,15 @@ final class ReactiveProxyResponse {
         HeaderPolicy.ResponseHeaderAccumulator acc = applied;
         HttpHeaders replacedByRust = replaced;
         headers.forEach((name, values) -> {
-            if (writtenCount == 0 || !contains(written, writtenCount, name.toLowerCase(Locale.ROOT))) {
-                copy.addAll(name, new ArrayList<>(values));
-                return;
+            ArrayList<String> kept = new ArrayList<>(values);
+            boolean fromRust = false;
+            for (int i = 0, n = acc.size(); i < n; i++) {
+                if (added(acc, i, name)) {
+                    fromRust = true;
+                    kept.remove(acc.value(i));
+                }
             }
-            if (replacedByRust != null) {
+            if (fromRust && replacedByRust != null) {
                 // Rust's first value replaced these: Rust's values go, these come
                 // back (under the name they had).
                 boolean[] restoredHere = {false};
@@ -288,31 +270,11 @@ final class ReactiveProxyResponse {
                     return;
                 }
             }
-            if (acc == null) {
-                // A header added outside applyWireHeader: dropped by name.
-                return;
-            }
-            ArrayList<String> kept = new ArrayList<>(values);
-            for (int i = 0, n = acc.size(); i < n; i++) {
-                String rustName = acc.name(i);
-                if (rustName.equalsIgnoreCase(name) && forwarded(rustName, acc) && !wasNotAdded(i)) {
-                    kept.remove(acc.value(i));
-                }
-            }
-            if (!kept.isEmpty()) {
+            if (!fromRust || !kept.isEmpty()) {
                 copy.addAll(name, kept);
             }
         });
         return copy;
-    }
-
-    private static boolean contains(String[] names, int count, String lower) {
-        for (int i = 0; i < count; i++) {
-            if (names[i].equals(lower)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /** Set the proxy-owned {@code Content-Length} ({@code < 0} = leave unset). */

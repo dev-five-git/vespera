@@ -40,24 +40,24 @@ public final class VesperaResponse {
     private final int bodyLength;
 
     VesperaResponse(DecodedResponse decoded) {
-        this(decoded, null, 0);
+        this.decoded = Objects.requireNonNull(decoded, "decoded");
+        this.bodyArray = null;
+        this.bodyOffset = 0;
+        this.bodyLength = 0;
     }
 
     /**
      * A response whose body bytes are {@code bodyArray[bodyOffset ..
-     * bodyOffset + body length)}, the same bytes the read-only body view of
+     * bodyOffset + bodyLength)}, the same bytes the read-only body view of
      * {@code decoded} reads. The array must belong to this response alone:
      * nothing writes it afterwards and it is never handed out.
      */
-    VesperaResponse(DecodedResponse decoded, byte @Nullable [] bodyArray, int bodyOffset) {
+    VesperaResponse(DecodedResponse decoded, byte[] bodyArray, int bodyOffset, int bodyLength) {
         this.decoded = Objects.requireNonNull(decoded, "decoded");
-        int length = decoded.body().remaining();
-        if (bodyArray != null) {
-            Objects.checkFromIndexSize(bodyOffset, length, bodyArray.length);
-        }
+        Objects.checkFromIndexSize(bodyOffset, bodyLength, bodyArray.length);
         this.bodyArray = bodyArray;
         this.bodyOffset = bodyOffset;
-        this.bodyLength = length;
+        this.bodyLength = bodyLength;
     }
 
     /** HTTP status code the Rust router answered. */

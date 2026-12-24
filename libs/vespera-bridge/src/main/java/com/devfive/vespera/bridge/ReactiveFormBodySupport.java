@@ -127,7 +127,7 @@ final class ReactiveFormBodySupport {
     /** One-time WARN latch; package-private so a test can re-arm it. */
     static final AtomicBoolean FORM_CONSUMED_WARNED = new AtomicBoolean();
 
-    /** The message of reactor-netty's second-read rejection (see {@link #secondMultipartRead}). */
+    /** The message of reactor-netty's second-read rejection (see {@link #multipartConsumed}). */
     private static final String SECOND_READ_REJECTED = "Rejecting additional inbound receiver";
 
     private static boolean isSecondReadRejection(Throwable failure) {
@@ -187,17 +187,15 @@ final class ReactiveFormBodySupport {
     }
 
     /**
+     * Whether a failed body read is the consumed body of a multipart request:
      * reactor-netty refuses a second read of a body a filter already drained
-     * ({@code IllegalStateException: Rejecting additional inbound receiver}):
-     * for a multipart request that is the consumed body
-     * {@link #rejectConsumedMultipart} answers; any other failure (another
-     * {@code IllegalStateException}, or the rejection on a non-multipart
-     * request) propagates.
+     * ({@code IllegalStateException: Rejecting additional inbound receiver}).
+     * It is then taken as empty, which {@link #rejectConsumedMultipart}
+     * answers; any other failure (another {@code IllegalStateException}, or the
+     * rejection on a non-multipart request) stands.
      */
-    static Mono<byte[]> secondMultipartRead(ServerWebExchange exchange, IllegalStateException failure) {
-        return isSecondReadRejection(failure) && isMultipart(exchange)
-                ? Mono.just(VesperaWireCodec.EMPTY_BODY)
-                : Mono.error(failure);
+    static boolean multipartConsumed(ServerWebExchange exchange, Throwable failure) {
+        return isSecondReadRejection(failure) && isMultipart(exchange);
     }
 
     private static boolean isMultipart(ServerWebExchange exchange) {
@@ -222,19 +220,22 @@ final class ReactiveFormBodySupport {
     }
 
     /**
-     * Whether a safe request ({@code GET} / {@code HEAD} / {@code OPTIONS}) provably has
-     * no body without reading it: {@code Content-Length: 0}, or neither
-     * {@code Content-Length} nor {@code Transfer-Encoding} on HTTP/1.x (RFC 9112 6.3) —
-     * the servlet {@code RequestShape} rule. An HTTP/2 or unknown-protocol request
-     * without a length may still carry DATA frames, so it is read as before (the servlet
-     * proxy asks its container whether the stream ended; WebFlux cannot).
+     * Whether a request provably has no body without reading it: {@code Content-Length: 0},
+     * or neither {@code Content-Length} nor {@code Transfer-Encoding} on HTTP/1.x
+     * (RFC 9112 6.3) — for a safe method ({@code GET} / {@code HEAD} / {@code OPTIONS}, the
+     * servlet {@code RequestShape} rule), and for any other one only when the request is the
+     * server's own object ({@link ReactorNettyRequest#isReceived}): a filter that replaces a
+     * body often just drops its length, so the headers of a decorated or mutated request
+     * prove nothing. An HTTP/2 or unknown-protocol request without a length may still carry
+     * DATA frames, so it is read as before (the servlet proxy asks its container whether the
+     * stream ended; WebFlux cannot).
      */
     static boolean definitelyBodyless(ServerHttpRequest request, String method, long contentLength) {
         if (contentLength == 0) {
             return true;
         }
         return contentLength < 0
-                && HttpMethods.isSafe(method)
+                && (HttpMethods.isSafe(method) || ReactorNettyRequest.isReceived(request))
                 && request.getHeaders().getFirst(VesperaReactiveProxyHandler.TRANSFER_ENCODING_LOWER) == null
                 && reactorHttpVersion(request).startsWith("HTTP/1.");
     }

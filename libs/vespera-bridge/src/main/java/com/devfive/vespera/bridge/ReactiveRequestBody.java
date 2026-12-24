@@ -1,50 +1,97 @@
 package com.devfive.vespera.bridge;
 
+import org.reactivestreams.Subscription;
 import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
-import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
+import reactor.core.CoreSubscriber;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Operators;
+import reactor.util.context.Context;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * The aggregated request body of {@link VesperaReactiveProxyHandler}: either the
- * joined {@link DataBuffer} itself, copied once straight into the wire array
- * ({@link #writeTo}) instead of into an intermediate body-sized {@code byte[]}
- * first, or a {@code byte[]} (an empty body, a short body that the consumed-body
- * checks inspect, or a rebuilt form).
+ * The aggregated request body of {@link VesperaReactiveProxyHandler}: the
+ * received {@link DataBuffer}s themselves, collected by this subscriber of
+ * {@code ServerHttpRequest.getBody()} and copied once straight into the wire
+ * array ({@link #writeTo}), or a {@code byte[]} (an empty body, a short body
+ * that the consumed-body checks inspect, or a rebuilt form).
  *
- * <p>The buffer is owned: {@link #release()} frees it exactly once, however
- * often it is called and from whichever thread (a cancel may race the encode;
- * both are serialised on this object, and a copy after the release fails
- * instead of reading freed memory).
+ * <p>Collecting them here is {@code DataBufferUtils.join} without its operator
+ * chain and without the composite buffer it copies out of; the limit, the
+ * {@code 413} and the release rules are the same. Nothing is ever allocated
+ * from the declared length: a client that announces a large body and sends
+ * nothing costs nothing.
+ *
+ * <p>The buffers are owned: {@link #release()} (or {@link #cancel()}) frees
+ * each of them exactly once, however often it is called and from whichever
+ * thread (a cancel may race a received buffer or the encode; all are
+ * serialised on this object, and a copy after the release fails instead of
+ * reading freed memory).
  */
-final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
+final class ReactiveRequestBody implements CoreSubscriber<DataBuffer>, Subscription, VesperaWireCodec.BodyWriter {
 
-    static final ReactiveRequestBody EMPTY = new ReactiveRequestBody(null, VesperaWireCodec.EMPTY_BODY, 0);
+    static final ReactiveRequestBody EMPTY = new ReactiveRequestBody(VesperaWireCodec.EMPTY_BODY);
 
-    /** The owned buffer, or {@code null} (bytes-backed, or released). Guarded by {@code this}. */
-    private DataBuffer buffer;
-    private final byte[] bytes;
-    private final int length;
+    /** Who waits for a body that is being read. */
+    interface Reader {
+        /** The body ended within its limit; the reader owns it now. */
+        void bodyRead(ReactiveRequestBody body);
 
-    private ReactiveRequestBody(DataBuffer buffer, byte[] bytes, int length) {
-        this.buffer = buffer;
-        this.bytes = bytes;
-        this.length = length;
+        /** Reading failed (or the body exceeded its limit: a {@code 413}); every buffer is released. */
+        void bodyFailed(Throwable failure);
+
+        Context currentContext();
     }
 
-    /** Takes ownership of {@code buffer} (released by {@link #release()}). */
-    static ReactiveRequestBody of(DataBuffer buffer) {
-        return new ReactiveRequestBody(buffer, null, buffer.readableByteCount());
+    /** {@code null} for a bytes-backed body. */
+    private final Reader reader;
+    private final byte[] bytes;
+    /** Most bytes accepted, and the configured cap it comes from (for the {@code 413} text). */
+    private final int limit;
+    private final long cap;
+    // Everything below is guarded by this object's monitor (a bytes-backed body never changes).
+    private Subscription upstream;
+    /** The owned buffers in order: the first (mostly the only one), then the others. */
+    private DataBuffer first;
+    private List<DataBuffer> others;
+    private int length;
+    /** No further signal counts: ended, failed or cancelled. */
+    private boolean done;
+
+    private ReactiveRequestBody(byte[] bytes) {
+        this.reader = null;
+        this.bytes = bytes;
+        this.length = bytes.length;
+        this.limit = 0;
+        this.cap = 0;
+    }
+
+    /**
+     * Reads the body it is subscribed to, capped by {@code cap}
+     * ({@code > 0}, and never above {@code frameBound}), else by the
+     * single-array bound: 64 MiB for an unknown length (servlet parity).
+     * Exceeding the limit answers {@code 413}.
+     *
+     * @param frameBound {@link VesperaWireCodec#MAX_FRAME_BODY} (tests pass a small one)
+     */
+    ReactiveRequestBody(Reader reader, long declared, long cap, long frameBound) {
+        this.reader = reader;
+        this.bytes = null;
+        this.cap = cap;
+        this.limit = (int) (cap > 0
+                ? Math.min(cap, frameBound)
+                : (declared > 0 ? MAX_BUFFERED_BODY : MAX_FIXED_BODY));
     }
 
     static ReactiveRequestBody of(byte[] bytes) {
-        return bytes.length == 0 ? EMPTY : new ReactiveRequestBody(null, bytes, bytes.length);
+        return bytes.length == 0 ? EMPTY : new ReactiveRequestBody(bytes);
     }
 
     /** Body length in bytes. */
@@ -52,9 +99,113 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
         return length;
     }
 
+    @Override
+    public void onSubscribe(Subscription subscription) {
+        synchronized (this) {
+            if (!done && upstream == null) {
+                upstream = subscription;
+                subscription = null;
+            }
+        }
+        if (subscription != null) {
+            subscription.cancel();
+        } else {
+            upstream.request(Long.MAX_VALUE);
+        }
+    }
+
+    @Override
+    public void onNext(DataBuffer buffer) {
+        int size = buffer.readableByteCount();
+        boolean tooLarge = false;
+        synchronized (this) {
+            if (!done) {
+                tooLarge = size > limit - length;
+                if (!tooLarge && size > 0) {
+                    length += size;
+                    if (first == null) {
+                        first = buffer;
+                    } else {
+                        if (others == null) {
+                            others = new ArrayList<>();
+                        }
+                        others.add(buffer);
+                    }
+                    return;
+                }
+                done = tooLarge;
+            }
+        }
+        // Not kept: empty, one too many, or signalled after the end.
+        DataBufferUtils.release(buffer);
+        if (tooLarge) {
+            upstream.cancel();
+            release();
+            reader.bodyFailed(new ResponseStatusException(
+                    HttpStatusCode.valueOf(413), bodyTooLargeMessage(cap, limit)));
+        }
+    }
+
+    @Override
+    public void onError(Throwable failure) {
+        if (end()) {
+            release();
+            reader.bodyFailed(failure);
+        } else {
+            Operators.onErrorDropped(failure, reader.currentContext());
+        }
+    }
+
+    @Override
+    public void onComplete() {
+        if (end()) {
+            reader.bodyRead(this);
+        }
+    }
+
+    /** Whether this is the first terminal signal. */
+    private synchronized boolean end() {
+        boolean ends = !done;
+        done = true;
+        return ends;
+    }
+
+    /** Operators above drop buffers they still hold when they are cancelled: those are released too. */
+    @Override
+    public Context currentContext() {
+        Context outer = reader.currentContext();
+        return Operators.enableOnDiscard(outer, dropped -> {
+            if (dropped instanceof DataBuffer buffer) {
+                DataBufferUtils.release(buffer);
+            }
+            Operators.onDiscard(dropped, outer);
+        });
+    }
+
+    /** Unbounded from the start. */
+    @Override
+    public void request(long n) {}
+
+    /** The request ended without this body: stop reading and release what was read. */
+    @Override
+    public void cancel() {
+        if (bytes != null) {
+            return;
+        }
+        Subscription reading;
+        synchronized (this) {
+            reading = done ? null : upstream;
+            done = true;
+        }
+        if (reading != null) {
+            reading.cancel();
+        }
+        release();
+    }
+
     /**
      * The body as a {@code byte[]}: the backing array of a bytes-backed body
-     * (no copy), else a copy of the buffer, which is then released.
+     * (no copy), else a copy of the buffers, which are then released.
      */
     byte[] toBytes() {
         if (bytes != null) {
@@ -68,7 +219,7 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
         }
     }
 
-    /** Copies the body into {@code wire} at {@code offset}; the buffer is left to {@link #release()}. */
+    /** Copies the body into {@code wire} at {@code offset}; the buffers are left to {@link #release()}. */
     @Override
     public void writeTo(byte[] wire, int offset) {
         if (bytes != null) {
@@ -79,25 +230,44 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
             return;
         }
         synchronized (this) {
-            DataBuffer owned = buffer;
-            if (owned == null) {
+            if (length == 0) {
+                return;
+            }
+            if (first == null) {
                 throw new IllegalStateException("the request body was released before it was encoded");
             }
             // One copy, buffer → wire (advances the read position: the body is encoded once).
-            owned.read(wire, offset, length);
+            int at = offset + copy(first, wire, offset);
+            if (others != null) {
+                for (DataBuffer buffer : others) {
+                    at += copy(buffer, wire, at);
+                }
+            }
         }
     }
 
-    /** Releases the buffer, once; a bytes-backed body has nothing to release. */
+    private static int copy(DataBuffer buffer, byte[] wire, int offset) {
+        int size = buffer.readableByteCount();
+        buffer.read(wire, offset, size);
+        return size;
+    }
+
+    /** Releases the buffers, once; a bytes-backed body has nothing to release. */
     void release() {
         if (bytes != null) {
             return;
         }
         synchronized (this) {
-            DataBuffer owned = buffer;
-            if (owned != null) {
-                buffer = null;
-                DataBufferUtils.release(owned);
+            DataBuffer owned = first;
+            if (owned == null) {
+                return;
+            }
+            List<DataBuffer> rest = others;
+            first = null;
+            others = null;
+            DataBufferUtils.release(owned);
+            if (rest != null) {
+                rest.forEach(buffer -> DataBufferUtils.release(buffer));
             }
         }
     }
@@ -165,47 +335,6 @@ final class ReactiveRequestBody implements VesperaWireCodec.BodyWriter {
                     "request body ended after " + read.length + " of the declared " + declared + " bytes"));
         }
         return Mono.just(checked);
-    }
-
-
-    /**
-     * Aggregate the request body without blocking: capped by {@code cap}
-     * ({@code > 0}, and never above {@link VesperaWireCodec#MAX_FRAME_BODY}),
-     * else by the single-array bound — 64 MiB for an unknown length (servlet
-     * parity). Exceeding the limit answers {@code 413}.
-     */
-    static Mono<byte[]> readBody(ServerHttpRequest request, long declared, long cap) {
-        return readBody(request, declared, cap, VesperaWireCodec.MAX_FRAME_BODY);
-    }
-
-    /**
-     * {@link #readBody(ServerHttpRequest, long, long)} with the frame bound as a
-     * parameter (tests pass a small one; production passes
-     * {@link VesperaWireCodec#MAX_FRAME_BODY}).
-     */
-    static Mono<byte[]> readBody(
-            ServerHttpRequest request, long declared, long cap, long frameBound) {
-        return readRequestBody(request, declared, cap, frameBound).map(ReactiveRequestBody::toBytes);
-    }
-
-    /** {@link #readBody(ServerHttpRequest, long, long)}, keeping the joined buffer (owned by the result). */
-    static Mono<ReactiveRequestBody> readRequestBody(ServerHttpRequest request, long declared, long cap) {
-        return readRequestBody(request, declared, cap, VesperaWireCodec.MAX_FRAME_BODY);
-    }
-
-    static Mono<ReactiveRequestBody> readRequestBody(
-            ServerHttpRequest request, long declared, long cap, long frameBound) {
-        if (declared == 0) {
-            return Mono.just(ReactiveRequestBody.EMPTY);
-        }
-        long limit = cap > 0
-                ? Math.min(cap, frameBound)
-                : (declared > 0 ? MAX_BUFFERED_BODY : MAX_FIXED_BODY);
-        return DataBufferUtils.join(request.getBody(), (int) limit)
-                .map(ReactiveRequestBody::of)
-                .defaultIfEmpty(ReactiveRequestBody.EMPTY)
-                .onErrorMap(DataBufferLimitException.class, tooLarge -> new ResponseStatusException(
-                        HttpStatusCode.valueOf(413), bodyTooLargeMessage(cap, limit)));
     }
 
     /**

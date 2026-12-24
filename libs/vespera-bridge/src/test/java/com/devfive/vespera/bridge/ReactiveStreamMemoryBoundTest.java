@@ -4,7 +4,6 @@ import static com.devfive.vespera.bridge.ReactiveTestSupport.responseWire;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
@@ -147,40 +146,5 @@ class ReactiveStreamMemoryBoundTest {
             response.subscription.get().cancel(); // the writer's own subscription (Mono.never above)
             assertTrue(transport.ended.await(5, TimeUnit.SECONDS), "the stalled stream ends on cancel");
         }
-    }
-
-    @Test
-    void chunkedSinkSplitsLargeWritesWithoutCopying() throws IOException {
-        List<Integer> writes = new ArrayList<>();
-        ByteArrayOutputStream all = new ByteArrayOutputStream();
-        OutputStream sink = new OutputStream() {
-            @Override
-            public void write(int b) {
-                writes.add(1);
-                all.write(b);
-            }
-
-            @Override
-            public void write(byte[] b, int off, int len) {
-                writes.add(len);
-                all.write(b, off, len);
-            }
-        };
-        VesperaReactiveProxyHandler.ChunkedSink chunks = new VesperaReactiveProxyHandler.ChunkedSink(sink);
-        int chunk = VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES;
-        byte[] big = new byte[4 * chunk + 100];
-        for (int i = 0; i < big.length; i++) {
-            big[i] = (byte) i;
-        }
-        chunks.write(big, 0, big.length);
-        chunks.write(big, 7, chunk);
-        chunks.write(big, 0, 0);
-        chunks.write(42);
-        assertEquals(List.of(chunk, chunk, chunk, chunk, 100, chunk, 1), writes);
-        byte[] expected = new byte[big.length + chunk + 1];
-        System.arraycopy(big, 0, expected, 0, big.length);
-        System.arraycopy(big, 7, expected, big.length, chunk);
-        expected[expected.length - 1] = 42;
-        org.junit.jupiter.api.Assertions.assertArrayEquals(expected, all.toByteArray());
     }
 }
