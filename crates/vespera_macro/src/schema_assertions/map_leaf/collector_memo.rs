@@ -31,7 +31,7 @@ impl UseCollector {
         let mut collector = Self::default();
         collector.visit_file(file);
         // Kept for the process: nothing of the walk, and no room to grow.
-        collector.scope = Vec::new();
+        (collector.scope, collector.blocks) = (Vec::new(), 0);
         collector.bindings.shrink_to_fit();
         collector.declared.shrink_to_fit();
         collector.gated.shrink_to_fit();

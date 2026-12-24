@@ -31,6 +31,7 @@ struct Member {
 }
 
 /// One name an ancestor module binds that a glob would bring into the derive's module.
+#[cfg_attr(test, derive(Debug))]
 pub(in crate::schema_assertions) struct InheritedName {
     /// The name the field type spells (the alias, or the bare `Map` / `JsonValue`).
     pub(super) name: String,

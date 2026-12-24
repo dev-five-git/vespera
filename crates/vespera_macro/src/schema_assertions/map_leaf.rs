@@ -24,6 +24,7 @@ struct DeriveSite {
 
 /// Which bare leaf names the call-site file binds to serde_json / SeaORM items.
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct BareNames {
     /// `Map` (serde_json's object map).
     pub(super) map: bool,
@@ -233,6 +234,7 @@ pub fn with_declaring_item<T>(ident: &str, convert: impl FnOnce() -> T) -> T {
 }
 
 /// What one `use` / `extern crate` binding brings into scope.
+#[cfg_attr(test, derive(Debug))]
 enum Binding {
     /// `a::b` binds `b`.
     Name(String),
@@ -243,6 +245,7 @@ enum Binding {
 }
 
 /// A type, trait or module item the file declares (`struct Map`, `mod Map`, ...).
+#[cfg_attr(test, derive(Debug))]
 struct Declared {
     /// The module it sits in (`["db"]` inside `mod db { .. }`, empty at the top).
     scope: Vec<String>,
@@ -255,6 +258,7 @@ struct Declared {
 
 /// A name a `#[cfg]` whose value is not decided here binds (an import or an item
 /// of the same name), see [`UseCollector::undecided_shadow`].
+#[cfg_attr(test, derive(Debug))]
 struct GatedName {
     /// The scope it is written in.
     scope: Vec<String>,
@@ -280,6 +284,7 @@ const GLOB_NAME: &str = "*";
 /// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top): one of
 /// the file's `file_cache::facet`s.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct UseCollector {
     /// The inline modules enclosing the item being visited, then the block
     /// markers (`{block 3}`) of the fn / const / static bodies it sits in: rustc

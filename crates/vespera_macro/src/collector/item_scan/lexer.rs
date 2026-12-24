@@ -349,6 +349,45 @@ fn doc_comment(bytes: &[u8], at: usize) -> Option<bool> {
     }
 }
 
+/// Whether an item, or an attribute that gates one, is written among the tokens of
+/// `text` in `range`, at any depth: whether one of the words that takes is there.
+/// `true` where the text ends inside a token.
+pub(super) fn holds_item(text: &str, range: Range<usize>) -> bool {
+    let bytes = text.as_bytes().get(..range.end).unwrap_or_default();
+    let mut at = range.start;
+    while at < bytes.len() {
+        let end = match CLASS[bytes[at] as usize] {
+            Class::Slash if starts_comment(bytes, at) => past_comment(bytes, at),
+            Class::Quote => past_string(bytes, at),
+            Class::Tick => past_tick(bytes, at),
+            Class::Word => past_word(bytes, at).map(|(end, _)| end),
+            _ => Some(at + 1),
+        };
+        let Some(end) = end else {
+            return true;
+        };
+        if matches!(
+            &bytes[at..end],
+            b"cfg"
+                | b"cfg_attr"
+                | b"enum"
+                | b"extern"
+                | b"fn"
+                | b"impl"
+                | b"mod"
+                | b"struct"
+                | b"trait"
+                | b"type"
+                | b"union"
+                | b"use"
+        ) {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
 /// The hash of the tokens of `text` with each of the `left_out` parts (in
 /// order, each from the end of a token to the start of one) read as nothing.
 ///

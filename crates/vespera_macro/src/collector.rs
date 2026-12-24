@@ -14,7 +14,7 @@ pub mod test_scope;
 mod unstored;
 
 pub use file_facts::{inline_modules_at, may_name, renamed_imports, route_file};
-pub use item_scan::{document_hash, job_file};
+pub use item_scan::{document_hash, facet_text, job_file};
 pub use path_scan::{fingerprints_from_scan, scan_route_folder};
 pub use unstored::documented_off_file;
 

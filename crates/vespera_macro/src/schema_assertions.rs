@@ -489,15 +489,12 @@ impl<'s> Leaves<'s> {
     /// for one.
     fn assertion(&self) -> Option<TokenStream> {
         let mut checks = self.asserted.iter().map(|(leaves, span)| {
-            let params: Vec<syn::Ident> = (0..leaves.len())
+            let types: Vec<syn::Ident> = (0..leaves.len())
                 .map(|index| syn::Ident::new(&format!("T{index}"), Span::call_site()))
                 .collect();
             let bound = quote_spanned! { *span => ::vespera::Schema };
-            let assert = syn::Ident::new("__vespera_assert_schema", *span);
-            quote! {
-                const fn #assert<#(#params),*>() where #(#params: #bound),* {}
-                let _ = #assert::<#(#leaves),*>;
-            }
+            let f = syn::Ident::new("__vespera_assert_schema", *span);
+            quote! { const fn #f<#(#types),*>() where #(#types: #bound),* {} let _ = #f::<#(#leaves),*>; }
         });
         let first = checks.next()?;
         // The functions share a name, so each further one has a block of its own.

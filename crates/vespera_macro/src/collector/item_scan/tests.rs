@@ -57,7 +57,7 @@ fn assert_cut_like_the_parser(source: &str) {
                 // Of a generic fn it is not known.
                 let known = function.sig.generics.lt_token.is_none();
                 let takes_arguments = known && !function.sig.inputs.is_empty();
-                assert_eq!(item.takes_arguments, takes_arguments, "{source}");
+                assert_eq!(item.arguments.is_some(), takes_arguments, "{source}");
                 Item::Fn {
                     is_async: function.sig.asyncness.is_some(),
                 }
@@ -368,4 +368,23 @@ fn inner_attributes_of_a_body_are_kept(
 ) {
     let hash = |body: &str| document_hash(&format!("async fn a() {{ {body} }}"));
     assert_eq!(hash(left) == hash(right), same);
+}
+
+/// An item, or an attribute that gates one, is known by its words: tokens of their own, and
+/// nothing where the text ends inside a token.
+#[rstest]
+#[case::nothing("", false)]
+#[case::statements("let x = a.b(1); if x { y() } else { z![] }", false)]
+#[case::a_nested_fn("let x = 1; { { fn b() {} } }", true)]
+#[case::an_import("use a::B; B", true)]
+#[case::a_gated_statement("#[cfg(test)] a()", true)]
+#[case::a_conditional_attribute("#[cfg_attr(test, b)] a()", true)]
+#[case::in_strings("a(\"fn\", b\"mod\", r#\"\" impl \"#, 'x', '\\'', c\"use\")", false)]
+#[case::in_comments("a(); // fn b() {}\n /* mod c /* use d; */ */ b()", false)]
+#[case::raw_and_longer_names("r#type + r#mod + structs + my_fn + fn_", false)]
+#[case::a_label("'mod: loop { break 'mod }", false)]
+#[case::an_unfinished_string("a \"b", true)]
+#[case::an_unfinished_comment("a /* b", true)]
+fn items_are_known_by_their_words(#[case] text: &str, #[case] expected: bool) {
+    assert_eq!(lexer::holds_item(text, 0..text.len()), expected);
 }

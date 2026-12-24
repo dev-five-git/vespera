@@ -178,6 +178,7 @@ const KNOWN_DERIVES: [&str; 4] = [
 ];
 
 /// One enum / struct declaration of a file.
+#[cfg_attr(test, derive(Debug))]
 pub struct Declaration {
     is_struct: bool,
     ident: String,

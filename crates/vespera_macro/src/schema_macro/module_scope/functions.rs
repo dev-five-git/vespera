@@ -34,10 +34,14 @@ impl<T> Found<T> {
 }
 
 /// The functions of a module that return a literal (`fn limit() -> u32 { 20 }`),
-/// by name, each with every other function of its name that `#[cfg]` keeps.
+/// by name, each with every other function of its name that `#[cfg]` keeps. Serde
+/// calls the one it is given with no argument and without `.await`: any other fn is
+/// not among them.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Functions(HashMap<String, Vec<Function>>);
 
+#[cfg_attr(test, derive(Debug))]
 struct Function {
     /// The type whose inherent `impl` has it, as its path is written there; empty for a
     /// free function.
@@ -49,13 +53,16 @@ struct Function {
 impl Functions {
     pub(super) fn of(items: &[syn::Item]) -> Self {
         let mut functions: HashMap<String, Vec<Function>> = HashMap::new();
-        let mut add = |ident: &syn::Ident, owner: &Arc<[String]>, body: &syn::Block| {
+        let mut add = |sig: &syn::Signature, owner: &Arc<[String]>, body: &syn::Block| {
+            if sig.asyncness.is_some() || !sig.inputs.is_empty() {
+                return;
+            }
             let function = Function {
                 owner: Arc::clone(owner),
                 value: extract_default_value_from_function(body),
             };
             functions
-                .entry(ident_name(ident))
+                .entry(ident_name(&sig.ident))
                 .or_default()
                 .push(function);
         };
@@ -63,7 +70,7 @@ impl Functions {
         for item in items {
             match item {
                 syn::Item::Fn(function) if !compiled_out(&function.attrs) => {
-                    add(&function.sig.ident, &free, &function.block);
+                    add(&function.sig, &free, &function.block);
                 }
                 syn::Item::Impl(block) if !compiled_out(&block.attrs) => {
                     let Some(owner) = inherent_owner(block) else {
@@ -73,7 +80,7 @@ impl Functions {
                         if let syn::ImplItem::Fn(function) = item
                             && !compiled_out(&function.attrs)
                         {
-                            add(&function.sig.ident, &owner, &function.block);
+                            add(&function.sig, &owner, &function.block);
                         }
                     }
                 }
@@ -183,6 +190,8 @@ mod tests {
     #[case::of_a_type("own", Found::Missing)]
     #[case::also_of_a_type("shared", Found::Unique(json!(9)))]
     #[case::absent("absent", Found::Missing)]
+    #[case::awaited("awaited", Found::Missing)]
+    #[case::with_an_argument("doubled", Found::Missing)]
     fn a_free_function_is_found_by_its_name(#[case] name: &str, #[case] expected: Found) {
         let module = index(
             r#"fn literal() -> u32 { 1 }
@@ -201,7 +210,9 @@ mod tests {
             mod inner { fn nested() -> u32 { 7 } }
             struct Own;
             impl Own { fn own() -> u32 { 8 } fn shared() -> u32 { 10 } }
-            fn shared() -> u32 { 9 }"#,
+            fn shared() -> u32 { 9 }
+            async fn awaited() -> u32 { 11 }
+            fn doubled(_of: u32) -> u32 { 12 }"#,
         );
         assert_eq!(module.functions.free(name), expected);
         // Only what returns a literal is kept, with what stands beside it.

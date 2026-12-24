@@ -5,21 +5,23 @@
 //! reports (inside the compiler every token of re-parsed text carries the call
 //! site's span): the inline `mod` chains of a file and the index of its modules
 //! (`module_scope`: what the module tree, the scopes and the struct lookups
-//! read), its functions for `#[cron]` / `#[route]` placement
-//! (`cron_impl`), its test-gated items (`collector::test_scope`), the
-//! handler names several of its modules declare (`route_impl`) and what it
-//! imports and declares around a derive (`schema_assertions`). A request for
-//! any of them builds every facet from one parse and keeps them together: the
-//! parse is the cost (10 to 20 ms for a 60 KiB route file in a debug build, the
-//! profile proc macros run in), the walks over the parsed file are cheap next
-//! to it. A route file is asked for two to four of them in one compilation
-//! (`#[derive(Schema)]`, `#[route]`, `vespera!`), so one value per facet, each
-//! with a parse of its own, cost a 500-route crate twenty more parses and a
-//! third of its expansion time.
+//! read), its test-gated items (`collector::test_scope`), the handler names
+//! several of its modules declare (`route_impl`) and what it imports and
+//! declares around a derive (`schema_assertions`). A request for any of them
+//! builds every facet from one parse and keeps them together: the parse is the
+//! cost, the walks over the parsed file are cheap next to it. A route file is
+//! asked for two to four of them in one compilation (`#[derive(Schema)]`,
+//! `#[route]`, `vespera!`), so one value per facet, each with a parse of its
+//! own, cost a 500-route crate twenty more parses and a third of its expansion
+//! time.
 //!
 //! Every facet is a pure function of the parsed file (and of the feature set
 //! its `#[cfg]`s are read with), so it is the value its reader would build from
-//! a parse of its own.
+//! a parse of its own. What none of them reads, most fn bodies and the fields
+//! of the structs, is no token of that parse (`collector::facet_text`), which
+//! halves it: a facet that reads more has to say so there
+//! (`tests_facet_text.rs` holds the facets of what is left against those of the
+//! whole file).
 //!
 //! ## One parse for every thread
 //!
@@ -42,7 +44,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use crate::collector::test_scope::GatedItems;
-use crate::cron_impl::FnIndex;
 use crate::route_impl::AmbiguousHandlers;
 use crate::schema_assertions::UseCollector;
 use crate::schema_macro::cfg_eval::feature_set;
@@ -50,9 +51,9 @@ use crate::schema_macro::module_scope::FileLines;
 
 /// Every facet of one parsed file: plain data any thread may read.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Facets {
     lines: Arc<FileLines>,
-    fns: Arc<FnIndex>,
     gated: Arc<GatedItems>,
     handlers: Arc<AmbiguousHandlers>,
     bindings: Arc<UseCollector>,
@@ -64,7 +65,6 @@ impl Facets {
         PARSES.with(|parses| parses.set(parses.get() + 1));
         Self {
             lines: Arc::new(FileLines::of(file, content)),
-            fns: Arc::new(FnIndex::of(file)),
             gated: Arc::new(GatedItems::of(file)),
             handlers: Arc::new(AmbiguousHandlers::of(file)),
             bindings: Arc::new(UseCollector::of(file)),
@@ -91,12 +91,6 @@ pub trait Facet: Sized + 'static {
 impl Facet for FileLines {
     fn of(facets: &Facets) -> &Arc<Self> {
         &facets.lines
-    }
-}
-
-impl Facet for FnIndex {
-    fn of(facets: &Facets) -> &Arc<Self> {
-        &facets.fns
     }
 }
 
@@ -157,7 +151,8 @@ impl Version {
     /// The facets, parsed by the first thread that asks.
     fn facets(&self) -> Option<&Facets> {
         let parsed = self.facets.get_or_init(|| {
-            super::with_fallback_parse(&self.content, |file| Facets::of(file, &self.content))
+            let text = crate::collector::facet_text(&self.content);
+            super::with_fallback_parse(&text, |file| Facets::of(file, &self.content))
         });
         parsed.as_ref()
     }
@@ -207,6 +202,9 @@ impl Versions {
 }
 
 #[cfg(test)]
+mod tests_facet_text;
+
+#[cfg(test)]
 mod tests {
     use super::super::{bump_epoch, get_file_content};
     use super::*;
@@ -221,7 +219,6 @@ mod tests {
         std::fs::write(&file, "mod a { pub struct S; }\n#[test] fn t() {}\n").unwrap();
         bump_epoch();
         let before = facet_parses();
-        assert!(facet::<FnIndex>(&file).is_some());
         assert!(facet::<GatedItems>(&file).is_some());
         assert!(facet::<FileLines>(&file).is_some());
         assert!(facet::<AmbiguousHandlers>(&file).is_some());
@@ -230,8 +227,8 @@ mod tests {
 
         let bad = temp.path().join("bad.rs");
         std::fs::write(&bad, "mod {").unwrap();
-        assert!(facet::<FnIndex>(&bad).is_none());
-        assert!(facet::<FnIndex>(&temp.path().join("gone.rs")).is_none());
+        assert!(facet::<GatedItems>(&bad).is_none());
+        assert!(facet::<GatedItems>(&temp.path().join("gone.rs")).is_none());
     }
 
     /// Runs `read` as rust-analyzer runs an expansion: on a fresh thread, whose

@@ -23,6 +23,7 @@ use crate::schema_impl::serde_repr::Declaration;
 
 /// What the bindings and items around a derived item make of the names its types spell.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub(in crate::schema_assertions) struct ScopeFacts {
     /// The bare leaf names that are serde_json's / SeaORM's items.
     pub(in crate::schema_assertions) bare: BareNames,
@@ -99,6 +100,7 @@ pub(super) fn bare_targets(
 /// The [`ScopeFacts`] a file has already read, one per place an item can be declared in.
 /// A file of `n` derives was otherwise walked several times per derive.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct ScopeMemo {
     /// The facts of an item the file does not declare.
     file_wide: OnceLock<Arc<ScopeFacts>>,
