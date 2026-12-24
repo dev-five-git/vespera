@@ -27,7 +27,7 @@
 //!    constraints are merged into the per-field `Schema` literal so that
 //!    `openapi.json` exposes `minLength`, `maxLength`, `pattern`, … on the
 //!    field schemas.
-//! 2. **`garde::Validate` emission** (`schema_impl::process_derive_schema`,
+//! 2. **`garde::Validate` emission** (`schema_impl::derive_schema`,
 //!    behind the `validation` feature): the same constraints are translated
 //!    into `garde::rules::*::apply` calls inside the generated `validate_into`
 //!    method body.

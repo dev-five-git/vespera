@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use super::functions::{Found, Functions};
 use super::module_items::ModuleNames;
 use super::struct_index::Structs;
 use super::{file_cache, file_lines, ident_name};
@@ -76,13 +77,15 @@ pub fn module_inputs(module_path: &[String]) -> Option<Vec<String>> {
 /// version) holds of one of its modules, the file's own or an inline `mod`'s:
 /// everything a lookup in the module reads. The walks below read only these, so
 /// neither they nor the scope of the module they find parse a file.
-pub(super) struct ModuleIndex {
+pub struct ModuleIndex {
     /// Its `mod` items.
     pub(super) mods: Vec<ModEntry>,
     /// The names its items define and import.
     pub(super) names: ModuleNames,
     /// Its struct definitions.
     pub(super) structs: Structs,
+    /// What its functions return.
+    pub functions: Functions,
 }
 
 /// One `mod` item of a module, as [`descend`] reads it: its name
@@ -124,8 +127,37 @@ impl ModuleIndex {
             mods: mods.collect(),
             names: ModuleNames::of(items),
             structs: Structs::of(items, base),
+            functions: Functions::of(items),
         }
     }
+
+    /// The inline module `chain` below this one. A `#[cfg]`-disabled twin of a module is
+    /// skipped, as the module chain of a struct is (R25-SM0-M1): the struct is resolved in
+    /// the active twin, so its function must be too. Two active twins resolve to nothing, not
+    /// to whichever comes first (R27-SM0-L1), and a module of another file (`mod x;`) is not
+    /// inline.
+    pub fn inline(&self, chain: &[String]) -> Found<&Self> {
+        let mut index = self;
+        for name in chain {
+            let active = |module: &&ModEntry| module.name == *name && !module.compiled_out;
+            let mut modules = index.mods.iter().filter(active);
+            index = match (modules.next(), modules.next()) {
+                (Some(module), None) => match &module.inline {
+                    Some(inner) => inner,
+                    None => return Found::Missing,
+                },
+                (Some(_), Some(_)) => return Found::Ambiguous,
+                (None, _) => return Found::Missing,
+            };
+        }
+        Found::Unique(index)
+    }
+}
+
+/// The index of the module at `module_path` (`crate::..`), found through the
+/// module tree.
+pub fn module_index(module_path: &[String]) -> Option<Arc<ModuleIndex>> {
+    Some(Arc::clone(&located(module_path)?.index))
 }
 
 /// Whether the file at `root` (a library's crate root) declares a top-level

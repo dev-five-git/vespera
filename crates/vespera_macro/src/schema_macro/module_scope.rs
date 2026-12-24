@@ -27,6 +27,7 @@ mod aliases;
 mod attribute_macros;
 mod declared;
 mod file_lines;
+mod functions;
 mod import_namespace;
 mod inline_chain;
 mod module_items;
@@ -37,14 +38,17 @@ pub use crate::collector::renamed_imports;
 pub use aliases::{AliasTarget, SegmentArgs};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
-use declared::{ModuleIndex, located};
-pub use declared::{declared_module_of, declares_sibling_file};
+use declared::located;
+pub use declared::{ModuleIndex, declared_module_of, declares_sibling_file, module_index};
 #[cfg(test)]
 pub use declared::{module_inputs, module_walks};
 #[cfg(test)]
 pub use file_lines::item_module_chain;
-pub use file_lines::{FileLines, inline_chain_at, item_lines_in_chain, item_module_chain_cached};
+pub use file_lines::{
+    FileLines, file_index, inline_chain_at, item_lines_in_chain, item_module_chain_cached,
+};
 use file_lines::{InlineMod, file_lines};
+pub use functions::Found;
 pub use inline_chain::inline_chain_in;
 use module_items::ModuleNames;
 #[cfg(test)]

@@ -1,0 +1,46 @@
+---
+source: crates/vespera_macro/src/garde_emit/tests.rs
+expression: emit_pretty(&s)
+---
+#[automatically_derived]
+impl ::vespera::__validation::garde::Validate for User {
+    type Context = ();
+    fn validate_into(
+        &self,
+        __garde_user_ctx: &(),
+        __garde_path: &mut dyn ::core::ops::FnMut(
+        ) -> ::vespera::__validation::garde::Path,
+        __garde_report: &mut ::vespera::__validation::garde::Report,
+    ) {
+        {
+            static __VESPERA_PATTERN: ::vespera::__validation::Pattern = ::vespera::__validation::Pattern::new(
+                "^[a-z]+$",
+            );
+            ::vespera::__validation::field(
+                __garde_report,
+                __garde_path,
+                "first_name",
+                ::vespera::__validation::garde::rules::pattern::apply(
+                    &self.first_name,
+                    (&__VESPERA_PATTERN,),
+                ),
+            );
+        }
+        if let ::std::option::Option::Some(__garde_value) = &self.r#type {
+            {
+                static __VESPERA_PATTERN: ::vespera::__validation::Pattern = ::vespera::__validation::Pattern::new(
+                    "^[0-9]+$",
+                );
+                ::vespera::__validation::field(
+                    __garde_report,
+                    __garde_path,
+                    "type",
+                    ::vespera::__validation::garde::rules::pattern::apply(
+                        __garde_value,
+                        (&__VESPERA_PATTERN,),
+                    ),
+                );
+            }
+        }
+    }
+}

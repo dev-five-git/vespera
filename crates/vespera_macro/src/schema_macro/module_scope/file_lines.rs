@@ -117,6 +117,11 @@ pub(super) fn file_lines(file: &Path) -> Option<std::sync::Arc<FileLines>> {
     file_cache::facet(file)
 }
 
+/// The index of the module `file` holds; `None` when it cannot be read or parsed.
+pub fn file_index(file: &Path) -> Option<std::sync::Arc<ModuleIndex>> {
+    Some(std::sync::Arc::clone(&file_lines(file)?.top))
+}
+
 /// The inline `mod` chain whose braces enclose `line` of `file` — where a
 /// macro invoked on that line resolves its names (empty at the file's top
 /// level, for line `0` or an unreadable file).

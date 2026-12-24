@@ -99,9 +99,7 @@ fn collector_of(content: Option<&String>) -> UseCollector {
         file_cache::with_fallback_parse(text.strip_prefix('\u{feff}').unwrap_or(text), |file| {
             collector.visit_file(file);
             // The same parse indexes the file's enum / struct declarations (`serde_repr`).
-            collector.declarations = Some(Rc::new(
-                crate::schema_impl::serde_repr::declarations_of(file),
-            ));
+            collector.declarations = crate::schema_impl::serde_repr::declarations_of(file);
         });
     }
     collector

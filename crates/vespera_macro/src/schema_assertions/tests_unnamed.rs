@@ -10,13 +10,13 @@ use crate::schema_assertions::with_test_call_site_aliases;
 /// The number of refusals of the fields of `src` that name the inherited `Map`.
 fn refusals(src: &str) -> usize {
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
-    let inherited = inherited_names_of(&[("Map", "std::collections::BTreeMap")]);
-    let generics = HashSet::new();
-    let mut blocks = Vec::new();
-    for field in other_documented_fields(&input.data) {
-        push_undocumented_inherited_error(field, &generics, &inherited, &mut blocks);
-    }
-    blocks.len()
+    let mut facts = ScopeFacts::default();
+    facts.inherited = inherited_names_of(&[("Map", "std::collections::BTreeMap")]);
+    let checked = Checked::read(&input).unwrap();
+    let emitted = emit_field_assertions(&input, &checked, &facts).to_string();
+    // Its one item is the refusal: no leaf of these fields is asserted.
+    assert!(!emitted.contains("__vespera_assert_schema"), "{emitted}");
+    emitted.matches("compile_error").count()
 }
 
 #[rstest::rstest]

@@ -4,27 +4,8 @@
 //! assertion, and a `cfg` twin alias pair applies the alias target. The plain-module
 //! cases (no blocks) pin what the pre-round-104 lookup decided.
 
-use std::cell::LazyCell;
-
-use syn::visit::Visit;
-
-use super::{
-    BareImports, BareNames, DeriveSite, UseCollector, bare_names_at, is_serde_json_map_leaf,
-};
-
-fn collect(src: &str) -> UseCollector {
-    let file = syn::parse_str::<syn::File>(src).expect("the source parses");
-    let mut collector = UseCollector::default();
-    collector.visit_file(&file);
-    collector
-}
-
-/// The scope chain of the derive `Page` of `src`, outermost first.
-fn page_scopes(collector: &UseCollector) -> Vec<Vec<String>> {
-    collector
-        .scopes_of(&DeriveSite::named("Page"))
-        .expect("the derive is declared")
-}
+use super::test_support::{bare_names_at, collect, page_scopes};
+use super::{DeriveSite, is_serde_json_map_leaf};
 
 /// The root module's scope, the one a derive in a plain module sits in.
 fn root() -> Vec<Vec<String>> {
@@ -34,9 +15,7 @@ fn root() -> Vec<Vec<String>> {
 /// The full path a bare `JsonValue` of the derive `Page` of `src` stands for.
 fn json_value_target_of_page(src: &str) -> Option<String> {
     let collector = collect(src);
-    collector
-        .bare_json_value_target(&page_scopes(&collector))
-        .map(|path| quote::quote!(#path).to_string().replace(' ', ""))
+    collector.bare_json_value_target(&page_scopes(&collector))
 }
 
 #[rstest::rstest]
@@ -131,14 +110,9 @@ fn an_undecided_bare_map_of_a_block_is_asserted_from_the_file() {
         "mod api { use serde_json::Map; pub fn f() { use crate::models::*; #[derive(Schema)] pub struct Page { pub m: Map } } }\n",
     )
     .unwrap();
-    let site = DeriveSite::named("Page");
-    let bare: BareImports =
-        LazyCell::new(
-            Box::new(move || bare_names_at(Some(file.as_path()), Some(&site)))
-                as Box<dyn FnOnce() -> BareNames>,
-        );
+    let bare = bare_names_at(Some(&file), Some(&DeriveSite::named("Page")));
     let map: syn::Type = syn::parse_quote!(Map);
-    assert!(!is_serde_json_map_leaf(&map, &bare));
+    assert!(!is_serde_json_map_leaf(&map, bare));
 }
 
 /// R105-2: a bare `JsonValue` a nearer crate glob leaves undecided is not exempt.
@@ -250,8 +224,6 @@ fn a_plain_module_json_value_decision_matches_the_pre_round_104_lookup(
         imports,
         "{src}"
     );
-    let resolved = collector
-        .bare_json_value_target(&scopes)
-        .map(|path| quote::quote!(#path).to_string().replace(' ', ""));
+    let resolved = collector.bare_json_value_target(&scopes);
     assert_eq!(resolved.as_deref(), target, "{src}");
 }

@@ -5,7 +5,7 @@
 //! ["std"]`: without vespera's own `regex` dependency (Unicode tables on), a
 //! user app whose only dependency is `vespera` would get a runtime `regex`
 //! with no `unicode-*` feature, and `\w`, `\d`, `\s`, `\b`, `(?i)` or `\p{..}`
-//! would fail to compile inside the emitted `LazyLock` on the first validation
+//! would fail to compile inside the emitted static on the first validation
 //! (once a panic that poisoned the lock; now every value of the field is
 //! rejected, see `oversized_pattern_rejects_without_panicking`). Nothing else in this package's
 //! target-side dependency graph turns those features on, so this file fails

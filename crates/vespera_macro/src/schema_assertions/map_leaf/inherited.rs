@@ -4,9 +4,7 @@
 //! of them is a compile error rather than a schema that silently differs from the
 //! one the module means (sidecar of `map_leaf`; R100 owner decision, rule 2).
 
-use std::cell::{LazyCell, RefCell};
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashSet;
 
 use syn::Type;
 use syn::ext::IdentExt;
@@ -17,9 +15,7 @@ use super::scoped::{
     renamed_names, sea_orm_glob, serde_json_glob,
 };
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
-use super::{
-    Binding, Declared, DeriveSite, GLOB_NAME, GatedName, UseCollector, memoized_collector,
-};
+use super::{Binding, Declared, GLOB_NAME, GatedName, UseCollector};
 
 /// One binding or item of a name a `#[cfg]` pair is read from (see
 /// [`UseCollector::undecided_pair`]).
@@ -35,7 +31,6 @@ struct Member {
 }
 
 /// One name an ancestor module binds that a glob would bring into the derive's module.
-#[derive(Clone)]
 pub(in crate::schema_assertions) struct InheritedName {
     /// The name the field type spells (the alias, or the bare `Map` / `JsonValue`).
     pub(super) name: String,
@@ -58,27 +53,6 @@ pub(in crate::schema_assertions) struct InheritedName {
     pub(super) decider: bool,
 }
 
-/// The lazy [`InheritedName`]s of the derive of `site` (read on first use, like
-/// [`super::BareImports`]).
-pub(in crate::schema_assertions) type InheritedNames =
-    LazyCell<Vec<InheritedName>, Box<dyn FnOnce() -> Vec<InheritedName>>>;
-
-/// The lazy [`InheritedNames`] of the derive `site`: none when the file does not
-/// place the derive in exactly one module.
-pub(in crate::schema_assertions) fn inherited_names(site: DeriveSite) -> InheritedNames {
-    LazyCell::new(Box::new(move || call_site_inherited(&site)))
-}
-
-fn call_site_inherited(site: &DeriveSite) -> Vec<InheritedName> {
-    let file = crate::schema_macro::crate_layout::call_site_file();
-    let collector = memoized_collector(file.as_deref());
-    let scopes = collector.scopes_of(site).unwrap_or_default();
-    collector
-        .memo
-        .inherited(&scopes, || scopes_inherited(&collector, &scopes))
-        .to_vec()
-}
-
 /// The [`InheritedName`]s of a derive declared in `scopes` of the file `collector` read.
 pub(super) fn scopes_inherited(
     collector: &UseCollector,
@@ -92,53 +66,6 @@ pub(super) fn scopes_inherited(
             .chain(collector.undecided_glob_names(scopes))
             .collect()
     })
-}
-
-/// The answers a file's [`UseCollector`] gives for one set of derive scopes, kept with
-/// the collector (so for as long as the file is unchanged, see `memoized_collector`).
-/// Each derive of a file asked again, and each answer walks every binding and item of
-/// the file: a file of `n` derives was walked `n` times (three times per derive).
-#[derive(Default)]
-pub(super) struct ScopeMemo {
-    inherited: PerScopes<Rc<[InheritedName]>>,
-    unrewritten: PerScopes<Rc<HashSet<String>>>,
-}
-
-/// One answer per derive scope chain.
-type PerScopes<T> = RefCell<HashMap<Vec<Vec<String>>, T>>;
-
-impl ScopeMemo {
-    /// The inherited names of `scopes` (`compute` on the first ask).
-    pub(super) fn inherited(
-        &self,
-        scopes: &[Vec<String>],
-        compute: impl FnOnce() -> Vec<InheritedName>,
-    ) -> Rc<[InheritedName]> {
-        if let Some(found) = self.inherited.borrow().get(scopes) {
-            return Rc::clone(found);
-        }
-        let found: Rc<[InheritedName]> = compute().into();
-        self.inherited
-            .borrow_mut()
-            .insert(scopes.to_vec(), Rc::clone(&found));
-        found
-    }
-
-    /// The names `scopes` leave unrewritten (`compute` on the first ask).
-    pub(super) fn unrewritten(
-        &self,
-        scopes: &[Vec<String>],
-        compute: impl FnOnce() -> HashSet<String>,
-    ) -> Rc<HashSet<String>> {
-        if let Some(found) = self.unrewritten.borrow().get(scopes) {
-            return Rc::clone(found);
-        }
-        let found = Rc::new(compute());
-        self.unrewritten
-            .borrow_mut()
-            .insert(scopes.to_vec(), Rc::clone(&found));
-        found
-    }
 }
 
 impl UseCollector {
@@ -714,25 +641,6 @@ fn binding_target(path: &[String], binding: &Binding) -> String {
         .chain(std::iter::once(original))
         .collect::<Vec<_>>()
         .join("::")
-}
-
-/// The lazy [`InheritedNames`] holding one `(name, target)` pair per entry: the
-/// unit-test seam, since a unit test's call site declares no file to read.
-#[cfg(test)]
-pub(in crate::schema_assertions) fn inherited_names_of(names: &[(&str, &str)]) -> InheritedNames {
-    let names: Vec<InheritedName> = names
-        .iter()
-        .map(|(name, target)| InheritedName {
-            name: (*name).to_owned(),
-            module: Vec::new(),
-            import: format!("{target} as {name}"),
-            target: (*target).to_owned(),
-            gated: false,
-            pair: false,
-            decider: false,
-        })
-        .collect();
-    LazyCell::new(Box::new(move || names))
 }
 
 /// The compile errors for the inherited names that a type `ty` roots, outside

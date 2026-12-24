@@ -33,6 +33,7 @@ mod scope;
 mod walker;
 
 use resolve::{Check, Resolver};
+use rule_fns::reroot_marker;
 use walker::{Walker, import_around};
 
 pub use locals::{GardeSource, RuleScope};
@@ -294,12 +295,8 @@ fn reroot_rule(rule: Rule, names: &mut Resolver) -> Rule {
         }
         Rule::List(name, args) => {
             let rerooted = match name.to_string().as_str() {
-                "custom" | "pattern" | "contains" | "prefix" | "suffix" => {
-                    syn::parse2::<syn::Expr>(args.clone()).ok().map(|mut expr| {
-                        reroot_expr(&mut expr, names);
-                        expr.into_token_stream()
-                    })
-                }
+                "custom" => reroot_marker(&args, names).or_else(|| reroot_argument(&args, names)),
+                "pattern" | "contains" | "prefix" | "suffix" => reroot_argument(&args, names),
                 // `adapt(path)` names a module (or item) of the source module,
                 // a path like `custom`'s function (R27-SM2-L2).
                 "adapt" => syn::parse2::<syn::Path>(args.clone()).ok().map(|mut path| {
@@ -323,6 +320,13 @@ fn reroot_rule(rule: Rule, names: &mut Resolver) -> Rule {
         }
         Rule::Bare(name) => Rule::Bare(name),
     }
+}
+
+/// The expression `args` of a rule re-rooted (`None` when it is none).
+fn reroot_argument(args: &TokenStream, names: &mut Resolver) -> Option<TokenStream> {
+    let mut expr = syn::parse2::<syn::Expr>(args.clone()).ok()?;
+    reroot_expr(&mut expr, names);
+    Some(expr.into_token_stream())
 }
 
 /// `Ctx` or `Ctx as name`.

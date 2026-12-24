@@ -3,26 +3,13 @@ use syn::parse_quote;
 
 #[allow(clippy::needless_pass_by_value)] // test helper takes owned input by convention
 fn emit_to_string(input: DeriveInput) -> String {
-    let constraints = constraints_for(&input);
-    emit_garde_validate(&input, &constraints).to_string()
+    emit(&input).to_string()
 }
 
-/// Recompute the per-field `SchemaConstraints` slice the way
-/// `process_derive_schema` does in production code, so the tests can
-/// drive `emit_garde_validate` (which now takes the slice as a
-/// parameter) without re-stating the parse pass at every call site.
-fn constraints_for(input: &DeriveInput) -> Vec<SchemaConstraints> {
-    use crate::parser::schema::schema_attrs::try_extract_schema_constraints;
-    if let Data::Struct(d) = &input.data
-        && let Fields::Named(f) = &d.fields
-    {
-        return f
-            .named
-            .iter()
-            .map(|fld| try_extract_schema_constraints(&fld.attrs).expect("test attributes parse"))
-            .collect();
-    }
-    Vec::new()
+/// What the derive of `input` emits.
+pub(super) fn emit(input: &DeriveInput) -> TokenStream {
+    let checked = Checked::read(input).expect("test attributes parse");
+    emit_garde_validate(input, &checked)
 }
 
 #[test]
@@ -81,7 +68,7 @@ fn invalid_pattern_emits_compile_error_not_a_runtime_failure() {
         "invalid pattern should emit compile_error, got: {out}"
     );
     assert!(
-        !out.contains("LazyLock"),
+        !out.contains("static"),
         "invalid pattern must not emit a runtime regex validator: {out}"
     );
 }
@@ -96,23 +83,11 @@ fn valid_pattern_emits_regex_validator() {
     };
     let out = emit_to_string(s);
     assert!(
-        out.contains("LazyLock"),
+        out.contains("static __VESPERA_PATTERN"),
         "valid pattern should emit a regex validator: {out}"
     );
     assert!(out.contains("pattern :: apply"));
     assert!(!out.contains("compile_error"));
-}
-
-#[test]
-fn pattern_field_with_underscore_uses_sanitized_static_ident() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            #[schema(pattern = "^[a-z]+$")]
-            pub first_name: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("static __VESPERA_PATTERN_FIRST_NAME"));
 }
 
 #[test]
@@ -138,29 +113,26 @@ fn range_emit_on_float_field_keeps_decimal_point() {
     };
     let out = emit_to_string(s);
     assert!(out.contains("range :: apply"));
-    assert!(out.contains("as f64"));
+    assert!(!out.contains("as f64"), "{out}");
     // A float bound keeps its decimal point: a bare `0` or `99` would
     // compare against a different (integer-valued) bound.
     assert!(out.contains("0.01f64"), "{out}");
     assert!(out.contains("99.99f64"), "{out}");
 }
 
+/// Each pattern has a static of its own in a block of its own, whatever its field is
+/// called: the rule beside it reads it.
 #[test]
-fn pattern_emits_static_lazy_lock_regex() {
+fn every_pattern_has_a_static_in_its_own_block() {
     let s: DeriveInput = parse_quote! {
         struct User {
             #[schema(pattern = "^[a-z]+$")]
-            pub username: String,
+            pub first_name: String,
+            #[schema(pattern = "^[0-9]+$")]
+            pub r#type: Option<String>,
         }
     };
-    let out = emit_to_string(s);
-    assert!(out.contains("static __VESPERA_PATTERN_USERNAME"));
-    assert!(out.contains("LazyLock"));
-    assert!(
-        out.contains("__validation :: compile_pattern (\"^[a-z]+$\")"),
-        "{out}"
-    );
-    assert!(out.contains("pattern :: apply"));
+    insta::assert_snapshot!("garde_pattern_statics", emit_pretty(&s));
 }
 
 #[test]
@@ -604,9 +576,7 @@ fn option_with_lifetime_only_arg_falls_through_find_map() {
 
 /// Pretty-print the emitted impl (or `compile_error!`s) for a snapshot.
 fn emit_pretty(input: &DeriveInput) -> String {
-    let constraints = constraints_for(input);
-    let tokens = emit_garde_validate(input, &constraints);
-    let file: syn::File = syn::parse2(tokens).expect("emitted tokens parse as items");
+    let file: syn::File = syn::parse2(emit(input)).expect("emitted tokens parse as items");
     prettyplease::unparse(&file)
 }
 

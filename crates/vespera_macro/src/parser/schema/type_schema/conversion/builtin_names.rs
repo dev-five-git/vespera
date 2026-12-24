@@ -14,7 +14,7 @@
 ///    specific schema arm (covered by the `matches!` arms at the bottom of
 ///    the match) or falls through to the unknown-fallback (the any-value
 ///    schema `{}`).
-/// 2. `#[derive(Schema)]` codegen in `schema_impl::process_derive_schema` —
+/// 2. `#[derive(Schema)]` codegen in `schema_impl::derive_schema` —
 ///    to decide whether a field's leaf type needs a compile-time
 ///    `T: ::vespera::Schema` assertion (only NON-builtin leaves do).
 ///

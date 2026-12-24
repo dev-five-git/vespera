@@ -2,7 +2,8 @@
 
 use std::rc::Rc;
 
-use super::{COLLECTOR_MEMO, COLLECTOR_MEMO_FILES, memoized_collector};
+use super::collector_memo::{COLLECTOR_MEMO, COLLECTOR_MEMO_FILES};
+use super::memoized_collector;
 use crate::schema_macro::file_cache::bump_epoch;
 use crate::trust::test_support::backdate;
 
@@ -52,7 +53,7 @@ fn keeps_the_last_few_files() {
         "evicted"
     );
     // No file: no bindings, nothing kept for it.
-    assert!(memoized_collector(None).declarations.is_none());
+    assert!(memoized_collector(None).declarations.is_empty());
 }
 
 /// A file written inside the racy window of its read (saved a moment before
@@ -87,11 +88,11 @@ fn a_racy_file_is_parsed_once_per_content() {
     // A file that cannot be read has no bindings, and that answer is kept.
     let gone = temp.path().join("gone.rs");
     let none = memoized_collector(Some(&gone));
-    assert!(none.declarations.is_none());
+    assert!(none.declarations.is_empty());
     assert!(Rc::ptr_eq(&none, &memoized_collector(Some(&gone))));
     std::fs::write(&gone, "pub struct Now;").unwrap();
     bump_epoch();
-    assert!(memoized_collector(Some(&gone)).declarations.is_some());
+    assert_eq!(memoized_collector(Some(&gone)).declarations.len(), 1);
 }
 
 /// The call-site aliases are built once per macro invocation and file.
