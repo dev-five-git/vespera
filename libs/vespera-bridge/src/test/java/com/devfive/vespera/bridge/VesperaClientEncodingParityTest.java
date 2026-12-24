@@ -146,6 +146,31 @@ class VesperaClientEncodingParityTest {
         assertSame(unchanged, VesperaClient.percentEncode(unchanged));
     }
 
+    /**
+     * What the other side decodes is what the caller passed: by
+     * {@code java.net.URI}, and by the form decoding behind axum's
+     * {@code Query} (a {@code +} is a space there, so a plus must be escaped).
+     */
+    @Test
+    void encodedQueriesAndPathSegmentsDecodeBackToTheirText() throws Exception {
+        VesperaClient client = new VesperaClient(new Recording(), null);
+        for (String s : corpus()) {
+            // An unpaired surrogate has no UTF-8 form: it is sent as U+FFFD.
+            String sent = new String(VesperaClient.utf8(s), StandardCharsets.UTF_8);
+            String query = client.get("/x").query("k" + s, s).query("n", 7).queryString();
+            assertEquals("k" + sent + "=" + sent + "&n=7", new java.net.URI("http://h/x?" + query).getQuery(),
+                    () -> "input " + escape(s));
+            String[] pairs = query.split("&");
+            assertEquals(2, pairs.length, () -> "input " + escape(s));
+            int equals = pairs[0].indexOf('=');
+            assertEquals("k" + sent, java.net.URLDecoder.decode(pairs[0].substring(0, equals), StandardCharsets.UTF_8));
+            assertEquals(sent, java.net.URLDecoder.decode(pairs[0].substring(equals + 1), StandardCharsets.UTF_8));
+            java.net.URI target = new java.net.URI("http://h/a/" + VesperaClient.encodePathSegment(s) + "/z");
+            assertEquals("/a/" + sent + "/z", target.getPath(), () -> "input " + escape(s));
+            assertEquals(4, target.getRawPath().split("/", -1).length, "one segment");
+        }
+    }
+
     // ── C3: text bodies straight into the wire ──────────────────────────
 
     @Test
