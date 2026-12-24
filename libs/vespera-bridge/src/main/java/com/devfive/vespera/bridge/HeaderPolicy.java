@@ -392,6 +392,9 @@ final class HeaderPolicy {
         // lower-cased names are detected, then emitted from the array.
         String[] pairs = scratch;
         int count = 0;
+        // One bit per recorded name (nameBit): a name whose bit is not set yet
+        // was never recorded, so most names skip the scan below.
+        long seenBits = 0;
         Object connectionTokens = null;
         boolean connectionRead = false;
         Set<String> overflowSeen = null;
@@ -409,13 +412,15 @@ final class HeaderPolicy {
                     continue;
                 }
                 if (count < DUPLICATE_SCAN_LIMIT) {
-                    for (int i = 1; i < 2 * count; i += 2) {
+                    long bit = nameBit(lowerName);
+                    for (int i = 1; (seenBits & bit) != 0 && i < 2 * count; i += 2) {
                         if (lowerName.equals(pairs[i])) {
                             forEachMergedRequestHeader(request, sink, pairs, count, name, names,
                                     connectionRead, connectionTokens);
                             return pairs;
                         }
                     }
+                    seenBits |= bit;
                 } else {
                     if (overflowSeen == null) {
                         overflowSeen = new HashSet<>(2 * count);
@@ -448,8 +453,23 @@ final class HeaderPolicy {
         }
     }
 
-    /** Up to this many forwarded names, duplicates are found by a linear scan (no set). */
-    static final int DUPLICATE_SCAN_LIMIT = 16;
+    /**
+     * Up to this many forwarded names, duplicates are found by a linear scan
+     * (no set). Above what a browser behind a proxy or two sends (20 to 30), and
+     * the scan runs only for names whose {@link #nameBit} is taken.
+     */
+    static final int DUPLICATE_SCAN_LIMIT = 64;
+
+    /**
+     * One of 64 bits for {@code lowerName}, from its length and its first and
+     * last characters: equal names share it, and it costs no pass over the name
+     * (its hash code would, on a container that builds the name per request).
+     */
+    private static long nameBit(String lowerName) {
+        int length = lowerName.length();
+        return length == 0 ? 1L
+                : 1L << ((length * 31 + lowerName.charAt(0)) * 31 + lowerName.charAt(length - 1));
+    }
 
     /**
      * The duplicate-name fallback of {@link #forEachRequestHeader}. It merges
@@ -615,23 +635,70 @@ final class HeaderPolicy {
     }
 
     /**
-     * Lowercase an HTTP header name while avoiding per-request lowercase
-     * allocations for common HTTP/1.1 canonical names. Header names are ASCII
-     * per RFC 9110 §5.1, so uncommon names fall back to a small ASCII copy only
-     * when they contain uppercase bytes.
+     * Lowercase an HTTP header name (ASCII per RFC 9110 §5.1) without
+     * allocating per request: a name that is lower-case already (HTTP/2, or
+     * Tomcat 10.1, which lower-cases names itself) is returned as it is,
+     * without looking it up; the common HTTP/1.1 spellings map to literals; any
+     * other spelling ({@code X-Amzn-Trace-Id}, {@code CF-Connecting-IP}) is
+     * lower-cased once and then remembered ({@link #learnedLowerHeaderName}).
      */
-    private static String canonicalLowerHeaderName(String name) {
-        String known = knownLowerHeaderName(name);
-        if (known != null) {
-            return known;
-        }
+    static String canonicalLowerHeaderName(String name) {
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             if (c >= 'A' && c <= 'Z') {
-                return toLowerCaseAscii(name, 0, name.length());
+                String known = knownLowerHeaderName(name);
+                return known != null ? known : learnedLowerHeaderName(name);
             }
         }
         return name;
+    }
+
+    /** Lower-cased spellings of uncommon header names; a power of two. */
+    private static final String[] LEARNED = new String[128];
+
+    /** Longest name {@link #LEARNED} keeps: bounds what clients can make it hold (names only, never values). */
+    static final int LEARNED_MAX_LENGTH = 64;
+
+    /**
+     * {@link #toLowerCaseAscii} of a whole name, remembered in a small fixed
+     * table: a name has two slots, and a third name on the same two replaces
+     * the second one, so a client sending made-up names can only bring back the
+     * copy per request. Read and written without synchronisation: a
+     * {@code String} is safe to publish that way, and every hit is compared
+     * with the name it is used for.
+     */
+    private static String learnedLowerHeaderName(String name) {
+        // Already computed (and kept in the string) by knownLowerHeaderName's switch.
+        int hash = name.hashCode();
+        int slot = (hash ^ (hash >>> 15)) & (LEARNED.length - 1);
+        String first = LEARNED[slot];
+        if (first != null && isLowerCaseOf(first, name)) {
+            return first;
+        }
+        String second = LEARNED[slot ^ 1];
+        if (second != null && isLowerCaseOf(second, name)) {
+            return second;
+        }
+        String lower = toLowerCaseAscii(name, 0, name.length());
+        if (lower.length() <= LEARNED_MAX_LENGTH) {
+            LEARNED[first == null ? slot : slot ^ 1] = lower;
+        }
+        return lower;
+    }
+
+    /** Whether {@code lower} is exactly {@code toLowerCaseAscii(name)}. */
+    private static boolean isLowerCaseOf(String lower, String name) {
+        int length = name.length();
+        if (lower.length() != length) {
+            return false;
+        }
+        for (int i = 0; i < length; i++) {
+            char c = name.charAt(i);
+            if (lower.charAt(i) != (c >= 'A' && c <= 'Z' ? (char) (c + ('a' - 'A')) : c)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
