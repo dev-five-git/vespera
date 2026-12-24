@@ -97,6 +97,9 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
      * Whether Reactor restores the thread-locals of this subscription around the
      * signal of a foreign thread, so that its operators have to carry the answer.
      * A Reactor that does not tell may: they carry it as well when it does not.
+     * They carry it only that far: the write is subscribed within their signal
+     * ({@link #subscribeHere}), not returned to them, because an operator drops a
+     * JVM-fatal Error that is thrown in it and nobody would answer.
      */
     private static boolean propagates() {
         return !TELLS || Hooks.isAutomaticContextPropagationEnabled();
@@ -445,7 +448,8 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
                     : Mono.fromFuture(result).publishOn(handler.completionScheduler);
             return completion.flatMap(completed -> {
                 answer = completed;
-                return ProxyExchange.withMdc(px.requestId, this);
+                run();
+                return Mono.never();
             });
         }
         if (result instanceof AsyncDispatch.ListeningFuture listening) {
@@ -557,9 +561,12 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
      * future is what Reactor does that for.
      */
     void writeFromStreamingThread(Supplier<Mono<Void>> response) {
-        write(propagates()
-                ? Mono.fromFuture(CompletableFuture.completedFuture(response)).flatMap(Supplier::get)
-                : Mono.defer(response));
+        Mono<Void> built = Mono.defer(response);
+        write(!propagates() ? built
+                : Mono.fromFuture(CompletableFuture.completedFuture(built)).flatMap(restored -> {
+                    subscribeHere(restored, this);
+                    return Mono.never();
+                }));
     }
 
     @Override

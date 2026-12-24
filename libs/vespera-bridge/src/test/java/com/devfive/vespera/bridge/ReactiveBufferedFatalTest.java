@@ -11,7 +11,10 @@ import ch.qos.logback.classic.spi.ThrowableProxy;
 import ch.qos.logback.core.read.ListAppender;
 import com.devfive.vespera.bridge.ReactiveNettyFixture.Connection;
 import com.devfive.vespera.bridge.ReactiveNettyFixture.Response;
+import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -21,15 +24,19 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.reactivestreams.Publisher;
 import org.slf4j.LoggerFactory;
-import org.springframework.core.io.buffer.DataBufferFactory;
+import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.http.server.reactive.ServerHttpResponseDecorator;
 import org.springframework.web.server.WebFilter;
+import reactor.core.publisher.Hooks;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 /**
- * A JVM-level {@link Error} on the buffered path (no memory for the wire request of a
+ * A JVM-level {@link Error} around the native call (no memory for the wire request of a
  * large upload, a {@code LinkageError} in an application's resolver, ...). Reactor rethrows
  * such an Error instead of signalling it, so nothing ended the exchange: the connection was
  * dropped without an answer or an event, and one raised after the native call completed left
@@ -63,8 +70,12 @@ class ReactiveBufferedFatalTest {
         }
 
         @Override
-        public void dispatchStreaming(byte[] wireRequest, Consumer<byte[]> headerConsumer, OutputStream body) {
-            throw new AssertionError("the buffered path only");
+        public void dispatchStreaming(byte[] wireRequest, Consumer<byte[]> header, OutputStream body)
+                throws IOException {
+            byte[] wire = answer.join();
+            int from = 4 + ByteBuffer.wrap(wire).getInt();
+            header.accept(Arrays.copyOf(wire, from));
+            body.write(wire, from, wire.length - from);
         }
     }
 
@@ -83,6 +94,7 @@ class ReactiveBufferedFatalTest {
 
     @AfterEach
     void close() {
+        Hooks.disableAutomaticContextPropagation();
         logger.detachAppender(logged);
         streaming.close();
     }
@@ -165,30 +177,37 @@ class ReactiveBufferedFatalTest {
         }
     }
 
-    /** The native future completes on another thread and the response write then dies: the client is not left waiting. */
-    @Test
-    void anErrorWritingAPendingResponseIsAnswered() throws Exception {
-        AtomicReference<Error> inBufferFactory = new AtomicReference<>();
+    /**
+     * Rust answers on another thread and the response write then dies: the client is not left waiting.
+     * With Reactor's automatic context propagation it dies inside an operator, which drops the Error.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anErrorWritingAPendingResponseIsAnswered(boolean propagated) throws Exception {
+        if (propagated) {
+            Hooks.enableAutomaticContextPropagation();
+        }
+        AtomicReference<Error> inWrite = new AtomicReference<>();
         WebFilter failing = (exchange, chain) -> chain.filter(exchange.mutate()
                 .response(new ServerHttpResponseDecorator(exchange.getResponse()) {
                     @Override
-                    public DataBufferFactory bufferFactory() {
-                        Error fatal = inBufferFactory.getAndSet(null);
+                    public Mono<Void> writeWith(Publisher<? extends DataBuffer> body) {
+                        Error fatal = inWrite.getAndSet(null);
                         if (fatal != null) {
                             throw fatal;
                         }
-                        return super.bufferFactory();
+                        return super.writeWith(body);
                     }
                 }).build());
         try (ReactiveNettyFixture server = new ReactiveNettyFixture(
                 handler(new ReactiveHeaderAppNameResolver("X-Vespera-App"), null),
                 ctx -> ctx.registerBean("failing", WebFilter.class, () -> failing));
                 Connection connection = server.connect()) {
-            for (String request : List.of(GET, POST)) {
+            for (String request : List.of(GET, POST, GET.replace("application/json", "*/*"))) {
                 CompletableFuture<byte[]> pending = new CompletableFuture<>();
                 transport.answer = pending;
                 OutOfMemoryError fatal = new OutOfMemoryError("injected: no memory for the response");
-                inBufferFactory.set(fatal);
+                inWrite.set(fatal);
                 connection.send(request);
                 TimeUnit.MILLISECONDS.sleep(100);
                 pending.completeAsync(() -> responseWire(200, "{\"set-cookie\":\"session=rust\"}", "late"));
