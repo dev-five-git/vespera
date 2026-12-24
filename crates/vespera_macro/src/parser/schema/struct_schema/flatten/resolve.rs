@@ -182,7 +182,8 @@ mod tests {
 
     use super::*;
     use crate::parser::schema::{
-        request_view::with_request_view, take_stopped, type_schema::one_level_deeper,
+        parse_type_to_schema_ref, request_view::with_request_view, take_stopped,
+        type_schema::one_level_deeper,
     };
 
     type Definitions = HashMap<String, String>;
@@ -312,6 +313,50 @@ mod tests {
         let (_, builds, stopped) = request("Top", &definitions(&source));
         assert!(stopped);
         assert!(builds < 3_000, "{builds}");
+    }
+
+    /// A `$ref` two members bring is a member of the merged object once.
+    #[test]
+    fn a_member_two_types_flatten_is_listed_once() {
+        let source = "#[serde(tag = \"type\")] enum Kind { A { a: u8 }, B { b: u8 } }
+            struct Left { #[serde(flatten)] kind: Kind, left: u8 }
+            struct Right { #[serde(flatten)] kind: Kind, right: u8 }
+            struct Both { #[serde(flatten)] left: Left, #[serde(flatten)] right: Right,
+                #[serde(flatten)] rest: HashMap<String, u8> }";
+        let json = convert("Both", &definitions(source));
+        assert!(
+            json.contains("\"left\":") && json.contains("\"right\":"),
+            "{json}"
+        );
+        assert_eq!(
+            json.matches("#/components/schemas/Kind").count(),
+            1,
+            "{json}"
+        );
+    }
+
+    /// A generic type that flattens itself twice, once with a longer argument (rustc
+    /// refuses to drop it, after the macro ran): each level brought the `$ref`s of
+    /// the one below twice, and whoever merged them looked into each. The macro was
+    /// still at it after 90 GB.
+    #[test]
+    fn a_type_that_flattens_itself_twice_is_read_once_per_level() {
+        let page = "#[schema(name = \"PageOf\")] struct Page<T> {
+            #[serde(flatten)] meta: Meta, #[serde(flatten)] wider: Page<HashMap<String, T>>,
+            #[serde(flatten)] own: Page, last: HashMap<String, Meta> }";
+        let mut definitions = definitions("struct Meta { total: u8 }");
+        for name in ["Page", "PageOf"] {
+            definitions.insert(name.to_string(), page.to_string());
+        }
+        let known: HashSet<&str> = definitions.keys().map(String::as_str).collect();
+        let before = BUILDS.get();
+        let ty = syn::parse_str("Page<u8>").unwrap();
+        let schema = parse_type_to_schema_ref(&ty, &known, &definitions);
+        let json = serde_json::to_string(&schema).unwrap();
+        assert!(json.contains("\"total\":"), "{json}");
+        let builds = BUILDS.get() - before;
+        assert!(builds < 1_000 && json.len() < 50_000, "{builds} {json}");
+        assert!(!take_stopped().is_empty(), "said to be cut: {json}");
     }
 
     /// What a bound leaves out is documented with that bound, not with the

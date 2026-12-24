@@ -15,8 +15,8 @@ pub(super) fn warning(stopped: &BTreeSet<String>) -> Option<String> {
     let (depth, resolutions) = crate::parser::schema::CONVERSION_LIMITS;
     Some(format!(
         "warning: vespera: schema generation stopped at {}: a type nested deeper than {depth} \
-         levels, or one whose `#[serde(flatten)]` members need more than {resolutions} \
-         definition resolutions, \
+         levels, a generic type that holds itself with ever longer arguments, or one whose \
+         `#[serde(flatten)]` members need more than {resolutions} definition resolutions, \
          is documented as any value (`{{}}`). The OpenAPI document is incomplete for it; \
          shorten the nesting or the flatten chain.",
         names.join(", ")

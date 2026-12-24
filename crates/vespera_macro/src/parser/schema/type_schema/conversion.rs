@@ -757,6 +757,11 @@ fn parse_type_impl(
                             {
                                 name.push_str(".Input");
                             }
+                            if super::generic_instances::grows_on(&name) {
+                                note_limited_answer();
+                                let stopped = stopped_schema(quote::quote!(#ty), Bound::Growth);
+                                return SchemaRef::Inline(Box::new(stopped));
+                            }
                             let arg_idents = super::generic_instances::argument_identifiers(
                                 &concrete_types,
                                 &const_exprs,

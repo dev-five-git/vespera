@@ -20,6 +20,8 @@ use std::fmt;
 
 use vespera_core::schema::Schema;
 
+use crate::parser::schema::type_schema::generic_instances::MAX_GROWING_INSTANCES;
+
 /// Maximum recursion depth for type-to-schema conversion.
 /// Prevents stack overflow from deeply nested or circular type references.
 pub const MAX_SCHEMA_RECURSION_DEPTH: usize = 32;
@@ -45,6 +47,8 @@ pub enum Bound {
     Depth,
     /// So many definitions resolved for flattened members and tagged payloads.
     Resolutions(usize),
+    /// [`MAX_GROWING_INSTANCES`].
+    Growth,
 }
 
 impl fmt::Display for Bound {
@@ -52,6 +56,7 @@ impl fmt::Display for Bound {
         match self {
             Self::Depth => write!(f, "recursion depth limit ({MAX_SCHEMA_RECURSION_DEPTH})"),
             Self::Resolutions(limit) => write!(f, "flatten resolution limit ({limit})"),
+            Self::Growth => write!(f, "nested instance limit ({MAX_GROWING_INSTANCES})"),
         }
     }
 }

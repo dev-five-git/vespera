@@ -17,8 +17,11 @@
 //! a name). Non-recursive generics stay inline.
 //!
 //! Polymorphic recursion (`struct Nested<T> { a: Vec<Nested<Vec<T>>>, .. }`)
-//! never repeats an instance, so it cannot be cut by the `$ref` above. Its
-//! expansion would fan out with every level, so the instances built for one
+//! never repeats an instance, so it cannot be cut by the `$ref` above. It is cut
+//! where its arguments have grown [`MAX_GROWING_INSTANCES`] times ([`grows_on`]).
+//! rustc drops no value of such a type (E0320), but the macro runs before it says
+//! so, and 4096 instances of up to 32 levels took 40 seconds. A type nesting others
+//! may still fan out with every level: the instances built for one
 //! OUTERMOST generic instance are capped at [`MAX_INSTANCES_PER_ROOT`]: the
 //! counter resets whenever an instance is entered while none is being inlined
 //! (typically each field's type), so the total grows linearly with the number
@@ -98,6 +101,51 @@ enum Reached {
 /// How many generic instances one top-level instance may build inline before
 /// a polymorphically recursive expansion is cut (see the module docs).
 const MAX_INSTANCES_PER_ROOT: usize = 4096;
+
+/// How many instances of one generic type are built inside each other while their
+/// arguments grow: each names all that the one around it names, and more.
+pub const MAX_GROWING_INSTANCES: usize = 6;
+
+/// Whether `name` would be one instance too many of a type whose arguments grow
+/// with each level: `Nested<Vec<Vec<T>>>` in `Nested<Vec<T>>` in `Nested<T>` ..
+pub fn grows_on(name: &str) -> bool {
+    IN_PROGRESS.with_borrow(|stack| {
+        if stack.len() < MAX_GROWING_INSTANCES {
+            return false;
+        }
+        // No name has a `_` of its own: the type's is the first word.
+        let of_type = |open: &&str| open.split('_').next() == name.split('_').next();
+        let around = stack.iter().rev().map(|(open, _)| open.as_str());
+        let grown = around.filter(of_type).map(sorted_words);
+        let grown = grown.scan(sorted_words(name), |inner, outer| {
+            let grows = outer.len() < inner.len() && holds(inner, &outer);
+            *inner = outer;
+            grows.then_some(())
+        });
+        grown.count() >= MAX_GROWING_INSTANCES
+    })
+}
+
+/// The words of an instance's name, sorted, a type's without its argument count
+/// (`Vec.g1`), which is written only where another argument follows.
+fn sorted_words(name: &str) -> Vec<&str> {
+    let uncounted = |word: &'_ str| {
+        let digits = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        digits.strip_suffix(".g").map_or(word.len(), str::len)
+    };
+    let mut words: Vec<&str> = name
+        .split('_')
+        .map(|word| &word[..uncounted(word)])
+        .collect();
+    words.sort_unstable();
+    words
+}
+
+/// Whether the sorted `words` hold each of the sorted `fewer`, as often.
+fn holds(words: &[&str], fewer: &[&str]) -> bool {
+    let mut words = words.iter();
+    fewer.iter().all(|word| words.any(|other| other == word))
+}
 
 /// The component name of `base<args..>`. A path argument that `component`
 /// resolves to a component name of its own (`a::Foo` / `b::Foo` renamed apart)

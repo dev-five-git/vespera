@@ -119,11 +119,28 @@ pub(super) struct ObjectParts {
     pub any_values: bool,
     /// `allOf` members constraining listed keys only (alias groups).
     pub constraints: Vec<SchemaRef>,
-    /// Members whose keys are unknown (flattened enums, unresolved types).
+    /// Members whose keys are unknown (flattened enums, unresolved types),
+    /// each `$ref` once ([`Self::push_opaque`]).
     pub opaque: Vec<SchemaRef>,
     /// The source object was closed (`additionalProperties: false`), so its
     /// `$ref` cannot be composed with other keys.
     pub closed: bool,
+}
+
+impl ObjectParts {
+    /// Adds a member whose keys are unknown. Two members may bring one `$ref`
+    /// (both flatten the same type), which says no more the second time, and
+    /// whoever merges this object looks into each: a type that flattens two
+    /// members of its own kind had twice as many of them with every level.
+    fn push_opaque(&mut self, member: SchemaRef) {
+        let known = |known: &SchemaRef| match (known, &member) {
+            (SchemaRef::Ref(known), SchemaRef::Ref(new)) => known.ref_path == new.ref_path,
+            _ => false,
+        };
+        if !self.opaque.iter().any(known) {
+            self.opaque.push(member);
+        }
+    }
 }
 
 /// One `#[serde(flatten)]` field. `leaves`: serde leaves its keys in the
@@ -644,7 +661,7 @@ fn decompose(
                     Some(member_parts) => {
                         merge(&mut parts, member_parts, false, &BTreeSet::new());
                     }
-                    None => parts.opaque.push(member.clone()),
+                    None => parts.push_opaque(member.clone()),
                 }
             }
             Some(parts)
@@ -755,7 +772,9 @@ fn merge(
             }
         }
         target.constraints.extend(parts.constraints);
-        target.opaque.extend(parts.opaque);
+        for member in parts.opaque {
+            target.push_opaque(member);
+        }
     }
     target.closed |= parts.closed;
     target.any_values |= parts.any_values;
@@ -860,7 +879,7 @@ pub(super) fn assemble(
                 reference: Some(reference),
                 optional: false,
                 ..
-            } if !merge_all && !shares_taken => own.opaque.push(reference),
+            } if !merge_all && !shares_taken => own.push_opaque(reference),
             FlatPart::Known {
                 mut parts,
                 optional,
