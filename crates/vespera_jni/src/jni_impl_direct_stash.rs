@@ -72,7 +72,7 @@ use super::{
     DIRECT_UNREPRESENTABLE, block_on_shared_runtime, direct_complete_code, direct_overflow_code,
     run_address_symbol, undersized_out_code,
 };
-use crate::jni_impl::{guard_void_symbol, panic_wire};
+use crate::jni_impl::{caught_panic_wire, guard_void_symbol};
 use crate::raw_jni::LocalEnv;
 
 /// Bytes of the stash handle written into `out` on overflow.
@@ -717,8 +717,9 @@ fn dispatch_resumable_noting(input: &[u8], out: &mut [u8], stashed: &Cell<u64>) 
         .catch_unwind()
         .await;
         // A handler panic: the panic wire takes the overflow path too.
-        let written = dispatched
-            .unwrap_or_else(|_| vespera_inprocess::resumable_from_wire(out, panic_wire()));
+        let written = dispatched.unwrap_or_else(|payload| {
+            vespera_inprocess::resumable_from_wire(out, caught_panic_wire(payload))
+        });
         match written {
             ResumableDirectWrite::Complete(n) => direct_complete_code(n),
             ResumableDirectWrite::Overflow(pending) => stash_overflow_noting(out, pending, stashed),
@@ -782,7 +783,8 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_DirectStash_fetchAt0<'loc
                 discard_orphan(&Cell::new(token));
             }
         }
-        code = fetched.unwrap_or_else(|_| write_complete_wire(out, &panic_wire()));
+        code =
+            fetched.unwrap_or_else(|payload| write_complete_wire(out, &caught_panic_wire(payload)));
     });
     // A panic outside the fetch guard, or a panic wire that did not fit.
     if panicked || (fetch_panicked && code == DIRECT_UNREPRESENTABLE) {

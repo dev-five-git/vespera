@@ -47,14 +47,11 @@ static JNI_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 #[repr(transparent)]
 pub struct LoadingVm(*mut jni::sys::JavaVM);
 
-/// Mark that the library was loaded by `vm` (`jni_app!` / `jni_apps!` call
-/// this at the top of the generated `JNI_OnLoad`); also marks the host as
-/// loaded for `vespera::cron`
-/// ([`vespera_inprocess::runtime::mark_host_loaded`]), and hands the VM to the
-/// `jni` crate: `vespera::jni::JavaVM::singleton()` is what a handler that
-/// calls back into Java has.
-#[doc(hidden)]
-pub fn mark_jni_loaded(LoadingVm(vm): LoadingVm) {
+/// Mark that the library was loaded by `vm`; also marks the host as loaded for
+/// `vespera::cron` ([`vespera_inprocess::runtime::mark_host_loaded`]), and
+/// hands the VM to the `jni` crate: `vespera::jni::JavaVM::singleton()` is what
+/// a handler that calls back into Java has.
+fn mark_jni_loaded(LoadingVm(vm): LoadingVm) {
     if !vm.is_null() {
         // SAFETY: the process's `JavaVM`, as the JVM passed it.
         let _ = unsafe { jni::JavaVM::from_raw(vm) };
@@ -63,7 +60,22 @@ pub fn mark_jni_loaded(LoadingVm(vm): LoadingVm) {
     vespera_inprocess::runtime::mark_host_loaded();
 }
 
-/// Whether a JVM loaded this library (see [`mark_jni_loaded`]).
+/// Body of the `JNI_OnLoad` that `jni_app!` / `jni_apps!` generate:
+/// `register` runs the user's factories, and the load fails with `JNI_ERR`
+/// when it returns `false` or panics.
+#[doc(hidden)]
+pub fn on_load(vm: LoadingVm, register: impl FnOnce() -> bool) -> jint {
+    mark_jni_loaded(vm);
+    let mut registered = false;
+    guard_void_symbol(|| registered = register());
+    if registered {
+        jni::sys::JNI_VERSION_1_8
+    } else {
+        jni::sys::JNI_ERR
+    }
+}
+
+/// Whether a JVM loaded this library.
 pub fn jni_loaded() -> bool {
     JNI_LOADED.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -308,6 +320,13 @@ pub fn discard_panic_payload(payload: Box<dyn std::any::Any + Send>) {
 /// `"panicked":"true"` so the host can tell it from a handler `500`.
 pub fn panic_wire() -> Vec<u8> {
     vespera_inprocess::panic_error_wire("panic in Rust engine")
+}
+
+/// [`panic_wire`] for a panic whose `payload` a handler chose
+/// ([`discard_panic_payload`]).
+pub fn caught_panic_wire(payload: Box<dyn std::any::Any + Send>) -> Vec<u8> {
+    discard_panic_payload(payload);
+    panic_wire()
 }
 
 /// `bytes` as a `byte[]` for a landing pad, whatever exception is pending

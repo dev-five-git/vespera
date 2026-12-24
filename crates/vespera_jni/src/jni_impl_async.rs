@@ -16,7 +16,7 @@ use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jboolean, jlong};
 
 use super::{
-    RUNTIME_SHUT_DOWN_MSG, async_overloaded_wire, guard_void_symbol, panic_wire,
+    RUNTIME_SHUT_DOWN_MSG, async_overloaded_wire, caught_panic_wire, guard_void_symbol, panic_wire,
     read_request_byte_array, runtime, runtime_unavailable_wire, try_acquire_async_permit,
 };
 use crate::daemon_env::{GlobalRef, with_cached_daemon_raw_env};
@@ -280,27 +280,17 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                 std::panic::AssertUnwindSafe(vespera_inprocess::dispatch_from_bytes_async(input))
                     .catch_unwind(),
             );
-            runtime.handle().spawn(async move {
-                // The in-flight permit is released with the task on every
-                // path (including runtime shutdown and cancellation) and,
-                // on the normal path, just BEFORE the future is
-                // completed — so a caller that observes the completion
-                // also observes its slot as free.  The lease is held until
-                // the completion so `shutdown_runtime`'s drain waits for it.
-                let _lease = runtime;
-                let response = match dispatch.await {
-                    Some(Ok(response)) => response,
-                    Some(Err(_)) => panic_wire(),
+            let wire = |dispatched: Option<std::thread::Result<Vec<u8>>>| {
+                dispatched.map_or_else(
                     // Cancelled: the handler was dropped; the Java future
                     // is already done, so this completion is a no-op that
                     // only keeps the always-complete contract.
-                    None => vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG),
-                };
-                drop(permit);
-                if let Some(retry) = completion.complete(response) {
-                    retry.await;
-                }
-            });
+                    || vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG),
+                    |response| response.unwrap_or_else(caught_panic_wire),
+                )
+            };
+            let handle = runtime.handle();
+            handle.spawn(deliver(dispatch, wire, permit, runtime, completion));
             token = cancel_token;
             true
         }));
@@ -340,6 +330,37 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_cancel0<'lo
             super::discard_panic_payload(payload);
             false
         })
+}
+
+/// The task of one dispatch: once `dispatch` is done, complete the Java
+/// future with its `wire`.
+///
+/// The in-flight `permit` is released with the task on every path (including
+/// runtime shutdown and cancellation) and, on the normal path, just BEFORE the
+/// future is completed — so a caller that observes the completion also observes
+/// its slot as free.  The `lease` is held until the completion so
+/// `shutdown_runtime`'s drain waits for it.
+///
+/// Not an `async` block: that has room for `dispatch` twice, as the variable
+/// it captured and as the future it awaits.
+pub(super) fn deliver<D: Future>(
+    dispatch: D,
+    wire: impl FnOnce(D::Output) -> Vec<u8>,
+    permit: impl Sized,
+    lease: impl Sized,
+    completion: AsyncCompletion,
+) -> impl Future<Output = ()> {
+    dispatch.then(move |dispatched| {
+        let response = wire(dispatched);
+        drop(permit);
+        let retry = completion.complete(response);
+        async move {
+            if let Some(retry) = retry {
+                retry.await;
+            }
+            drop(lease);
+        }
+    })
 }
 
 /// Completes a `dispatchAsync` `CompletableFuture` exactly once — with the
@@ -433,8 +454,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        IN_SPAWN, SpawnScope, complete_with_fallback, completion_failed_wire,
-        leaves_completion_to_caller, panic_wire, unscheduled_wire,
+        AsyncCompletion, IN_SPAWN, SpawnScope, complete_with_fallback, completion_failed_wire,
+        deliver, leaves_completion_to_caller, panic_wire, unscheduled_wire,
     };
     use crate::streaming_closures::CompleteAttempt;
 
@@ -543,6 +564,15 @@ mod tests {
         let header = std::str::from_utf8(&wire[4..4 + len]).unwrap();
         assert!(header.contains(r#""status":500"#), "{header}");
         assert!(!header.contains(r#""panicked""#), "{header}");
+    }
+
+    /// Every spawned dispatch is one allocation of its task's size.
+    #[test]
+    fn a_task_stores_the_dispatch_future_once() {
+        let dispatch = std::future::ready([0_u8; 4096]);
+        let task = deliver(dispatch, |_| Vec::new(), (), (), AsyncCompletion(None));
+        let size = size_of_val(&task);
+        assert!(size < 4096 + 128, "{size} bytes");
     }
 
     /// Only a panic unwinding out of `Handle::spawn` leaves the completion to

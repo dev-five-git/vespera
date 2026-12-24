@@ -1,6 +1,7 @@
 //! The exported symbols against the strict fake JVM (`crate::fake_jvm`):
 //!
 //! * the exact JNI calls one dispatch of every mode makes;
+//! * a panicking handler answered by every mode, whatever the panic payload;
 //! * every fallible JNI call of every mode failing in turn, alone and with
 //!   the heap exhausted from there on: no call with an exception pending, no
 //!   leaked reference, no truncated `200`, a wire response or a Java
@@ -61,6 +62,25 @@ fn in_child(test: &str) -> bool {
     false
 }
 
+/// A panic payload that panics itself when it is dropped.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        // Not while unwinding: a double panic would abort the test.
+        assert!(std::thread::panicking(), "payload drop panics");
+    }
+}
+
+fn explode() -> &'static str {
+    std::panic::panic_any(Bomb)
+}
+
+/// A library whose app factory panics.
+mod failing_library {
+    crate::jni_app!(|| std::panic::panic_any(super::Bomb));
+}
+
 fn big_body() -> Vec<u8> {
     (0..=u8::MAX).cycle().take(100 * 1024).collect()
 }
@@ -80,6 +100,28 @@ fn router() -> vespera_inprocess::Router {
             get(|| async {
                 tokio::task::yield_now().await;
                 "later"
+            }),
+        )
+        .route("/panic", get(|| async { explode() }))
+        .route(
+            "/panic/later",
+            get(|| async {
+                tokio::task::yield_now().await;
+                explode()
+            }),
+        )
+        .route(
+            // The first frame is on its way when the next one panics.
+            "/panic/body",
+            get(|| async {
+                let frames = futures_util::stream::unfold(8 * 1024, |size| async move {
+                    if size == 0 {
+                        tokio::task::yield_now().await;
+                        explode();
+                    }
+                    Some((Ok::<_, std::convert::Infallible>(vec![0_u8; size]), 0))
+                });
+                axum::body::Body::from_stream(frames)
             }),
         )
         .route(
@@ -106,13 +148,19 @@ fn wire(method: &str, path: &str, headers: &str) -> Vec<u8> {
     wire
 }
 
-/// The status and body of a wire response.
-fn decode(wire: &[u8]) -> (u16, &[u8]) {
+/// The header JSON and the body of a wire response.
+fn split(wire: &[u8]) -> (&str, &[u8]) {
     let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
     let json = std::str::from_utf8(&wire[4..4 + len]).expect("a JSON header");
+    (json, &wire[4 + len..])
+}
+
+/// The status and body of a wire response.
+fn decode(wire: &[u8]) -> (u16, &[u8]) {
+    let (json, body) = split(wire);
     let at = json.find(r#""status":"#).expect("a status") + 9;
     let status = json[at..at + 3].parse().expect("a status code");
-    (status, &wire[4 + len..])
+    (status, body)
 }
 
 // ── the Java objects ────────────────────────────────────────────────────
@@ -338,6 +386,42 @@ fn direct(request: &[u8], capacity: usize) -> Outcome {
         let in_buf = jvm::local_direct(env, &mut input);
         let out_buf = jvm::local_direct(env, &mut out);
         native(env, ptr::null_mut(), in_buf, len, out_buf)
+    });
+    out.truncate(usize::try_from(written).unwrap_or(0));
+    Outcome {
+        wire: Some(out).filter(|wire| !wire.is_empty()),
+        thrown,
+        ..Outcome::default()
+    }
+}
+
+/// The address and length Java passes for a pooled direct buffer.
+fn region(buf: &mut [u8]) -> (jlong, jint) {
+    let address = buf.as_mut_ptr().expose_provenance();
+    (address.try_into().unwrap(), buf.len().try_into().unwrap())
+}
+
+/// `DirectStash.dispatchResumableAt0`, then `fetchAt0` for as long as the
+/// response asks for a larger buffer.  An overflow may leave the stash's
+/// sweeper on the runtime: no [`future`] after it.
+fn pooled(request: &[u8], capacity: usize) -> Outcome {
+    let dispatch = symbol!(super::direct_stash::Java_com_devfive_vespera_bridge_DirectStash_dispatchResumableAt0
+        as (jlong, jint, jlong, jint) -> jint);
+    let fetch = symbol!(super::direct_stash::Java_com_devfive_vespera_bridge_DirectStash_fetchAt0
+        as (jlong, jlong, jint) -> jint);
+    let mut input = request.to_vec();
+    let mut out = vec![0; capacity];
+    let (written, thrown) = jvm::native_call(|env| {
+        let (in_at, in_len) = region(&mut input);
+        let (at, len) = region(&mut out);
+        let mut written = dispatch(env, ptr::null_mut(), in_at, in_len, at, len);
+        let token = jlong::from_be_bytes(out[..8].try_into().unwrap());
+        while written < 0 && written != jint::MIN {
+            out.resize(usize::try_from(written.unsigned_abs()).unwrap(), 0);
+            let (at, len) = region(&mut out);
+            written = fetch(env, ptr::null_mut(), token, at, len);
+        }
+        written
     });
     out.truncate(usize::try_from(written).unwrap_or(0));
     Outcome {
@@ -575,14 +659,38 @@ fn every_mode_makes_exactly_these_jni_calls() {
     assert!(report == BUDGETS, "changed budgets:\n{report}");
 }
 
+/// The default mode of small requests, a fetched overflow included.
+#[test]
+fn a_pooled_direct_dispatch_makes_no_jni_call() {
+    if !in_child("a_pooled_direct_dispatch_makes_no_jni_call") {
+        return;
+    }
+    let requests = Requests::new();
+    for (request, body) in [
+        (&requests.ok, &b"ok"[..]),
+        (&requests.big, &requests.big_body),
+    ] {
+        let calls = jvm::calls_during(|| {
+            let outcome = pooled(request, 4096);
+            assert_eq!(
+                (outcome.status(), outcome.thrown.as_deref()),
+                (Some(200), None)
+            );
+            assert!(outcome.whole_body() == body);
+        });
+        assert_eq!(calls, "");
+    }
+}
+
 // ── every JNI failure ───────────────────────────────────────────────────
 
-/// Run `case` once per fallible JNI call it makes, with that call failing
-/// alone, with one allocation more, and with the heap exhausted (for a while
-/// when a worker answers: it waits for memory), and note what broke.
+/// Run `case` once per fallible JNI call it makes, with the heap exhausted
+/// from that call on (for a while when a worker answers: it waits for memory;
+/// first of all, before anything was resolved and cached), with that call
+/// failing alone, and with one allocation more, and note what broke.
 fn survive_every_fault(case: &Case<'_>, problems: &mut Vec<String>) {
     let by_worker = matches!(case.name, "async" | "poll-first pending");
-    for more in [0, 1, if by_worker { 6 } else { u32::MAX }] {
+    for more in [if by_worker { 6 } else { u32::MAX }, 0, 1] {
         for n in 0.. {
             jvm::fail_nth(n, more);
             let outcome = (case.dispatch)();
@@ -675,6 +783,55 @@ fn every_jni_failure_is_answered_through_the_by_name_fallbacks() {
         calls.contains("GetMethodID")
     };
     assert_eq!([lookups(), lookups()], [true, false]);
+}
+
+// ── panics ──────────────────────────────────────────────────────────────
+
+/// The panic `500`, or the abort of a response that is already on its way: also
+/// for a payload whose own `Drop` panics.
+#[test]
+fn every_mode_answers_a_handler_panic() {
+    if !in_child("every_mode_answers_a_handler_panic") {
+        return;
+    }
+    let mut wrong = String::new();
+    for path in ["/panic", "/panic/later", "/panic/body"] {
+        let request = wire("GET", path, "");
+        let stream = |header| streaming(&request, header, Sink::default());
+        let both_ways = |header| bidirectional(&request, header, &Source::of(1, 64));
+        for (mode, outcome) in [
+            ("sync", sync(&request)),
+            ("direct", direct(&request, 1 << 16)),
+            ("async", future(Some(&request), false)),
+            ("poll-first", future(Some(&request), true)),
+            ("streaming", stream(false)),
+            ("streaming header", stream(true)),
+            ("bidirectional", both_ways(false)),
+            ("bidirectional header", both_ways(true)),
+            ("direct pooled", pooled(&request, 4096)),
+        ] {
+            let streams = mode.starts_with("streaming") || mode.starts_with("bidirectional");
+            let aborted = streams && path == "/panic/body";
+            let header = outcome.wire.as_deref().map_or("", |wire| split(wire).0);
+            if outcome.thrown.as_deref() != aborted.then_some(ABORTED)
+                || header.contains(r#""panicked":"true""#) == aborted
+            {
+                let _ = writeln!(wrong, "{path} {mode}: {:?} {header}", outcome.thrown);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+    assert_eq!(jvm::take_violations(), Vec::<String>::new());
+}
+
+/// `System.loadLibrary` fails; nothing unwinds into the JVM.
+#[test]
+fn a_panicking_app_factory_fails_the_load() {
+    if !in_child("a_panicking_app_factory_fails_the_load") {
+        return;
+    }
+    let loaded = failing_library::JNI_OnLoad(super::LoadingVm(jvm::vm()), ptr::null_mut());
+    assert_eq!(loaded, jni::sys::JNI_ERR);
 }
 
 /// A handler that calls back into Java finds the JVM before the first

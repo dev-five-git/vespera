@@ -53,9 +53,9 @@ use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::jbyteArray;
 
-use super::async_dispatch::SpawnScope;
+use super::async_dispatch::{SpawnScope, deliver};
 use super::{
-    AsyncCompletion, async_overloaded_wire, guard_byte_array_symbol, panic_wire,
+    AsyncCompletion, async_overloaded_wire, caught_panic_wire, guard_byte_array_symbol,
     read_request_byte_array, runtime, runtime_unavailable_wire, try_acquire_async_permit,
     wire_byte_array,
 };
@@ -136,7 +136,7 @@ fn poll_first(
     };
     match first {
         Poll::Ready(Ok(wire)) => return PollFirst::Done(wire),
-        Poll::Ready(Err(_)) => return PollFirst::Done(panic_wire()),
+        Poll::Ready(Err(payload)) => return PollFirst::Done(caught_panic_wire(payload)),
         Poll::Pending => {}
     }
 
@@ -146,7 +146,7 @@ fn poll_first(
     let Some(future) = promoted else {
         // Cannot complete the Java future from a worker: finish here instead
         // (pinned, but correct) rather than failing the request.
-        let wire = runtime.block_on(dispatch).unwrap_or_else(|_| panic_wire());
+        let wire = runtime.block_on(dispatch).unwrap_or_else(caught_panic_wire);
         return PollFirst::Done(wire);
     };
     // Completes the future exactly once: with the response, or with a `503`
@@ -156,15 +156,7 @@ fn poll_first(
     let completion = AsyncCompletion(Some(future));
     let handle = runtime.handle();
     let _spawning = SpawnScope::enter();
-    handle.spawn(async move {
-        // Lease held until the completion so `shutdown_runtime` drains it;
-        // the permit is released just before, as in `dispatchAsync`.
-        let _lease = runtime;
-        let wire = dispatch.await.unwrap_or_else(|_| panic_wire());
-        drop(permit);
-        if let Some(retry) = completion.complete(wire) {
-            retry.await;
-        }
-    });
+    let wire = |response: std::thread::Result<Vec<u8>>| response.unwrap_or_else(caught_panic_wire);
+    handle.spawn(deliver(dispatch, wire, permit, runtime, completion));
     PollFirst::Spawned
 }

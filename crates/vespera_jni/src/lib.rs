@@ -56,16 +56,12 @@ macro_rules! jni_app {
         ) -> $crate::jni::sys::jint {
             // The user factory runs here (router construction); a panic
             // must never unwind across this `extern "system"` boundary
-            // into the JVM.  Catch it and fail library load with
-            // `JNI_ERR` instead of aborting the host process.
-            $crate::__mark_jni_loaded(vm);
-            let loaded = ::std::panic::catch_unwind(|| {
+            // into the JVM.  `__on_load` catches it and fails library load
+            // with `JNI_ERR` instead of aborting the host process.
+            $crate::__on_load(vm, || {
                 $crate::vespera_inprocess::register_app($factory);
-            });
-            match loaded {
-                ::std::result::Result::Ok(()) => $crate::jni::sys::JNI_VERSION_1_8,
-                ::std::result::Result::Err(_) => $crate::jni::sys::JNI_ERR,
-            }
+                true
+            })
         }
     };
 }
@@ -141,14 +137,13 @@ macro_rules! jni_apps {
         ) -> $crate::jni::sys::jint {
             // Each user factory runs here (router construction); a panic
             // must never unwind across this `extern "system"` boundary
-            // into the JVM.  Catch it and fail library load with
-            // `JNI_ERR` instead of aborting the host process.
+            // into the JVM.  `__on_load` catches it and fails library load
+            // with `JNI_ERR` instead of aborting the host process.
             //
             // `Ok(false)` (name already registered) is accepted: it only
             // happens when the library is loaded again into a process that
             // already registered these apps, where first-wins is intended.
-            $crate::__mark_jni_loaded(vm);
-            let loaded = ::std::panic::catch_unwind(|| -> bool {
+            $crate::__on_load(vm, || {
                 $(
                     if let ::std::result::Result::Err(err) =
                         $crate::vespera_inprocess::try_register_app_named($name, $factory)
@@ -162,11 +157,7 @@ macro_rules! jni_apps {
                     }
                 )+
                 true
-            });
-            match loaded {
-                ::std::result::Result::Ok(true) => $crate::jni::sys::JNI_VERSION_1_8,
-                _ => $crate::jni::sys::JNI_ERR,
-            }
+            })
         }
     };
 }
@@ -203,7 +194,7 @@ pub use jni_impl::{
     set_runtime_worker_threads, shutdown_runtime,
 };
 #[doc(hidden)]
-pub use jni_impl::{LoadingVm as __LoadingVm, mark_jni_loaded as __mark_jni_loaded};
+pub use jni_impl::{LoadingVm as __LoadingVm, on_load as __on_load};
 /// Deferred shared-runtime work (used by `vespera::cron` in JNI mode).
 pub use jni_impl::{RuntimeHook, jni_loaded, on_shared_runtime};
 // SAFETY SCOPE: streaming-with-header JNI exports contain FFI entry points.
