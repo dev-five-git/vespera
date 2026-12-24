@@ -253,7 +253,7 @@ pub async fn reindex() {}
 | `Vec<T>` | `array` + items | |
 | `BTreeSet<T>`, `HashSet<T>` | `array` + items; `uniqueItems: true` in responses only | Set types. Request views omit `uniqueItems`: serde reads a duplicate and drops it |
 | `Option<T>` | T, nullable | Required in responses (serde writes `null`), optional in request bodies |
-| `HashMap<K,V>` | `object` + additionalProperties | |
+| `HashMap<K,V>` | `object` + additionalProperties | `propertyNames` for a key that is not just any string: integers, `bool`, `char`, `Uuid`, dates, unit enums, newtypes of these |
 | `Uuid` | `string` + `format: uuid` | |
 | `Decimal` | `string` + `format: decimal` | |
 | `NaiveDate` | `string` + `format: date` | |

@@ -154,7 +154,7 @@ No `Input` component is emitted when both views are identical or no request body
     </TableRow>
     <TableRow>
       <TableCell>`HashMap<K, V>`</TableCell>
-      <TableCell>`object` with `additionalProperties`</TableCell>
+      <TableCell>`object` with `additionalProperties`, and `propertyNames` when `K` is not just any string (an integer, `bool`, `char`, `Uuid`, a date, a unit enum, or a newtype of one of these)</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`BTreeSet<T>`, `HashSet<T>`</TableCell>

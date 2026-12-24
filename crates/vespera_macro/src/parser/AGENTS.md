@@ -38,9 +38,11 @@ parser/schema/
 ├── item_memo.rs                    # One parse per stored definition per conversion (and around both views of a documented type)
 ├── ident_text.rs                   # One `to_string` per ident (raw prefix stripped), shared with `parser`
 ├── type_schema.rs + type_schema/   # Type → SchemaRef
-│                                   #   type_schema/{conversion.rs + conversion/{json_paths,schema_def,tests,tests_arms,tests_const,
-│                                   #   tests_groups,tests_instances,tests_path_keyword,tests_projection,tests_raw_idents,time_schemas,
-│                                   #   tuple_schema,unsigned_int,builtin_names}.rs, generic_instances.rs, nullable.rs}
+│                                   #   type_schema/{conversion.rs + conversion/{json_paths,map_keys,schema_def,tests,tests_arms,
+│                                   #   tests_const,tests_groups,tests_instances,tests_map_keys,tests_path_keyword,tests_projection,
+│                                   #   tests_raw_idents,time_schemas,tuple_schema,unsigned_int,builtin_names}.rs, generic_instances.rs,
+│                                   #   nullable.rs}; map_keys = what a map's key is written as (`propertyNames`), each form held
+│                                   #   against serde_json by crates/vespera/tests/schema_map_keys.rs
 ├── struct_schema.rs + struct_schema/ # Struct → JSON Schema
 │                                   #   struct_schema/{flatten.rs + flatten/{combinators,keyed,leaving,opaque,resolve,shadow,tests,
 │                                   #   tests_leaving}.rs, missing_key (which types serde reads as `None` when the key is missing),
@@ -116,7 +118,7 @@ not from their defining submodule.
 | `bool` | `{ type: "boolean" }` |
 | `Vec<T>` | `{ type: "array", items: T }` |
 | `Option<T>` | T schema made nullable: `type: [T, "null"]`; a `$ref` (or a composition) becomes `anyOf: [<schema>, { type: "null" }]` |
-| `HashMap<K,V>` | `{ type: "object", additionalProperties: V }` |
+| `HashMap<K,V>` | `{ type: "object", additionalProperties: V }`, with `propertyNames` for a `K` that is not just any string |
 | Custom struct | `{ $ref: "#/components/schemas/Name" }` |
 
 ## EXTRACTOR HANDLING

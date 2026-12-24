@@ -176,3 +176,58 @@ fn a_payload_field_called_like_the_tag_is_required_once() {
         "{schema}"
     );
 }
+
+/// The names of a map's keys are those of its entries. An object with more in it
+/// than the entries allows the others too: the tag of a payload by its name, the
+/// fields beside a flattened member by naming nothing.
+#[test]
+fn a_map_embedded_in_an_object_allows_the_names_around_it() {
+    use serde_json::json;
+
+    let types = [
+        ("Kind", "enum Kind { A }"),
+        ("Scores", "struct Scores(BTreeMap<Kind, u8>);"),
+        (
+            "Either",
+            "#[serde(untagged)] enum Either { M(Scores), N { n: u8 } }",
+        ),
+        (
+            "Nested",
+            "#[serde(tag = \"in\")] enum Nested { M(BTreeMap<Kind, u8>) }",
+        ),
+    ];
+    let known: HashSet<&str> = types.iter().map(|(name, _)| *name).collect();
+    let definitions = HashMap::from(types);
+    let kind = json!({"$ref": "#/components/schemas/Kind"});
+    let tag = |name: &str| json!({"type": "string", "enum": [name]});
+
+    let tagged = "#[serde(tag = \"t\")] enum E { M(BTreeMap<Kind, u8>), S(Scores), N(Nested) }";
+    let tagged = syn::parse_str(tagged).unwrap();
+    let schema = parse_enum_to_schema(&tagged, &known, &definitions);
+    let schema = serde_json::to_value(schema).unwrap();
+    let names = json!({"anyOf": [tag("t"), kind]});
+    assert_eq!(schema["oneOf"][0]["propertyNames"], names, "{schema}");
+    assert_eq!(schema["oneOf"][1]["propertyNames"], names, "{schema}");
+    let nested = &schema["oneOf"][2]["allOf"][1]["oneOf"][0]["propertyNames"];
+    let names = json!({"anyOf": [tag("t"), {"anyOf": [tag("in"), kind]}]});
+    assert_eq!(*nested, names, "{schema}");
+
+    for member in [
+        "BTreeMap<Kind, u8>",
+        "Scores",
+        "Option<Scores>",
+        "Either",
+        "Nested",
+    ] {
+        let item = format!("struct S {{ id: u8, #[serde(flatten)] rest: {member} }}");
+        let item = syn::parse_str(&item).unwrap();
+        let schema = crate::parser::schema::struct_schema::parse_struct_to_schema(
+            &item,
+            &known,
+            &definitions,
+        );
+        let json = serde_json::to_string(&schema).unwrap();
+        assert!(!json.contains("propertyNames"), "{member}: {json}");
+        assert!(json.contains("uint8"), "{member}: {json}");
+    }
+}

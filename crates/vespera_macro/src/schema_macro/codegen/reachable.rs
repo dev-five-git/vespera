@@ -21,7 +21,8 @@
 //! `vespera!`. Opened are the requested definition, a generic one (its fields
 //! are inlined for the arguments), and every type found once a text has a
 //! `#[serde(flatten)]` field or is an enum (what a flattened field or a tagged
-//! payload names is merged in, through any number of definitions).
+//! payload names is merged in, through any number of definitions) or names a type
+//! in the keys of a map (what they are in JSON is read off it).
 //!
 //! The document reads a name before the conversion does: one several types have
 //! is the one its module means, and a `type` alias or a renaming import is the
@@ -182,8 +183,10 @@ impl<'a> Reach<'a> {
         let passed_on: HashSet<&str> = names.declared.keys().chain(given).map(|n| &**n).collect();
         let mut initials = [false; 256];
         let idents = renamed.iter().map(|renamed| renamed.ident);
-        let read = ["flatten", "enum", "Schema", "Entity", "into"].into_iter();
-        let read = read.chain(passed_on.iter().copied());
+        let read = [
+            "flatten", "enum", "HashMap", "BTreeMap", "Schema", "Entity", "into",
+        ];
+        let read = read.into_iter().chain(passed_on.iter().copied());
         for name in storage.keys().map(String::as_str).chain(idents).chain(read) {
             initials[usize::from(name.as_bytes().first().copied().unwrap_or_default())] = true;
         }
@@ -202,15 +205,14 @@ impl<'a> Reach<'a> {
     /// the Rust name of that definition: alone, it means the type itself.
     fn read(&mut self, text: &str, own: &str) {
         let initials = self.initials;
-        for (module, word) in words(text, &initials) {
+        for (module, word, after) in words(text, &initials) {
             if module.is_empty() && word == own {
                 continue;
             }
             match word {
-                "flatten" | "enum" if !self.opens_all => {
-                    self.opens_all = true;
-                    let closed = self.found.values().filter(|entry| !is_generic(entry));
-                    self.unread.extend(closed);
+                "flatten" | "enum" => self.open_all(),
+                "HashMap" | "BTreeMap" if self.names_a_type(first_argument(after)) => {
+                    self.open_all();
                 }
                 "Schema" | "Entity" if !module.is_empty() => self.ask_by_convention(module),
                 // `#[serde(into = "\u{55}ser")]`: an escape can spell a letter,
@@ -227,6 +229,22 @@ impl<'a> Reach<'a> {
             }
             self.ask(module, word);
         }
+    }
+
+    /// Every type found, and every one that will be, is opened.
+    fn open_all(&mut self) {
+        if !std::mem::replace(&mut self.opens_all, true) {
+            let closed = self.found.values().filter(|entry| !is_generic(entry));
+            self.unread.extend(closed);
+        }
+    }
+
+    /// Whether a word of `text` is the name of a type, of its schema or in Rust.
+    fn names_a_type(&self, text: &str) -> bool {
+        words(text, &self.initials).any(|(_, word, _)| {
+            let by_ident = |renamed: &Renamed<'_>| renamed.ident.cmp(word);
+            self.storage.contains_key(word) || self.renamed.binary_search_by(by_ident).is_ok()
+        })
     }
 
     fn take_all(&mut self) {
@@ -325,14 +343,33 @@ fn is_generic(entry: &StructMetadata) -> bool {
     after.any(|text| text.trim_start().starts_with('<'))
 }
 
+/// The text of the first argument of a type, `after` its name: ` < K ` of
+/// ` < K , V >`. More than that, when it has none.
+fn first_argument(after: &str) -> &str {
+    let mut depth = 0_i32;
+    for (at, byte) in after.bytes().enumerate() {
+        match byte {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth -= 1,
+            b',' if depth <= 1 => return &after[..at],
+            _ => {}
+        }
+    }
+    after
+}
+
 /// Every word of `text` (an identifier without its `r#`, a keyword, a number)
 /// that starts with one of `initials`, each with the path segment written
-/// before it, empty for none: `Vec < b :: Foo >` is `Vec`, `b`, and `Foo` after
-/// `b`. A string literal is text like any other: attributes name types in one.
+/// before it, empty for none, and the text after it: `Vec < b :: Foo >` is
+/// `Vec`, `b`, and `Foo` after `b`. A string literal is text like any other:
+/// attributes name types in one.
 ///
 /// Byte by byte, since a macro crate is built without optimisations, where
 /// `str`'s searches for a `char` take several times as long.
-fn words<'a>(text: &'a str, initials: &[bool; 256]) -> impl Iterator<Item = (&'a str, &'a str)> {
+fn words<'a>(
+    text: &'a str,
+    initials: &[bool; 256],
+) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
     let bytes = text.as_bytes();
     let in_word = |at: usize| {
         at < bytes.len()
@@ -362,7 +399,8 @@ fn words<'a>(text: &'a str, initials: &[bool; 256]) -> impl Iterator<Item = (&'a
             let word = &text[start..at];
             let segment = std::mem::replace(&mut last, word);
             if !word.is_empty() && initials[usize::from(bytes[start])] {
-                found = Some((if colons == 2 { segment } else { "" }, word));
+                let segment = if colons == 2 { segment } else { "" };
+                found = Some((segment, word, &text[at..]));
             }
         }
         found

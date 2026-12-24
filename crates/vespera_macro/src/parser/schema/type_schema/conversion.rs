@@ -43,6 +43,7 @@ pub(in crate::parser) use schema_def::{const_argument_exprs, substitute_const_ty
 mod json_paths;
 pub(in crate::parser::schema) use json_paths::is_external_json_value;
 use json_paths::{is_json_value_path, is_serde_json_map_path, serde_json_map_members};
+mod map_keys;
 mod time_schemas;
 mod unsigned_int;
 use crate::parser::type_groups::strip_expr_groups;
@@ -390,10 +391,10 @@ fn parse_type_impl(
                     }
                     "HashMap" | "BTreeMap" => {
                         // HashMap<K, V> or BTreeMap<K, V> -> object with additionalProperties
-                        // K is typically String, we use V as the value type
+                        // (V) and, unless K is any string, propertyNames
                         if args.args.len() >= 2
                             && let (
-                                Some(syn::GenericArgument::Type(_key_ty)),
+                                Some(syn::GenericArgument::Type(key_ty)),
                                 Some(syn::GenericArgument::Type(value_ty)),
                             ) = (args.args.get(0), args.args.get(1))
                         {
@@ -412,6 +413,11 @@ fn parse_type_impl(
                                 additional_properties: Some(AdditionalProperties::Schema(
                                     value_schema,
                                 )),
+                                property_names: map_keys::property_names(
+                                    key_ty,
+                                    known_schemas,
+                                    struct_definitions,
+                                ),
                                 ..Schema::object()
                             }));
                         }
@@ -931,6 +937,8 @@ mod tests_const;
 mod tests_groups;
 #[cfg(test)]
 mod tests_instances;
+#[cfg(test)]
+mod tests_map_keys;
 #[cfg(test)]
 mod tests_path_keyword;
 #[cfg(test)]

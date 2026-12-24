@@ -119,22 +119,9 @@ fn parse_struct_body(
         return with_description(schema_ref, struct_description);
     }
 
-    // Transparent wrappers (serde requires exactly one non-skipped field) and
-    // newtype tuple structs (serde decides "newtype" by the DECLARED field
-    // count) serialize as their inner value, so they use the inner schema.
-    let inner_field = match &struct_item.fields {
-        Fields::Named(fields_named) if keys.transparent => {
-            single_emitted_field(fields_named.named.iter(), side)
-        }
-        Fields::Unnamed(fields_unnamed) if keys.transparent => {
-            single_emitted_field(fields_unnamed.unnamed.iter(), side)
-        }
-        Fields::Unnamed(fields_unnamed) if fields_unnamed.unnamed.len() == 1 => {
-            fields_unnamed.unnamed.first()
-        }
-        _ => None,
-    };
-    if let Some(field) = inner_field {
+    // Transparent wrappers and newtype tuple structs serialize as their inner
+    // value, so they use the inner schema.
+    if let Some(field) = wrapped_field(struct_item, &keys, side) {
         let schema_ref = positional_field_schema(field, side, known_schemas, struct_definitions);
         return with_description(schema_ref, struct_description);
     }
@@ -310,6 +297,22 @@ fn omittable_prefix_items(schemas: &[SchemaRef], omittable: &[bool]) -> Vec<Sche
             }
         })
         .collect()
+}
+
+/// The field a struct with the serde `keys` is written and read as on `side`:
+/// the one of a `transparent` wrapper (serde requires exactly one non-skipped
+/// field), or of a newtype tuple struct (serde decides "newtype" by the DECLARED
+/// field count). `None` for any other struct.
+pub(super) fn wrapped_field<'a>(
+    struct_item: &'a syn::ItemStruct,
+    keys: &SerdeKeys,
+    side: SerdeSide,
+) -> Option<&'a syn::Field> {
+    match &struct_item.fields {
+        fields if keys.transparent => single_emitted_field(fields.iter(), side),
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => fields.unnamed.first(),
+        _ => None,
+    }
 }
 
 /// serde's transparent field on `side` (serde_derive `check_transparent` /

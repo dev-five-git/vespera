@@ -25,7 +25,7 @@ use super::{
 use crate::schema_macro::type_utils::option_inner;
 
 /// `{type: string, enum: keys}` — the tag values of one variant.
-fn tag_value_schema(keys: Vec<String>) -> Schema {
+pub(super) fn tag_value_schema(keys: Vec<String>) -> Schema {
     Schema {
         r#enum: Some(keys.into_iter().map(serde_json::Value::String).collect()),
         ..Schema::string()
@@ -364,6 +364,18 @@ fn with_tag_property(mut object: Schema, tag: &Tag<'_>) -> Schema {
     // `length` bounds count its entries only).
     object.min_properties = object.min_properties.map(|min| min + 1);
     object.max_properties = object.max_properties.map(|max| max + 1);
+    // So its name is one more of theirs, but where they are any except the
+    // variants of an enum (`other_map_schema`).
+    object.property_names = object.property_names.map(|names| match &names {
+        SchemaRef::Inline(inline) if inline.not.is_some() => names,
+        _ => SchemaRef::Inline(Box::new(Schema {
+            any_of: Some(vec![
+                SchemaRef::Inline(Box::new(tag_value_schema(vec![tag.key.to_owned()]))),
+                names,
+            ]),
+            ..Schema::default()
+        })),
+    });
     object
 }
 

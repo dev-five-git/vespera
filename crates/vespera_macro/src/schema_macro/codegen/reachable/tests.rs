@@ -29,14 +29,31 @@ use crate::schema_macro::instantiate::instantiate;
 #[case::non_ascii("m::사용자 (é_1)", &[("", "m"), ("m", "사용자"), ("", "é_1")])]
 #[case::empty(" :: ", &[])]
 fn words_with_their_segment(#[case] text: &str, #[case] expected: &[(&str, &str)]) {
-    assert_eq!(words(text, &[true; 256]).collect::<Vec<_>>(), expected);
+    // Each stands right before the text after it.
+    let pair = |(segment, word, after): (_, _, &str)| {
+        let before = &text[..text.len() - after.len()];
+        assert!(before.ends_with(word) && text.ends_with(after), "{after}");
+        (segment, word)
+    };
+    let all = words(text, &[true; 256]).map(pair);
+    assert_eq!(all.collect::<Vec<_>>(), expected);
 
     // Fewer initials leave words out, never a segment.
     let mut initials = [false; 256];
     initials[usize::from(b'F')] = true;
     let of_f = expected.iter().filter(|(_, word)| word.starts_with('F'));
     let of_f: Vec<_> = of_f.copied().collect();
-    assert_eq!(words(text, &initials).collect::<Vec<_>>(), of_f);
+    assert_eq!(words(text, &initials).map(pair).collect::<Vec<_>>(), of_f);
+}
+
+#[rstest]
+#[case::one(" < K , V >", " < K ")]
+#[case::nested("::<(A, B), V>", "::<(A, B)")]
+#[case::generic(" < Id < A , B > , V > , u8", " < Id < A , B > ")]
+#[case::alone(" < K >", " < K >")]
+#[case::none(" , V", " ")]
+fn the_first_argument_of_a_type(#[case] after: &str, #[case] first: &str) {
+    assert_eq!(first_argument(after), first);
 }
 
 /// The types of `files` as `#[derive(Schema)]` stores them, in a crate on
@@ -180,6 +197,23 @@ fn without(types: &CollectedMetadata, name: &str) -> CollectedMetadata {
        struct Paid { by: User } struct Note(Text); #[serde(deny_unknown_fields)] struct Text { body: Body } \
        struct Body { no: u8 } struct User { no: u8 }")],
     "Asked Body Event Note Paid Text User?"
+)]
+#[case::map_key(
+    "Asked",
+    &[("lib.rs", "struct Asked { by: HashMap<Key, User> } struct Key(Inner); struct Inner(u8); \
+       struct User { card: Card } struct Card { no: u8 }")],
+    "Asked Card? Inner Key User"
+)]
+#[case::renamed_map_key(
+    "Asked",
+    &[("lib.rs", "struct Asked { by: BTreeMap<Key, u8> } #[schema(name = \"KeyDto\")] struct Key(Inner); \
+       struct Inner(u8);")],
+    "Asked Inner KeyDto"
+)]
+#[case::map_value(
+    "Asked",
+    &[("lib.rs", "struct Asked { by: BTreeMap<String, User> } struct User { card: Card } struct Card { no: u8 }")],
+    "Asked User"
 )]
 #[case::renamed(
     "Asked",
@@ -540,7 +574,12 @@ fn type_text(choices: &mut Choices, planned: &[Planned], parameter: bool, depth:
     match choices.below(16) {
         0 => format!("Vec<{}>", inner(choices)),
         1 => format!("Option<Box<{}>>", inner(choices)),
-        2 => format!("std::collections::HashMap<String, {}>", inner(choices)),
+        2 => {
+            let of_strings = choices.one_in(2);
+            let key = of_strings.then(|| "String".to_string());
+            let key = key.unwrap_or_else(|| inner(choices));
+            format!("std::collections::HashMap<{key}, {}>", inner(choices))
+        }
         3 => format!("({}, {})", inner(choices), inner(choices)),
         4 => format!("[{}; 2]", inner(choices)),
         5 => {
@@ -609,6 +648,9 @@ fn definition(choices: &mut Choices, planned: &[Planned], index: usize) -> Strin
         write!(fields, "f{field}: {}, ", ty(choices)).unwrap();
     }
     let single = ty(choices);
+    if !own.generic && choices.one_in(10) {
+        return format!("{attrs}enum {ident} {{ One, Two }}");
+    }
     match choices.below(8) {
         0 => format!("{attrs}struct {ident}{parameters}({single});"),
         1 => {

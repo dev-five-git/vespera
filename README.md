@@ -1486,7 +1486,7 @@ the overlap panics when the merged router is built (a documented limit).
 | `bool` | `boolean` |
 | `Vec<T>` | `array` with items |
 | `Option<T>` | nullable T |
-| `HashMap<K, V>` | `object` with additionalProperties |
+| `HashMap<K, V>` | `object` with additionalProperties; `propertyNames` says which keys the server reads when `K` is not just any string (an integer, `bool`, `char`, `Uuid`, a date, a unit enum, a newtype of one of these) |
 | `BTreeSet<T>`, `HashSet<T>` | `array`; `uniqueItems: true` in responses only (request views omit it) |
 | `Uuid` | `string` with `format: uuid` |
 | `Decimal` | `string` with `format: decimal` |
