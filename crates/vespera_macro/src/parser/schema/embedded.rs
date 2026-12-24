@@ -177,7 +177,7 @@ fn open_reference(
                 opening,
             )
         },
-        || None,
+        |_| None,
     )
     .or(keyed);
     opening.pop();
