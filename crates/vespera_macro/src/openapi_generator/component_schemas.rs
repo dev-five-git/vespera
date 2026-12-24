@@ -11,8 +11,8 @@ use vespera_core::schema::schema_name_of_ref;
 use crate::{
     metadata::CollectedMetadata,
     openapi_generator::{
-        defaults::process_default_functions_in,
-        paths::{parallel_filter_map, with_own_instances},
+        defaults::process_default_functions_in, paths::with_own_instances,
+        workers::parallel_filter_map,
     },
     parser::{
         ident_text, parse_enum_to_schema, parse_struct_to_schema,

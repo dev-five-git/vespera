@@ -1,32 +1,24 @@
 //! Build `PathItem`s from collected route metadata.
 //!
-//! This module owns the parallel fan-out infrastructure used during
-//! OpenAPI generation:
-//!
-//! * [`PARALLEL_THRESHOLD`] / [`parallel_filter_map`] — `filter_map`
-//!   across worker threads, with a sequential fast-path below
-//!   `PARALLEL_THRESHOLD`.
-//! * [`FallbackGuard`] — forces proc-macro2's thread-safe fallback
-//!   implementation while workers parse `syn` source strings.
-//! * [`run_route_jobs_parallel`] — convenience wrapper around
-//!   `parallel_filter_map` for [`RouteJob`] → [`BuiltOperation`].
-//!
-//! Both `build_path_items` (route signatures) and
-//! `parse_component_schemas` (struct definitions) drive worker pools
-//! through `parallel_filter_map`.
+//! [`run_route_jobs_parallel`] builds the operations of the routes `#[route]`
+//! stored ([`RouteJob`] → [`BuiltOperation`]) on worker threads
+//! (`workers::parallel_filter_map`); a route read off its file's AST is built on
+//! the calling thread.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use vespera_core::route::{HttpMethod, PathItem};
 
-use super::{component_schemas::shared_idents::SharedIdents, route_claims::spelling};
+use super::{
+    component_schemas::shared_idents::SharedIdents, route_claims::spelling,
+    workers::parallel_filter_map_on,
+};
 use crate::{
     file_utils::normalize_path_key,
     metadata::CollectedMetadata,
     parser::{
         OperationRouteConfig, build_operation_from_function, check_declared_success_status,
-        openapi_path_template,
-        schema::{generic_instances, request_view},
+        openapi_path_template, schema::generic_instances,
     },
     route_impl::StoredRouteInfo,
 };
@@ -621,13 +613,6 @@ fn build_storage_fn_sigs<'a>(
     storage
 }
 
-/// Run string-backed route-operation builds across worker threads.
-///
-/// Sequential below [`PARALLEL_THRESHOLD`] jobs — thread spawn overhead
-/// dominates tiny projects.  Chunked `std::thread::scope` otherwise
-/// (zero new dependencies).
-pub(super) const PARALLEL_THRESHOLD: usize = 16;
-
 /// `(original route index, route metadata, fn signature source)` job input.
 pub(super) type RouteJob<'a> = (usize, &'a crate::metadata::RouteMetadata, &'a str);
 
@@ -642,40 +627,7 @@ pub(super) type OperationBuilder<'a> = dyn Fn(
     + Sync
     + 'a;
 
-/// RAII hold on proc-macro2's fallback mode for a parallel section. The hold
-/// is counted process-wide (`file_cache::force_fallback`), so a worker's own
-/// nested hold never releases the force this section still needs; the force
-/// is released even when a worker panics.
-struct FallbackGuard {
-    _hold: crate::schema_macro::file_cache::Forced,
-}
-
-#[cfg(test)]
-thread_local! {
-    static FALLBACK_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-impl FallbackGuard {
-    fn force() -> Self {
-        let hold = crate::schema_macro::file_cache::force_fallback();
-        #[cfg(test)]
-        FALLBACK_FORCED.with(|forced| forced.set(true));
-        Self { _hold: hold }
-    }
-
-    #[cfg(test)]
-    fn is_forced() -> bool {
-        FALLBACK_FORCED.with(std::cell::Cell::get)
-    }
-}
-
-#[cfg(test)]
-impl Drop for FallbackGuard {
-    fn drop(&mut self) {
-        FALLBACK_FORCED.with(|forced| forced.set(false));
-    }
-}
-
+/// Run string-backed route-operation builds across worker threads.
 fn run_route_jobs_parallel(
     jobs: &[RouteJob<'_>],
     build_one: &OperationBuilder<'_>,
@@ -739,168 +691,5 @@ fn handler_error(error: &syn::Error, route_meta: &crate::metadata::RouteMetadata
     )
 }
 
-/// `filter_map` across worker threads for compile-time job fan-out.
-///
-/// Sequential below [`PARALLEL_THRESHOLD`] jobs (thread spawn overhead
-/// dominates tiny projects); chunked `std::thread::scope` otherwise —
-/// zero new dependencies.  `f` typically parses source *strings* with
-/// `syn` and must return only plain `Send` data: proc-macro2 caches
-/// "the compiler bridge works" in a global once it has been used on
-/// the macro thread, and worker threads would then take the
-/// real-bridge path and panic ("procedural macro API is used outside
-/// of a procedural macro") — so the thread-safe fallback
-/// implementation is forced for the duration of the parallel section.
-/// Workers only ever create fallback tokens, so no compiler/fallback
-/// token mixing can occur; the guard restores normal mode even if a
-/// worker panics.
-pub(super) fn parallel_filter_map<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &(dyn Fn(&T) -> syn::Result<Option<R>> + Sync),
-) -> syn::Result<Vec<R>> {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    parallel_filter_map_on(jobs, f, cores)
-}
-
-/// [`parallel_filter_map`] on `cores` available threads (tests pass a fixed
-/// count, so a 1-vCPU runner still covers the parallel path).
-fn parallel_filter_map_on<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &(dyn Fn(&T) -> syn::Result<Option<R>> + Sync),
-    cores: usize,
-) -> syn::Result<Vec<R>> {
-    let workers = cores.min(jobs.len().div_ceil(PARALLEL_THRESHOLD));
-    if workers <= 1 || jobs.len() < PARALLEL_THRESHOLD {
-        return jobs.iter().filter_map(|job| f(job).transpose()).collect();
-    }
-
-    // The panic error is built only once the guard has restored normal
-    // mode: a `syn::Error` created on this thread keeps its span, and a
-    // fallback span would make `to_compile_error()` (run in compiler mode)
-    // panic with "compiler/fallback mismatch", hiding the worker's message.
-    // `run_parallel` drops its guard on return, before this error is built.
-    match run_parallel(jobs, f, workers) {
-        Ok(Ok(results)) => Ok(results),
-        // A worker's error was built under the forced fallback, so its span is
-        // a fallback span. `run_parallel` has dropped its guard by now: rebuild
-        // it on a call-site span that `to_compile_error()` accepts.
-        Ok(Err(error)) => Err(worker_error(&error)),
-        Err(message) => Err(worker_panic_error(&message)),
-    }
-}
-
-/// The parallel section of [`parallel_filter_map`]; runs with the fallback
-/// forced until it returns. `Err` carries a worker's panic message (no span
-/// is created here); `Ok(Err)` a worker's own error, still carrying the
-/// fallback span its worker created, for the caller to rebuild after the
-/// guard has dropped.
-fn run_parallel<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &(dyn Fn(&T) -> syn::Result<Option<R>> + Sync),
-    workers: usize,
-) -> Result<syn::Result<Vec<R>>, String> {
-    // The call-site module is read on the caller's thread BEFORE the fallback
-    // is forced: once forced, `Span::call_site()` is a fallback span with no
-    // file, so a snapshot taken afterwards is always `None` and every worker
-    // would resolve types at the crate root.
-    let call_site = crate::schema_macro::call_site_module_snapshot();
-    // So is the call-site FILE the crate layout is derived from: without it a
-    // worker resolved every `crate::` path in the `src/lib.rs` layout, whatever
-    // target the macro was invoked from.
-    let call_site_file = crate::schema_macro::crate_layout::call_site_file();
-    let _guard = FallbackGuard::force();
-    let chunk_size = jobs.len().div_ceil(workers);
-    // Workers do not inherit the caller's thread-locals.
-    let input_names = request_view::snapshot();
-    let test_env = crate::env_access::test_env::snapshot();
-    let stored_defaults = super::snapshot_stored_defaults();
-    // The caller's current-epoch file reads (contents, fingerprints, listings).
-    let files = crate::schema_macro::file_cache::share::snapshot();
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in jobs.chunks(chunk_size) {
-            let input_names = std::sync::Arc::clone(&input_names);
-            let test_env = std::sync::Arc::clone(&test_env);
-            let stored_defaults = std::sync::Arc::clone(&stored_defaults);
-            let files = std::sync::Arc::clone(&files);
-            let call_site = call_site.clone();
-            let call_site_file = call_site_file.clone();
-            handles.push(scope.spawn(move || {
-                request_view::install(input_names);
-                crate::env_access::test_env::install(test_env);
-                super::install_stored_defaults(stored_defaults);
-                crate::schema_macro::install_call_site_module(call_site);
-                crate::schema_macro::crate_layout::install_call_site(call_site_file);
-                crate::schema_macro::file_cache::share::install(&files);
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let results: syn::Result<Vec<R>> =
-                        chunk.iter().filter_map(|job| f(job).transpose()).collect();
-                    // Recursive generic components built on this worker
-                    // travel back to the calling thread, and so do the
-                    // types its conversions stopped at.
-                    (
-                        results,
-                        generic_instances::take_materialized(),
-                        crate::parser::schema::take_stopped(),
-                    )
-                }))
-            }));
-        }
-        let mut results: Vec<R> = Vec::with_capacity(jobs.len());
-        for handle in handles {
-            let worker_result = handle
-                .join()
-                .map_err(|panic| panic_message(panic.as_ref()))?;
-            let (chunk_results, materialized, stopped) =
-                worker_result.map_err(|panic| panic_message(panic.as_ref()))?;
-            generic_instances::merge_materialized(materialized);
-            crate::parser::schema::merge_stopped(stopped);
-            match chunk_results {
-                Ok(chunk_results) => results.extend(chunk_results),
-                Err(error) => return Ok(Err(error)),
-            }
-        }
-        Ok(Ok(results))
-    })
-}
-
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    panic.downcast_ref::<&str>().map_or_else(
-        || {
-            panic.downcast_ref::<String>().map_or_else(
-                || "parallel macro worker panicked".to_string(),
-                std::clone::Clone::clone,
-            )
-        },
-        |message| (*message).to_string(),
-    )
-}
-
-/// Must run with the fallback no longer forced (see [`parallel_filter_map`]).
-fn worker_panic_error(message: &str) -> syn::Error {
-    #[cfg(test)]
-    assert!(
-        !FallbackGuard::is_forced(),
-        "worker panic error built while the fallback is forced"
-    );
-    syn::Error::new(
-        proc_macro2::Span::call_site(),
-        format!("vespera: parallel OpenAPI worker failed: {message}"),
-    )
-}
-
-/// Rebuilds a worker's own error on a call-site span. Must run with the
-/// fallback no longer forced: the worker built `error` under the forced
-/// fallback, so its span is a fallback span.
-fn worker_error(error: &syn::Error) -> syn::Error {
-    #[cfg(test)]
-    assert!(
-        !FallbackGuard::is_forced(),
-        "worker error rebuilt while the fallback is forced"
-    );
-    syn::Error::new(proc_macro2::Span::call_site(), error.to_string())
-}
-
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_call_site;
