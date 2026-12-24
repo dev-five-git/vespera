@@ -270,8 +270,8 @@ impl PendingDirectResponse {
         F: FnMut(&[u8]) -> ControlFlow<()>,
     {
         let (header, read) = self.head.split_at(self.header_len);
-        on_header(header);
         let tail = pin!(async {
+            on_header(header);
             // The body read so far: the bytes after the header, then the kept
             // frame (two sink calls at most, each without a copy).
             for read in [read, &self.tail] {

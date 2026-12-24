@@ -596,7 +596,7 @@ fn run(id: usize) {
         Ok(None) => {
             assert!(node.abandoned);
             note("abandoned".to_owned());
-            (None, Some(false))
+            (None, false)
         }
         Ok(Some(got)) => {
             assert!(!node.abandoned && !node.panics.is_some_and(|place| node.reaches(place)));
@@ -606,7 +606,7 @@ fn run(id: usize) {
                 got.escape_ascii(),
                 expected.escape_ascii()
             );
-            (Some(node.status), Some(false))
+            (Some(node.status), false)
         }
         Err(payload) => {
             let Some(&Asked(by)) = payload.downcast_ref() else {
@@ -614,15 +614,12 @@ fn run(id: usize) {
             };
             assert_eq!(by, id, "the panic of another request");
             note("panicked".to_owned());
-            match (node.panics, node.entry) {
+            if node.panics == Some(Place::Host) {
                 // The host's own, after the dispatch.
-                (Some(Place::Host), _) => (Some(node.status), Some(false)),
-                // In the dispatch, or in what continues it: that records none.
-                (Some(Place::Body), Entry::Resumable) => (None, None),
-                (Some(Place::OnHeader | Place::OnChunk), Entry::Resumable) => {
-                    (Some(node.status), Some(false))
-                }
-                _ => (Some(500), Some(true)),
+                (Some(node.status), false)
+            } else {
+                // In the dispatch, or in what continues it.
+                (Some(500), true)
             }
         }
     };
@@ -770,18 +767,11 @@ mod spans {
         SPANS.with_borrow(|spans| spans.told.len())
     }
 
-    /// The span at `at` is that of `node`, closed, and says so. `None` for
-    /// `panicked`: either way, with the status that goes with it.
-    pub fn check(at: usize, node: &Node, status: Option<u16>, panicked: Option<bool>) {
+    /// The span at `at` is that of `node`, closed, and says so.
+    pub fn check(at: usize, node: &Node, status: Option<u16>, panicked: bool) {
         SPANS.with_borrow(|spans| {
             let told = &spans.told[at];
             let last = |field| told.fields.get(field).and_then(|values| values.last());
-            let said_panicked = last("panicked").unwrap() == "true";
-            let status = match panicked {
-                None if said_panicked => Some(500),
-                None => Some(node.status),
-                Some(_) => status,
-            };
             let app = if node.admin { "admin" } else { "_default" };
             let once = |field| told.fields.get(field).map_or(&[][..], Vec::as_slice);
             assert_eq!(once("method"), [r#""POST""#], "{told:?}");
@@ -793,7 +783,7 @@ mod spans {
             }
             let status = status.map(|status| status.to_string());
             assert_eq!(last("status"), status.as_ref(), "{told:?}");
-            assert_eq!(said_panicked, panicked.unwrap_or(said_panicked), "{told:?}");
+            assert_eq!(last("panicked"), Some(&panicked.to_string()), "{told:?}");
             assert!(told.closed && told.entered == 0, "{told:?}");
         });
     }
