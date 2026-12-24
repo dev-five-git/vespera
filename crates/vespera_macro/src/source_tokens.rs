@@ -1,10 +1,8 @@
 //! Rust source text read as tokens in one pass, without a parse.
 //!
-//! Some facts about a file hang on two neighbouring tokens: the inline module
-//! a handler is declared in (`fn name` inside `mod v1 { .. }`, see
-//! `route_impl::module_fns`), the names it may declare as a type alias
-//! (`type Name`, `.. as Name`, see `parser::result_alias::names`). A parse of
-//! the file for them costs some 60 ms per 100 KB in the unoptimised build proc
+//! The names a file may declare as a type alias hang on two neighbouring tokens
+//! (`type Name`, `.. as Name`, see `parser::result_alias::names`). A parse of the
+//! file for them costs some 60 ms per 100 KB in the unoptimised build proc
 //! macros run in; [`read`] and a visitor cost 2 to 3 ms.
 //!
 //! [`read`] skips what rustc's lexer skips (whitespace, comments, a shebang
@@ -23,13 +21,7 @@ pub enum Token<'a> {
         name: &'a str,
         /// Whether it is written raw (`r#type` is no keyword).
         raw: bool,
-        /// The byte offset it starts at (its `r#` included).
-        start: usize,
     },
-    /// An opening `(`, `[` or `{`.
-    Open(u8),
-    /// A closing `)`, `]` or `}`.
-    Close,
     /// A `;`.
     Semicolon,
     /// Any other punctuation character, or a whole literal or lifetime.
@@ -85,14 +77,6 @@ pub fn read<'a>(text: &'a str, visit: &mut dyn FnMut(Token<'a>)) -> Option<()> {
                 b'\'' => {
                     at = quote_end(text, at)?;
                     Token::Other
-                }
-                b'(' | b'[' | b'{' => {
-                    at += 1;
-                    Token::Open(byte)
-                }
-                b')' | b']' | b'}' => {
-                    at += 1;
-                    Token::Close
                 }
                 b';' => {
                     at += 1;
@@ -161,7 +145,7 @@ fn read_word<'a>(text: &'a str, start: usize, visit: &mut dyn FnMut(Token<'a>)) 
             raw = true;
         }
     }
-    visit(Token::Ident { name, raw, start });
+    visit(Token::Ident { name, raw });
     Some(at)
 }
 
@@ -258,17 +242,8 @@ mod tests {
         let mut out = Vec::new();
         read(text, &mut |token| {
             out.push(match token {
-                Token::Ident { name, raw, start } => {
-                    let written = if raw {
-                        format!("r#{name}")
-                    } else {
-                        name.to_owned()
-                    };
-                    assert!(text[start..].starts_with(&written), "{written} at {start}");
-                    written
-                }
-                Token::Open(byte) => char::from(byte).to_string(),
-                Token::Close => ")".to_owned(),
+                Token::Ident { name, raw: true } => format!("r#{name}"),
+                Token::Ident { name, raw: false } => name.to_owned(),
                 Token::Semicolon => ";".to_owned(),
                 Token::Other => "_".to_owned(),
             });
@@ -277,9 +252,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::words("pub fn a_1(x: u8)", "pub fn a_1 ( x _ u8 )")]
+    #[case::words("pub fn a_1(x: u8)", "pub fn a_1 _ x _ u8 _")]
     #[case::numbers("1u8 0xff 1.5e3 x.0", "_ _ _ _ _ x _ _")]
-    #[case::raw_ident("mod r#type { r#fn }", "mod r#type { r#fn )")]
+    #[case::raw_ident("mod r#type { r#fn }", "mod r#type _ r#fn _")]
     #[case::raw_ident_after_a_word("br #x r # x", "br _ x r _ x")]
     #[case::non_ascii_ident("type Größe = 한글;", "type Größe _ 한글 ;")]
     #[case::line_comments("a // fn x\n/// mod y {\nb //", "a b")]
@@ -297,9 +272,9 @@ mod tests {
     #[case::byte_order_mark("\u{feff}type A;", "type A ;")]
     #[case::shebang("#!/usr/bin/env run fn {\nfn a", "fn a")]
     #[case::shebang_only("#!run", "")]
-    #[case::inner_attribute("#![allow(x)] a", "_ _ [ allow ( x ) ) a")]
-    #[case::spaced_inner_attribute("#! [allow] a", "_ _ [ allow ) a")]
-    #[case::brackets("a[(b)]{c}", "a [ ( b ) ) { c )")]
+    #[case::inner_attribute("#![allow(x)] a", "_ _ _ allow _ x _ _ a")]
+    #[case::spaced_inner_attribute("#! [allow] a", "_ _ _ allow _ a")]
+    #[case::brackets("a[(b)]{c}", "a _ _ b _ _ _ c _")]
     #[case::empty("", "")]
     fn text_is_read_as_tokens(#[case] text: &str, #[case] expected: &str) {
         assert_eq!(tokens(text).as_deref(), Some(expected));
@@ -351,7 +326,7 @@ mod tests {
             idents(text.parse().unwrap(), &mut expected);
             let mut found = Vec::new();
             read(&text, &mut |token| {
-                if let Token::Ident { name, raw, .. } = token {
+                if let Token::Ident { name, raw } = token {
                     found.push(if raw {
                         format!("r#{name}")
                     } else {
