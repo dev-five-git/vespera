@@ -36,8 +36,8 @@ fn an_attribute_that_may_name_a_default(#[case] attribute: syn::Attribute, #[cas
     assert!(looked || !read);
 }
 
-/// The module of a struct is found through its source files: only a field that
-/// takes its type's default asks for it.
+/// The place of a struct is found through its source files: only a field that
+/// takes its type's default asks what that is.
 #[rstest]
 #[case::types_default("struct S { #[serde(default)] a: u8, #[serde(default)] b: u8 }", 2)]
 #[case::absent_key("struct S { #[serde(default)] a: Option<Option<u8>> }", 0)]
@@ -46,13 +46,13 @@ fn an_attribute_that_may_name_a_default(#[case] attribute: syn::Attribute, #[cas
     "struct S { #[serde(default = \"f\")] a: u8, #[schema(default = \"1\")] b: u8, c: u8 }",
     0
 )]
-fn the_source_module_is_looked_up_on_demand(#[case] src: &str, #[case] lookups: usize) {
+fn a_types_default_is_looked_up_on_demand(#[case] src: &str, #[case] lookups: usize) {
     let item: syn::ItemStruct = syn::parse_str(src).unwrap();
     let mut schema = Schema::object();
     let asked = Cell::new(0);
-    let module = || {
+    let type_default = |_: &syn::Type| {
         asked.set(asked.get() + 1);
-        &[][..]
+        None
     };
     let stored = BTreeMap::from([("c".to_string(), json!(1))]);
     process_default_functions_in(
@@ -61,8 +61,7 @@ fn the_source_module_is_looked_up_on_demand(#[case] src: &str, #[case] lookups: 
         &mut schema,
         &stored,
         SerdeSide::Serialize,
-        &module,
-        &|_| false,
+        &type_default,
     );
     assert_eq!(asked.get(), lookups);
 }

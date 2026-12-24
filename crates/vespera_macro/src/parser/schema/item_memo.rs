@@ -72,7 +72,7 @@ fn on_compiler_thread() -> bool {
 }
 
 /// Run `convert` with [`parse_item`] memoised (a nested call shares the memo).
-pub(super) fn with_item_memo<T>(convert: impl FnOnce() -> T) -> T {
+pub fn with_item_memo<T>(convert: impl FnOnce() -> T) -> T {
     let owner = ITEMS.with(|items| {
         let mut items = items.borrow_mut();
         items.is_none() && items.replace(HashMap::new()).is_none()
@@ -98,7 +98,7 @@ fn parse(definition: &str) -> Option<Rc<syn::Item>> {
 /// `syn::parse_str::<syn::Item>(definition)`, through the memo when one is
 /// installed (see the module docs). The result is shared with the memo: read
 /// it through `&*`, do not expect to own it.
-pub(super) fn parse_item(definition: &str) -> Option<Rc<syn::Item>> {
+pub fn parse_item(definition: &str) -> Option<Rc<syn::Item>> {
     let hit = ITEMS.with(|items| {
         items
             .borrow()

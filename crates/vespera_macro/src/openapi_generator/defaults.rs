@@ -154,14 +154,18 @@ pub fn instance_defaults(
     // resolve at the call site (as before), where the crate's own `Date` may
     // be no name: `documented` tells it from the builtin.
     let module = OnceCell::new();
+    let call_site = || crate::schema_macro::call_site_module().unwrap_or_default();
     process_default_functions_in(
         item,
         None,
         schema,
         stored.get(generic).unwrap_or(&empty),
         crate::parser::schema::request_view::current_side(),
-        &|| module.get_or_init(|| crate::schema_macro::call_site_module().unwrap_or_default()),
-        documented,
+        &|ty| {
+            let own = matches!(ty, syn::Type::Path(ty) if documented(&ty.path));
+            let default = || utils_get_type_default(ty, module.get_or_init(call_site));
+            (!own).then(default).flatten()
+        },
     );
 }
 
@@ -180,30 +184,26 @@ pub fn process_default_functions_for(
         schema,
         stored_defaults,
         side,
-        &|| source_module,
-        &|_| false,
+        &|ty| utils_get_type_default(ty, source_module),
     );
 }
 
 /// [`process_default_functions`] for the `side` view of the struct: the
 /// request (`{Name}Input`) view keys its properties by the deserialize name.
-/// `source_module` gives the absolute module (`crate::..`) the struct is
-/// declared in, which its field types resolve in: it is looked up in the
-/// source files, so it is asked for only by a field that takes its type's
-/// default (a bare `#[serde(default)]`). A type `documented` claims has no
-/// default a builtin of its name has.
+/// `type_default` gives the default of a field's type where the struct is
+/// declared: finding that place may read source files, so it is asked only for
+/// a field that takes its type's default (a bare `#[serde(default)]`).
 ///
 /// `required` is not its business: a key with a default is none a request
 /// must have, whatever its value is found to be, and the build of the view
 /// leaves it out (`collect_named_fields`).
-pub(super) fn process_default_functions_in<'m>(
+pub(super) fn process_default_functions_in(
     struct_item: &syn::ItemStruct,
     file_ast: Option<&syn::File>,
     schema: &mut vespera_core::schema::Schema,
     stored_defaults: &BTreeMap<String, serde_json::Value>,
     side: SerdeSide,
-    source_module: &dyn Fn() -> &'m [String],
-    documented: &dyn Fn(&syn::Path) -> bool,
+    type_default: &dyn Fn(&syn::Type) -> Option<serde_json::Value>,
 ) {
     use syn::Fields;
 
@@ -294,9 +294,7 @@ pub(super) fn process_default_functions_in<'m>(
                     // test behaviour when called directly. An `Option<Option<_>>`
                     // documents no default (see `is_option_of_option`).
                     if !is_option_of_option(&field.ty)
-                        && !matches!(&field.ty, syn::Type::Path(ty) if documented(&ty.path))
-                        && let Some(default_value) =
-                            utils_get_type_default(&field.ty, source_module())
+                        && let Some(default_value) = type_default(&field.ty)
                     {
                         set_property_default(properties, &field_name, default_value);
                     }
@@ -824,6 +822,9 @@ pub(super) fn extract_value_from_expr(expr: &syn::Expr) -> Option<serde_json::Va
     }
 }
 
+mod own_types;
+pub(super) use own_types::OwnTypes;
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -833,3 +834,5 @@ mod tests_fields;
 mod tests_integer;
 #[cfg(test)]
 mod tests_nullable;
+#[cfg(test)]
+mod tests_own_types;
