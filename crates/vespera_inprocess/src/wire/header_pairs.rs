@@ -9,7 +9,7 @@
 //! three: `sec-ch-ua`, `sec-ch-ua-platform`, `if-none-match`).
 //!
 //! The parsed wire header lives only in the synchronous request prelude (it is
-//! dropped before the router is awaited, see `prepare_owned_request`), so the
+//! dropped before the router is awaited, see `route_owned_request`), so the
 //! inline slots never grow a dispatch future.
 
 use std::cell::Cell;
@@ -56,11 +56,6 @@ impl Span {
             start: offset(start),
             end: offset(end),
         }
-    }
-
-    /// Byte length of the string.
-    const fn len(self) -> usize {
-        (self.end - (self.start & !DECODED)) as usize
     }
 }
 
@@ -175,15 +170,6 @@ impl<'a> HeaderPairs<'a> {
             .map(|pair| (self.text(pair.name), self.text(pair.value)))
     }
 
-    /// Whether a header is named `name` (ASCII case-insensitive).  Only a name
-    /// of the same length is looked at.
-    #[must_use]
-    pub fn contains(&self, name: &str) -> bool {
-        self.pairs().any(|pair| {
-            pair.name.len() == name.len() && self.text(pair.name).eq_ignore_ascii_case(name)
-        })
-    }
-
     /// The filled inline slots (`take` stops at `len`), then the spill.
     fn pairs(&self) -> impl Iterator<Item = Pair> {
         let inline = self.inline.iter().take(self.len);
@@ -242,8 +228,6 @@ mod tests {
             .collect();
         assert_eq!(got, expected);
         assert_eq!(list.spill.len(), n.saturating_sub(INLINE_HEADERS));
-        assert_eq!(list.contains("H0"), n > 0);
-        assert!(!list.contains("h"), "a prefix is another name");
     }
 
     /// The pair list is offsets only: it is what a request copies around, and

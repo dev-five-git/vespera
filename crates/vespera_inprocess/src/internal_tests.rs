@@ -33,11 +33,12 @@ fn header_value_falls_back_to_copy_when_value_is_outside_owner() {
 #[test]
 fn malformed_path_returns_error_not_panic() {
     let result = build_request_from_bytes(
+        &mut Request::new(Body::empty()),
         "GET",
         "bad path with spaces",
         "",
         std::iter::empty(),
-        Bytes::new(),
+        false,
     );
     assert!(
         matches!(result, Err((400, _))),
@@ -48,13 +49,13 @@ fn malformed_path_returns_error_not_panic() {
 #[test]
 fn malformed_path_split_returns_error_not_panic() {
     let result = build_split_request(
+        &mut Request::new(Body::empty()),
         "GET",
         "bad path with spaces",
         "",
         None,
         std::iter::empty(),
         None,
-        Body::empty(),
         false,
         ConnectionInfo::default(),
     );
@@ -136,6 +137,33 @@ fn bench_request_builders_cover_query_headers_and_json_default() {
     assert_eq!(bench_build_request_old("POST", "/x", "", &[], body), 34);
 }
 
+/// The map is sized for the headers alone and asked for the type once it is
+/// filled: the default comes exactly with a body that has none, whether the map
+/// is full by then or not.
+#[test]
+fn a_body_without_a_content_type_is_given_one_at_every_header_count() {
+    let names: Vec<String> = (0..26).map(|n| format!("x-{n}")).collect();
+    for n in 0..=names.len() {
+        for (typed, has_body) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut headers: Vec<_> = names[..n].iter().map(|name| (name.as_str(), "v")).collect();
+            if typed {
+                headers.insert(n / 2, ("Content-TYPE", "text/plain"));
+            }
+            let mut request = Request::new(Body::empty());
+            let sent = headers.iter().copied();
+            build_request_from_bytes(&mut request, "POST", "/", "", sent, has_body).unwrap();
+            let types: Vec<_> = request.headers().get_all(CONTENT_TYPE).iter().collect();
+            let expected = match (typed, has_body) {
+                (true, _) => vec!["text/plain"],
+                (false, true) => vec!["application/json"],
+                (false, false) => vec![],
+            };
+            assert_eq!(types, expected, "{n} other headers");
+            assert_eq!(request.headers().len(), n + expected.len());
+        }
+    }
+}
+
 /// Round 44 (IP1-L1): the bench twin honours the `default_json_content_type`
 /// decision like production. Passed explicitly: the knob is process-wide.
 #[test]
@@ -199,9 +227,9 @@ fn old_bench_builder_maps_invalid_method_header_and_uri_to_sentinel() {
 /// their captured arguments in place, not `async fn`s, which move them into
 /// locals and keep both (rust-lang/rust#62958).  Measured on x86_64
 /// Windows, all features (= `tracing`) / default features, in bytes:
-/// `dispatch_from_bytes_async` 624 / 440, `dispatch_into_async` 704 / 504,
-/// `dispatch_into_async_borrowed` 664 / 480, `dispatch_streaming_async`
-/// 816 / 632, `dispatch_streaming_with_header_async` 632 / 448,
+/// `dispatch_from_bytes_async` 624 / 440, `dispatch_into_async` 688 / 488,
+/// `dispatch_into_async_borrowed` 656 / 472, `dispatch_streaming_async`
+/// 712 / 528, `dispatch_streaming_with_header_async` 624 / 440,
 /// `dispatch_bidirectional_streaming` 1104 / 896 (with `async fn` tails, and
 /// with `obs::instrument` taking the future instead of making it: 1296 / 568,
 /// 1760 / 792, 1720 / 776, 1424 / 648, 1072 / 456, 1936 / 928).  The rest of
@@ -238,12 +266,12 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
         (
             "dispatch_from_bytes_async",
             size(&crate::dispatch_from_bytes_async(Vec::new())),
-            bound(688, 480),
+            bound(688, 484),
         ),
         (
             "dispatch_into_async",
             size(&crate::dispatch_into_async(Vec::new(), &mut out)),
-            bound(776, 556),
+            bound(760, 540),
         ),
         (
             "dispatch_into_async_borrowed",
@@ -251,7 +279,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 &borrowed,
                 &mut [0u8; 1024],
             )),
-            bound(732, 528),
+            bound(724, 520),
         ),
         (
             "PendingDirectResponse::stream",
@@ -264,7 +292,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 Vec::new(),
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(900, 696),
+            bound(784, 584),
         ),
         (
             "dispatch_streaming_with_header_async",
@@ -273,7 +301,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 |_: &[u8]| {},
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(696, 496),
+            bound(688, 484),
         ),
         (
             "dispatch_bidirectional_streaming",

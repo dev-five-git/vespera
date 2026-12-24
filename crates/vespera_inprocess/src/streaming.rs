@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::ops::ControlFlow;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -11,9 +11,9 @@ use axum::body::Body;
 
 use crate::bounded::{Deadline, Prefetched422, prefetch_422_body, timeout_wire};
 use crate::dispatch::{
-    build_owned_request_with, parse_validate_resolve_app_into, prepare_owned_request,
+    build_owned_request_with, parse_validate_resolve_app_into, route_owned_request,
 };
-use crate::internal::{BODY_STREAM_ERROR_MSG, oneshot_and_split};
+use crate::internal::{BODY_STREAM_ERROR_MSG, Split, SplitResponse, oneshot_and_split};
 use crate::registry::AppRouter;
 use crate::wire::WireRequestHeader;
 use crate::wire::hoist::is_event_stream;
@@ -169,16 +169,12 @@ where
     // (`input` is a complete `Vec`), so it gets the same ingress cap as
     // the buffered entry points.  Only *bidirectional* streaming, which
     // pulls the request body chunk-by-chunk, is exempt.
-    // Owned wire path (zero-copy URI + header values); the request is built
-    // before the router is awaited, so the parsed header is not carried.
-    let (router, request) = match prepare_owned_request(input) {
-        Ok(parts) => parts,
-        Err(wire) => return (wire, StreamOutcome::Complete),
-    };
-    let dispatched = deadline.run(pin!(oneshot_and_split(router, request))).await;
-    let Some((status, headers, metadata, body)) = dispatched else {
-        return (timeout_wire(), StreamOutcome::Complete);
-    };
+    // Owned wire path (zero-copy URI + header values).
+    let (status, headers, metadata, body) =
+        match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return (wire, StreamOutcome::Complete),
+        };
 
     // Reuse the header-first tail with a capturing header sink: the header
     // (with 422 hoisting) is produced once and handed over by value, and a
@@ -212,6 +208,22 @@ where
                 StreamOutcome::Complete
             },
         ),
+    }
+}
+
+/// The response parts of a routed request (polled where the prelude wrote its
+/// future), or the wire to answer instead: its refusal, or a clean `504` when
+/// the deadline expires, as no header is committed yet.
+async fn response_in_time(
+    deadline: &mut Deadline,
+    routed: &mut Result<Split, Vec<u8>>,
+) -> Result<SplitResponse, Vec<u8>> {
+    match routed {
+        Ok(response) => deadline
+            .run(Pin::new(response))
+            .await
+            .ok_or_else(timeout_wire),
+        Err(wire) => Err(std::mem::take(wire)),
     }
 }
 
@@ -475,18 +487,12 @@ where
     // The tail hands the header over by value; this public variant lends it.
     let mut on_header = lend_header(on_header);
     // Owned wire path (zero-copy URI + header values, Content-Type
-    // defaulting for a non-empty body); the request is built before the
-    // router is awaited, so the parsed header is not carried.
-    let (router, request) = match prepare_owned_request(input) {
-        Ok(parts) => parts,
-        Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, wire),
-    };
-    let Some((status, headers, metadata, body)) =
-        deadline.run(pin!(oneshot_and_split(router, request))).await
-    else {
-        // Deadline expired before the header was committed: a clean 504.
-        return pre_header_error(hf, &mut on_header, &mut on_chunk, timeout_wire());
-    };
+    // defaulting for a non-empty body).
+    let (status, headers, metadata, body) =
+        match response_in_time(&mut deadline, &mut route_owned_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return pre_header_error(hf, &mut on_header, &mut on_chunk, wire),
+        };
 
     reported(
         emit_header_then_stream_body(
@@ -801,16 +807,17 @@ where
     // response-streaming sibling.
     // The parsed header is ours: its principal moves into the request.
     let connection = header.take_connection_info();
+    let mut request = axum::extract::Request::new(body);
     let built = build_owned_request_with(
+        &mut request,
         &header_bytes,
         &header,
-        body,
         default_json_when_absent,
         connection,
     );
     Ok(BidiPrepared {
         router,
-        built,
+        built: built.map(|()| request),
         deadline,
         max_request_body,
         shared,

@@ -354,29 +354,26 @@ fn build_uri(path: &str, query: &str) -> Result<Uri, (u16, String)> {
 
 /// Shared inner request build for [`build_request_from_bytes`] (the text
 /// envelope path) and [`build_split_request`] (the response-streaming
-/// / wire / direct-write paths).  Both call sites used to inline the same
-/// `Request::new(body)` → `method_mut()` / `uri_mut()` → `headers.reserve` →
-/// single-pass header insert with case-insensitive `Content-Type` detection →
-/// default-`application/json` sequence; this helper carries that sequence once.
+/// / wire / direct-write paths): method / URI, `headers.reserve`, header
+/// inserts, default `application/json`.
 ///
-/// Constructs the [`Request`] **directly** — `Request::new(body)` then
-/// in-place method / URI / header assignment — instead of threading the
+/// Fills the caller's [`Request`] **in place**: it is a fresh
+/// `Request::new(body)`, never moved until it is routed (a request returned
+/// from here was copied, 190 bytes, into every `Result` it passed through).
+/// Method, URI and headers are assigned instead of threading the
 /// `http::request::Builder` state machine, which re-checks an internal
 /// `Result<Parts>` and is moved by value on every `.method`/`.uri`/`.header`
-/// call.  The `HeaderMap` is pre-reserved from the header `size_hint().0`
-/// plus the possible default-content-type slot, so header insertion never
-/// triggers an incremental grow; a bodyless, headerless request without a
-/// default reserves `0` and never allocates a bucket (preserving the
+/// call.  The `HeaderMap` is pre-reserved from the header `size_hint().0`, so
+/// header insertion never triggers an incremental grow; a bodyless, headerless
+/// request reserves `0` and never allocates a bucket (preserving the
 /// DIRECT-`GET` zero-allocation sweet spot).  Header names/values are parsed
 /// with `known_headers::parse_header_name` (`HeaderName::from_bytes`, minus
 /// the parse of common names) / `header_value_from_owner` (the same parsers
 /// each call site used) and are `append`ed (not `insert`ed), preserving
-/// duplicate-name multi-value semantics byte-for-byte.  Case-insensitive
-/// `Content-Type` detection (RFC 7230 §3.2) is tracked inside the single
-/// insertion pass — `HeaderName::from_bytes` already ASCII-lowercased the
-/// name, so the `== CONTENT_TYPE` standard-header comparison is the same
-/// cheap discriminant compare each site already used.  `default_json_when_absent`
-/// requests the `application/json` default when no `Content-Type` was seen;
+/// duplicate-name multi-value semantics byte-for-byte.  `default_json_when_absent`
+/// requests the `application/json` default when the finished map has no
+/// `Content-Type` (one lookup, only for a request with a body, instead of a
+/// comparison for each header);
 /// it applies only while [`crate::default_json_content_type`] is `true` (the
 /// default — `set_default_json_content_type(false)` /
 /// `VESPERA_DEFAULT_JSON_CONTENT_TYPE=false` turn it off process-wide).
@@ -397,49 +394,49 @@ fn build_uri(path: &str, query: &str) -> Result<Uri, (u16, String)> {
 /// keep the same inlined codegen as the prior copy-pasted shape.
 #[inline]
 fn build_axum_request_inner<'h>(
+    request: &mut Request<Body>,
     http_method: Method,
     uri: Uri,
-    body: Body,
     headers: impl Iterator<Item = (&'h str, &'h str)>,
     header_bytes_owner: Option<&Bytes>,
     default_json_when_absent: bool,
     connection: ConnectionInfo,
-) -> Result<Request<Body>, (u16, String)> {
+) -> Result<(), (u16, String)> {
     // The process-wide knob (`set_default_json_content_type`) is read on
     // every build — not only when the caller asks for the default — so the
     // first dispatch fixes it, like the other dispatch knobs.
     let default_json_when_absent =
         crate::config::default_json_content_type() & default_json_when_absent;
-    let mut request = Request::new(body);
     *request.method_mut() = http_method;
     *request.uri_mut() = uri;
 
+    // Room for the headers alone: one entry more than they are can double the
+    // map (http sizes it 1, 2, 3, 6, 12, ...), and hardly any body comes without
+    // a `Content-Type`.
     let reserve = headers
         .size_hint()
         .0
-        .saturating_add(usize::from(default_json_when_absent));
+        .max(usize::from(default_json_when_absent));
     let header_map = request.headers_mut();
     if reserve > 0 {
         header_map.reserve(reserve);
     }
 
-    let mut has_content_type = false;
     for (name, value) in headers {
         let header_name =
             crate::known_headers::parse_header_name(name).map_err(invalid_request_err)?;
         let header_value =
             header_value_from_owner(value, header_bytes_owner).map_err(invalid_request_err)?;
-        has_content_type = has_content_type || header_name == CONTENT_TYPE;
         header_map.append(header_name, header_value);
     }
-    if default_json_when_absent && !has_content_type {
+    if default_json_when_absent && !header_map.contains_key(CONTENT_TYPE) {
         header_map.append(
             CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
     }
     connection.apply_to(request.extensions_mut());
-    Ok(request)
+    Ok(())
 }
 
 /// The request body length `headers` declare: `Some(n)` when there is at
@@ -472,9 +469,9 @@ pub fn declared_body_len<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) 
     declared
 }
 
-/// Build the axum request for the text envelope path, which
-/// takes a fully-buffered [`Bytes`] body and defaults a missing
-/// `Content-Type` when the body is non-empty.  Parses the method (`Err((405, _))` on failure) and
+/// Build the axum request for the text envelope path in `request` (a fresh
+/// `Request::new(body)`), defaulting a missing
+/// `Content-Type` when it `has_body`.  Parses the method (`Err((405, _))` on failure) and
 /// the URI (`Err((400, _))` on failure), then delegates the in-place
 /// `Request` construction to [`build_axum_request_inner`], which answers
 /// `Err((400, _))` for an invalid header name / value.  The strings belong to
@@ -482,27 +479,22 @@ pub fn declared_body_len<'h>(headers: impl Iterator<Item = (&'h str, &'h str)>) 
 /// `#[inline]` so the two call sites keep inlined codegen.
 #[inline]
 pub fn build_request_from_bytes<'h>(
+    request: &mut Request<Body>,
     method_str: &str,
     path: &str,
     query: &str,
-    headers: impl Iterator<Item = (&'h str, &'h str)> + Clone,
-    body_bytes: Bytes,
-) -> Result<Request<Body>, (u16, String)> {
+    headers: impl Iterator<Item = (&'h str, &'h str)>,
+    has_body: bool,
+) -> Result<(), (u16, String)> {
     let http_method = parse_method_or_405(method_str)?;
     let uri = build_uri(path, query)?;
-    // A present `Content-Type` needs no slot for the default: one entry more
-    // than the headers can double the map (http sizes it 1, 2, 3, 6, 12, ...).
-    let default_json_when_absent = !body_bytes.is_empty()
-        && !headers
-            .clone()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));
     build_axum_request_inner(
+        request,
         http_method,
         uri,
-        body_from_bytes(body_bytes),
         headers,
         None,
-        default_json_when_absent,
+        has_body,
         ConnectionInfo::default(),
     )
 }
@@ -596,8 +588,11 @@ pub fn bench_build_request_new(
     // (the bench measures the request-build cost in isolation, not the
     // wire prelude), so the helper takes the same `from_str` copy path the
     // old shape used, keeping the A/B fair.
-    build_request_from_bytes(method, path, query, headers.iter().copied(), body)
-        .map_or(usize::MAX, |req| request_field_len_sum(&req))
+    let has_body = !body.is_empty();
+    let mut request = Request::new(body_from_bytes(body));
+    let headers = headers.iter().copied();
+    build_request_from_bytes(&mut request, method, path, query, headers, has_body)
+        .map_or(usize::MAX, |()| request_field_len_sum(&request))
 }
 
 /// Bench A/B: previous `http::request::Builder` request build cost.
@@ -745,7 +740,8 @@ pub fn response_envelope(response: TextResponse) -> Result<ResponseEnvelope, (u1
 /// body)` with the body still unread.
 pub type SplitResponse = (u16, http::HeaderMap, ResponseMetadata, Body);
 
-/// Build the axum request for a wire dispatch whose response is then
+/// Build the axum request for a wire dispatch in `request` (a fresh
+/// `Request::new(body)`), whose response is then
 /// driven by [`oneshot_and_split`] — exposing `axum::body::Body` so callers
 /// can stream it themselves (vs. collecting it eagerly).
 ///
@@ -757,16 +753,14 @@ pub type SplitResponse = (u16, http::HeaderMap, ResponseMetadata, Body);
 /// `dispatch_futures_do_not_carry_the_parsed_header` in `internal_tests.rs`).
 ///
 /// `default_json_when_absent` requests `content-type: application/json`
-/// defaulting (mirroring [`build_request_from_bytes`]'s defaulting).  This function
-/// detects whether the caller's `headers` already carry a `Content-Type`
-/// **during its single header-insertion pass** and appends the default
-/// only when the flag is set AND none was present — folding in the
-/// content-type detection each caller used to run as a separate pre-scan.
+/// defaulting (mirroring [`build_request_from_bytes`]'s defaulting): the default
+/// is appended only when the flag is set AND `headers` carry no
+/// `Content-Type`, which is looked up here, not by the callers.
 /// Callers that know the body is non-empty pass `!body.is_empty()`;
 /// the bidirectional caller, whose body emptiness is unknowable up front,
 /// passes `declared_body_len(headers) != Some(0)`.
-// 9 params: the request line (method / path / query / path_bytes /
-// header_bytes_owner), the borrowed header iterator, the body, the
+// 9 params: the request, its line (method / path / query / path_bytes /
+// header_bytes_owner), the borrowed header iterator, the
 // content-type-default flag and the connection facts are each distinct
 // per-request inputs.  Bundling
 // them into a struct would add indirection on this hot path without removing
@@ -777,16 +771,16 @@ pub type SplitResponse = (u16, http::HeaderMap, ResponseMetadata, Body);
               struct would add indirection on this hot path"
 )]
 pub fn build_split_request<'h>(
+    request: &mut Request<Body>,
     method_str: &str,
     path: &str,
     query: &str,
     path_bytes: Option<Bytes>,
     headers: impl Iterator<Item = (&'h str, &'h str)>,
     header_bytes_owner: Option<&Bytes>,
-    body: Body,
     default_json_when_absent: bool,
     connection: ConnectionInfo,
-) -> Result<Request<Body>, (u16, String)> {
+) -> Result<(), (u16, String)> {
     let http_method = parse_method_or_405(method_str)?;
     // Same contract as build_request_from_bytes: a malformed path/header must surface as
     // a 400 wire response, not a panic.
@@ -804,16 +798,13 @@ pub fn build_split_request<'h>(
         None => build_uri(path, query)?,
     };
 
-    // Delegate the in-place `Request` construction / `HeaderMap` reserve /
-    // single-pass header insert + case-insensitive `Content-Type` detection +
-    // optional `application/json` default to the shared helper.  The body is
-    // opaque here (already-built `Body`, not a `Bytes` we can probe for
-    // emptiness), so content-type defaulting follows the caller's
+    // The body is opaque here (already-built `Body`, not a `Bytes` we can probe
+    // for emptiness), so content-type defaulting follows the caller's
     // `default_json_when_absent` flag rather than body-emptiness detection.
     build_axum_request_inner(
+        request,
         http_method,
         uri,
-        body,
         headers,
         header_bytes_owner,
         default_json_when_absent,
