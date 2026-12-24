@@ -9,13 +9,16 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterAll, describe, expect, it } from 'bun:test'
+import { afterAll, describe, expect, it, setDefaultTimeout } from 'bun:test'
 
 import { SIDE_MENU_ITEMS } from '@/constants'
 import {
   documentationModuleName,
   getDocumentationPagePaths,
 } from '@/lib/documentation-pages'
+
+// Every test starts a `node` that parses pages: seconds on a busy machine.
+setDefaultTimeout(60_000)
 
 const LANDING = join(import.meta.dir, '..', '..')
 const DOCS = join('src', 'app', 'documentation', '[...name]')
@@ -56,7 +59,7 @@ describe('search index', () => {
     expect(ignored).toBe(0)
   })
 
-  it('holds exactly the documentation pages, with their current text', () => {
+  it('holds exactly the documentation pages', () => {
     const { exitCode, index } = generate('pages', (docs) =>
       cpSync(join(LANDING, DOCS), docs, { recursive: true }),
     )
@@ -64,7 +67,9 @@ describe('search index', () => {
 
     const pages = getDocumentationPagePaths(SIDE_MENU_ITEMS.documentation)
     const entries = index()
-    expect(entries.map(({ url }) => url).sort()).toEqual(
+    // The results are listed in the order of the index: sorted, not the order
+    // of the directory, which differs between two machines.
+    expect(entries.map(({ url }) => url)).toEqual(
       pages.map((path) => `/documentation/${path.join('/')}`).sort(),
     )
     for (const path of pages) {
@@ -72,12 +77,78 @@ describe('search index', () => {
         join(LANDING, DOCS, `${documentationModuleName(path)}.mdx`),
         'utf-8',
       )
-      const entry = entries.find(
+      const { title, text } = entries.find(
         ({ url }) => url === `/documentation/${path.join('/')}`,
-      )
-      expect(source).toEndWith(entry!.text)
-      expect(entry!.text).toStartWith(`# ${entry!.title}`)
+      )!
+      expect(/^# (.+)/m.exec(source)![1].replaceAll('`', '')).toBe(title)
+      expect(text).not.toBe('')
+      expect(text).not.toMatch(/<\/?Table|^```/m)
     }
+  })
+
+  it('holds what a reader sees of a page, a line for each block', () => {
+    const { exitCode, index } = generate('syntax', (docs) =>
+      writeFileSync(
+        join(docs, 'page.mdx'),
+        `import {
+  Table,
+  TableCell,
+} from '@/components/mdx/components/Table'
+
+# \`Json<T>\` & **friends**
+
+The [body](/documentation/overview) of a *paragraph*,
+on two lines\\
+and after a break. {/* not shown */}
+
+* alpha
+* beta \`#[route]\`
+
+\`\`\`rust
+fn main() {
+
+    run(1,   2);
+}
+\`\`\`
+
+<Table>
+  <TableRow>
+    <TableCell>\`Path<T>\`</TableCell>
+    <TableCell>a [link](#x)</TableCell>
+  </TableRow>
+  <TableRow>
+    <TableCell></TableCell>
+    <TableCell>last</TableCell>
+  </TableRow>
+</Table>
+
+| Mode | Cost |
+|---|---|
+| \`SYNC\` | 3 |
+`,
+      ),
+    )
+    expect(exitCode).toBe(0)
+    expect(index()).toEqual([
+      {
+        title: 'Json<T> & friends',
+        text: [
+          'The body of a paragraph,',
+          'on two lines',
+          'and after a break.',
+          'alpha',
+          'beta #[route]',
+          'fn main() {',
+          'run(1, 2);',
+          '}',
+          'Path<T> a link',
+          'last',
+          'Mode Cost',
+          'SYNC 3',
+        ].join('\n'),
+        url: '/documentation/page',
+      },
+    ])
   })
 
   it('fails when no page is found, instead of shipping an empty index', () => {
