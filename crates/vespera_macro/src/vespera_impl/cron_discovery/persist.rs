@@ -137,9 +137,9 @@ pub(super) fn begin(src_dir: &Path) {
             super::super::path_utils::current_crate_tag()
         ));
     let key = cache_key();
-    let loaded = std::fs::read(&path)
+    let loaded = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<CacheFile>(&bytes).ok())
+        .and_then(|text| serde_json::from_str::<CacheFile>(&text).ok())
         .filter(|file| file.format == FORMAT && file.key == key)
         .map(|file| {
             file.entries

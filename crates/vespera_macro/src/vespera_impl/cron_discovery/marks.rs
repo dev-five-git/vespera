@@ -126,9 +126,9 @@ fn parts_of(fingerprint: Option<FileFingerprint>, content_mode: bool) -> Option<
 /// The record at `path` when it is of `key` and this format; empty otherwise
 /// (a miss reads every file once, then records them).
 fn read_record(path: &Path, key: u64) -> HashMap<String, Mark> {
-    std::fs::read(path)
+    std::fs::read_to_string(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<MarksFile>(&bytes).ok())
+        .and_then(|text| serde_json::from_str::<MarksFile>(&text).ok())
         .filter(|file| file.format == FORMAT && file.key == key)
         .map(|file| file.entries)
         .unwrap_or_default()

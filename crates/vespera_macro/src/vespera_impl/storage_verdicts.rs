@@ -168,9 +168,9 @@ pub(super) fn storage_verdicts(
     let key = record_key(schema_storage, route_storage, folder_path, &route_files);
     // One parse: a record of this key is the usual case (every cache hit), and
     // a check of the key before it would read the text twice for it.
-    let stored = std::fs::read(record_path)
+    let stored = std::fs::read_to_string(record_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+        .and_then(|text| serde_json::from_str::<Record>(&text).ok())
         .filter(|record| record.format == FORMAT && record.key == key);
     if let Some(mut record) = stored {
         let inputs = record.inputs();
