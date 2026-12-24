@@ -58,16 +58,26 @@ fn key() -> u64 {
 }
 
 /// Whether any `.rs` file under `src_dir` has its content marked by `marks`
-/// (the first marked one ends the scan; the record is then left as it was).
-/// Every other file's verdict is taken from the record while its fingerprint
-/// holds, else from its content: read only when its hash differs from the
-/// recorded one, or when nothing is recorded for it.
+/// (the first marked one ends the scan). A file's verdict is taken from the
+/// record while its fingerprint holds, else from its content: read only when
+/// its hash differs from the recorded one, or when nothing is recorded for it.
+/// The entries of other directories stay in the record while their files are
+/// there: a call site outside `src/` has its own directory scanned after
+/// `src/`.
 pub(super) fn any_marked(src_dir: &Path, marks: impl Fn(&str) -> bool) -> bool {
     let path = record_path(src_dir);
     let key = key();
     let content_mode = crate::trust::verify_content();
     let loaded = read_record(&path, key);
-    let mut used = HashMap::new();
+    let mut used: HashMap<String, Mark> = loaded
+        .iter()
+        .filter(|(name, _)| {
+            let file = Path::new(name);
+            !file.starts_with(src_dir) && file_cache::is_file(file)
+        })
+        .map(|(name, mark)| (name.clone(), *mark))
+        .collect();
+    let mut found = false;
     for file in file_cache::list_rs_files(src_dir).iter() {
         let display = file.display().to_string();
         let fingerprint = file_cache::get_file_fingerprint(file);
@@ -92,15 +102,16 @@ pub(super) fn any_marked(src_dir: &Path, marks: impl Fn(&str) -> bool) -> bool {
             };
             (parts_of(fingerprint, content_mode), hash, marked)
         };
-        if entry.2 {
-            return true;
-        }
+        found = entry.2;
         used.insert(display, entry);
+        if found {
+            break;
+        }
     }
     if used != loaded {
         write_record(&path, key, &used);
     }
-    false
+    found
 }
 
 /// The parts to record for a file that reads `fingerprint`: only when its
