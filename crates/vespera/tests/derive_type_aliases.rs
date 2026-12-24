@@ -47,6 +47,18 @@ struct Excerpt<'a> {
     lines: Texts<'a>,
 }
 
+/// Stands for the `Name` of the file, whatever has that name beside a derive.
+type Shown = Name;
+
+fn beside_another_type_of_its_name() -> usize {
+    struct Name;
+    #[derive(Schema)]
+    struct Beside {
+        shown: Shown,
+    }
+    size_of::<Name>()
+}
+
 fn in_a_function() -> usize {
     type Row = (Id, String);
     type Rows<T = Row> = Vec<T>;
