@@ -15,8 +15,10 @@
 //! | async in-flight cap | [`set_async_max_in_flight`] | `VESPERA_ASYNC_MAX_IN_FLIGHT` | 4096, `0` = unlimited |
 
 use std::{
+    any::Any,
     future::Future,
     ops::Deref,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::{Pin, pin},
     sync::{
         Mutex, MutexGuard, OnceLock, PoisonError,
@@ -197,6 +199,7 @@ fn build_shared_runtime() -> Option<SharedRuntime> {
     }
     let runtime = builder
         .max_blocking_threads(runtime_max_blocking_threads())
+        .on_thread_start(|| HOST_THREAD.set(HostThread::Driving))
         .enable_all()
         .build()
         .inspect_err(report_build_failure)
@@ -412,7 +415,8 @@ enum HostThread {
     Fresh,
     /// Entered the shared runtime's context on an earlier dispatch.
     Entered,
-    /// Inside its own drive right now (a dispatch made from there nests).
+    /// Inside its own drive right now (a dispatch made from there nests), or
+    /// a thread of the shared runtime itself, which is inside it for life.
     Driving,
 }
 
@@ -558,7 +562,9 @@ where
 /// Shut the shared runtime down: refuse new dispatches, wait up to
 /// `timeout` for in-flight ones (every [`RuntimeLease`]), then shut the
 /// runtime down with what is left of `timeout`.  Background tasks (cron
-/// jobs, detached `tokio::spawn`s) stop with the runtime.
+/// jobs, detached `tokio::spawn`s) stop with the runtime.  A synchronous
+/// dispatch that is not done by then goes on on its host thread without it:
+/// Tokio's I/O reports errors there and its timers panic (`500`).
 ///
 /// Irreversible for the process: every later dispatch answers `503`
 /// ([`RUNTIME_SHUT_DOWN_MSG`]); a runtime that was never started is simply
@@ -582,15 +588,30 @@ pub fn shutdown_runtime(timeout: Duration) -> bool {
 /// a Tokio context like any other, and so it is with the shared context back
 /// on top inside a section that must not block (a guard of the shared runtime
 /// held inside another runtime's `block_on`, a `LocalSet`).
+///
+/// A thread whose Tokio state is gone ([`tokio_state_is_gone`]) has nothing
+/// of a runtime left on it and may wait, except on Windows: thread-local
+/// destructors run under the loader lock there, which every thread that
+/// starts or ends needs, so a wait for one would never end.
 fn must_not_block_here() -> bool {
     match HOST_THREAD.get() {
+        HostThread::Driving => true,
+        _ if tokio_state_is_gone() => cfg!(windows),
         HostThread::Entered => {
             tokio::runtime::Handle::try_current().is_ok_and(|current| !is_shared_runtime(&current))
                 || host::blocks_its_runtime()
         }
-        HostThread::Driving => true,
         HostThread::Fresh => tokio::runtime::Handle::try_current().is_ok(),
     }
+}
+
+/// Whether the calling thread is exiting and Tokio's thread-local state on it
+/// is already destroyed: the main thread of a C or C++ host in an `atexit`
+/// handler or the destructor of a static object, once it has initialised the
+/// library or dispatched (glibc and the C++ standard run thread-local
+/// destructors first).
+fn tokio_state_is_gone() -> bool {
+    tokio::runtime::Handle::try_current().is_err_and(|err| err.is_thread_local_destroyed())
 }
 
 /// [`shutdown_runtime`], running `cleanup` once the drain is over (on the
@@ -608,13 +629,21 @@ pub fn shutdown_runtime_then(timeout: Duration, cleanup: fn()) -> bool {
     if !GATE.close() {
         return false;
     }
-    if must_not_block_here() {
+    let must_not_block = must_not_block_here();
+    if must_not_block || tokio_state_is_gone() {
         // Dispatches are refused already; if no thread can be spawned, leave the
         // runtime to the process exit rather than blocking a worker.
         let spawned = std::thread::Builder::new()
             .name("vespera-shutdown".to_owned())
             .spawn(move || finish_shutdown(timeout, cleanup));
-        let _ = spawned.map_err(|_| eprintln!("{NO_SHUTDOWN_THREAD_MSG}"));
+        let spawned = spawned.map_err(|_| eprintln!("{NO_SHUTDOWN_THREAD_MSG}"));
+        // Only the stop itself needs a thread that Tokio still works on; the
+        // caller is about to end the process and gets the wait it asked for.
+        if let (false, Ok(stopping)) = (must_not_block, spawned) {
+            stopping
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
         return true;
     }
     // `block_in_place`: an entered host thread may be inside the shared
@@ -646,7 +675,7 @@ fn finish_shutdown(timeout: Duration, cleanup: fn()) {
         // resumes afterwards.
         let cleaned = {
             let _context = runtime.enter();
-            std::panic::catch_unwind(cleanup)
+            catch_unwind(cleanup)
         };
         runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
         if let Err(payload) = cleaned {
@@ -784,9 +813,19 @@ fn flush_hooks(handle: &tokio::runtime::Handle) {
         Vec::new()
     };
     for hook in hooks {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(handle))).is_err() {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| hook(handle))) {
             eprintln!("vespera: a shared-runtime hook panicked");
+            discard_panic_payload(payload);
         }
+    }
+}
+
+/// Drop the payload of a caught panic.  A payload may panic again in its own
+/// `Drop`; that one ends here too (its payload is leaked, or it could go on),
+/// instead of unwinding out of the C ABI, which aborts the process.
+pub(crate) fn discard_panic_payload(payload: Box<dyn Any + Send>) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        std::mem::forget(second);
     }
 }
 
@@ -805,176 +844,4 @@ pub fn host_loaded() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A host thread that entered the shared context for good exits: Tokio's
-    /// per-thread context drops the handle the forgotten guard left there,
-    /// the thread-local parker goes with the thread, and a clone of the
-    /// driver's waker that outlived both is still safe to wake (Miri checks
-    /// the destructors and the late wake).
-    #[test]
-    fn an_entered_host_thread_exits_and_its_waker_outlives_it() {
-        let (waker_tx, waker_rx) = std::sync::mpsc::channel();
-        let host = std::thread::spawn(move || {
-            let joined = block_on_shared_runtime(async move {
-                std::future::poll_fn(|cx| {
-                    waker_tx.send(cx.waker().clone()).unwrap();
-                    std::task::Poll::Ready(())
-                })
-                .await;
-                // A real wait: a worker wakes this thread through the waker.
-                tokio::spawn(async { 5 }).await.unwrap()
-            });
-            assert_eq!(joined, Some(5));
-            assert!(HOST_THREAD.get() == HostThread::Entered);
-            let current = tokio::runtime::Handle::try_current().expect("entered");
-            assert!(is_shared_runtime(&current));
-            assert!(lease_for_test().enter_host().is_none(), "already entered");
-        });
-        host.join().unwrap();
-        let waker = waker_rx.recv().unwrap();
-        waker.wake_by_ref();
-        waker.wake();
-        let foreign = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        assert!(!is_shared_runtime(foreign.handle()));
-        // Miri runs one process per test and refuses to exit while the
-        // runtime's workers live; elsewhere the runtime is shared with the
-        // other tests of this binary and must keep running.
-        #[cfg(miri)]
-        assert!(shutdown_runtime(Duration::from_secs(60)));
-    }
-
-    fn lease_for_test() -> RuntimeLease {
-        runtime().expect("the shared runtime")
-    }
-
-    #[test]
-    fn drain_reports_timeout_while_a_claim_is_alive() {
-        GATE.force_enter(0);
-        let claim = Claim(0);
-        assert!(!drain_in_flight(Instant::now() + Duration::from_millis(5)));
-        drop(claim);
-        // The gate is the process's: a test running beside this one may hold
-        // a lease of its own at this instant (a dispatch through the shared
-        // runtime), so the drain is given time to see it go.  It returns as
-        // soon as the count is zero.
-        assert!(drain_in_flight(Instant::now() + Duration::from_secs(60)));
-    }
-
-    /// Round 31: the closed check and the push are one step under the queue
-    /// lock, so a hook offered after the close is refused, never queued.  The
-    /// test drives the locked queue directly; no interleaving is needed.
-    #[test]
-    fn a_closed_hook_queue_refuses_pushes_and_flushes_nothing() {
-        let mut queue = HookQueue::default();
-        assert!(queue.push(Box::new(|_| {})));
-        assert_eq!(queue.take_open().len(), 1);
-
-        assert!(queue.push(Box::new(|_| {})));
-        queue.close();
-        assert!(
-            !queue.push(Box::new(|_| {})),
-            "a closed queue refuses hooks"
-        );
-        assert!(queue.take_open().is_empty(), "nothing flushes once closed");
-        assert_eq!(queue.pending.len(), 1, "queued hooks wait to be dropped");
-    }
-
-    #[test]
-    fn deadline_saturates_instead_of_overflowing() {
-        let now = Instant::now();
-        let one = Duration::from_secs(1);
-        assert_eq!(deadline_after(now, one), now + one);
-        assert!(deadline_after(now, Duration::MAX) > now + Duration::from_secs(3600));
-    }
-
-    #[test]
-    fn worker_thread_env_parsing() {
-        assert_eq!(parse_worker_threads(None), None);
-        assert_eq!(parse_worker_threads(Some("nope")), None);
-        assert_eq!(parse_worker_threads(Some(" 0 ")), Some(1));
-        assert_eq!(parse_worker_threads(Some("4")), Some(4));
-        assert_eq!(parse_worker_threads(Some("99999")), Some(1024));
-    }
-
-    /// The gate and the hook list are process-global and shutdown is
-    /// irreversible, so the check runs in a child process.
-    #[test]
-    #[cfg_attr(miri, ignore = "re-executes the test binary as a child process")]
-    fn hooks_are_refused_once_the_runtime_is_shut_down() {
-        static RAN: AtomicBool = AtomicBool::new(false);
-        const CHILD_ENV: &str = "VESPERA_RUNTIME_HOOK_REFUSED_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            crate::test_child::run_isolated(
-                "runtime::tests::hooks_are_refused_once_the_runtime_is_shut_down",
-                CHILD_ENV,
-                &[],
-                &[],
-            );
-            return;
-        }
-        // Accepted while the runtime is open (it is never built here).
-        assert!(try_on_shared_runtime(Box::new(
-            |_| RAN.store(true, Ordering::SeqCst)
-        )));
-        assert!(shutdown_runtime(Duration::from_millis(10)));
-        // Refused after shutdown: reported as such, dropped, never run.
-        assert!(!try_on_shared_runtime(Box::new(
-            |_| RAN.store(true, Ordering::SeqCst)
-        )));
-        on_shared_runtime(Box::new(|_| RAN.store(true, Ordering::SeqCst)));
-        assert!(!start_runtime_for_hooks());
-        assert!(!RAN.load(Ordering::SeqCst), "a refused hook never runs");
-    }
-
-    /// R41-IP1-L1.  A runtime build that failed (`RUNTIME` settled as `None`
-    /// while the gate stays open) refuses a hook: nothing would ever flush it,
-    /// so the caller (cron) must take its error path, not report it accepted.
-    /// Child process: it settles the process-global runtime slot.
-    #[test]
-    #[cfg_attr(miri, ignore = "re-executes the test binary as a child process")]
-    fn hooks_are_refused_after_a_failed_build() {
-        static RAN: AtomicBool = AtomicBool::new(false);
-        const CHILD_ENV: &str = "VESPERA_RUNTIME_BUILD_FAILED_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            crate::test_child::run_isolated(
-                "runtime::tests::hooks_are_refused_after_a_failed_build",
-                CHILD_ENV,
-                &[],
-                &[],
-            );
-            return;
-        }
-        // The build failed: the slot is settled as unbuilt, the gate is open.
-        assert!(
-            RUNTIME.set(None).is_ok(),
-            "fresh process: nothing was built"
-        );
-        assert!(
-            !try_on_shared_runtime(Box::new(|_| RAN.store(true, Ordering::SeqCst))),
-            "a failed build refuses the hook"
-        );
-        assert!(
-            lock_hooks().pending.is_empty(),
-            "no hook is queued that no flush would take"
-        );
-        assert!(!start_runtime_for_hooks());
-        assert!(runtime().is_none());
-        assert!(!RAN.load(Ordering::SeqCst), "a refused hook never runs");
-    }
-
-    /// The discarded Tokio build error is reported with its cause, so a
-    /// refused host runtime is not mistaken for a shut-down one.
-    #[test]
-    fn a_build_failure_is_reported_with_its_cause() {
-        let err = std::io::Error::other("no threads left");
-        assert_eq!(
-            build_failure_message(&err),
-            "vespera: the shared runtime could not be built: no threads left"
-        );
-        report_build_failure(&err);
-    }
-}
+mod tests;
