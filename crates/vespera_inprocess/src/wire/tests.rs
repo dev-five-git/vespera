@@ -7,9 +7,9 @@ use super::bench_serde::{
     write_wire_header_into_slice_serde,
 };
 use super::{
-    WIRE_VERSION, build_wire_header_bytes, build_wire_header_bytes_hoisting,
-    header_capacity_with_floor, parse_wire_header, split_wire_request, to_wire_bytes,
-    with_wire_header, write_wire_header_into, write_wire_header_into_slice,
+    HEADER, KEPT_HEADER_BYTES, WIRE_VERSION, build_wire_header_bytes, length_prefix,
+    parse_wire_header, split_wire_request, to_wire_bytes, with_wire_header,
+    write_wire_header_into_slice,
 };
 
 #[rstest::rstest]
@@ -124,18 +124,6 @@ fn hand_parser_skips_empty_object_and_false_unknown_values() {
     let header = parse_wire_header(input).expect("unknown values are validated then ignored");
     assert_eq!(header.method, "GET");
     assert_eq!(header.path, "/p");
-}
-
-#[test]
-fn non_422_hoisting_builder_is_exactly_the_regular_header_builder() {
-    let headers = http::HeaderMap::new();
-    let metadata = ResponseMetadata::current();
-    let body = bytes::Bytes::from_static(br#"{"errors":[{"path":"x"}]}"#);
-
-    assert_eq!(
-        build_wire_header_bytes_hoisting(400, &headers, &metadata, &body),
-        build_wire_header_bytes(400, &headers, &metadata)
-    );
 }
 
 #[test]
@@ -566,22 +554,14 @@ fn hand_serialize_matches_serde_serialize() {
 
     for (meta, metadata) in &metadata_cases {
         for status in [200u16, 404, 422] {
-            for with_ve in [false, true] {
-                let hoist_from = with_ve.then(|| {
-                    let items = validation_items();
-                    serde_json::to_vec(&serde_json::json!({ "errors": items })).expect("JSON")
+            for with_errors in [false, true] {
+                let items = with_errors.then(validation_items);
+                let body = serde_json::to_vec(&serde_json::json!({ "errors": items })).unwrap();
+                let hand = with_wire_header(status, &headers, metadata, &body, |header| {
+                    header.expect("header fits u32").to_vec()
                 });
-                let mut hand = Vec::new();
-                assert!(
-                    write_wire_header_into(
-                        &mut hand,
-                        status,
-                        &headers,
-                        metadata,
-                        hoist_from.as_deref(),
-                    ),
-                    "header fits u32 (meta={meta}, status={status}, with_ve={with_ve})"
-                );
+                // Only a `422` has validation errors.
+                let with_ve = with_errors && status == 422;
 
                 let serde_view = WireResponseHeader {
                     v: WIRE_VERSION,
@@ -637,14 +617,7 @@ fn non_ascii_header_values_render_as_latin1_chars() {
     );
     headers.append("x-raw", http::HeaderValue::from_bytes(b"\xe9\x80").unwrap());
     headers.append("x-raw", http::HeaderValue::from_static("ascii"));
-    let mut out = Vec::new();
-    assert!(write_wire_header_into(
-        &mut out,
-        200,
-        &headers,
-        &ResponseMetadata::current(),
-        None,
-    ));
+    let out = build_wire_header_bytes(200, &headers, &ResponseMetadata::current());
     let parsed: serde_json::Value = serde_json::from_slice(&out[4..]).unwrap();
     let disposition = parsed["headers"]["content-disposition"].as_str().unwrap();
     assert_eq!(
@@ -705,11 +678,7 @@ fn hand_serialize_matches_serde_for_tiny_header_maps() {
         ("3-header-all-single", &three_single),
     ] {
         for status in [200u16, 204, 404] {
-            let mut hand = Vec::new();
-            assert!(
-                write_wire_header_into(&mut hand, status, headers, &metadata, None),
-                "header fits ({label}, status={status})"
-            );
+            let hand = build_wire_header_bytes(status, headers, &metadata);
             let serde_view = WireResponseHeader {
                 v: WIRE_VERSION,
                 status,
@@ -781,11 +750,7 @@ fn hand_serialize_matches_serde_for_heap_fallback_header_maps() {
             "{label} must exceed STACK_CAP to reach the heap fallback"
         );
         for status in [200u16, 404] {
-            let mut hand = Vec::new();
-            assert!(
-                write_wire_header_into(&mut hand, status, headers, &metadata, None),
-                "header fits ({label}, status={status})"
-            );
+            let hand = build_wire_header_bytes(status, headers, &metadata);
             let serde_view = WireResponseHeader {
                 v: WIRE_VERSION,
                 status,
@@ -888,56 +853,40 @@ fn error_wires_equal_the_general_writer(
     assert_eq!(wire.capacity(), wire.len(), "allocated to the byte");
 }
 
-/// A download with a non-ASCII or quoted file name: the header JSON is longer
-/// than the header itself, and the room reserved for it has to say so, or the
-/// body that follows makes the `Vec` grow to twice its size.
+/// More header JSON than the length prefix can say is answered, not a panic.
 #[test]
-fn header_reservation_counts_what_escaping_adds() {
-    let mut headers = http::HeaderMap::new();
-    headers.insert("content-type", "application/pdf".parse().unwrap());
-    headers.insert(
-        "content-disposition",
-        http::HeaderValue::from_bytes("attachment; filename=\"분기 보고서.pdf\"".as_bytes())
-            .unwrap(),
-    );
-    headers.append("set-cookie", "a=\"1\"".parse().unwrap());
-    headers.append("set-cookie", "b=2".parse().unwrap());
-    headers.append("set-cookie", "c=3".parse().unwrap());
-    let metadata = ResponseMetadata::current();
-    let wire = build_wire_header_bytes(200, &headers, &metadata);
-    assert_eq!(
-        header_capacity_with_floor(&headers, &metadata),
-        wire.len() - 4
-    );
-    assert_eq!(wire.capacity(), wire.len(), "allocated to the byte");
+fn a_header_longer_than_its_prefix_can_say_is_a_500() {
+    let most = usize::try_from(u32::MAX).expect("64 bits");
+    let answer = crate::wire::error_wire(500, crate::internal::HEADER_TOO_LARGE_MSG);
+    assert_eq!(length_prefix(most), Ok([0xFF; 4]));
+    assert_eq!(length_prefix(most + 1), Err(answer));
 }
 
-/// The header of a streamed response is lent from the stack up to 1 KiB, and
-/// owned past it: the same bytes either way.
+/// A header is written in memory of the thread.  One that is lent stays intact
+/// while another is written (a host callback that dispatches again), and a long
+/// one does not leave its memory with the thread.
 #[test]
-fn a_wire_header_is_lent_up_to_the_stack_buffer() {
+fn a_lent_header_is_kept_from_the_next_one() {
     let metadata = ResponseMetadata::current();
-    let header = |value: &str| {
-        let mut headers = http::HeaderMap::new();
-        headers.insert("x-filler", value.parse().unwrap());
-        headers
+    let kept = || {
+        let header = HEADER.take();
+        let capacity = header.capacity();
+        HEADER.set(header);
+        capacity
     };
-    let left = 1024 - build_wire_header_bytes(200, &header(""), &metadata).len();
-    for (value, lent) in [
-        (String::new(), true),
-        ("a".repeat(left), true),
-        ("a".repeat(left + 1), false),
-        // Short enough but for the escapes: a quote takes two bytes.
-        ("\"".repeat(left / 2), true),
-        ("\"".repeat(left / 2 + 1), false),
-    ] {
-        let headers = header(&value);
-        let mut taken = Vec::new();
-        with_wire_header(200, &headers, &metadata, |header| {
-            assert_eq!(matches!(header, Cow::Borrowed(_)), lent, "{value}");
-            taken.push(header.into_owned());
+    let mut headers = http::HeaderMap::new();
+    for (len, stays) in [(0, true), (2000, true), (KEPT_HEADER_BYTES, false)] {
+        headers.insert("x-filler", "a".repeat(len).parse().unwrap());
+        let expected = build_wire_header_bytes(200, &headers, &metadata);
+        assert!(expected.len() > len);
+        let nested = with_wire_header(200, &headers, &metadata, &[], |header| {
+            let nested = build_wire_header_bytes(404, &http::HeaderMap::new(), &metadata);
+            assert_eq!(header, Ok(&expected[..]));
+            nested
         });
-        assert_eq!(taken, [build_wire_header_bytes(200, &headers, &metadata)]);
+        assert!(nested.len() < 100);
+        assert_eq!(kept() >= expected.len(), stays, "{len}");
+        assert!(kept() <= KEPT_HEADER_BYTES);
     }
 }
 

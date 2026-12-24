@@ -174,11 +174,10 @@ async fn empty_validation_body_emits_only_a_complete_422_header() {
     )
     .await;
 
-    let expected = crate::wire::build_wire_header_bytes_hoisting(
+    let expected = crate::wire::build_wire_header_bytes(
         422,
         &http::HeaderMap::new(),
         &ResponseMetadata::current(),
-        &Bytes::new(),
     );
     assert_eq!(outcome, StreamOutcome::Complete);
     assert_eq!(header, expected);

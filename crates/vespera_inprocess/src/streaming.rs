@@ -17,10 +17,7 @@ use crate::internal::{BODY_STREAM_ERROR_MSG, oneshot_and_split};
 use crate::registry::AppRouter;
 use crate::wire::WireRequestHeader;
 use crate::wire::hoist::is_event_stream;
-use crate::wire::{
-    build_wire_header_bytes_hoisting, error_wire, split_wire_borrowed, split_wire_request,
-    with_wire_header,
-};
+use crate::wire::{error_wire, split_wire_borrowed, split_wire_request, with_wire_header};
 
 mod frame_batch;
 pub use frame_batch::stream_body_tail;
@@ -294,11 +291,25 @@ where
         }
     }
 
-    with_wire_header(status, &headers, &metadata, on_header);
+    emit_header(status, &headers, &metadata, &[], on_header);
     // The header is committed: the dispatch deadline bounds only the time to
     // the first header, never the body (a long download that is still making
     // progress must not be cut off mid-stream).
     stream_body_tail(body, on_chunk, delivery == Delivery::HeaderFirst).await
+}
+
+/// Write the wire header of a response (see [`with_wire_header`]) and hand it to
+/// `on_header`.
+fn emit_header<H: FnMut(Cow<'_, [u8]>)>(
+    status: u16,
+    headers: &http::HeaderMap,
+    metadata: &crate::envelope::ResponseMetadata,
+    body: &[u8],
+    on_header: &mut H,
+) {
+    with_wire_header(status, headers, metadata, body, |header| {
+        on_header(header.map_or_else(Cow::Owned, Cow::Borrowed));
+    });
 }
 
 /// Settle a prefetched `422` body: `Err(outcome)` when the response was
@@ -336,7 +347,7 @@ where
         Some(Prefetched422::Small(collected)) => collected,
         Some(Prefetched422::Large(rest)) => return Ok(rest),
     };
-    on_header(build_wire_header_bytes_hoisting(422, headers, metadata, &collected).into());
+    emit_header(422, headers, metadata, &collected, on_header);
     if !collected.is_empty() && on_chunk(&collected).is_break() {
         return Err(StreamOutcome::SinkStopped);
     }

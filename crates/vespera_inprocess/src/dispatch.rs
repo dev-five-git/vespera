@@ -22,15 +22,14 @@ use crate::direct::{
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, ConnectionInfo, HEADER_TOO_LARGE_MSG, Routed, SplitResponse,
-    body_from_bytes, build_request_from_bytes, build_split_request, collect_text_response,
-    oneshot_and_split, route,
+    BODY_STREAM_ERROR_MSG, ConnectionInfo, Routed, SplitResponse, body_from_bytes,
+    build_request_from_bytes, build_split_request, collect_text_response, oneshot_and_split, route,
 };
 use crate::registry::{AppRouter, resolve_app};
 use crate::wire::{
     MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, error_wire,
-    header_capacity_with_floor, parse_wire_header_into, split_wire_borrowed, split_wire_request,
-    to_wire_bytes, write_wire_header_into_vec,
+    parse_wire_header_into, split_wire_borrowed, split_wire_request, to_wire_bytes,
+    with_wire_header,
 };
 
 // ── Shared wire prelude (used by every wire entry point) ─────────────
@@ -649,12 +648,8 @@ fn finish_buffered_wire(
             }
         }
 
-        // Size the final buffer up front: 4-byte length prefix + adaptive header
-        // estimate (floored at WIRE_HEADER_RESERVE so small-header responses
-        // never reserve less than before) + the body's exact size when the body
-        // reports one (Full bodies do), so a single-frame response serializes
-        // with zero reallocations.
-        let header_cap = header_capacity_with_floor(&headers, &metadata);
+        // The body's size when it reports one (`Full` bodies do): a response of
+        // known size is one allocation of that size.
         let body_cap = usize::try_from(body.size_hint().exact().unwrap_or(0)).unwrap_or(usize::MAX);
         // A body that announces (exact size hint) more than the cap is rejected
         // before a single frame is drained.
@@ -664,18 +659,19 @@ fn finish_buffered_wire(
         // Saturating so a pathological exact body hint cannot wrap the capacity
         // arithmetic; the reservation is FALLIBLE so an unallocatable response
         // degrades to a `500` wire response instead of aborting the host process.
-        let want = 4usize.saturating_add(header_cap).saturating_add(body_cap);
-        let mut out = Vec::new();
-        if out.try_reserve_exact(want).is_err() {
-            return response_alloc_failed_wire(want);
-        }
-        // The `false` arm is unreachable for a real `HeaderMap` (4 GiB+ of header
-        // JSON); it emits a 500 wire response rather than panicking on the
-        // response path.
-        if write_wire_header_into_vec(&mut out, status, &headers, &metadata) {
-            drain_buffered_body(out, body, max).await
-        } else {
-            error_wire(500, HEADER_TOO_LARGE_MSG)
+        let started = with_wire_header(status, &headers, &metadata, &[], |header| {
+            let header = header?;
+            let want = header.len().saturating_add(body_cap);
+            let mut out = Vec::new();
+            if out.try_reserve_exact(want).is_err() {
+                return Err(response_alloc_failed_wire(want));
+            }
+            out.extend_from_slice(header);
+            Ok(out)
+        });
+        match started {
+            Ok(out) => drain_buffered_body(out, body, max).await,
+            Err(wire) => wire,
         }
     }
 }

@@ -8,6 +8,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ops::ControlFlow;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
@@ -70,6 +71,9 @@ fn cost<T>(mut op: impl FnMut() -> T) -> (usize, usize, usize) {
 
 static FILE: [u8; 1024 * 1024] = [7; 1024 * 1024];
 
+/// A header value of 4000 bytes, 6000 in the JSON.
+static LONG: LazyLock<String> = LazyLock::new(|| "\"a".repeat(2000));
+
 /// A 1 MiB download with this `content-disposition`.
 fn download(disposition: &'static str) -> Response {
     let mut headers = HeaderMap::new();
@@ -107,6 +111,7 @@ fn app() -> Router {
             "/korea",
             get(|| async { download("attachment; filename=\"2026년 4분기 보고서.pdf\"") }),
         )
+        .route("/large", get(|| async { download(&LONG) }))
         .route("/valid", get(|| async { envelope(StatusCode::OK) }))
         .route(
             "/wrong",
@@ -135,8 +140,9 @@ fn wire_headers_cost_what_they_must() {
     // A response of known size is written into one allocation of that size,
     // whatever its header values hold: a quote, a backslash and every byte of a
     // non-ASCII file name take two bytes in the JSON.  (Reserved too short, the
-    // body made the `Vec` grow to 2 MiB, copying what was there.)
-    let [plain, korea] = ["/plain", "/korea"].map(|path| {
+    // body made the `Vec` grow to 2 MiB, copying what was there.)  The header is
+    // written first, in memory the thread keeps: also a long one costs nothing.
+    let [plain, korea, long] = ["/plain", "/korea", "/large"].map(|path| {
         let wire = get_wire(path, "");
         let response = dispatch(&wire);
         assert!(response.ends_with(&FILE));
@@ -145,6 +151,7 @@ fn wire_headers_cost_what_they_must() {
         (allocs, reallocs, bytes - response.len())
     });
     assert_eq!(plain, korea, "the response aside");
+    assert_eq!(plain, long, "the response aside");
     assert_eq!(plain.1, 0, "nothing is reallocated");
 
     // So is a validation response, and hoisting its errors into the header

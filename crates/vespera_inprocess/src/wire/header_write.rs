@@ -29,7 +29,7 @@ use super::scan::{is_stop, run_end};
 use super::{STACK_CAP, WIRE_VERSION};
 
 /// Byte sink abstraction so one serializer serves both the growable
-/// `Vec<u8>` path ([`super::write_wire_header_into`]) and the fixed
+/// `Vec<u8>` path ([`super::with_wire_header`]) and the fixed
 /// `&mut [u8]` direct-write path ([`super::write_wire_header_into_slice`]).
 pub(super) trait JsonSink {
     fn put(&mut self, data: &[u8]);
@@ -158,14 +158,6 @@ fn write_special<S: JsonSink>(sink: &mut S, byte: u8) {
         }
     };
     sink.put(&[b'\\', short]);
-}
-
-/// Bytes the JSON text of a header value takes beyond the value's own length:
-/// one for every byte [`write_special`] renders as two.
-pub(super) fn header_value_extra(value: &[u8]) -> usize {
-    let first = run_end::<true>(value, 0);
-    let rest = value.get(first..).unwrap_or_default();
-    rest.iter().filter(|&&byte| is_stop::<true>(byte)).count()
 }
 
 /// Where the status digits stand in every response header.
@@ -317,7 +309,7 @@ fn write_sorted<'h, S: JsonSink>(
 /// byte-for-byte replacement for `serde_json::to_writer(WireResponseHeader
 /// { .. })`.  Field order is locked: `v`, `status`, `headers`, `metadata`;
 /// the optional `validation_errors` are spliced in afterwards by
-/// [`super::write_wire_header_into`].
+/// [`super::with_wire_header`].
 pub(super) fn write_response_header<S: JsonSink>(
     sink: &mut S,
     status: u16,
@@ -383,11 +375,6 @@ mod tests {
             write_text::<_, true>(&mut text, &[byte]);
             text.push(b'"');
             assert_eq!(text, expected.as_bytes(), "latin-1 byte {byte:#x}");
-            assert_eq!(
-                header_value_extra(&[byte]),
-                usize::from(byte >= 0x80 || matches!(byte, b'"' | b'\\' | 0..=0x1F)),
-                "extra of byte {byte:#x}"
-            );
         }
         let all: String = ('\0'..='\u{ff}').chain("한글 \u{1F600}".chars()).collect();
         let mut text = vec![b'"'];

@@ -133,15 +133,8 @@ pub const BODY_SINK_STOPPED_MSG: &str = "response body sink stopped before compl
 /// Canonical 500-fallback message emitted when the serialized response-
 /// header JSON would exceed the wire's `u32 BE` length prefix
 /// (`u32::MAX` bytes — 4 GiB).  Unreachable for any real `HeaderMap`, but
-/// `write_wire_header_into` (wire.rs) reports the overflow instead of
-/// panicking, and `write_wire_header_into_slice` leaves the length prefix
-/// zeroed.  Declared once here so the two sites that turn the
-/// overflow into a `500` (dispatch.rs `finish_buffered_wire` and wire.rs
-/// `finish_header_vec`, which serves `to_wire_bytes` /
-/// `build_wire_header_bytes` / `build_wire_header_bytes_hoisting`) cannot
-/// drift in their error wording — same single-source-of-truth pattern as
-/// [`BODY_STREAM_ERROR_MSG`] / [`BODY_SINK_STOPPED_MSG`].  The string
-/// literal is unchanged, so wire output stays byte-for-byte the same.
+/// `with_wire_header` (wire.rs) answers this `500` instead of panicking, and
+/// `write_wire_header_into_slice` leaves the length prefix zeroed.
 pub const HEADER_TOO_LARGE_MSG: &str = "response header exceeds u32::MAX bytes";
 
 /// The request [`Body`] for a buffered body: [`Body::empty`] when it is empty

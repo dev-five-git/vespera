@@ -16,13 +16,6 @@ pub const MAX_HOIST_BODY_BYTES: usize = 64 * 1024;
 /// What the first hoisted error is written after.
 const OPEN: &[u8] = b",\"validation_errors\":[";
 
-/// Most bytes [`append_validation_errors`] adds beyond the length of the body
-/// it reads.  The body spells at least `{"errors":[…]}` around the errors, and
-/// no field takes more bytes in the header than in the body: an error keeps
-/// only fields it had, each written in the shortest JSON form of its text.
-/// Exact for the compact envelope the framework writes.
-pub(super) const GROWTH: usize = OPEN.len() + "]".len() - "{\"errors\":[]}".len();
-
 /// The media type of the first `content-type` value, without its parameters.
 fn media_type(headers: &http::HeaderMap) -> Option<&str> {
     let value = headers.get(http::header::CONTENT_TYPE)?.to_str().ok()?;
@@ -222,7 +215,7 @@ impl<'b> Hoist<'b, '_> {
 #[doc(hidden)]
 #[must_use]
 pub fn bench_hoist_new(headers: &http::HeaderMap, body: &bytes::Bytes) -> usize {
-    let mut out = Vec::with_capacity(body.len() + GROWTH);
+    let mut out = Vec::with_capacity(body.len() + OPEN.len());
     if let Some(body) = hoistable(headers, body) {
         append_validation_errors(&mut out, body);
     }
@@ -234,7 +227,7 @@ pub fn bench_hoist_new(headers: &http::HeaderMap, body: &bytes::Bytes) -> usize 
 #[doc(hidden)]
 #[must_use]
 pub fn bench_hoist_old(headers: &http::HeaderMap, body: &bytes::Bytes) -> usize {
-    let mut out = Vec::with_capacity(body.len() + GROWTH);
+    let mut out = Vec::with_capacity(body.len() + OPEN.len());
     if let Some(errors) =
         hoistable(headers, body).and_then(super::bench_serde::hoist_validation_errors_value)
     {
@@ -266,11 +259,6 @@ mod tests {
         let mut out = b"head".to_vec();
         append_validation_errors(&mut out, body.as_ref());
         assert!(out.starts_with(b"head"), "what was there is kept");
-        assert!(
-            out.len() <= 4 + body.as_ref().len() + GROWTH,
-            "{} bytes past the bound",
-            out.len()
-        );
         String::from_utf8(out.split_off(4)).expect("UTF-8")
     }
 
@@ -398,13 +386,6 @@ mod tests {
         assert_eq!(through_value(body.as_bytes()), "");
     }
 
-    /// The bound is exact for the compact envelope the framework writes.
-    #[test]
-    fn growth_is_exact_for_the_framework_envelope() {
-        let body = r#"{"errors":[{"path":"age","message":"greater than 120"},{"path":"b"}]}"#;
-        assert_eq!(hoisted(body).len(), body.len() + GROWTH);
-    }
-
     #[rstest::rstest]
     #[case::json("application/json", true)]
     #[case::parameters("application/problem+json; charset=utf-8", true)]
@@ -437,8 +418,9 @@ mod tests {
         let body = bytes::Bytes::from_static(
             br#"{"errors":[{"path":"name","code":"short","message":"bad"},{"path":"email"}]}"#,
         );
-        assert_eq!(bench_hoist_new(&json, &body), body.len() + GROWTH);
-        assert_eq!(bench_hoist_old(&json, &body), body.len() + GROWTH);
+        let written = body.len() - r#"{"errors":[]}"#.len() + wrapped(" ").len() - 1;
+        assert_eq!(bench_hoist_new(&json, &body), written);
+        assert_eq!(bench_hoist_old(&json, &body), written);
         let text = headers("text/plain");
         assert_eq!(bench_hoist_new(&text, &body), 0);
         assert_eq!(bench_hoist_old(&text, &body), 0);
