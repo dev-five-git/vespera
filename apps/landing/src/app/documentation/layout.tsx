@@ -1,7 +1,6 @@
 import { Box, Flex, Text, VStack } from '@devup-ui/react'
 
 import { SideMenu } from '@/components/side-menu'
-import { SideMenuProvider } from '@/components/side-menu/side-menu-provider'
 import { TableOfContentsProvider } from '@/components/table-of-contents'
 import {
   TableOfContentsAnchor,
@@ -28,32 +27,31 @@ export default function PageLayout({
         borderRight="solid 1px $border"
         display={['none', null, null, 'block']}
       >
-        <SideMenuProvider>
-          <VStack
-            alignItems="center"
-            gap="$spacingSpacing04"
-            pos="sticky"
-            px="$spacingSpacing16"
-            py="28px"
-            top="68px"
-            w="250px"
-          >
-            <VStack alignItems="center" gap="12px" w="100%">
-              <VStack w="100%">
-                {SIDE_MENU_ITEMS.documentation.map(
-                  ({ value, label, children }) => (
-                    <SideMenu key={value} childMenus={children} value={value}>
-                      {label}
-                    </SideMenu>
-                  ),
-                )}
-              </VStack>
+        <VStack
+          alignItems="center"
+          gap="$spacingSpacing04"
+          pos="sticky"
+          px="$spacingSpacing16"
+          py="28px"
+          top="68px"
+          w="250px"
+        >
+          <VStack alignItems="center" gap="12px" w="100%">
+            <VStack aria-label="Documentation" as="nav" w="100%">
+              {SIDE_MENU_ITEMS.documentation.map(
+                ({ value, label, children }) => (
+                  <SideMenu key={value} childMenus={children} value={value}>
+                    {label}
+                  </SideMenu>
+                ),
+              )}
             </VStack>
           </VStack>
-        </SideMenuProvider>
+        </VStack>
       </Box>
       <TableOfContentsProvider>
         <Box
+          as="main"
           className="markdown-body"
           flex="1"
           overflowX="auto"
@@ -72,7 +70,12 @@ export default function PageLayout({
             top="68px"
             w="180px"
           >
-            <VStack borderBottom="solid 1px $border" pb="$spacingSpacing08">
+            <VStack
+              aria-label="Contents"
+              as="nav"
+              borderBottom="solid 1px $border"
+              pb="$spacingSpacing08"
+            >
               <Flex alignItems="center" py="6px">
                 <Text color="$text" flex="1" typography="captionB">
                   Contents

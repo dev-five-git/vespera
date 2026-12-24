@@ -363,7 +363,7 @@ for p in "${paths[@]}"; do
         # against Maven Central, unlike the crates).
         echo "::warning::$lib-$version.jar of the released commit not left by the publish task; rebuilding"
         libs_dir="$src/libs/$lib/build/libs"
-        if ! (cd "$src/libs/$lib" && sh ./gradlew publishToMavenLocal --console=plain --no-daemon -q) ||
+        if ! bash "$root/scripts/gradle-retry.sh" "$src/libs/$lib" publishToMavenLocal -q ||
           [ ! -f "$libs_dir/$lib-$version.jar" ]; then
           fail "could not rebuild $lib-$version.jar; not attesting it"
           continue

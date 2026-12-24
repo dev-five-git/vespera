@@ -670,56 +670,66 @@ fn a_scheduler_runtime_that_cannot_be_built_is_a_failed_start() {
     assert!(accepted);
 }
 
-/// The wall clock is re-checked after every sleep: a backwards step
-/// leaves time remaining, so the job is not fired early.
-#[test]
-fn remaining_until_tracks_the_wall_clock() {
-    let next = utc("2030-01-01T00:00:10Z");
-    let before = next - chrono::Duration::seconds(3);
-    assert_eq!(remaining_until(next, before), Some(Duration::from_secs(3)));
-    assert_eq!(remaining_until(next, next), None);
-    assert_eq!(
-        remaining_until(next, next + chrono::Duration::seconds(1)),
-        None
-    );
-}
-
-#[tokio::test]
-async fn sleep_until_a_past_instant_returns_at_once() {
-    let started = Instant::now();
-    sleep_until_wall_clock(Utc::now() - chrono::Duration::seconds(1)).await;
-    sleep_until_wall_clock(Utc::now() + chrono::Duration::milliseconds(20)).await;
-    assert!(started.elapsed() < Duration::from_secs(2));
-}
-
-/// No sleep is longer than [`MAX_SLEEP_SLICE`]: after each slice the wall
-/// clock is read again, so a suspend (which pauses the monotonic clock on
-/// some OSes) or a forward clock step delays a run by at most one slice.
+/// A machine whose clock ran hours ahead when its jobs were scheduled (a
+/// hardware clock kept in local time, a wrong virtual machine host) and was
+/// then corrected: the jobs follow the corrected clock.  They used to stay
+/// silent until the wrong time came round again.  A step back of an hour
+/// repeats no run; before the first run there is none to repeat, so any step
+/// back is followed.
 #[rstest]
-#[case::far_away(chrono::Duration::hours(6), Some(MAX_SLEEP_SLICE))]
-#[case::exactly_one_slice(chrono::Duration::seconds(60), Some(MAX_SLEEP_SLICE))]
-#[case::under_one_slice(chrono::Duration::seconds(3), Some(Duration::from_secs(3)))]
-#[case::reached(chrono::Duration::zero(), None)]
-#[case::passed(chrono::Duration::seconds(-1), None)]
-fn sleep_slice_is_bounded(
-    #[case] until_next: chrono::Duration,
-    #[case] expected: Option<Duration>,
+#[case::corrected_by_nine_hours(0, 1, "2030-01-01T00:00:30Z", true)]
+#[case::one_hour_back(1, 1, "2030-01-01T08:00:30Z", false)]
+#[case::one_hour_back_before_the_first_run(2, 0, "2030-01-01T08:00:30Z", true)]
+#[tokio::test]
+async fn a_corrected_clock_is_followed(
+    #[case] of: usize,
+    #[case] earlier_runs: usize,
+    #[case] set_back_to: &str,
+    #[case] followed: bool,
 ) {
-    let now = utc("2030-01-01T00:00:00Z");
-    assert_eq!(sleep_slice(now + until_next, now), expected);
-}
+    static CLOCKS: [Mutex<DateTime<Utc>>; 3] = [const { Mutex::new(DateTime::UNIX_EPOCH) }; 3];
+    static RUNS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+    fn clock<const OF: usize>() -> DateTime<Utc> {
+        *CLOCKS[OF].lock().unwrap()
+    }
+    fn run<const OF: usize>() -> JobFuture {
+        Box::pin(async {
+            RUNS[OF].fetch_add(1, Ordering::SeqCst);
+        })
+    }
+    let clocks: [fn() -> DateTime<Utc>; 3] = [clock::<0>, clock::<1>, clock::<2>];
+    let runs: [fn() -> JobFuture; 3] = [run::<0>, run::<1>, run::<2>];
+    let set_clock = |at: DateTime<Utc>| *CLOCKS[of].lock().unwrap() = at;
+    let checks = || tokio::time::sleep(Duration::from_millis(20));
 
-/// A fake wall clock that jumps forward one hour (the machine slept) while
-/// the scheduler waits: the wait ends after ONE slice of paused Tokio time,
-/// not after the hour the monotonic clock would still have to run.
-#[tokio::test(start_paused = true)]
-async fn wall_clock_jump_ends_the_wait_after_one_slice() {
-    let start = utc("2030-01-01T00:00:00Z");
-    let next = start + chrono::Duration::hours(1);
-    let mut readings = [start, next].into_iter();
-    let began = tokio::time::Instant::now();
-    sleep_until_wall_clock_with(next, move || readings.next().unwrap(), tokio::time::sleep).await;
-    assert_eq!(began.elapsed(), MAX_SLEEP_SLICE);
+    set_clock(utc("2030-01-01T09:00:30Z"));
+    let timer = Timer::leaked(clocks[of], Duration::from_millis(5));
+    let controller = controller();
+    let every_minute = CronJob::new("0 * * * * *", runs[of]);
+    let scheduler = tokio::spawn(run_job_body(every_minute, controller, timer));
+    checks().await;
+    if earlier_runs > 0 {
+        set_clock(utc("2030-01-01T09:01:00Z"));
+        assert!(wait_for_async(&RUNS[of], 1).await, "no run at 09:01");
+    }
+
+    // Set back, then on by fifty minutes: the first may pass before the
+    // timer's thread, on a busy machine, looks at the clock.
+    for minute in 0..=50 {
+        set_clock(utc(set_back_to) + chrono::Duration::minutes(minute));
+        checks().await;
+        if RUNS[of].load(Ordering::SeqCst) > earlier_runs {
+            assert!(minute > 0, "ran at once");
+            break;
+        }
+    }
+    assert_eq!(RUNS[of].load(Ordering::SeqCst) > earlier_runs, followed);
+
+    // Either way the job goes on once the clock is past the times it ran at.
+    set_clock(utc("2030-01-01T09:02:00Z"));
+    assert!(wait_for_async(&RUNS[of], earlier_runs + 1).await);
+    controller.shutdown();
+    assert_eq!(scheduler.await.unwrap(), JobEnd::Stopped);
 }
 
 /// Why a scheduler ended: an expression that runs out of occurrences is

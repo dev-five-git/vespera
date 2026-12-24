@@ -21,6 +21,7 @@ use crate::config::max_buffered_response_bytes;
 use crate::envelope::ResponseMetadata;
 use crate::internal::BODY_STREAM_ERROR_MSG;
 use crate::streaming::{StreamOutcome, stream_body_tail};
+use crate::wire::hoist::is_event_stream;
 use crate::wire::{
     build_wire_header_bytes, error_wire, to_wire_bytes, write_wire_header_into_slice,
 };
@@ -412,25 +413,6 @@ impl PendingDirectResponse {
 /// pass the [`max_buffered_response_bytes`] cap `max` (`0` = unlimited).
 const fn exceeds_cap(max: usize, body_len: usize, frame_len: usize) -> bool {
     max != 0 && body_len.saturating_add(frame_len) > max
-}
-
-/// Whether the response is an incremental `text/event-stream`: the media type
-/// (before any `;` parameters) is exactly that, so `text/event-streaming`
-/// is not SSE.
-fn is_event_stream(headers: &http::HeaderMap) -> bool {
-    const MEDIA_TYPE: &[u8] = b"text/event-stream";
-    // Every direct write asks, so only the bytes that decide are read.
-    let is_media_type = |(media, rest): (&[u8], &[u8])| {
-        media.eq_ignore_ascii_case(MEDIA_TYPE)
-            && matches!(rest.trim_ascii_start().first(), None | Some(b';'))
-    };
-    headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| {
-            let value = value.as_bytes().trim_ascii_start();
-            value.split_at_checked(MEDIA_TYPE.len())
-        })
-        .is_some_and(is_media_type)
 }
 
 /// Whether the response is an event stream with events still to come.  One

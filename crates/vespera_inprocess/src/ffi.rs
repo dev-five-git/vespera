@@ -32,8 +32,9 @@ use std::{
 };
 
 use crate::runtime::{
-    AsyncPermit, RuntimeLease, async_overloaded_wire, block_on_shared_runtime, runtime,
-    runtime_unavailable_wire, shutdown_runtime, try_acquire_async_permit,
+    AsyncPermit, RuntimeLease, async_overloaded_wire, block_on_shared_runtime,
+    discard_panic_payload, runtime, runtime_unavailable_wire, shutdown_runtime,
+    try_acquire_async_permit,
 };
 use crate::{
     DirectWriteResult, MIN_DIRECT_OUT_BYTES, check_ingress_cap, error_wire, panic_error_wire,
@@ -121,6 +122,14 @@ fn into_raw_wire(wire: Vec<u8>) -> (*mut u8, usize) {
     (Box::into_raw(boxed).cast::<u8>(), len)
 }
 
+/// The result of `work`, `None` when it panicked: nothing unwinds across the
+/// ABI, not even a panic of the panic payload's own `Drop`.
+fn guarded<T>(work: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(work))
+        .map_err(discard_panic_payload)
+        .ok()
+}
+
 /// Whether two non-empty address ranges overlap (empty ranges never do).
 const fn ranges_overlap(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
     a_len != 0 && b_len != 0 && a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
@@ -130,23 +139,40 @@ fn panic_wire() -> Vec<u8> {
     panic_error_wire(PANIC_MSG)
 }
 
+/// The request copied for the dispatch, which owns it, or the wire response
+/// that rejects it.  The copy is fallible: a request too large for the memory
+/// left answers `413` (as in JNI) instead of aborting the host process.
+fn own_request(input: RequestInput<'_>) -> Result<Vec<u8>, Vec<u8>> {
+    let input = input.map_err(|msg| error_wire(400, msg))?;
+    let len = input.len();
+    if let Some(err) = check_ingress_cap(len) {
+        return Err(err);
+    }
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(len).map_err(|_| {
+        error_wire(
+            413,
+            &format!("request body of {len} bytes could not be allocated"),
+        )
+    })?;
+    owned.extend_from_slice(input);
+    Ok(owned)
+}
+
 /// The wire response for a synchronous buffered dispatch of `input`.
 fn dispatch_buffered(input: RequestInput<'_>) -> Vec<u8> {
-    let input = match input {
-        Ok(input) => input,
-        Err(msg) => return error_wire(400, msg),
-    };
-    check_ingress_cap(input.len()).unwrap_or_else(|| {
-        block_on_shared_runtime(crate::dispatch_from_bytes_async(input.to_vec()))
-            .unwrap_or_else(runtime_unavailable_wire)
-    })
+    match own_request(input) {
+        Ok(input) => block_on_shared_runtime(crate::dispatch_from_bytes_async(input))
+            .unwrap_or_else(runtime_unavailable_wire),
+        Err(rejection) => rejection,
+    }
 }
 
 /// Shared body of `vespera_init` (emitted by [`ffi_apps!`](crate::ffi_apps)):
 /// mark the host loaded, run `register`, build the shared runtime.
 #[doc(hidden)]
 pub fn __init(register: impl FnOnce() -> bool) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    guarded(|| {
         crate::runtime::mark_host_loaded();
         if !register() {
             return VESPERA_ERR_REGISTRATION;
@@ -156,7 +182,7 @@ pub fn __init(register: impl FnOnce() -> bool) -> c_int {
         } else {
             VESPERA_OK
         }
-    }))
+    })
     .unwrap_or(VESPERA_ERR_PANIC)
 }
 
@@ -185,8 +211,8 @@ pub unsafe extern "C" fn vespera_dispatch(
         return VESPERA_ERR_INVALID_ARGUMENT;
     }
     // SAFETY: the caller's contract on `request`.
-    let wire = catch_unwind(|| dispatch_buffered(unsafe { request_slice(request, request_len) }))
-        .unwrap_or_else(|_| panic_wire());
+    let wire = guarded(|| dispatch_buffered(unsafe { request_slice(request, request_len) }))
+        .unwrap_or_else(panic_wire);
     let (ptr, len) = into_raw_wire(wire);
     // SAFETY: both non-NULL (checked above) and valid for a write per the
     // caller's contract.
@@ -256,8 +282,8 @@ pub unsafe extern "C" fn vespera_dispatch_into(
     let out: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(out, out_capacity) };
     // SAFETY: the caller's contract on `request`.
     let input = unsafe { request_slice(request, request_len) };
-    let result = catch_unwind(AssertUnwindSafe(|| dispatch_direct(input, &mut *out)))
-        .unwrap_or_else(|_| crate::direct::write_wire_into(out, &panic_wire()));
+    let result = guarded(|| dispatch_direct(input, &mut *out))
+        .unwrap_or_else(|| crate::direct::write_wire_into(out, &panic_wire()));
     let (code, n) = match result {
         DirectWriteResult::Complete(n) => (VESPERA_OK, n),
         DirectWriteResult::Overflow(required) => (VESPERA_OVERFLOW, required),
@@ -332,17 +358,13 @@ type AsyncClaim = (Vec<u8>, AsyncPermit, RuntimeLease);
 /// inline.
 fn prepare_async(input: RequestInput<'_>) -> Result<AsyncClaim, Vec<u8>> {
     let permit = try_acquire_async_permit().ok_or_else(async_overloaded_wire)?;
-    let input = input.map_err(|msg| error_wire(400, msg))?;
-    if let Some(err) = check_ingress_cap(input.len()) {
-        return Err(err);
-    }
-    let input = input.to_vec();
+    let input = own_request(input)?;
     runtime()
         .map(|lease| (input, permit, lease))
         .ok_or_else(runtime_unavailable_wire)
 }
 
-/// The spawned async dispatch: poll it under `catch_unwind` (a handler
+/// The spawned async dispatch: poll it [`guarded`] (a handler
 /// panic answers a `500` panic wire), deliver (which releases the in-flight
 /// slot first, see [`Completion`]), then release the lease so a shutdown
 /// drain waits for the callback too.  Dropped mid-await by a shutdown,
@@ -351,8 +373,7 @@ async fn run_async(input: Vec<u8>, lease: RuntimeLease, mut completion: Completi
     // Pinned in place: the spawned task is already heap-allocated.
     let mut dispatch = std::pin::pin!(crate::dispatch_from_bytes_async(input));
     let wire = std::future::poll_fn(|cx| {
-        catch_unwind(AssertUnwindSafe(|| dispatch.as_mut().poll(cx)))
-            .unwrap_or_else(|_| Poll::Ready(panic_wire()))
+        guarded(|| dispatch.as_mut().poll(cx)).unwrap_or_else(|| Poll::Ready(panic_wire()))
     })
     .await;
     completion.deliver(wire);
@@ -391,7 +412,7 @@ pub unsafe extern "C" fn vespera_dispatch_async(
     };
     // SAFETY: the caller's contract on `request`.
     let input = unsafe { request_slice(request, request_len) };
-    match catch_unwind(|| prepare_async(input)).unwrap_or_else(|_| Err(panic_wire())) {
+    match guarded(|| prepare_async(input)).unwrap_or_else(|| Err(panic_wire())) {
         Err(wire) => completion.deliver(wire),
         Ok((input, permit, lease)) => {
             completion.permit = Some(permit);
@@ -420,7 +441,7 @@ pub unsafe extern "C" fn vespera_free(ptr: *mut u8, len: usize) {
 /// `int vespera_shutdown(uint64_t timeout_ms)` — see `include/vespera.h`.
 #[unsafe(no_mangle)]
 pub extern "C" fn vespera_shutdown(timeout_ms: u64) -> c_int {
-    catch_unwind(|| {
+    guarded(|| {
         if shutdown_runtime(Duration::from_millis(timeout_ms)) {
             VESPERA_OK
         } else {
@@ -523,6 +544,51 @@ mod tests {
         let (ptr, len) = into_raw_wire(Vec::new());
         // SAFETY: zero-length leaked box.
         unsafe { vespera_free(ptr, len) };
+    }
+
+    /// A response built in a buffer of its exact size goes to the host in
+    /// that buffer: the hand-over costs no reallocation.  One with room to
+    /// spare is shrunk to what `vespera_free` is given back.
+    #[test]
+    fn an_exact_response_is_handed_over_in_its_buffer() {
+        let wire = vec![7u8; 300];
+        assert_eq!(wire.capacity(), wire.len());
+        let built_in = wire.as_ptr();
+        let (ptr, len) = into_raw_wire(wire);
+        assert!(std::ptr::eq(ptr, built_in));
+        // SAFETY: just leaked by `into_raw_wire`.
+        unsafe { vespera_free(ptr, len) };
+
+        let mut wire = Vec::with_capacity(1000);
+        wire.extend_from_slice(&[7u8; 300]);
+        let (ptr, len) = into_raw_wire(wire);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts(ptr, len), &[7u8; 300]);
+            vespera_free(ptr, len);
+        }
+    }
+
+    /// The payload of a caught panic is dropped inside the guard, and a panic
+    /// of that drop ends there too: out of an `extern "C"` function it would
+    /// abort the host process.
+    #[test]
+    fn a_payload_that_panics_when_dropped_stays_inside_the_guard() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                // Leaked where it is caught: without a size Miri has no complaint.
+                std::panic::panic_any(());
+            }
+        }
+        assert_eq!(guarded(|| 7), Some(7));
+        assert_eq!(guarded::<i32>(|| panic!("an ordinary payload")), None);
+        assert_eq!(guarded::<i32>(|| std::panic::panic_any(Bomb)), None);
+        assert_eq!(
+            __init(|| std::panic::panic_any(Bomb)),
+            VESPERA_ERR_PANIC,
+            "a factory's panic"
+        );
     }
 
     #[test]

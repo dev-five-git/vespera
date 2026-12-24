@@ -87,10 +87,8 @@ async fn whoami(principal: vespera_inprocess::Principal) -> &'static str {
 
 /// Returns a `422` with a JSON `{"errors":[...]}` body so the wire path
 /// exercises the `to_wire_bytes` 422 `validation_errors` hoist plus the
-/// header-capacity estimate. Two realistic errors push the hoisted header
-/// JSON past the `WIRE_HEADER_RESERVE` floor, so a build whose capacity
-/// estimate ignores the hoisted errors reallocates once mid-serialize; the
-/// validation-errors capacity estimate removes that realloc.
+/// response sizing: a build that sizes the response without the hoisted
+/// errors reallocates once mid-serialize.
 async fn validate_fail() -> axum::response::Response {
     use axum::response::IntoResponse;
     (
@@ -605,11 +603,11 @@ const fn budget(package: (usize, usize), workspace: (usize, usize)) -> Budget {
 const BUDGET_A: Budget = budget((10, 924), (11, 940)); // bodyless GET, borrowed: no clone / no output Vec / no body copy
 const BUDGET_B: Budget = budget((16, 1725), (17, 1741)); // A + body copy and box, header map; the value is prebuilt
 const BUDGET_C: Budget = budget((24, 4461), (25, 4477)); // B with 16 headers (inline, no spill), 8 values of its own
-const BUDGET_D: Budget = budget((12, 1197), (13, 1213)); // dispatch_from_bytes: +input clone +response Vec
+const BUDGET_D: Budget = budget((12, 1133), (13, 1149)); // dispatch_from_bytes: +input clone +response Vec
 const BUDGET_E: Budget = budget((11, 997), (12, 1013)); // dispatch_into: +input clone, reused out
-const BUDGET_F: Budget = budget((17, 2119), (18, 2135)); // 422 materialise: realloc-free borrowed-string hoist
+const BUDGET_F: Budget = budget((15, 1547), (16, 1563)); // 422 materialise: the hoist allocates nothing
 const BUDGET_G: Budget = budget((23, 3126), (24, 3142)); // borrowed: 12 headers incl. content-type, exact HeaderMap
-const BUDGET_H: Budget = budget((17, 6128), (18, 6144)); // owned 2 KiB echo, materialised
+const BUDGET_H: Budget = budget((17, 6066), (18, 6082)); // owned 2 KiB echo, materialised
 const BUDGET_I: Budget = budget((19, 2438), (20, 2454)); // borrowed GET, 12 headers, 1 KiB JSON
 const BUDGET_J: Budget = budget((22, 1709), (23, 1725)); // borrowed GET with a principal
 const BUDGET_K: Budget = budget((22, 2117), (23, 2133)); // J + a handler extracting the principal

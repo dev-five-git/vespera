@@ -5,9 +5,8 @@
 //! The serialized byte layout is **locked** by tests/wire_contract.rs.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 
 use crate::envelope::ResponseMetadata;
 use crate::internal::{ConnectionInfo, HEADER_TOO_LARGE_MSG, ResponseParts};
@@ -25,6 +24,8 @@ pub use header_read::{MAX_PRINCIPAL_ENTRIES, MAX_REQUEST_HEADERS, TOO_MANY_HEADE
 /// `bench_serde::write_wire_header_into_slice_serde` for the criterion A/B).
 mod header_write;
 pub mod hoist;
+/// String scan shared by the parser, the hoist and the serializer.
+mod scan;
 
 /// Bench-only `serde_json` twins of the hand-rolled parser/serializer.
 /// Compiled only under `test` / `bench-support`; production wire code
@@ -40,11 +41,6 @@ pub use bench_serde::{
     bench_parse_hand, bench_parse_hand_repr, bench_parse_serde, bench_parse_serde_repr,
     bench_write_hand, bench_write_serde,
 };
-/// Serde-driven deserializer helpers used by the `#[cfg_attr(...,
-/// derive(serde::Deserialize))]` on [`WireRequestHeader`] — they live in
-/// [`bench_serde`] alongside the rest of the bench-only serde twin.
-#[cfg(any(test, feature = "bench-support"))]
-use bench_serde::{de_cow_pairs, de_opt_cow, de_opt_principal};
 
 use header_write::JsonSink;
 
@@ -52,6 +48,8 @@ use header_write::JsonSink;
 mod tests;
 #[cfg(test)]
 mod tests_flags;
+#[cfg(test)]
+pub mod tests_oracle;
 #[cfg(test)]
 mod tests_principal;
 
@@ -61,39 +59,24 @@ pub const WIRE_VERSION: u8 = 1;
 
 // ── Wire Format Types (internal) ─────────────────────────────────────
 
-/// Request wire header.  In production it is built **by the hand-rolled
-/// [`header_read`] parser**, which borrows every plain string straight from
-/// the wire bytes (zero allocation) and owns only escaped strings.
-///
-/// The `serde` `Deserialize` derive (plus the `BorrowableCow` /
-/// `de_cow_pairs` / `de_opt_cow` helpers in [`bench_serde`]) is compiled
-/// **only under the `bench-support` feature or `cfg(test)`**, where
-/// `bench_serde::parse_wire_header_serde` uses it as the criterion A/B
-/// "before" arm — the production path never goes through serde, so it is
-/// not part of the shipped build.
+/// Request wire header, built **by the hand-rolled [`header_read`] parser**,
+/// which borrows every plain string straight from the wire bytes (zero
+/// allocation) and owns only escaped strings.  Its serde twin is
+/// `bench_serde::SerdeRequestHeader`.
 #[derive(Debug, Default)]
-#[cfg_attr(any(test, feature = "bench-support"), derive(serde::Deserialize))]
 pub struct WireRequestHeader<'a> {
     /// Wire protocol version; clients MUST send 1.
-    #[cfg_attr(any(test, feature = "bench-support"), serde(default))]
     pub v: u8,
-    #[cfg_attr(any(test, feature = "bench-support"), serde(borrow))]
     pub method: Cow<'a, str>,
-    #[cfg_attr(any(test, feature = "bench-support"), serde(borrow))]
     pub path: Cow<'a, str>,
-    #[cfg_attr(any(test, feature = "bench-support"), serde(default, borrow))]
     pub query: Cow<'a, str>,
-    /// Request headers as a flat list (the first 16 inline, see
+    /// Request headers as a flat list of ranges of the header JSON (see
     /// [`HeaderPairs`]) — dispatch only ever *iterates*
     /// them (never looks one up by key), so a list skips the
     /// `HashMap` bucket allocation + per-key hashing entirely.
     /// Repeated names are forwarded as repeated request headers
     /// (valid HTTP; the previous `HashMap` silently kept the last
     /// duplicate of a degenerate duplicate-key JSON header).
-    #[cfg_attr(
-        any(test, feature = "bench-support"),
-        serde(default, borrow, deserialize_with = "de_cow_pairs")
-    )]
     pub headers: HeaderPairs<'a>,
     /// Optional name of the target app for multi-app routing.  When
     /// omitted, or empty / whitespace-only after ASCII trimming, the request
@@ -101,10 +84,6 @@ pub struct WireRequestHeader<'a> {
     /// [`crate::register_app`].  A non-empty name is trimmed (ASCII
     /// whitespace) before lookup.  Use [`crate::register_app_named`]
     /// to register additional named apps.
-    #[cfg_attr(
-        any(test, feature = "bench-support"),
-        serde(default, borrow, deserialize_with = "de_opt_cow")
-    )]
     pub app: Option<Cow<'a, str>>,
     /// Optional client socket address (`"ip:port"`, IPv6 as `"[ip]:port"`)
     /// the host saw for this request (surrounding ASCII whitespace ignored).
@@ -116,27 +95,15 @@ pub struct WireRequestHeader<'a> {
     /// The extension is inserted only with the `connect-info` feature (on in
     /// `vespera`, off by default for `vespera_inprocess` itself); without it
     /// the field is parsed but not applied.
-    #[cfg_attr(
-        any(test, feature = "bench-support"),
-        serde(default, borrow, deserialize_with = "de_opt_cow")
-    )]
     pub remote_addr: Option<Cow<'a, str>>,
     /// Optional scheme the client used (`"http"` / `"https"`, ASCII
     /// case-insensitive, surrounding ASCII whitespace ignored).  Inserted as
     /// an [`http::uri::Scheme`] request extension (`Extension<Scheme>`); any
     /// other value (including one padded with Unicode whitespace) is ignored.
-    #[cfg_attr(
-        any(test, feature = "bench-support"),
-        serde(default, borrow, deserialize_with = "de_opt_cow")
-    )]
     pub scheme: Option<Cow<'a, str>>,
     /// Optional authenticated principal set by the **trusted host** (never
     /// derived from client headers) — see [`crate::Principal`].  Inserted
     /// as a `Principal` request extension; `null` / absent → none.
-    #[cfg_attr(
-        any(test, feature = "bench-support"),
-        serde(default, deserialize_with = "de_opt_principal")
-    )]
     pub principal: Option<crate::Principal>,
 }
 
@@ -144,14 +111,10 @@ impl WireRequestHeader<'_> {
     /// Iterate the parsed request headers as `(&str, &str)` pairs — the
     /// only shape every wire dispatch entry point hands to
     /// `build_split_request` / `dispatch_response_streaming` /
-    /// `dispatch_parts`.  Centralised so every call site stays a single
-    /// `header.iter_str_pairs()` call instead of duplicating the same
-    /// `map(|(k, v)| (k.as_ref(), v.as_ref()))` closure across six
-    /// dispatch / streaming sites.  `#[inline]` keeps the generated code
-    /// byte-identical to the prior inlined closures.
+    /// `dispatch_parts`.
     #[inline]
     pub fn iter_str_pairs(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
-        self.headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
+        self.headers.iter()
     }
 
     /// Whether the request carries a `Content-Type` header (ASCII
@@ -162,9 +125,7 @@ impl WireRequestHeader<'_> {
     /// the allocation).
     #[must_use]
     pub fn has_content_type(&self) -> bool {
-        self.headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        self.headers.contains("content-type")
     }
 
     /// The optional `remote_addr` / `scheme` / `principal` fields, parsed
@@ -192,16 +153,6 @@ impl WireRequestHeader<'_> {
     }
 }
 
-/// Minimum byte capacity reserved for a serialized response wire header
-/// (the `[u32 BE header_len | header JSON]` prefix).  This is the *floor*
-/// every buffered wire-header sizing site applies, via
-/// [`header_capacity_with_floor`], on top of the adaptive
-/// [`header_capacity_estimate`].
-///
-/// Typical wire headers are well under this reservation, so the
-/// serializer usually writes without reallocating.
-pub const WIRE_HEADER_RESERVE: usize = 192;
-
 /// Header-name sort stack-buffer capacity — shared by the production
 /// `header_write::write_headers` serializer and the bench-only serde
 /// twin `bench_serde::WireHeaders::serialize`.  Both arms of the same-run
@@ -212,96 +163,79 @@ pub const WIRE_HEADER_RESERVE: usize = 192;
 /// invariant impossible to break by editing only one site.
 const STACK_CAP: usize = 32;
 
-/// Cheap upper-ish estimate of the serialized response wire-header JSON
-/// byte length (excluding the 4-byte length prefix), so the response
-/// `Vec` can be sized to serialize a header-heavy response **without
-/// reallocating**.  Counts the fixed JSON scaffolding + version string +
-/// each header's `"name":"value",` rendering (a repeated name is counted
-/// once per value — a safe over-estimate).  Escape-heavy values can still
-/// exceed it (rare → one growth); this only sets capacity, never the
-/// emitted bytes.  Always combined with a [`WIRE_HEADER_RESERVE`] floor by
-/// callers, so a small-header response never reserves less than before.
-pub fn header_capacity_estimate(headers: &http::HeaderMap, metadata: &ResponseMetadata) -> usize {
-    // `{"v":1,"status":NNN,"headers":{},"metadata":{"version":""}}` scaffold —
-    // self-documenting via `str::len()` of the literal so a future scaffold
-    // edit (new metadata field, renamed key, …) auto-recomputes the floor
-    // instead of silently desynchronising a hand-counted constant.  The 3
-    // `NNN` status bytes are baked into the literal: `http::StatusCode` is
-    // constrained to 100..=999, so the serialized status is *always* exactly
-    // 3 digits.  `str::len()` has been `const` since Rust 1.39, so this
-    // still evaluates at compile time (== 59 bytes, byte-identical capacity).
+/// Exact byte length of the response wire-header JSON (excluding the 4-byte
+/// length prefix), so the response `Vec` is sized for the header and a body of
+/// known size to the byte.  A header longer than its reservation eats into the
+/// body's, and appending the body then grows the `Vec` to twice its size (a
+/// download with a Korean file name was enough: every quote and every non-ASCII
+/// byte takes two bytes in the JSON); a longer reservation costs the C ABI a
+/// reallocation to hand out exactly what was written.  This only sets capacity,
+/// never the emitted bytes.
+pub fn header_capacity_with_floor(headers: &http::HeaderMap, metadata: &ResponseMetadata) -> usize {
+    header_len(headers, metadata, |value| {
+        header_write::header_value_extra(value.as_bytes())
+    })
+}
+
+/// Byte length of the response wire-header JSON whose header values take
+/// `extra` bytes each beyond their own length.
+fn header_len(
+    headers: &http::HeaderMap,
+    metadata: &ResponseMetadata,
+    extra: impl Fn(&http::HeaderValue) -> usize,
+) -> usize {
+    // The 3 `NNN` status bytes are baked into the literal:
+    // `http::StatusCode` is constrained to 100..=999.
     const SCAFFOLD: usize =
         "{\"v\":1,\"status\":NNN,\"headers\":{},\"metadata\":{\"version\":\"\"}}".len();
-    let mut est = SCAFFOLD + metadata.version.len();
+    // Around a header, with the comma before the next one.
+    const MEMBER: usize = "\"\":\"\",".len();
+    // Around a further value of the same name, and around all its values.
+    const REPEATED: usize = ",\"\"".len();
+    const ARRAY: usize = "[]".len();
+
+    // `HeaderMap` yields the values of a repeated name one after the other.
+    let has_repeats = headers.len() != headers.keys_len();
+    let mut previous = None;
+    let mut in_array = false;
+    let mut members = 0;
     for (name, value) in headers {
-        est += name.as_str().len() + value.len() + 8;
+        let repeated = has_repeats && previous == Some(name);
+        members += value.len() + extra(value);
+        members += match (repeated, in_array) {
+            (false, _) => MEMBER + name.as_str().len(),
+            (true, false) => REPEATED + ARRAY,
+            (true, true) => REPEATED,
+        };
+        in_array = repeated;
+        previous = Some(name);
     }
-    est
+    // No comma after the last header.
+    SCAFFOLD + metadata.version.len() + members.saturating_sub(1)
 }
 
-/// Adaptive response wire-header capacity estimate, floored at
-/// [`WIRE_HEADER_RESERVE`] so small-header responses never reserve less
-/// than before. Locks the floor invariant in one place — every buffered
-/// wire-header sizing site goes through this helper, so a future sizing
-/// site cannot accidentally forget the `.max(WIRE_HEADER_RESERVE)` call.
-///
-/// `#[inline]` so the codegen at each call site matches the prior inlined
-/// `header_capacity_estimate(...).max(WIRE_HEADER_RESERVE)` expression
-/// byte-for-byte.
-#[inline]
-pub fn header_capacity_with_floor(headers: &http::HeaderMap, metadata: &ResponseMetadata) -> usize {
-    header_capacity_estimate(headers, metadata).max(WIRE_HEADER_RESERVE)
-}
-
-/// Cheap estimate of the serialized `validation_errors` JSON array byte
-/// length, added to the response-`Vec` capacity **only on the 422 path**
-/// (`validation_errors` is `None` for every other status, so the hot success
-/// path pays nothing).  Each item renders as
-/// `{"path":"…","code":"…","message":"…"},` inside the
-/// `,"validation_errors":[…]` wrapper — count the field bytes plus a fixed
-/// per-item scaffold.  Absent `code`/`message` only shrink the real output,
-/// but escape-heavy values (quotes, backslashes, control characters, which
-/// grow when escaped) can exceed the estimate (rare → one growth); this only
-/// sets capacity, never the emitted bytes.
-fn validation_errors_capacity_estimate(items: &[ValidationErrorItem<'_>]) -> usize {
-    // `,"validation_errors":[]` wrapper, plus per item the
-    // `{"path":"","code":"","message":""},` scaffold — both sized via
-    // `str::len()` of the literals they document so a future shape change
-    // (renamed field, extra field) auto-recomputes the floor instead of
-    // silently desynchronising a hand-counted constant.  The literals'
-    // empty values are themselves the worst case: absent `code`/`message`
-    // only shrink the rendered output, so this stays a safe upper bound.
-    const WRAPPER: usize = ",\"validation_errors\":[]".len();
-    const ITEM_SCAFFOLD: usize = "{\"path\":\"\",\"code\":\"\",\"message\":\"\"},".len();
-    let mut est = WRAPPER;
-    for item in items {
-        est += ITEM_SCAFFOLD
-            + item.path.len()
-            + item.code.as_deref().map_or(0, str::len)
-            + item.message.as_deref().map_or(0, str::len);
-    }
-    est
-}
-
-/// Append `[u32 BE header_len | header JSON]` to `out`.  Returns `false`
-/// when the serialized header JSON exceeds `u32::MAX` bytes — unreachable for
-/// any real `HeaderMap` (4 GiB of header JSON), so callers map it to a `500`
-/// wire response instead of panicking on the response path.
+/// Append `[u32 BE header_len | header JSON]` to `out`, with the validation
+/// errors of the `422` body `hoist_from` (see [`hoist::hoistable`]).  Returns
+/// `false` when the serialized header JSON exceeds `u32::MAX` bytes —
+/// unreachable for any real `HeaderMap` (4 GiB of header JSON), so callers map
+/// it to a `500` wire response instead of panicking on the response path.
 #[must_use]
 fn write_wire_header_into(
     out: &mut Vec<u8>,
     status: u16,
     headers: &http::HeaderMap,
     metadata: &ResponseMetadata,
-    validation_errors: Option<&[ValidationErrorItem<'_>]>,
+    hoist_from: Option<&[u8]>,
 ) -> bool {
     out.extend_from_slice(&[0u8; 4]);
     let start = out.len();
-    header_write::write_response_header(out, status, headers, metadata, validation_errors);
-    // A serialized response header never approaches `u32::MAX` (4 GiB of
-    // header JSON is unreachable for any real `HeaderMap`); on the impossible
-    // overflow report `false` so the caller emits a `500` rather than
-    // panicking on the response path.
+    header_write::write_response_header(out, status, headers, metadata);
+    if let Some(body) = hoist_from {
+        // The errors are the header's last member: they go before its brace.
+        out.pop();
+        hoist::append_validation_errors(out, body);
+        out.push(b'}');
+    }
     u32::try_from(out.len() - start)
         .is_ok_and(|header_len| finish_wire_header(out, start, header_len))
 }
@@ -315,41 +249,32 @@ fn finish_wire_header(out: &mut [u8], start: usize, header_len: u32) -> bool {
 
 /// Allocate a response `Vec` sized for `[u32 BE header_len | header JSON]`
 /// (plus `body_reserve` bytes of body the caller appends afterwards) and
-/// serialize the wire header into it.  The `Err` arm carries the already
+/// serialize the wire header into it, hoisting the validation errors of
+/// `hoist_from` (see [`hoist::hoistable`]).  The `Err` arm carries the already
 /// built `error_wire(500, HEADER_TOO_LARGE_MSG)` wire response for the
 /// unreachable `u32` header-length overflow, so callers recover with
 /// `unwrap_or_else(|wire| wire)` (or an early `return wire`) instead of each
 /// repeating the same `500` recovery.
 ///
-/// Single home for the sizing rule [`to_wire_bytes`],
-/// [`build_wire_header_bytes`] and [`build_wire_header_bytes_hoisting`]
-/// each used to spell out verbatim: [`header_capacity_with_floor`] plus,
-/// on the 422 path only, [`validation_errors_capacity_estimate`].
-/// `#[inline]` keeps each call site's codegen identical to the block it
-/// replaced (`body_reserve` is a constant `0` at two of the three), so
-/// reserved capacity and emitted bytes are unchanged.
+/// Single home for the sizing rule of [`to_wire_bytes`],
+/// [`build_wire_header_bytes`] and [`build_wire_header_bytes_hoisting`]:
+/// [`header_capacity_with_floor`] plus, for a hoist, the most the errors of
+/// that body can take.
 #[inline]
 fn build_header_vec(
     status: u16,
     headers: &http::HeaderMap,
     metadata: &ResponseMetadata,
-    validation_errors: Option<&[ValidationErrorItem<'_>]>,
+    hoist_from: Option<&[u8]>,
     body_reserve: usize,
 ) -> Result<Vec<u8>, Vec<u8>> {
-    let header_cap = header_capacity_with_floor(headers, metadata)
-        + validation_errors.map_or(0, validation_errors_capacity_estimate);
-    // `4 + header_cap + body_reserve` cannot overflow `usize` on a 64-bit
-    // target (it would require a multi-exabyte body); plain `+` is used so
-    // the hot response path keeps its exact arithmetic — a `saturating_add`
-    // variant was benchmarked and cost ~2-3% on the small
-    // `wire_path`/`request_headers_path` cases for zero real-world benefit.
-    // The `validation_errors` term is `0` for every non-422 response (the hot
-    // success path is byte-for-byte unchanged); on the 422 path it sizes the
-    // `Vec` to serialise the hoisted errors without the mid-write realloc a
-    // hoist-blind estimate paid (locked by tests/alloc_budget.rs case F).
-    let mut out = Vec::with_capacity(4 + header_cap + body_reserve);
-    let header_written =
-        write_wire_header_into(&mut out, status, headers, metadata, validation_errors);
+    let hoist_reserve = hoist_from.map_or(0, |body| body.len() + hoist::GROWTH);
+    // Cannot overflow `usize` on a 64-bit target (it would require a
+    // multi-exabyte body).
+    let mut out = Vec::with_capacity(
+        4 + header_capacity_with_floor(headers, metadata) + hoist_reserve + body_reserve,
+    );
+    let header_written = write_wire_header_into(&mut out, status, headers, metadata, hoist_from);
     finish_header_vec(out, header_written)
 }
 
@@ -366,9 +291,7 @@ fn finish_header_vec(out: Vec<u8>, header_written: bool) -> Result<Vec<u8>, Vec<
 /// Append `[u32 BE header_len | header JSON]` (no `validation_errors`)
 /// straight into `out` — the `Vec`-appending sibling of
 /// [`write_wire_header_into_slice`], used by the buffered direct-streaming
-/// response assembler (`dispatch::finish_buffered_wire`).  Wraps the
-/// private [`write_wire_header_into`] so the internal [`ValidationErrorItem`]
-/// type stays out of the crate-visible surface.
+/// response assembler (`dispatch::finish_buffered_wire`).
 #[must_use]
 pub fn write_wire_header_into_vec(
     out: &mut Vec<u8>,
@@ -379,43 +302,25 @@ pub fn write_wire_header_into_vec(
     write_wire_header_into(out, status, headers, metadata, None)
 }
 
-/// One entry in the wire header's `validation_errors` array.  Fields
-/// are best-effort: missing values in the source body become `None`. String
-/// fields borrow from the 422 body on the strict parse path (every field a
-/// plain, escape-free string), so hoisting allocates nothing per error in
-/// that common case; the lenient fallback (an escape, a wrong-typed field, a
-/// duplicate key, a non-object element) owns every field.
-/// The `Serialize` derive is **bench-only** — production serializes these
-/// fields with the hand-rolled `header_write` writer, never via serde.
-#[derive(Debug)]
-#[cfg_attr(any(test, feature = "bench-support"), derive(serde::Serialize))]
-struct ValidationErrorItem<'a> {
-    path: Cow<'a, str>,
-    #[cfg_attr(
-        any(test, feature = "bench-support"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    code: Option<Cow<'a, str>>,
-    #[cfg_attr(
-        any(test, feature = "bench-support"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    message: Option<Cow<'a, str>>,
+/// The header JSON of an error wire: constant but for the status digits, which
+/// [`constant_error_wire`] fills in.  `$flag` is appended to its metadata, as a
+/// JSON **string** member (not a boolean) so that it stays inside the
+/// documented `metadata` `string -> string` shape that every existing decoder
+/// (e.g. the Java `WireHeaderDecoder.readStringMap`) already accepts — an
+/// older decoder simply sees one more metadata entry.
+macro_rules! error_header {
+    ($flag:literal) => {
+        concat!(
+            "{\"v\":1,\"status\":000,",
+            "\"headers\":{\"content-type\":\"text/plain; charset=utf-8\"},",
+            "\"metadata\":{\"version\":\"",
+            env!("CARGO_PKG_VERSION"),
+            "\"",
+            $flag,
+            "}}"
+        )
+    };
 }
-
-/// The fixed, single-entry header map every [`error_wire`] response
-/// carries.  It is a compile-time constant in everything but name, so it
-/// is built **once** instead of re-allocating a `HeaderMap` table and
-/// re-hashing `content-type` on every error response (400/404/405/413/500
-/// plus every JNI panic and setup fallback).
-static ERROR_WIRE_HEADERS: LazyLock<http::HeaderMap> = LazyLock::new(|| {
-    let mut headers = http::HeaderMap::with_capacity(1);
-    headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    headers
-});
 
 /// Build a wire-format error response with a plain-text body.
 ///
@@ -446,38 +351,7 @@ const fn error_status(status: u16) -> u16 {
 /// `StreamOutcome::error_wire`).
 #[must_use]
 pub fn error_wire_untraced(status: u16, msg: &str) -> Vec<u8> {
-    let status = error_status(status);
-    let headers = &*ERROR_WIRE_HEADERS;
-    let metadata = ResponseMetadata::current();
-    // Write the header + plain-text body straight into one buffer.  An error
-    // body is never JSON, so it never participates in 422 `validation_errors`
-    // hoisting — routing through `to_wire_bytes` would only add an
-    // intermediate `Bytes::copy_from_slice(msg)` allocation plus a second copy
-    // of the same bytes into the final `Vec`.  The error header is a single
-    // `content-type`, so it can never approach `u32::MAX`; the
-    // `write_wire_header_into` overflow signal is unreachable here and ignored.
-    let body = msg.as_bytes();
-    // The fixed single `content-type: text/plain; charset=utf-8` header plus
-    // the SemVer version field stays well under `WIRE_HEADER_RESERVE` (192
-    // bytes): `SCAFFOLD(59) + version.len() + (12 + 25 + 8) = 104 +
-    // version.len()`.  Even a pathological 80-byte SemVer still fits, so the
-    // `.max(WIRE_HEADER_RESERVE)` floor of the prior
-    // `header_capacity_estimate(...).max(WIRE_HEADER_RESERVE)` call ALWAYS
-    // won — the estimate call and its `HeaderMap` iteration were pure wasted
-    // work on every error response (called from every malformed-wire /
-    // wrong-version / unknown-app / panic-fallback path).  The debug-assert
-    // below locks the invariant: if a future change (a longer SemVer, a
-    // second baked-in header) ever pushes the estimate over the floor, debug
-    // builds fail loudly so the floor can be revisited.
-    debug_assert!(
-        header_capacity_estimate(headers, &metadata) <= WIRE_HEADER_RESERVE,
-        "error_wire header estimate must fit WIRE_HEADER_RESERVE"
-    );
-    let header_cap = WIRE_HEADER_RESERVE;
-    let mut out = Vec::with_capacity(4 + header_cap + body.len());
-    let _ = write_wire_header_into(&mut out, status, headers, &metadata, None);
-    out.extend_from_slice(body);
-    out
+    constant_error_wire(error_header!(""), status, msg)
 }
 
 /// Build the `500` wire response a host returns for a **caught panic**
@@ -487,7 +361,7 @@ pub fn error_wire_untraced(status: u16, msg: &str) -> Vec<u8> {
 /// Java proxy logs it at WARN and reports it to its `DispatchObserver`s).
 #[must_use]
 pub fn panic_error_wire(msg: &str) -> Vec<u8> {
-    flagged_error_wire(500, msg, header_write::ErrorFlag::Panicked)
+    constant_error_wire(error_header!(",\"panicked\":\"true\""), 500, msg)
 }
 
 /// Build an error wire for a request whose **handler already ran** but whose
@@ -500,23 +374,23 @@ pub fn panic_error_wire(msg: &str) -> Vec<u8> {
 pub fn handler_ran_error_wire(status: u16, msg: &str) -> Vec<u8> {
     #[cfg(feature = "tracing")]
     crate::obs::error_response(error_status(status), msg);
-    flagged_error_wire(
-        error_status(status),
-        msg,
-        header_write::ErrorFlag::HandlerRan,
-    )
+    constant_error_wire(error_header!(",\"handler_ran\":\"true\""), status, msg)
 }
 
-/// [`error_wire`]'s shape with a metadata flag (`status` already valid).
-fn flagged_error_wire(status: u16, msg: &str, flag: header_write::ErrorFlag) -> Vec<u8> {
-    let body = msg.as_bytes();
-    let mut out = Vec::with_capacity(4 + WIRE_HEADER_RESERVE + body.len());
+/// `[u32 BE header_len | header | msg]` in one allocation of that exact size,
+/// for a constant `header` ([`error_header`]) with `status` (`500` when it is
+/// not a three-digit one) written into it.
+fn constant_error_wire(header: &str, status: u16, msg: &str) -> Vec<u8> {
+    const STATUS_AT: usize = 4 + header_write::STATUS_AT;
+    let mut out = Vec::with_capacity(4 + header.len() + msg.len());
     out.extend_from_slice(&[0u8; 4]);
-    header_write::write_flagged_response_header(&mut out, status, &ERROR_WIRE_HEADERS, flag);
-    // A single `content-type` header: the length always fits in `u32`.
-    let header_len = u32::try_from(out.len() - 4).unwrap_or(u32::MAX);
+    out.extend_from_slice(header.as_bytes());
+    out[STATUS_AT..STATUS_AT + 3]
+        .copy_from_slice(&header_write::status_digits(error_status(status)));
+    // A header of a hundred bytes: its length always fits in `u32`.
+    let header_len = u32::try_from(header.len()).unwrap_or(u32::MAX);
     finish_wire_header(&mut out, 4, header_len);
-    out.extend_from_slice(body);
+    out.extend_from_slice(msg.as_bytes());
     out
 }
 
@@ -543,19 +417,19 @@ fn flagged_error_wire(status: u16, msg: &str, flag: header_write::ErrorFlag) -> 
 /// docstring anchors to this symbol.
 pub fn to_wire_bytes(parts: ResponseParts) -> Vec<u8> {
     let (status, headers, body_bytes, metadata) = parts;
-    let validation_errors = if status == 422 {
-        hoist::try_hoist_validation_errors(&headers, &body_bytes)
+    let hoist_from = hoist_source(status, &headers, &body_bytes);
+    build_header_vec(status, &headers, &metadata, hoist_from, body_bytes.len())
+        .map_or_else(|wire| wire, |out| append_wire_body(out, &body_bytes))
+}
+
+/// The body whose validation errors go into the wire header: a small JSON body
+/// of a `422` response (see [`hoist::hoistable`]).
+fn hoist_source<'b>(status: u16, headers: &http::HeaderMap, body: &'b [u8]) -> Option<&'b [u8]> {
+    if status == 422 {
+        hoist::hoistable(headers, body)
     } else {
         None
-    };
-    build_header_vec(
-        status,
-        &headers,
-        &metadata,
-        validation_errors.as_deref(),
-        body_bytes.len(),
-    )
-    .map_or_else(|wire| wire, |out| append_wire_body(out, &body_bytes))
+    }
 }
 
 /// Appends the preserved 422 body after a successfully length-prefixed header.
@@ -565,14 +439,34 @@ fn append_wire_body(mut out: Vec<u8>, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Build wire-format header bytes (`[u32 BE header_len | JSON header]`)
-/// without a body — used by the `*_with_header` callback variants.
+/// A wire header up to this long is put together on the stack.
+const STACK_HEADER_BYTES: usize = 1024;
+
+/// Hand the wire header of a streamed response (`[u32 BE header_len | JSON
+/// header]`, no `validation_errors`) to `take`: lent when it is short, as
+/// nearly all are, else owned.
 ///
-/// Sizes the buffer with the adaptive [`header_capacity_estimate`] (floored
-/// at [`WIRE_HEADER_RESERVE`] so small-header responses never reserve less
-/// than before), matching [`to_wire_bytes`] / `finish_buffered_wire`: a
-/// many-header streaming response now serializes its header without the
-/// mid-write reallocation the flat `WIRE_HEADER_RESERVE` reserve forced.
+/// A short header is written on the stack, so it needs neither a measuring pass
+/// over its values nor an allocation unless `take` keeps it.
+pub fn with_wire_header(
+    status: u16,
+    headers: &http::HeaderMap,
+    metadata: &ResponseMetadata,
+    take: impl FnOnce(Cow<'_, [u8]>),
+) {
+    // Its length without the escapes: what cannot fit is not written twice.
+    if 4 + header_len(headers, metadata, |_| 0) <= STACK_HEADER_BYTES {
+        let mut buffer = [0; STACK_HEADER_BYTES];
+        let len = write_wire_header_into_slice(&mut buffer, status, headers, metadata);
+        if let Some(header) = buffer.get(..len) {
+            return take(header.into());
+        }
+    }
+    take(build_wire_header_bytes(status, headers, metadata).into());
+}
+
+/// Build wire-format header bytes (`[u32 BE header_len | JSON header]`)
+/// without a body, in one allocation of their size.
 pub fn build_wire_header_bytes(
     status: u16,
     headers: &http::HeaderMap,
@@ -596,12 +490,8 @@ pub fn build_wire_header_bytes_hoisting(
     metadata: &ResponseMetadata,
     body: &Bytes,
 ) -> Vec<u8> {
-    if status != 422 {
-        return build_wire_header_bytes(status, headers, metadata);
-    }
-    let validation_errors = hoist::try_hoist_validation_errors(headers, body);
-    build_header_vec(status, headers, metadata, validation_errors.as_deref(), 0)
-        .unwrap_or_else(|wire| wire)
+    let hoist_from = hoist_source(status, headers, body);
+    build_header_vec(status, headers, metadata, hoist_from, 0).unwrap_or_else(|wire| wire)
 }
 
 /// Write `[u32 BE header_len | JSON header]` **straight into `out`**
@@ -614,7 +504,7 @@ pub fn build_wire_header_bytes_hoisting(
 ///
 /// When the header fits (`returned <= out.len()`) `out[0..returned]`
 /// holds the complete header.  When it does not fit, `out`'s contents are
-/// partial/undefined (per the direct-write `Overflow` contract) but the
+/// undefined (per the direct-write `Overflow` contract) but the
 /// returned count is still exact, so the caller can report the precise
 /// required size.
 pub fn write_wire_header_into_slice(
@@ -628,7 +518,7 @@ pub fn write_wire_header_into_slice(
         // Reserve the 4-byte length prefix, then serialize the JSON body
         // straight after it; backfilled below once the length is known.
         sink.put(&[0u8; 4]);
-        header_write::write_response_header(&mut sink, status, headers, metadata, None);
+        header_write::write_response_header(&mut sink, status, headers, metadata);
         sink.pos
     };
     if header_total <= out.len()
@@ -717,10 +607,12 @@ pub fn split_wire_request(input: Vec<u8>) -> Result<(Bytes, Bytes), String> {
     let total_header_end = parse_wire_header_len(&input)?;
     // `Bytes::from(Vec<u8>)` is O(1) (Arc wrap, no copy), so the order of
     // validation vs Bytes wrap has no runtime effect.
-    let mut input = Bytes::from(input);
-    // O(1) splits: all views share the original allocation.
-    let body = input.split_off(total_header_end);
-    let header_json = input.slice(4..);
+    let mut header_json = Bytes::from(input);
+    // O(1): both views share the original allocation, and stepping over the
+    // length prefix only moves the first one's start (a `slice` would take
+    // another reference and release this one).
+    let body = header_json.split_off(total_header_end);
+    header_json.advance(4);
     Ok((header_json, body))
 }
 
@@ -760,5 +652,5 @@ pub fn parse_wire_header_into<'a>(
     out: &mut WireRequestHeader<'a>,
 ) -> Result<(), String> {
     header_read::parse_into(header_json, out)
-        .map_err(|e| format!("wire header JSON parse error: {e}"))
+        .map_err(|reason| format!("wire header JSON parse error: {reason}"))
 }

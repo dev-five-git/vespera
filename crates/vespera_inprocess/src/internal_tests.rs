@@ -199,17 +199,18 @@ fn old_bench_builder_maps_invalid_method_header_and_uri_to_sentinel() {
 /// their captured arguments in place, not `async fn`s, which move them into
 /// locals and keep both (rust-lang/rust#62958).  Measured on x86_64
 /// Windows, all features (= `tracing`) / default features, in bytes:
-/// `dispatch_from_bytes_async` 1040 / 440, `dispatch_into_async` 1184 / 520,
-/// `dispatch_into_async_borrowed` 1144 / 504, `dispatch_streaming_async`
-/// 1392 / 632, `dispatch_streaming_with_header_async` 1056 / 448,
-/// `dispatch_bidirectional_streaming` 1872 / 896 (with `async fn` tails:
-/// 1296 / 568, 1760 / 792, 1720 / 776, 1424 / 648, 1072 / 456, 1936 / 928).
+/// `dispatch_from_bytes_async` 624 / 440, `dispatch_into_async` 720 / 520,
+/// `dispatch_into_async_borrowed` 688 / 504, `dispatch_streaming_async`
+/// 816 / 632, `dispatch_streaming_with_header_async` 632 / 448,
+/// `dispatch_bidirectional_streaming` 1104 / 896 (with `async fn` tails, and
+/// with `obs::instrument` taking the future instead of making it: 1296 / 568,
+/// 1760 / 792, 1720 / 776, 1424 / 648, 1072 / 456, 1936 / 928).
 /// Each bound leaves ~10% room for dependency growth.  The futures are only
 /// constructed, never polled.
 #[test]
 fn dispatch_futures_do_not_carry_the_parsed_header() {
     use std::ops::ControlFlow;
-    // `(tracing, default)`: the `tracing` span wrapper roughly doubles a future.
+    // `(tracing, default)`: a `tracing` future holds its span and its start.
     let bound = |tracing: usize, default: usize| {
         if cfg!(feature = "tracing") {
             tracing
@@ -224,12 +225,12 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
         (
             "dispatch_from_bytes_async",
             size_of_val(&crate::dispatch_from_bytes_async(Vec::new())),
-            bound(1128, 480),
+            bound(688, 480),
         ),
         (
             "dispatch_into_async",
             size_of_val(&crate::dispatch_into_async(Vec::new(), &mut out)),
-            bound(1304, 576),
+            bound(792, 576),
         ),
         (
             "dispatch_into_async_borrowed",
@@ -237,7 +238,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 &borrowed,
                 &mut [0u8; 1024],
             )),
-            bound(1260, 560),
+            bound(760, 560),
         ),
         (
             "dispatch_streaming_async",
@@ -245,7 +246,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 Vec::new(),
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(1536, 696),
+            bound(900, 696),
         ),
         (
             "dispatch_streaming_with_header_async",
@@ -254,7 +255,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 |_: &[u8]| {},
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(1168, 496),
+            bound(696, 496),
         ),
         (
             "dispatch_bidirectional_streaming",
@@ -263,7 +264,7 @@ fn dispatch_futures_do_not_carry_the_parsed_header() {
                 || crate::RequestChunk::End,
                 |_: &[u8]| ControlFlow::Continue(()),
             )),
-            bound(2064, 992),
+            bound(1216, 992),
         ),
     ];
     for (name, size, bound) in sizes {

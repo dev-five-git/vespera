@@ -23,18 +23,47 @@
 
 use std::collections::BTreeMap;
 
-use super::Parser;
+use super::{Parser, Rejected};
 use crate::{Principal, PrincipalData};
 
 /// Maximum number of `authorities` and of `attributes` entries accepted in
 /// one `principal` (each).  Exceeding it is a `400` wire parse error.
 pub const MAX_PRINCIPAL_ENTRIES: usize = 1024;
+const _: () = assert!(
+    MAX_PRINCIPAL_ENTRIES == 1024,
+    "keep the `too many principal ...` reasons in sync"
+);
 
-/// `Err("duplicate field `name`")` when `slot` is already filled — serde's
-/// derive rejects a repeated known field.
-fn reject_duplicate<T>(slot: Option<&T>, field: &str) -> Result<(), String> {
-    slot.map_or(Ok(()), |_| Err(format!("duplicate field `{field}`")))
+/// Record the only value of a known field, or reject its second occurrence
+/// (serde's derive rejects a repeated known field).
+fn reject_duplicate<T>(slot: Option<&T>, duplicate: Rejected) -> Result<(), Rejected> {
+    slot.map_or(Ok(()), |_| Err(duplicate))
 }
+
+/// The brackets and reasons of one bounded `principal` container.
+struct Bounded {
+    open: u8,
+    close: u8,
+    not_open: Rejected,
+    neither: Rejected,
+    too_many: Rejected,
+}
+
+const AUTHORITIES: Bounded = Bounded {
+    open: b'[',
+    close: b']',
+    not_open: "expected '['",
+    neither: "expected ',' or ']' in principal authorities",
+    too_many: "too many principal authorities (more than 1024)",
+};
+
+const ATTRIBUTES: Bounded = Bounded {
+    open: b'{',
+    close: b'}',
+    not_open: "expected '{'",
+    neither: "expected ',' or '}' in principal attributes",
+    too_many: "too many principal attributes (more than 1024)",
+};
 
 impl Parser<'_> {
     /// Parse the `principal` value: `null` (`None`) or the object above,
@@ -42,105 +71,72 @@ impl Parser<'_> {
     /// (a plain string is copied once, an escaped one moved; a repeated
     /// attribute key keeps its last value) — the one `Arc` allocated here is
     /// what every later extraction clones instead of the fields.
-    pub(super) fn read_principal(&mut self) -> Result<Option<Principal>, String> {
-        self.skip_ws();
-        if self.cur() == Some(b'n') {
-            self.expect_literal(b"null")?;
+    pub(super) fn read_principal(&mut self) -> Result<Option<Principal>, Rejected> {
+        if self.peek() == Some(b'n') {
+            self.expect_literal("null")?;
             return Ok(None);
         }
-        self.expect(b'{')?;
+        self.expect(b'{', "expected '{'")?;
         let mut name: Option<String> = None;
         let mut authorities: Option<Vec<String>> = None;
         let mut attributes: Option<BTreeMap<String, String>> = None;
-        self.skip_ws();
-        if self.cur() == Some(b'}') {
-            self.pos += 1;
-        } else {
+        if !self.eat(b'}') {
             loop {
                 let key = self.read_string()?;
-                self.expect(b':')?;
+                self.expect(b':', "expected ':'")?;
                 match key.as_ref() {
                     "name" => {
-                        reject_duplicate(name.as_ref(), "name")?;
+                        reject_duplicate(name.as_ref(), "duplicate field `name`")?;
                         name = Some(self.read_string()?.into_owned());
                     }
                     "authorities" => {
-                        reject_duplicate(authorities.as_ref(), "authorities")?;
-                        authorities = Some(self.read_bounded(b'[', b']', "authorities", |p| {
-                            Ok(p.read_string()?.into_owned())
-                        })?);
+                        reject_duplicate(authorities.as_ref(), "duplicate field `authorities`")?;
+                        authorities =
+                            Some(self.read_bounded(&AUTHORITIES, |p| {
+                                Ok(p.read_string()?.into_owned())
+                            })?);
                     }
                     "attributes" => {
-                        reject_duplicate(attributes.as_ref(), "attributes")?;
-                        attributes = Some(self.read_bounded(b'{', b'}', "attributes", |p| {
+                        reject_duplicate(attributes.as_ref(), "duplicate field `attributes`")?;
+                        attributes = Some(self.read_bounded(&ATTRIBUTES, |p| {
                             let key = p.read_string()?.into_owned();
-                            p.expect(b':')?;
+                            p.expect(b':', "expected ':'")?;
                             Ok((key, p.read_string()?.into_owned()))
                         })?);
                     }
                     _ => self.skip_value()?,
                 }
-                if self.close_or_continue(b'}', "object")? {
+                if self.closes(b'}', "expected ',' or '}' in principal object")? {
                     break;
                 }
             }
         }
         Ok(Some(Principal::new(PrincipalData {
-            name: name.ok_or_else(|| "missing field `name` in `principal`".to_owned())?,
+            name: name.ok_or("missing field `name` in `principal`")?,
             authorities: authorities.unwrap_or_default(),
             attributes: attributes.unwrap_or_default(),
         })))
     }
 
-    /// Parse an `open … close` container whose elements `item` reads into
-    /// `C`, rejecting more than [`MAX_PRINCIPAL_ENTRIES`] elements (counted
-    /// as read, so a repeated attribute key still counts).
+    /// Parse the container `kind` whose elements `item` reads into `C`,
+    /// rejecting more than [`MAX_PRINCIPAL_ENTRIES`] elements (counted as
+    /// read, so a repeated attribute key still counts).
     fn read_bounded<T, C: Default + Extend<T>>(
         &mut self,
-        open: u8,
-        close: u8,
-        what: &str,
-        mut item: impl FnMut(&mut Self) -> Result<T, String>,
-    ) -> Result<C, String> {
-        self.expect(open)?;
+        kind: &Bounded,
+        mut item: impl FnMut(&mut Self) -> Result<T, Rejected>,
+    ) -> Result<C, Rejected> {
+        self.expect(kind.open, kind.not_open)?;
         let mut out = C::default();
-        self.skip_ws();
-        if self.cur() == Some(close) {
-            self.pos += 1;
+        if self.eat(kind.close) {
             return Ok(out);
         }
-        let mut len = 0usize;
-        loop {
-            if len == MAX_PRINCIPAL_ENTRIES {
-                return Err(format!(
-                    "too many principal {what} (more than {MAX_PRINCIPAL_ENTRIES})"
-                ));
-            }
+        for _ in 0..MAX_PRINCIPAL_ENTRIES {
             out.extend(std::iter::once(item(self)?));
-            len += 1;
-            if self.close_or_continue(close, what)? {
+            if self.closes(kind.close, kind.neither)? {
                 return Ok(out);
             }
         }
-    }
-
-    /// After an element: consume `,` (→ `false`, more follow) or `close`
-    /// (→ `true`, container done); anything else is an error.
-    fn close_or_continue(&mut self, close: u8, what: &str) -> Result<bool, String> {
-        self.skip_ws();
-        match self.cur() {
-            Some(b',') => {
-                self.pos += 1;
-                Ok(false)
-            }
-            Some(byte) if byte == close => {
-                self.pos += 1;
-                Ok(true)
-            }
-            _ => Err(format!(
-                "expected ',' or '{}' in principal {what}",
-                close as char
-            )),
-        }
+        Err(kind.too_many)
     }
 }

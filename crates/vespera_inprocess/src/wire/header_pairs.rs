@@ -1,44 +1,85 @@
-//! [`HeaderPairs`]: the request wire header's `(name, value)` list, with the
-//! first [`INLINE_HEADERS`] pairs stored inline.
+//! [`HeaderPairs`]: the request wire header's `(name, value)` list, kept as
+//! byte ranges of the header JSON with the first [`INLINE_HEADERS`] inline.
 //!
-//! A `Vec` sized for a typical request heap-allocated 16 × 48 B = 768 B for
-//! any request with a header.  The parsed wire header lives only in the
-//! synchronous request prelude (it is dropped before the router is awaited,
-//! see `prepare_owned_request`), so the inline slots never grow a dispatch
-//! future; a request with more headers spills the rest to a heap `Vec`.
-//! Safe code only: unused slots are `None` (`Option<(Cow, Cow)>` is still
-//! 48 bytes, the `Cow` niche holds the tag).
+//! A pair is four `u32` offsets (16 bytes), so the list costs no allocation
+//! for a browser request behind a couple of proxies and nothing to drop.  A
+//! string with a JSON escape cannot be a range of the input: all of a
+//! request's escaped strings are decoded into one shared buffer instead (a
+//! Chrome request carries two or three: `sec-ch-ua`, `sec-ch-ua-platform`,
+//! `if-none-match`).
+//!
+//! The parsed wire header lives only in the synchronous request prelude (it is
+//! dropped before the router is awaited, see `prepare_owned_request`), so the
+//! inline slots never grow a dispatch future.
 
-use std::borrow::Cow;
 use std::fmt;
 
-/// One request header: `(name, value)`, borrowing from the wire input
-/// unless the JSON string was escaped.
-pub type HeaderPair<'a> = (Cow<'a, str>, Cow<'a, str>);
+/// Number of header pairs stored inline: a browser request (`host`,
+/// `user-agent`, `accept*`, `sec-*`, `cookie`, ...) plus what a CDN and a load
+/// balancer add (`x-forwarded-*`, `via`, trace ids, ...).  More spill to the
+/// heap.
+pub const INLINE_HEADERS: usize = 32;
 
-/// Number of header pairs stored inline — a realistic browser / reverse
-/// proxy request (host, user-agent, accept*, content-type, authorization,
-/// cookie, forwarded / trace headers, cache-control, ...).
-pub const INLINE_HEADERS: usize = 16;
+/// First capacity of the buffer the decoded strings share, unless less of the
+/// header is left to read.
+const DECODED_RESERVE: usize = 1024;
 
-/// Request header pairs in wire order (repeated names kept).
-pub struct HeaderPairs<'a> {
-    /// The first pairs; slots `..len.min(INLINE_HEADERS)` are `Some`.
-    inline: [Option<HeaderPair<'a>>; INLINE_HEADERS],
-    /// Pairs past the inline slots, in order.
-    spill: Vec<HeaderPair<'a>>,
-    /// Total number of pairs.
-    len: usize,
+/// Set in [`Span::start`] when the span indexes the decoded strings.
+const DECODED: u32 = 1 << 31;
+
+// Offsets into the header JSON never reach the flag bit.
+const _: () = assert!(super::MAX_WIRE_HEADER_BYTES < DECODED as usize);
+
+/// One header string: a byte range of the header JSON, or (flagged with
+/// [`DECODED`]) of [`HeaderPairs::decoded`].
+#[derive(Clone, Copy, Default)]
+pub struct Span {
+    start: u32,
+    end: u32,
 }
 
-impl Default for HeaderPairs<'_> {
-    fn default() -> Self {
+impl Span {
+    /// The plain string at `start..end` of the header JSON.
+    #[inline]
+    pub fn plain(start: usize, end: usize) -> Self {
         Self {
-            inline: [const { None }; INLINE_HEADERS],
-            spill: Vec::new(),
-            len: 0,
+            start: offset(start),
+            end: offset(end),
         }
     }
+
+    /// Byte length of the string.
+    const fn len(self) -> usize {
+        (self.end - (self.start & !DECODED)) as usize
+    }
+}
+
+/// A position inside the wire header (bounded by the header cap above).
+#[inline]
+fn offset(at: usize) -> u32 {
+    u32::try_from(at).unwrap_or(u32::MAX)
+}
+
+/// One request header.
+#[derive(Clone, Copy, Default)]
+struct Pair {
+    name: Span,
+    value: Span,
+}
+
+/// Request header pairs in wire order (repeated names kept).
+#[derive(Default)]
+pub struct HeaderPairs<'a> {
+    /// The header JSON the plain spans index.
+    source: &'a str,
+    /// The decoded escaped strings, back to back.
+    decoded: String,
+    /// The first pairs; slots past `len` are unused.
+    inline: [Pair; INLINE_HEADERS],
+    /// Pairs past the inline slots, in order.
+    spill: Vec<Pair>,
+    /// Total number of pairs.
+    len: usize,
 }
 
 impl fmt::Debug for HeaderPairs<'_> {
@@ -54,11 +95,18 @@ impl<'a> HeaderPairs<'a> {
         self.len
     }
 
+    /// Set the header JSON the plain spans of the pairs to come index.
+    pub const fn set_source(&mut self, source: &'a str) {
+        self.source = source;
+    }
+
     /// Append a pair: into the next inline slot, else onto the heap spill
     /// (reserved for another [`INLINE_HEADERS`] pairs the first time).
-    pub fn push(&mut self, pair: HeaderPair<'a>) {
+    #[inline]
+    pub fn push(&mut self, name: Span, value: Span) {
+        let pair = Pair { name, value };
         if let Some(slot) = self.inline.get_mut(self.len) {
-            *slot = Some(pair);
+            *slot = pair;
         } else {
             if self.spill.capacity() == 0 {
                 self.spill.reserve(INLINE_HEADERS);
@@ -68,68 +116,77 @@ impl<'a> HeaderPairs<'a> {
         self.len += 1;
     }
 
+    /// Decode one escaped string with `decode`, which appends to the buffer
+    /// it is given, and return its span.  `remaining` is how much of the
+    /// header JSON is left: a decoded string is never longer than its JSON
+    /// text, so one reservation covers every escaped string of a usual header.
+    pub fn decode<E>(
+        &mut self,
+        remaining: usize,
+        decode: impl FnOnce(&mut String) -> Result<(), E>,
+    ) -> Result<Span, E> {
+        if self.decoded.capacity() == 0 {
+            self.decoded.reserve(remaining.min(DECODED_RESERVE));
+        }
+        let start = self.decoded.len();
+        decode(&mut self.decoded)?;
+        Ok(Span {
+            start: offset(start) | DECODED,
+            end: offset(self.decoded.len()),
+        })
+    }
+
     /// The pairs in order, with an exact size hint (the request `HeaderMap`
     /// is reserved from it).
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pairs()
+            .map(|pair| (self.text(pair.name), self.text(pair.value)))
+    }
+
+    /// Whether a header is named `name` (ASCII case-insensitive).  Only a name
+    /// of the same length is looked at.
     #[must_use]
-    pub fn iter(&self) -> Iter<'_, 'a> {
-        Iter {
-            inline: self.inline.iter().take(self.len),
-            spill: self.spill.iter(),
-        }
+    pub fn contains(&self, name: &str) -> bool {
+        self.pairs().any(|pair| {
+            pair.name.len() == name.len() && self.text(pair.name).eq_ignore_ascii_case(name)
+        })
     }
-}
 
-impl<'a> Extend<HeaderPair<'a>> for HeaderPairs<'a> {
-    fn extend<I: IntoIterator<Item = HeaderPair<'a>>>(&mut self, pairs: I) {
-        for pair in pairs {
-            self.push(pair);
-        }
+    /// The filled inline slots (`take` stops at `len`), then the spill.
+    fn pairs(&self) -> impl Iterator<Item = Pair> {
+        let inline = self.inline.iter().take(self.len);
+        inline.chain(&self.spill).copied()
     }
-}
 
-impl<'h, 'a> IntoIterator for &'h HeaderPairs<'a> {
-    type Item = &'h HeaderPair<'a>;
-    type IntoIter = Iter<'h, 'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-/// Iterator of [`HeaderPairs::iter`].
-pub struct Iter<'h, 'a> {
-    /// The filled inline slots (`take` stops at `len`).
-    inline: std::iter::Take<std::slice::Iter<'h, Option<HeaderPair<'a>>>>,
-    spill: std::slice::Iter<'h, HeaderPair<'a>>,
-}
-
-impl<'h, 'a> Iterator for Iter<'h, 'a> {
-    type Item = &'h HeaderPair<'a>;
-
+    /// The string `span` stands for.  A span always covers a whole string of
+    /// its buffer, so the fallback is never used.
     #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        // Every slot `take` yields is `Some` (filled in order by `push`).
-        self.inline
-            .next()
-            .map_or_else(|| self.spill.next(), Option::as_ref)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.inline.len() + self.spill.len();
-        (len, Some(len))
+    fn text(&self, span: Span) -> &str {
+        let (text, start) = if span.start & DECODED == 0 {
+            (self.source, span.start)
+        } else {
+            (self.decoded.as_str(), span.start & !DECODED)
+        };
+        text.get(start as usize..span.end as usize)
+            .unwrap_or_default()
     }
 }
-
-impl ExactSizeIterator for Iter<'_, '_> {}
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
     use super::*;
 
+    /// `n` pairs `h<i>: <i>`: names decoded, values plain ranges of `SOURCE`.
     fn pairs(n: usize) -> HeaderPairs<'static> {
+        const SOURCE: &str = "0123456789";
         let mut out = HeaderPairs::default();
-        out.extend((0..n).map(|i| (Cow::Owned(format!("h{i}")), Cow::Borrowed("v"))));
+        out.set_source(SOURCE);
+        for i in 0..n {
+            let name = out.decode(usize::MAX, |buf| write!(buf, "h{i}")).unwrap();
+            out.push(name, Span::plain(i % 10, i % 10 + 1));
+        }
         out
     }
 
@@ -142,17 +199,38 @@ mod tests {
     fn keeps_every_pair_in_order_with_an_exact_size_hint(#[case] n: usize) {
         let list = pairs(n);
         assert_eq!(list.len(), n);
-        let iter = list.iter();
-        assert_eq!(iter.size_hint(), (n, Some(n)));
-        assert_eq!(iter.len(), n);
-        let names: Vec<&str> = (&list).into_iter().map(|(k, _)| k.as_ref()).collect();
-        let expected: Vec<String> = (0..n).map(|i| format!("h{i}")).collect();
-        assert_eq!(names, expected);
+        assert_eq!(list.iter().size_hint(), (n, Some(n)));
+        let got: Vec<_> = list.iter().collect();
+        let expected: Vec<_> = (0..n)
+            .map(|i| (format!("h{i}"), (i % 10).to_string()))
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(got, expected);
         assert_eq!(list.spill.len(), n.saturating_sub(INLINE_HEADERS));
+        assert_eq!(list.contains("H0"), n > 0);
+        assert!(!list.contains("h"), "a prefix is another name");
+    }
+
+    /// The pair list is offsets only: it is what a request copies around, and
+    /// what the inline slots cost on the stack.
+    #[test]
+    fn a_pair_is_sixteen_bytes() {
+        assert_eq!(size_of::<Pair>(), 16);
+        assert!(size_of::<HeaderPairs<'_>>() <= 16 * INLINE_HEADERS + 80);
+    }
+
+    #[test]
+    fn a_failed_decode_adds_no_span() {
+        let mut list = HeaderPairs::default();
+        assert_eq!(list.decode(8, |_| Err("no")).err(), Some("no"));
+        assert_eq!(list.len(), 0);
     }
 
     #[test]
     fn debug_lists_the_pairs() {
-        assert_eq!(format!("{:?}", pairs(2)), r#"[("h0", "v"), ("h1", "v")]"#);
+        assert_eq!(format!("{:?}", pairs(2)), r#"[("h0", "0"), ("h1", "1")]"#);
     }
 }

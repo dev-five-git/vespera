@@ -2,16 +2,15 @@
 //! — the byte-for-byte replacement for the `serde_json::from_slice`
 //! path that used to drive `WireRequestHeader`'s derive.
 //!
-//! Behaviour matches `serde_json` + the serde derive on
-//! [`crate::wire::WireRequestHeader`] (locked by the in-crate round-trip
-//! property test in `wire/tests.rs` and the fuzz harness in
-//! `tests/wire_robustness.rs`):
+//! Behaviour matches `serde_json` + a serde derive of the same shape
+//! (`bench_serde::SerdeRequestHeader`), locked by the round-trip tests in
+//! `wire/tests.rs`, the seeded differential test `wire/tests_oracle.rs` and
+//! the fuzz harness in `tests/wire_robustness.rs`:
 //!
 //! * accepts the object in **any key order** and **ignores unknown
 //!   keys** (forward-compat);
-//! * every string **borrows** straight from the input
-//!   ([`Cow::Borrowed`]) when it carries no escapes, and falls back to
-//!   an owned decode ([`Cow::Owned`]) for `\" \\ \/ \b \f \n \r \t
+//! * every string **borrows** straight from the input when it carries no
+//!   escapes, and falls back to an owned decode for `\" \\ \/ \b \f \n \r \t
 //!   \uXXXX` — including UTF-16 surrogate pairs;
 //! * `v` defaults to `0`, `query` to empty, `headers` to empty, `principal`
 //!   (parsed by `principal`) / `app` /
@@ -26,9 +25,13 @@
 //! `{..,"x":"\udc00"}` is rejected here but accepted by the serde twin.
 //! The hand parser is therefore never *more* permissive than serde; the
 //! `wire_header_parse` fuzz target pins exactly that relation.
+//!
+//! The 422 hoist ([`super::hoist`]) reads its body with the same [`Parser`].
 
 use std::borrow::Cow;
 
+use super::header_pairs::Span;
+use super::scan::run_end;
 use super::{HeaderPairs, WireRequestHeader};
 
 /// Parser for the optional `principal` object (split out to keep this file
@@ -82,398 +85,358 @@ const _: () = assert!(
 );
 
 /// Error message returned when the wire header `v` field is numerically
-/// out of range for `u8`.  Locked in one place so a future wording change
-/// cannot drift between the in-loop early-out (the accumulator-overflow
-/// fast path in [`Parser::read_u8`]) and the trailing defensive
-/// `u8::try_from` that mirrors it (kept structurally as the project's
-/// no-panic discipline favours over micro-collapsing an unreachable
-/// branch on this FFI-adjacent parse path).  Byte-identical to the prior
-/// inlined literals, so the wire 400 error body remains the same.
+/// out of range for `u8`.
 const V_OUT_OF_RANGE_MSG: &str = "`v` out of range for u8";
+
+/// Errors of a string the input ends inside: in its text, after a backslash
+/// and among the hex digits of an escape.
+const UNTERMINATED_MSG: &str = "unterminated string";
+const DANGLING_ESCAPE_MSG: &str = "dangling escape";
+const TRUNCATED_ESCAPE_MSG: &str = "truncated unicode escape";
+
+/// Errors of an escape with a character it cannot have.
+const INVALID_ESCAPE_MSG: &str = "invalid escape";
+const INVALID_HEX_MSG: &str = "invalid hex digit in unicode escape";
+
+/// Error of anything but whitespace after the header object.
+const TRAILING_MSG: &str = "trailing characters after wire header object";
+
+/// Why a document is rejected.  Every reason is a fixed text, so a failing
+/// parse allocates nothing and a `Result` needs no drop glue.
+pub(super) type Rejected = &'static str;
 
 /// Parse the request wire header into `out` (a fresh
 /// [`WireRequestHeader::default`]), borrowing every plain string straight
-/// from `input`.  Filling the caller's slot in place keeps the header — about
-/// 1 KB with its inline header slots — from being copied through every
-/// return.  Returns a bare error message (`out` is then partly filled and
-/// must be discarded); the caller ([`super::parse_wire_header_into`]) adds
-/// the `wire header JSON parse error:` prefix to match the previous
-/// `serde_json` shape.
+/// from `input`.  Filling the caller's slot in place keeps the header (its
+/// inline header slots) from being copied through every return.  Returns a
+/// bare error message (`out` is then partly filled and must be discarded);
+/// the caller ([`super::parse_wire_header_into`]) adds the `wire header JSON
+/// parse error:` prefix to match the previous `serde_json` shape.
 pub(super) fn parse_into<'a>(
     input: &'a [u8],
     out: &mut WireRequestHeader<'a>,
-) -> Result<(), String> {
-    let mut parser = Parser { input, pos: 0 };
-    parser.parse_header(out)?;
-    parser.skip_ws();
-    if parser.pos != parser.input.len() {
-        return Err("trailing characters after wire header object".to_owned());
+) -> Result<(), Rejected> {
+    // One UTF-8 check of the whole header, so that every string of it is a
+    // slice of checked text instead of a check of its own.
+    match std::str::from_utf8(input) {
+        Ok(text) => parse_text(text, out),
+        Err(error) => Err(invalid_utf8_reason(input, error.valid_up_to())),
     }
-    Ok(())
 }
 
-/// An optional string-or-null header field plus whether it was seen
-/// (serde rejects a repeated known field even when its value was `null`).
+/// [`parse_into`] for text already known to be UTF-8.
+fn parse_text<'a>(text: &'a str, out: &mut WireRequestHeader<'a>) -> Result<(), Rejected> {
+    let mut parser = Parser::new(text);
+    parser.parse_header(out)?;
+    parser.finish(TRAILING_MSG)
+}
+
+/// The reason a header that stops being UTF-8 at `valid_up_to` is rejected:
+/// what is wrong with the text before that byte when something is, else the
+/// byte itself (where only the checked text ends, the input does not).
+#[cold]
+fn invalid_utf8_reason(input: &[u8], valid_up_to: usize) -> Rejected {
+    let text = input
+        .get(..valid_up_to)
+        .and_then(|valid| std::str::from_utf8(valid).ok())
+        .unwrap_or_default();
+    match parse_text(text, &mut WireRequestHeader::default()) {
+        Err(UNTERMINATED_MSG) => "invalid UTF-8 in string",
+        Err(DANGLING_ESCAPE_MSG) => INVALID_ESCAPE_MSG,
+        Err(TRUNCATED_ESCAPE_MSG) => INVALID_HEX_MSG,
+        Err(reason) => reason,
+        Ok(()) => TRAILING_MSG,
+    }
+}
+
+/// The known fields already read, one bit each: serde rejects a repeated known
+/// field, even one whose value was `null`.
 #[derive(Default)]
-struct OptField<'a> {
-    seen: bool,
-    value: Option<Cow<'a, str>>,
+struct Seen(u16);
+
+impl Seen {
+    const V: u16 = 1;
+    const METHOD: u16 = 1 << 1;
+    const PATH: u16 = 1 << 2;
+    const QUERY: u16 = 1 << 3;
+    const HEADERS: u16 = 1 << 4;
+    const APP: u16 = 1 << 5;
+    const REMOTE_ADDR: u16 = 1 << 6;
+    const SCHEME: u16 = 1 << 7;
+    const PRINCIPAL: u16 = 1 << 8;
+
+    /// Record `field`, or reject its second occurrence.
+    #[inline]
+    const fn first(&mut self, field: u16, duplicate: Rejected) -> Result<(), Rejected> {
+        if self.0 & field != 0 {
+            return Err(duplicate);
+        }
+        self.0 |= field;
+        Ok(())
+    }
 }
 
-struct Parser<'a> {
-    input: &'a [u8],
+/// JSON reader over checked text.  `pos` only ever stops on an ASCII byte, at
+/// the end, or inside a string it is about to reject, so a string's range is
+/// always a valid slice of `text`.
+pub(super) struct Parser<'a> {
+    text: &'a str,
     pos: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn parse_header(&mut self, out: &mut WireRequestHeader<'a>) -> Result<(), String> {
-        self.expect(b'{')?;
+    pub(super) const fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
 
-        let mut v_val: u8 = 0;
-        let mut v_seen = false;
-        let mut method: Option<Cow<'a, str>> = None;
-        let mut path: Option<Cow<'a, str>> = None;
-        let mut query: Cow<'a, str> = Cow::Borrowed("");
-        let mut query_seen = false;
-        let mut headers_seen = false;
-        let mut app = OptField::default();
-        let mut remote_addr = OptField::default();
-        let mut scheme = OptField::default();
-        let mut principal: Option<crate::Principal> = None;
-        let mut principal_seen = false;
-
-        self.skip_ws();
-        if self.cur() == Some(b'}') {
-            self.pos += 1;
-            // Empty object: method/path missing -> reported below.
-        } else {
+    fn parse_header(&mut self, out: &mut WireRequestHeader<'a>) -> Result<(), Rejected> {
+        self.expect(b'{', "expected '{'")?;
+        let mut seen = Seen::default();
+        // Empty object: method/path missing -> reported below.
+        if !self.eat(b'}') {
             loop {
                 let key = self.read_string()?;
-                self.expect(b':')?;
-                // Match known fields by content; serde rejects a duplicate
-                // of ANY known field (even the `#[serde(default)]` ones)
-                // while skipping unknown keys' values.
+                self.expect(b':', "expected ':'")?;
+                // Match known fields by content; every field is written in
+                // place, so the header (its inline header slots included) is
+                // never moved out of the caller's slot.
                 match key.as_ref() {
                     "v" => {
-                        if v_seen {
-                            return Err("duplicate field `v`".to_owned());
-                        }
-                        v_val = self.read_u8()?;
-                        v_seen = true;
+                        seen.first(Seen::V, "duplicate field `v`")?;
+                        out.v = self.read_version()?;
                     }
                     "method" => {
-                        if method.is_some() {
-                            return Err("duplicate field `method`".to_owned());
-                        }
-                        method = Some(self.read_string()?);
+                        seen.first(Seen::METHOD, "duplicate field `method`")?;
+                        out.method = self.read_string()?;
                     }
                     "path" => {
-                        if path.is_some() {
-                            return Err("duplicate field `path`".to_owned());
-                        }
-                        path = Some(self.read_string()?);
+                        seen.first(Seen::PATH, "duplicate field `path`")?;
+                        out.path = self.read_string()?;
                     }
                     "query" => {
-                        if query_seen {
-                            return Err("duplicate field `query`".to_owned());
-                        }
-                        query = self.read_string()?;
-                        query_seen = true;
+                        seen.first(Seen::QUERY, "duplicate field `query`")?;
+                        out.query = self.read_string()?;
                     }
                     "headers" => {
-                        if headers_seen {
-                            return Err("duplicate field `headers`".to_owned());
-                        }
+                        seen.first(Seen::HEADERS, "duplicate field `headers`")?;
                         self.read_headers(&mut out.headers)?;
-                        headers_seen = true;
                     }
-                    "app" => self.read_opt_string_once(&mut app, "app")?,
-                    "remote_addr" => self.read_opt_string_once(&mut remote_addr, "remote_addr")?,
-                    "scheme" => self.read_opt_string_once(&mut scheme, "scheme")?,
+                    "app" => {
+                        seen.first(Seen::APP, "duplicate field `app`")?;
+                        out.app = self.read_opt_string()?;
+                    }
+                    "remote_addr" => {
+                        seen.first(Seen::REMOTE_ADDR, "duplicate field `remote_addr`")?;
+                        out.remote_addr = self.read_opt_string()?;
+                    }
+                    "scheme" => {
+                        seen.first(Seen::SCHEME, "duplicate field `scheme`")?;
+                        out.scheme = self.read_opt_string()?;
+                    }
                     "principal" => {
-                        if principal_seen {
-                            return Err("duplicate field `principal`".to_owned());
-                        }
-                        principal = self.read_principal()?;
-                        principal_seen = true;
+                        seen.first(Seen::PRINCIPAL, "duplicate field `principal`")?;
+                        out.principal = self.read_principal()?;
                     }
                     // Unknown (forward-compat) key: iteratively
                     // validate-and-skip its value (no native recursion).
                     _ => self.skip_value()?,
                 }
-                self.skip_ws();
-                match self.cur() {
-                    // No skip_ws() here: the next key's `read_string()` owns
-                    // the whitespace skip, so a second call is redundant.
-                    Some(b',') => self.pos += 1,
-                    Some(b'}') => {
-                        self.pos += 1;
-                        break;
-                    }
-                    _ => return Err("expected ',' or '}' in wire header object".to_owned()),
-                }
-            }
-        }
-
-        let method = method.ok_or_else(|| "missing field `method`".to_owned())?;
-        let path = path.ok_or_else(|| "missing field `path`".to_owned())?;
-        // Every field is written in place: the header (its inline header
-        // slots included) is never moved out of the caller's slot.
-        out.v = v_val;
-        out.method = method;
-        out.path = path;
-        out.query = query;
-        out.app = app.value;
-        out.remote_addr = remote_addr.value;
-        out.scheme = scheme.value;
-        out.principal = principal;
-        Ok(())
-    }
-
-    /// Parse a JSON object of `string -> string` into a flat list of
-    /// `(name, value)` pairs, each borrowing from the input where
-    /// possible.  Repeated names are preserved (matching the previous
-    /// `de_cow_pairs` `Vec` behaviour — no dedup).
-    fn read_headers(&mut self, out: &mut HeaderPairs<'a>) -> Result<(), String> {
-        self.expect(b'{')?;
-        self.skip_ws();
-        if self.cur() == Some(b'}') {
-            // Empty object (the common headerless request).
-            self.pos += 1;
-            return Ok(());
-        }
-        // The first `INLINE_HEADERS` pairs fill `out`'s inline slots: no
-        // allocation for a typical request (see `HeaderPairs`).
-        loop {
-            let name = self.read_string()?;
-            self.expect(b':')?;
-            let value = self.read_string()?;
-            if out.len() == MAX_REQUEST_HEADERS {
-                return Err(TOO_MANY_HEADERS_MSG.to_owned());
-            }
-            out.push((name, value));
-            self.skip_ws();
-            match self.cur() {
-                // No skip_ws() here: the next name's `read_string()` owns the
-                // whitespace skip, so a second call is redundant.
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
+                if self.closes(b'}', "expected ',' or '}' in wire header object")? {
                     break;
                 }
-                _ => return Err("expected ',' or '}' in headers object".to_owned()),
             }
+        }
+        if seen.0 & Seen::METHOD == 0 {
+            return Err("missing field `method`");
+        }
+        if seen.0 & Seen::PATH == 0 {
+            return Err("missing field `path`");
         }
         Ok(())
     }
 
-    /// Read an optional string field into `slot`, rejecting a duplicate
-    /// (serde rejects a repeated known field even when it is optional).
-    fn read_opt_string_once(&mut self, slot: &mut OptField<'a>, field: &str) -> Result<(), String> {
-        if slot.seen {
-            return Err(format!("duplicate field `{field}`"));
+    /// Parse a JSON object of `string -> string` into the flat list of
+    /// `(name, value)` pairs.  Repeated names are preserved (matching the
+    /// previous `de_cow_pairs` `Vec` behaviour — no dedup).
+    fn read_headers(&mut self, out: &mut HeaderPairs<'a>) -> Result<(), Rejected> {
+        self.expect(b'{', "expected '{'")?;
+        if self.eat(b'}') {
+            // Empty object (the common headerless request).
+            return Ok(());
         }
-        slot.value = self.read_opt_string()?;
-        slot.seen = true;
-        Ok(())
+        out.set_source(self.text);
+        loop {
+            let name = self.read_header_string(out)?;
+            self.expect(b':', "expected ':'")?;
+            let value = self.read_header_string(out)?;
+            if out.len() == MAX_REQUEST_HEADERS {
+                return Err(TOO_MANY_HEADERS_MSG);
+            }
+            out.push(name, value);
+            if self.closes(b'}', "expected ',' or '}' in headers object")? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Read one string of the `headers` object as a span: its range of the
+    /// input, or of the list's buffer when it had to be decoded.
+    #[expect(clippy::inline_always, reason = "see Parser::open_string")]
+    #[inline(always)]
+    fn read_header_string(&mut self, out: &mut HeaderPairs<'a>) -> Result<Span, Rejected> {
+        let start = self.open_string()?;
+        if self.cur() == Some(b'"') {
+            let span = Span::plain(start, self.pos);
+            self.pos += 1;
+            return Ok(span);
+        }
+        out.decode(self.text.len() - start, |buf| {
+            self.decode_string(start, buf)
+        })
     }
 
     /// Parse `app` / `remote_addr` / `scheme`: a JSON string (borrow/owned) or `null` (`None`),
     /// matching serde's `deserialize_option` -> string-or-null contract.
-    fn read_opt_string(&mut self) -> Result<Option<Cow<'a, str>>, String> {
-        self.skip_ws();
-        if self.cur() == Some(b'n') {
-            self.expect_literal(b"null")?;
+    fn read_opt_string(&mut self) -> Result<Option<Cow<'a, str>>, Rejected> {
+        if self.peek() == Some(b'n') {
+            self.expect_literal("null")?;
             Ok(None)
         } else {
             Ok(Some(self.read_string()?))
         }
     }
 
-    /// Read a JSON string starting at the current position, returning a
-    /// borrowed slice when the value has no escapes and an owned decode
-    /// otherwise.  Errors on unterminated strings, unescaped control
-    /// characters, and invalid UTF-8 (all of which `serde_json` rejects).
-    fn read_string(&mut self) -> Result<Cow<'a, str>, String> {
-        self.skip_ws();
-        if self.cur() != Some(b'"') {
-            return Err("expected string".to_owned());
+    /// Read a JSON string, returning a borrowed slice when the value has no
+    /// escapes and an owned decode otherwise.  Errors on unterminated strings
+    /// and unescaped control characters (both of which `serde_json` rejects).
+    pub(super) fn read_string(&mut self) -> Result<Cow<'a, str>, Rejected> {
+        let start = self.open_string()?;
+        if self.cur() == Some(b'"') {
+            let plain = self.slice(start);
+            self.pos += 1;
+            return Ok(Cow::Borrowed(plain));
         }
-        self.pos += 1;
-        // Copy the `&'a [u8]` reference out of `self` so the borrowed
-        // slice carries lifetime `'a` (tied to the input data), not the
-        // shorter `&mut self` borrow.
-        let input = self.input;
+        let mut owned = String::with_capacity(self.raw_len(start));
+        self.decode_string(start, &mut owned)?;
+        Ok(Cow::Owned(owned))
+    }
+
+    /// Step over the opening quote of a string and its first plain run; the
+    /// parser then stands on the closing quote or on a backslash.  Returns
+    /// where the string's text starts.
+    #[expect(
+        clippy::inline_always,
+        reason = "called for every string: with this and the two functions around it inlined a \
+                  header parses in 11-25 % less time (left alone, the compiler makes them calls)"
+    )]
+    #[inline(always)]
+    fn open_string(&mut self) -> Result<usize, Rejected> {
+        self.expect(b'"', "expected string")?;
         let start = self.pos;
-        // Scalar single-pass scan.  A `memchr2(b'"', b'\\')` variant was
-        // benchmarked (2026) and REGRESSED `request_parse_hand` ~13% and
-        // `request_headers_path` ~3-4%: header values are short, so the
-        // SIMD setup cost plus a second control-character pass over the
-        // span outweighs the vectorised search.  The branchy scalar loop
-        // wins for the small-string sizes this parser actually sees.
-        loop {
-            match input.get(self.pos) {
-                None => return Err("unterminated string".to_owned()),
-                Some(&b'"') => {
-                    let slice = &input[start..self.pos];
-                    self.pos += 1;
-                    let s = std::str::from_utf8(slice)
-                        .map_err(|_| "invalid UTF-8 in string".to_owned())?;
-                    return Ok(Cow::Borrowed(s));
-                }
-                Some(&b'\\') => return self.read_string_escaped(start),
-                Some(&b) if b < 0x20 => {
-                    return Err("control character in string".to_owned());
-                }
-                Some(_) => self.pos += 1,
-            }
+        self.skip_run()?;
+        Ok(start)
+    }
+
+    /// Advance over plain string text to the closing quote or a backslash.
+    #[expect(clippy::inline_always, reason = "see Parser::open_string")]
+    #[inline(always)]
+    fn skip_run(&mut self) -> Result<(), Rejected> {
+        self.pos = run_end::<false>(self.text.as_bytes(), self.pos);
+        match self.cur() {
+            Some(b'"' | b'\\') => Ok(()),
+            Some(_) => Err("control character in string"),
+            None => Err(UNTERMINATED_MSG),
         }
     }
 
-    /// Owned-decode tail of [`Self::read_string`]: copies the already
-    /// scanned plain prefix `[start, pos)`, then decodes escape
-    /// sequences (`\" \\ \/ \b \f \n \r \t \uXXXX`, incl. surrogate
-    /// pairs) until the closing quote.
-    fn read_string_escaped(&mut self, start: usize) -> Result<Cow<'a, str>, String> {
-        // Reserve ~2× the already-scanned plain prefix (+16 floor): an
-        // escaped value's tail is typically the same order of magnitude as
-        // its plain head, so this absorbs most of it without the doubling
-        // reallocations the old flat `+16` paid on longer escaped values.
-        // Sizing off the prefix (never the total input length) keeps a
-        // short escaped value early in a large request from over-reserving.
-        let prefix = self.pos - start;
-        let mut buf: Vec<u8> = Vec::with_capacity(prefix.saturating_mul(2).saturating_add(16));
-        // Copy the `&'a [u8]` reference out of `self` so the inner run-scan
-        // and bulk-copy borrow `input` without re-borrowing `self.input` on
-        // every iteration (mirrors the plain `read_string` above).
-        let input = self.input;
-        buf.extend_from_slice(&input[start..self.pos]);
+    /// The text from `start` to the current position.  Both are next to an
+    /// ASCII byte, so the fallback is never used.
+    #[inline]
+    fn slice(&self, start: usize) -> &'a str {
+        self.text.get(start..self.pos).unwrap_or_default()
+    }
+
+    /// Byte length of the JSON text of the string that starts at `start` and
+    /// whose first escape the parser stands on: at least its decoded length,
+    /// as an escape never decodes to more bytes than it takes.
+    fn raw_len(&self, start: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        let mut end = self.pos;
+        while bytes.get(end) == Some(&b'\\') {
+            end = run_end::<false>(bytes, (end + 2).min(bytes.len()));
+        }
+        end - start
+    }
+
+    /// Owned-decode tail of a string: appends its text from `start` on to
+    /// `out`, decoding every escape (`\" \\ \/ \b \f \n \r \t \uXXXX`, incl.
+    /// surrogate pairs), and consumes the closing quote.  The parser stands on
+    /// the first escape.
+    fn decode_string(&mut self, start: usize, out: &mut String) -> Result<(), Rejected> {
+        let mut run = start;
         loop {
-            // Bulk-copy the verbatim run up to the next terminator / escape
-            // / control char.  Hand-written scalar scan (NOT memchr/SIMD):
-            // the note in the plain `read_string` above records that a
-            // `memchr2(b'"', b'\\')` variant regressed `request_parse_hand`
-            // ~13% and `request_headers_path` ~3-4% on the plain path —
-            // header values are short enough that the branchy scalar loop
-            // beats the vectorised setup cost.  The sibling `read_string`
-            // plain path uses the same shape; before this change only this
-            // escape tail still walked byte-by-byte between escapes.
-            let run_start = self.pos;
-            while let Some(&b) = input.get(self.pos) {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.pos += 1;
+            out.push_str(self.slice(run));
+            let closing = self.cur() == Some(b'"');
+            self.pos += 1;
+            if closing {
+                return Ok(());
             }
-            if self.pos > run_start {
-                buf.extend_from_slice(&input[run_start..self.pos]);
-            }
-            // Inner-scan invariant: only `b'"'`, `b'\\'`, `b < 0x20`, or
-            // end-of-input can reach this match — every other byte was
-            // already consumed by the scan, so the `Some(_)` catch-all is
-            // the control-char path (same error message as the prior
-            // `Some(&b) if b < 0x20 =>` arm).
-            match input.get(self.pos) {
-                None => return Err("unterminated string".to_owned()),
-                Some(&b'"') => {
-                    self.pos += 1;
-                    let s =
-                        String::from_utf8(buf).map_err(|_| "invalid UTF-8 in string".to_owned())?;
-                    return Ok(Cow::Owned(s));
-                }
-                Some(&b'\\') => {
-                    self.pos += 1;
-                    self.decode_escape(&mut buf)?;
-                }
-                Some(_) => return Err("control character in string".to_owned()),
-            }
+            out.push(self.read_escape()?);
+            run = self.pos;
+            self.skip_run()?;
         }
     }
 
-    /// Decode the escape sequence whose backslash has already been
-    /// consumed, appending the decoded UTF-8 to `buf`.
-    fn decode_escape(&mut self, buf: &mut Vec<u8>) -> Result<(), String> {
-        let escape = self
-            .input
-            .get(self.pos)
-            .copied()
-            .ok_or_else(|| "dangling escape".to_owned())?;
+    /// Read the escape sequence whose backslash has already been consumed.
+    ///
+    /// **Single source of the escape grammar**: the decoding paths append the
+    /// character, [`Self::raw_string`] discards it.
+    fn read_escape(&mut self) -> Result<char, Rejected> {
+        let escape = self.cur().ok_or(DANGLING_ESCAPE_MSG)?;
         self.pos += 1;
         match escape {
-            b'"' => buf.push(b'"'),
-            b'\\' => buf.push(b'\\'),
-            b'/' => buf.push(b'/'),
-            b'b' => buf.push(0x08),
-            b'f' => buf.push(0x0C),
-            b'n' => buf.push(0x0A),
-            b'r' => buf.push(0x0D),
-            b't' => buf.push(0x09),
-            b'u' => self.decode_unicode_escape(buf)?,
-            _ => return Err("invalid escape".to_owned()),
+            b'"' | b'\\' | b'/' => Ok(char::from(escape)),
+            b'b' => Ok('\u{8}'),
+            b'f' => Ok('\u{c}'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => self.read_unicode_escape(),
+            _ => Err(INVALID_ESCAPE_MSG),
         }
-        Ok(())
     }
 
-    /// Read the code point of a `\uXXXX` escape (the `\u` already consumed),
+    /// Read the character of a `\uXXXX` escape (the `\u` already consumed),
     /// resolving UTF-16 surrogate pairs and rejecting lone/invalid surrogates.
-    ///
-    /// **Single source of the surrogate grammar.** Both
-    /// [`Self::decode_unicode_escape`] (decoding, allocating path) and
-    /// [`Self::validate_unicode_escape`] (non-allocating skip path) must stay
-    /// accept/reject-identical; previously each spelled this grammar out in
-    /// full, duplicating the four surrogate range constants and three error
-    /// strings and making silent drift between the twins possible.
-    fn read_unicode_code_point(&mut self) -> Result<u32, String> {
+    fn read_unicode_escape(&mut self) -> Result<char, Rejected> {
         let hi = self.read_hex4()?;
-        if (0xD800..=0xDBFF).contains(&hi) {
-            // High surrogate: must be followed by `\uYYYY` low surrogate.
-            if self.input.get(self.pos) != Some(&b'\\')
-                || self.input.get(self.pos + 1) != Some(&b'u')
-            {
-                return Err("unpaired surrogate in unicode escape".to_owned());
+        let code_point = match hi {
+            0xD800..=0xDBFF => {
+                // High surrogate: must be followed by `\uYYYY` low surrogate.
+                let rest = self.text.as_bytes().get(self.pos..).unwrap_or_default();
+                if !rest.starts_with(b"\\u") {
+                    return Err("unpaired surrogate in unicode escape");
+                }
+                self.pos += 2;
+                let lo = self.read_hex4()?;
+                if !(0xDC00..=0xDFFF).contains(&lo) {
+                    return Err("invalid low surrogate in unicode escape");
+                }
+                0x1_0000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
             }
-            self.pos += 2;
-            let lo = self.read_hex4()?;
-            if !(0xDC00..=0xDFFF).contains(&lo) {
-                return Err("invalid low surrogate in unicode escape".to_owned());
-            }
-            Ok(0x1_0000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(lo) - 0xDC00))
-        } else if (0xDC00..=0xDFFF).contains(&hi) {
-            Err("lone low surrogate in unicode escape".to_owned())
-        } else {
-            Ok(u32::from(hi))
-        }
+            0xDC00..=0xDFFF => return Err("lone low surrogate in unicode escape"),
+            _ => hi,
+        };
+        char::from_u32(code_point).ok_or("invalid code point in unicode escape")
     }
 
-    /// Decode a `\uXXXX` escape (the `\u` already consumed) into `buf`.
-    ///
-    /// The escape grammar itself lives in [`Self::read_unicode_code_point`];
-    /// only the scalar-conversion + UTF-8 encode tail is decoder-specific.
-    fn decode_unicode_escape(&mut self, buf: &mut Vec<u8>) -> Result<(), String> {
-        let code_point = self.read_unicode_code_point()?;
-        let ch = char::from_u32(code_point)
-            .ok_or_else(|| "invalid code point in unicode escape".to_owned())?;
-        let mut tmp = [0u8; 4];
-        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-        Ok(())
-    }
-
-    /// Read exactly four hex digits as a `u16` (case-insensitive).
-    fn read_hex4(&mut self) -> Result<u16, String> {
-        let mut value: u16 = 0;
+    /// Read exactly four hex digits (case-insensitive).
+    fn read_hex4(&mut self) -> Result<u32, Rejected> {
+        let mut value = 0;
         for _ in 0..4 {
-            let digit = self
-                .input
-                .get(self.pos)
-                .copied()
-                .ok_or_else(|| "truncated unicode escape".to_owned())?;
-            let nibble = match digit {
-                b'0'..=b'9' => digit - b'0',
-                b'a'..=b'f' => digit - b'a' + 10,
-                b'A'..=b'F' => digit - b'A' + 10,
-                _ => return Err("invalid hex digit in unicode escape".to_owned()),
-            };
-            value = (value << 4) | u16::from(nibble);
+            let digit = self.cur().ok_or(TRUNCATED_ESCAPE_MSG)?;
+            let nibble = char::from(digit).to_digit(16).ok_or(INVALID_HEX_MSG)?;
+            value = (value << 4) | nibble;
             self.pos += 1;
         }
         Ok(value)
@@ -484,48 +447,35 @@ impl<'a> Parser<'a> {
     /// — JSON forbids them, only a bare `0` is legal), a
     /// fractional/exponent tail, out-of-range values, and non-numeric
     /// tokens (matching serde's `u8` deserialization decisions).
-    fn read_u8(&mut self) -> Result<u8, String> {
-        self.skip_ws();
-        if self.cur() == Some(b'-') {
-            return Err("invalid negative value for `v`".to_owned());
+    fn read_version(&mut self) -> Result<u8, Rejected> {
+        let first = self.peek();
+        if first == Some(b'-') {
+            return Err("invalid negative value for `v`");
+        }
+        let start = self.pos;
+        let mut value = 0u8;
+        while let Some(digit @ b'0'..=b'9') = self.cur() {
+            // Stops at the first digit past the range, so a pathologically
+            // long digit run (bounded by the 1 MiB header cap) is not read.
+            value = value
+                .checked_mul(10)
+                .and_then(|tens| tens.checked_add(digit - b'0'))
+                .ok_or(V_OUT_OF_RANGE_MSG)?;
+            self.pos += 1;
         }
         // JSON forbids leading zeros: a `0` may only stand alone, never be
         // followed by another digit.  `serde_json` rejects `01`/`00`.
-        let first_is_zero = self.cur() == Some(b'0');
-        let mut value: u32 = 0;
-        let mut digits = 0u32;
-        while let Some(&byte) = self.input.get(self.pos) {
-            if byte.is_ascii_digit() {
-                value = value
-                    .saturating_mul(10)
-                    .saturating_add(u32::from(byte - b'0'));
-                self.pos += 1;
-                digits += 1;
-                // Defense-in-depth: `v` must fit in u8 (the wire protocol
-                // version, in practice `1`). Once the accumulator exceeds 255
-                // the value is already out of range, so stop instead of
-                // consuming a pathologically long digit run (bounded by the
-                // 1 MiB header cap, but still up to ~1M wasted iterations on
-                // hostile `"v":999…9` input). `u8::try_from` below would reject
-                // it anyway, so this is accept/reject-identical to serde — the
-                // value can never round-trip to a valid `u8`.
-                if value > u32::from(u8::MAX) {
-                    return Err(V_OUT_OF_RANGE_MSG.to_owned());
-                }
-            } else {
-                break;
+        match self.pos - start {
+            0 => return Err("expected integer for `v`"),
+            digits if digits > 1 && first == Some(b'0') => {
+                return Err("invalid leading zero in `v`");
             }
-        }
-        if digits == 0 {
-            return Err("expected integer for `v`".to_owned());
-        }
-        if first_is_zero && digits > 1 {
-            return Err("invalid leading zero in `v`".to_owned());
+            _ => {}
         }
         if matches!(self.cur(), Some(b'.' | b'e' | b'E')) {
-            return Err("invalid non-integer value for `v`".to_owned());
+            return Err("invalid non-integer value for `v`");
         }
-        u8::try_from(value).map_err(|_| V_OUT_OF_RANGE_MSG.to_owned())
+        Ok(value)
     }
 
     /// Iteratively **validate-and-skip** one JSON value — the value of an
@@ -539,42 +489,38 @@ impl<'a> Parser<'a> {
     /// as serde does WITHOUT ever overflowing the native stack (which would
     /// crash the host JVM across the JNI boundary, uncatchable by
     /// `catch_unwind`).  Allocates nothing for the common shallow value: the
-    /// stack is inline for the first [`INLINE_SKIP_DEPTH`] levels and the
-    /// non-allocating [`Self::skip_string`] is used throughout.
-    fn skip_value(&mut self) -> Result<(), String> {
+    /// stack is inline for the first [`INLINE_SKIP_DEPTH`] levels and
+    /// [`Self::raw_string`] decodes nothing.
+    pub(super) fn skip_value(&mut self) -> Result<(), Rejected> {
         let mut stack = ContainerStack::new();
         loop {
             // ── Parse one value at the current position. ──
-            self.skip_ws();
-            match self.cur() {
+            match self.peek() {
                 Some(b'{') => {
                     self.pos += 1;
-                    self.skip_ws();
-                    if self.cur() == Some(b'}') {
-                        self.pos += 1; // empty object: a complete value
-                    } else {
+                    // An empty object is a complete value.
+                    if !self.eat(b'}') {
                         stack.push(true);
-                        self.skip_string()?; // first key
-                        self.expect(b':')?;
+                        self.skip_key()?; // first key
                         continue; // descend to parse its value
                     }
                 }
                 Some(b'[') => {
                     self.pos += 1;
-                    self.skip_ws();
-                    if self.cur() == Some(b']') {
-                        self.pos += 1; // empty array: a complete value
-                    } else {
+                    // An empty array is a complete value.
+                    if !self.eat(b']') {
                         stack.push(false);
                         continue; // descend to parse the first element
                     }
                 }
-                Some(b'"') => self.skip_string()?,
-                Some(b't') => self.expect_literal(b"true")?,
-                Some(b'f') => self.expect_literal(b"false")?,
-                Some(b'n') => self.expect_literal(b"null")?,
+                Some(b'"') => {
+                    self.raw_string()?;
+                }
+                Some(b't') => self.expect_literal("true")?,
+                Some(b'f') => self.expect_literal("false")?,
+                Some(b'n') => self.expect_literal("null")?,
                 Some(b'-' | b'0'..=b'9') => self.skip_number()?,
-                _ => return Err("unexpected value".to_owned()),
+                _ => return Err("unexpected value"),
             }
             // ── A complete value was parsed.  Ascend: step past commas to
             // the next sibling, or pop finished containers.  An empty stack
@@ -583,112 +529,43 @@ impl<'a> Parser<'a> {
                 let Some(is_object) = stack.top() else {
                     return Ok(());
                 };
-                self.skip_ws();
-                match self.cur() {
-                    Some(b',') => {
-                        self.pos += 1;
-                        if is_object {
-                            self.skip_ws();
-                            self.skip_string()?; // next key
-                            self.expect(b':')?;
-                        }
-                        break; // parse the next value / element
-                    }
-                    Some(b'}') if is_object => {
-                        self.pos += 1;
-                        stack.pop();
-                    }
-                    Some(b']') if !is_object => {
-                        self.pos += 1;
-                        stack.pop();
-                    }
-                    _ => {
-                        return Err(if is_object {
-                            "expected ',' or '}' in object".to_owned()
-                        } else {
-                            "expected ',' or ']' in array".to_owned()
-                        });
-                    }
+                let closed = if is_object {
+                    self.closes(b'}', "expected ',' or '}' in object")?
+                } else {
+                    self.closes(b']', "expected ',' or ']' in array")?
+                };
+                if closed {
+                    stack.pop();
+                    continue;
                 }
+                if is_object {
+                    self.skip_key()?; // next key
+                }
+                break; // parse the next value / element
             }
         }
     }
 
-    /// Validate-and-skip a JSON string (cursor at the opening quote)
-    /// **without allocating** — the byte-for-byte accept/reject twin of
-    /// [`Self::read_string`] (escape set, unescaped control-character
-    /// rejection, UTF-8 validation, surrogate-pair rules) that discards the
-    /// value instead of decoding it into a `String`.
-    ///
-    /// The previous implementation delegated to `read_string`, paying a
-    /// throwaway heap `String` decode for an escaped string under an ignored
-    /// key.  This scans in place: every unescaped run is UTF-8-validated
-    /// against the source bytes (a multi-byte UTF-8 sequence never straddles
-    /// a `\`-escape, so per-run validation equals validating the whole
-    /// decoded string) and every escape is validated, never decoded.
-    fn skip_string(&mut self) -> Result<(), String> {
-        self.skip_ws();
-        if self.cur() != Some(b'"') {
-            return Err("expected string".to_owned());
-        }
-        self.pos += 1;
-        let input = self.input;
-        // Start of the current unescaped byte run, UTF-8-validated when it
-        // ends (at the closing quote or the next escape).
-        let mut run_start = self.pos;
-        loop {
-            match input.get(self.pos) {
-                None => return Err("unterminated string".to_owned()),
-                Some(&b'"') => {
-                    std::str::from_utf8(&input[run_start..self.pos])
-                        .map_err(|_| "invalid UTF-8 in string".to_owned())?;
-                    self.pos += 1;
-                    return Ok(());
-                }
-                Some(&b'\\') => {
-                    std::str::from_utf8(&input[run_start..self.pos])
-                        .map_err(|_| "invalid UTF-8 in string".to_owned())?;
-                    self.pos += 1;
-                    self.validate_escape()?;
-                    run_start = self.pos;
-                }
-                Some(&b) if b < 0x20 => {
-                    return Err("control character in string".to_owned());
-                }
-                Some(_) => self.pos += 1,
-            }
-        }
+    /// Skip an object key and its `:`.
+    fn skip_key(&mut self) -> Result<(), Rejected> {
+        self.raw_string()?;
+        self.expect(b':', "expected ':'")
     }
 
-    /// Validate (but do not decode) the escape sequence whose backslash has
-    /// already been consumed — the non-allocating twin of
-    /// [`Self::decode_escape`], used by [`Self::skip_string`].
-    fn validate_escape(&mut self) -> Result<(), String> {
-        let escape = self
-            .input
-            .get(self.pos)
-            .copied()
-            .ok_or_else(|| "dangling escape".to_owned())?;
-        self.pos += 1;
-        match escape {
-            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Ok(()),
-            b'u' => self.validate_unicode_escape(),
-            _ => Err("invalid escape".to_owned()),
+    /// Read a JSON string **without decoding it**.  Accepts and rejects exactly
+    /// what [`Self::read_string`] does (escape set, control characters,
+    /// surrogate pairs) and allocates nothing.
+    pub(super) fn raw_string(&mut self) -> Result<RawText<'a>, Rejected> {
+        let start = self.open_string()?;
+        let escaped = self.cur() == Some(b'\\');
+        while self.cur() == Some(b'\\') {
+            self.pos += 1;
+            self.read_escape()?;
+            self.skip_run()?;
         }
-    }
-
-    /// Validate a `\uXXXX` escape (the `\u` already consumed) by running the
-    /// shared [`Self::read_unicode_code_point`] grammar and discarding the
-    /// code point — the surrogate-pair rules are therefore literally the same
-    /// code [`Self::decode_unicode_escape`] runs, not a hand-kept copy.
-    ///
-    /// The decoder's `char::from_u32` check is deliberately NOT hoisted into
-    /// the shared helper: it would add work to this skip path for nothing, as
-    /// a validated high+low pair always forms a scalar (`<= 0x10FFFF`) and a
-    /// non-surrogate BMP unit is always a scalar — so it can never reject
-    /// here and accept/reject parity with the decoder is preserved.
-    fn validate_unicode_escape(&mut self) -> Result<(), String> {
-        self.read_unicode_code_point().map(|_| ())
+        let text = self.slice(start);
+        self.pos += 1;
+        Ok(RawText { text, escaped })
     }
 
     /// Validate-and-skip a JSON number, enforcing the JSON number grammar
@@ -697,30 +574,20 @@ impl<'a> Parser<'a> {
     /// same way `serde_json` rejects them.  (A leading-zero integer such
     /// as `01` consumes the `0` and leaves the `1`, so the surrounding
     /// container's delimiter check rejects it — matching serde.)
-    fn skip_number(&mut self) -> Result<(), String> {
+    fn skip_number(&mut self) -> Result<(), Rejected> {
         if self.cur() == Some(b'-') {
             self.pos += 1;
         }
         // Integer part: a bare `0`, or `[1-9][0-9]*` (no leading zero).
-        match self.cur() {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.cur(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err("invalid number: expected a digit".to_owned()),
+        if self.cur() == Some(b'0') {
+            self.pos += 1;
+        } else {
+            self.skip_digits("invalid number: expected a digit")?;
         }
         // Optional fraction: `.` then at least one digit.
         if self.cur() == Some(b'.') {
             self.pos += 1;
-            if !matches!(self.cur(), Some(b'0'..=b'9')) {
-                return Err("invalid number: expected a digit after '.'".to_owned());
-            }
-            while matches!(self.cur(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
+            self.skip_digits("invalid number: expected a digit after '.'")?;
         }
         // Optional exponent: `e`/`E`, optional sign, at least one digit.
         if matches!(self.cur(), Some(b'e' | b'E')) {
@@ -728,61 +595,111 @@ impl<'a> Parser<'a> {
             if matches!(self.cur(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            if !matches!(self.cur(), Some(b'0'..=b'9')) {
-                return Err("invalid number: expected a digit in the exponent".to_owned());
-            }
-            while matches!(self.cur(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
+            self.skip_digits("invalid number: expected a digit in the exponent")?;
         }
         Ok(())
     }
 
-    /// Skip JSON whitespace (space, tab, newline, carriage return).
-    fn skip_ws(&mut self) {
-        while let Some(&byte) = self.input.get(self.pos) {
-            if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
-                self.pos += 1;
-            } else {
-                break;
-            }
+    /// Skip a run of decimal digits, or reject its absence with `missing`.
+    fn skip_digits(&mut self, missing: Rejected) -> Result<(), Rejected> {
+        let start = self.pos;
+        while matches!(self.cur(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            Err(missing)
+        } else {
+            Ok(())
         }
     }
 
     /// Current byte without advancing.
+    #[inline]
     fn cur(&self) -> Option<u8> {
-        self.input.get(self.pos).copied()
+        self.text.as_bytes().get(self.pos).copied()
     }
 
-    /// Skip whitespace and consume the expected byte, or error.
-    fn expect(&mut self, byte: u8) -> Result<(), String> {
-        self.skip_ws();
-        if self.cur() == Some(byte) {
+    /// Skip JSON whitespace (space, tab, newline, carriage return) and return
+    /// the next byte without consuming it.
+    #[inline]
+    pub(super) fn peek(&mut self) -> Option<u8> {
+        while let Some(byte) = self.cur() {
+            if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+                return Some(byte);
+            }
             self.pos += 1;
-            Ok(())
-        } else {
-            Err(format!("expected '{}'", byte as char))
         }
+        None
+    }
+
+    /// Accept the end of the document (whitespace may be left), or reject what
+    /// follows with `trailing`.
+    pub(super) fn finish(&mut self, trailing: Rejected) -> Result<(), Rejected> {
+        self.peek().map_or(Ok(()), |_| Err(trailing))
+    }
+
+    /// Skip whitespace, then consume `byte` (not a space itself) if it comes
+    /// next.  Hosts write compact JSON, so it is looked for before any space.
+    #[inline]
+    pub(super) fn eat(&mut self, byte: u8) -> bool {
+        let next = self.cur() == Some(byte) || self.peek() == Some(byte);
+        self.pos += usize::from(next);
+        next
+    }
+
+    /// Skip whitespace and consume `byte`, or reject with `missing`.
+    #[inline]
+    pub(super) fn expect(&mut self, byte: u8, missing: Rejected) -> Result<(), Rejected> {
+        if self.eat(byte) { Ok(()) } else { Err(missing) }
+    }
+
+    /// After an element of a container: consume `close` (`true`, the container
+    /// is done) or `,` (`false`, another element follows), or reject with
+    /// `neither`.
+    #[inline]
+    pub(super) fn closes(&mut self, close: u8, neither: Rejected) -> Result<bool, Rejected> {
+        // Mostly another element follows, without a space before the comma.
+        let closed = self.cur() != Some(b',')
+            && match self.peek() {
+                Some(byte) if byte == close => true,
+                Some(b',') => false,
+                _ => return Err(neither),
+            };
+        self.pos += 1;
+        Ok(closed)
     }
 
     /// Consume an exact ASCII literal (e.g. `null`), or error.
-    fn expect_literal(&mut self, literal: &[u8]) -> Result<(), String> {
-        // `self.input.get(self.pos..)` instead of `self.input[self.pos..]`:
-        // the parser invariant keeps `pos <= len`, but the slice index would
-        // panic if a future edit ever broke it. `.get` returns `None` past the
-        // end, which folds into the error arm — byte-identical for every
-        // reachable state, panic-free if the invariant is ever violated.
-        if self
-            .input
-            .get(self.pos..)
-            .is_some_and(|rest| rest.starts_with(literal))
-        {
+    fn expect_literal(&mut self, literal: &str) -> Result<(), Rejected> {
+        // `get` instead of a slice index: past the end it folds into the error
+        // arm, so no edit can turn a position into a panic.
+        let rest = self.text.as_bytes().get(self.pos..).unwrap_or_default();
+        if rest.starts_with(literal.as_bytes()) {
             self.pos += literal.len();
             Ok(())
         } else {
-            Err("invalid literal".to_owned())
+            Err("invalid literal")
         }
     }
+}
+
+/// A string read by [`Parser::raw_string`].
+#[derive(Clone, Copy)]
+pub(super) struct RawText<'a> {
+    /// Its text between the quotes, escapes included.
+    pub(super) text: &'a str,
+    /// Whether there is an escape in it.
+    pub(super) escaped: bool,
+}
+
+/// Split the text of a [`RawText`] at its first escape: the plain text before
+/// it, the character it stands for, the text after it.
+pub(super) fn split_escape(text: &str) -> Option<(&str, char, &str)> {
+    let (plain, escape) = text.split_once('\\')?;
+    let mut parser = Parser::new(escape);
+    let decoded = parser.read_escape().ok()?;
+    let after = escape.get(parser.pos..).unwrap_or_default();
+    Some((plain, decoded, after))
 }
 
 /// Explicit open-container stack for the iterative unknown-value skip in

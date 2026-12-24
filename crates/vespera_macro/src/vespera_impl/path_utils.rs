@@ -46,7 +46,7 @@ pub(super) fn target_variant() -> String {
 }
 
 /// `.<profile>` for a non-`debug` build profile (read off rustc's
-/// `--out-dir <target>/[<triple>/]<profile>/{deps,examples}`), then
+/// `--out-dir`, [`profile_dir`]), then
 /// `.<8 hex>` of the enabled `--cfg feature="…"` set: alternating
 /// `cargo build` / `cargo build --release` (or feature sets) otherwise shared
 /// one route cache (never hitting) and one sidecar prune stem (each build
@@ -54,13 +54,7 @@ pub(super) fn target_variant() -> String {
 fn build_discriminator(args: &[String]) -> String {
     use std::hash::Hasher;
     let profile = out_dir_arg(args)
-        .map(Path::new)
-        .filter(|out_dir| {
-            out_dir
-                .file_name()
-                .is_some_and(|kind| kind == "deps" || kind == "examples")
-        })
-        .and_then(|out_dir| out_dir.parent()?.file_name())
+        .and_then(|out_dir| profile_dir(Path::new(out_dir))?.file_name())
         .map(|profile| profile.to_string_lossy().into_owned())
         .filter(|profile| profile != "debug")
         .map_or_else(String::new, |profile| format!(".{profile}"));
@@ -86,6 +80,18 @@ fn out_dir_arg(args: &[String]) -> Option<&str> {
     args.windows(2)
         .find_map(|pair| matches!(pair[0].as_str(), "--out-dir" | "-o").then(|| pair[1].as_str()))
         .or_else(|| args.iter().find_map(|arg| arg.strip_prefix("--out-dir=")))
+}
+
+/// The `<target>/[<triple>/]<profile>` directory of one of cargo's output
+/// directories: `<profile>/build/<package>/<hash>/out` (cargo 1.100 and
+/// later, every kind of target), `<profile>/{deps,examples}` before.
+fn profile_dir(out_dir: &Path) -> Option<&Path> {
+    let kind = out_dir.file_name()?;
+    if kind == "deps" || kind == "examples" {
+        return out_dir.parent();
+    }
+    let build = out_dir.ancestors().nth(3).filter(|_| kind == "out")?;
+    build.parent().filter(|_| build.ends_with("build"))
 }
 
 /// `.ide` inside rust-analyzer's proc-macro server (`exe`), `.test` for a
@@ -164,11 +170,11 @@ thread_local! {
 ///
 /// 1. `VESPERA_TARGET_DIR` (relative: against the workspace root) — an
 ///    explicit override, e.g. for builds outside cargo;
-/// 2. the target directory of the running compilation, read off rustc's
-///    `--out-dir <target>/<profile>/deps` (an absolute path only) — the only
-///    answer that is right for every crate in the build: a registry / git
-///    dependency has no workspace of its own (its `export_app!` spec would
-///    land in its source directory, where the parent never looks);
+/// 2. the directory the running compilation builds into, read off rustc's
+///    `--out-dir` (an absolute path only) — the only answer that is right for
+///    every crate in the build: a registry / git / path dependency outside the
+///    workspace has another workspace root (its `export_app!` spec would land
+///    in its source directory, where the parent never looks);
 /// 3. `CARGO_TARGET_DIR` (relative: joined onto the workspace root);
 /// 4. `<workspace root>/target` (rust-analyzer and other non-cargo hosts).
 pub fn find_target_dir(manifest_path: &Path) -> PathBuf {
@@ -185,24 +191,35 @@ pub fn find_target_dir(manifest_path: &Path) -> PathBuf {
     })
 }
 
-/// `<target>` from an absolute rustc `--out-dir <target>/[<triple>/]<profile>/{deps,examples}`
-/// (with a `--target` triple: `<target>/<triple>`, consistently for every
-/// crate of that build), or rustdoc's `-o` / `--out-dir <target>/[<triple>/]doc`
-/// (`cargo doc`: the dependencies it documents against are built into the
-/// same `<target>`).  `None` for any other output directory.
+/// `<target>` from rustc's absolute `--out-dir` ([`profile_dir`]; with a
+/// `--target` triple: `<target>/<triple>`, consistently for every crate of that
+/// build).  rustdoc writes elsewhere (`<target>/[<triple>/]doc`, a temporary
+/// directory for a doctest), so there the answer is where its dependencies were
+/// built: with `build.build-dir` configured that is another directory than the
+/// documentation's, and it is the one that holds what their macros wrote.
+/// `None` for any other output directory.
 fn compiler_target_dir(args: &[String]) -> Option<PathBuf> {
-    let out_dir = Path::new(out_dir_arg(args)?);
-    let kind = out_dir.file_name()?;
-    let target = if kind == "doc" {
-        out_dir.parent()
-    } else if kind == "deps" || kind == "examples" {
-        out_dir.parent().and_then(Path::parent)
-    } else {
-        None
-    };
-    target
+    let out_dir = out_dir_arg(args).map(Path::new);
+    out_dir
+        .and_then(|out_dir| profile_dir(out_dir)?.parent())
+        .or_else(|| dependency_target_dir(args))
+        .or_else(|| out_dir.filter(|out_dir| out_dir.ends_with("doc"))?.parent())
         .filter(|target| target.is_absolute())
         .map(Path::to_path_buf)
+}
+
+/// `<target>` (`<target>/<triple>` under `--target`, not the host's part of the
+/// build) of the first `-L dependency=<dir>` one of cargo's directories stands in.
+fn dependency_target_dir(args: &[String]) -> Option<&Path> {
+    let value = |flag: &'static str| {
+        args.windows(2)
+            .filter(move |pair| pair[0] == flag)
+            .map(|pair| pair[1].as_str())
+    };
+    let triple = value("--target").next();
+    value("-L")
+        .filter_map(|dir| profile_dir(Path::new(dir.strip_prefix("dependency=")?))?.parent())
+        .find(|target| triple.is_none_or(|triple| target.ends_with(triple)))
 }
 
 /// `CARGO_TARGET_DIR` (when non-empty; an absolute value replaces the root
@@ -777,6 +794,11 @@ mod tests {
     #[case::cross_release(&["--out-dir", "/t/x86_64-unknown-linux-gnu/release/examples"], ".release")]
     #[case::rustdoc(&["-o", "/t/doc"], "")]
     #[case::shallow(&["--out-dir", "deps"], "")]
+    #[case::package_dir_debug(&["--out-dir", "/t/debug/build/app/0a1b/out"], "")]
+    #[case::package_dir_release(&["--out-dir", "/t/release/build/app/0a1b/out"], ".release")]
+    #[case::package_dir_cross(&["--out-dir=/t/x86_64-unknown-linux-gnu/bench/build/app/0a1b/out"], ".bench")]
+    #[case::other_out_dir(&["--out-dir", "/t/release/app/0a1b/out"], "")]
+    #[case::shallow_out(&["--out-dir", "build/app/0a1b/out"], "")]
     fn build_discriminator_separates_profiles(#[case] args: &[&str], #[case] expected: &str) {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         assert_eq!(build_discriminator(&args), expected);
@@ -853,11 +875,55 @@ mod tests {
     #[case::shallow(&["--out-dir", "/deps"], None)]
     #[case::missing_value(&["--out-dir"], None)]
     #[case::absent(&["rustc"], None)]
+    #[case::package_dir(&["--out-dir", "{t}/debug/build/app/0a1b/out"], Some("{t}"))]
+    #[case::package_dir_cross(&["--out-dir", "{t}/x86_64-unknown-linux-gnu/release/build/app/0a1b/out"], Some("{t}/x86_64-unknown-linux-gnu"))]
+    #[case::package_dir_relative(&["--out-dir", "target/debug/build/app/0a1b/out"], None)]
+    #[case::build_script_out_dir(&["--out-dir", "{t}/debug/build/app-0a1b/out"], None)]
+    #[case::other_out_dir(&["--out-dir", "{t}/debug/app/0a1b/out"], None)]
+    #[case::rustdoc_build_dir(&["-o", "{t}/doc", "-L", "native=/usr/lib", "-L", "dependency={t}/b/debug/build/kid/0a1b/out"], Some("{t}/b"))]
+    #[case::rustdoc_build_dir_cross(
+        &["-o", "{t}/doc", "--target", "wasm32-wasip1", "-L", "dependency={t}/b/debug/deps", "-L", "dependency={t}/b/wasm32-wasip1/debug/deps"],
+        Some("{t}/b/wasm32-wasip1")
+    )]
+    #[case::doctest(&["-o", "{t}/tmp/rust_out", "-L", "dependency={t}/debug/build/kid/0a1b/out"], Some("{t}"))]
     fn target_dir_is_read_off_the_out_dir(#[case] args: &[&str], #[case] expected: Option<&str>) {
         let target = absolute("vespera-target").display().to_string();
         let args: Vec<String> = args.iter().map(|arg| arg.replace("{t}", &target)).collect();
         let expected = expected.map(|path| PathBuf::from(path.replace("{t}", &target)));
         assert_eq!(compiler_target_dir(&args), expected);
+    }
+
+    /// The layouts above are cargo's own business and have moved before (1.100):
+    /// ask the cargo that runs this test, so that the next move fails here and
+    /// not as "failed to read child spec" in a user's `merge = [..]`.
+    #[test]
+    fn target_dir_is_where_this_cargo_builds() {
+        let krate = TempDir::new().expect("Failed to create temp dir");
+        fs::write(
+            krate.path().join("Cargo.toml"),
+            "[package]\nname = \"probe-app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[workspace]\n",
+        )
+        .expect("write manifest");
+        fs::create_dir(krate.path().join("src")).expect("create src");
+        fs::write(krate.path().join("src").join("lib.rs"), "").expect("write lib.rs");
+        let target = krate.path().join("elsewhere");
+        let cargo = std::process::Command::new(env!("CARGO"))
+            .args(["check", "--release", "--offline", "-v", "--target-dir"])
+            .arg(&target)
+            .current_dir(krate.path())
+            .output()
+            .expect("run cargo");
+        // Running `rustc .. --out-dir <dir> ..`, the directory in single quotes
+        // when it holds a character a shell would read.
+        let log = String::from_utf8_lossy(&cargo.stderr);
+        let (_, rest) = log.split_once("--out-dir ").expect("cargo runs rustc");
+        let (out_dir, _) = rest
+            .strip_prefix('\'')
+            .map_or_else(|| rest.split_once(' '), |quoted| quoted.split_once('\''))
+            .expect("the end of the directory");
+        let args = ["--out-dir".to_owned(), out_dir.to_owned()];
+        assert_eq!(compiler_target_dir(&args), Some(target), "{log}");
+        assert_eq!(build_discriminator(&args), ".release", "{log}");
     }
 
     /// `VESPERA_TARGET_DIR` beats the compiler's `--out-dir`, which beats

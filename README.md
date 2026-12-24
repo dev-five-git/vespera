@@ -4,7 +4,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/vespera.svg)](https://crates.io/crates/vespera)
 [![Documentation](https://docs.rs/vespera/badge.svg)](https://docs.rs/vespera)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/dev-five-git/vespera/blob/main/LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/dev-five-git/vespera/CI.yml?branch=main&label=CI)](https://github.com/dev-five-git/vespera/actions)
 [![Codecov](https://img.shields.io/codecov/c/github/dev-five-git/vespera)](https://codecov.io/gh/dev-five-git/vespera)
 
@@ -501,7 +501,7 @@ derives `garde::Validate` itself (`E0119`).
 
 Under JNI, the same `422` body is **hoisted** into the binary wire header as
 `"validation_errors": [...]` — Java decoders consume validation errors
-without parsing the body. See [`crates/vespera/tests/jni_validation.rs`](./crates/vespera/tests/jni_validation.rs).
+without parsing the body. See [`crates/vespera/tests/jni_validation.rs`](https://github.com/dev-five-git/vespera/blob/main/crates/vespera/tests/jni_validation.rs).
 
 ### Security Schemes
 
@@ -650,16 +650,18 @@ Vespera automatically generates `multipart/form-data` content type in OpenAPI, a
 For dynamic multipart handling where the fields aren't known at compile time, use axum's built-in `Multipart` extractor:
 
 ```rust
-use vespera::axum::extract::Multipart;
+use vespera::axum::extract::{Multipart, multipart::MultipartError};
 
-#[vespera::route(post, tags = ["uploads"])]
-pub async fn upload(mut multipart: Multipart) -> Json<UploadResponse> {
-    while let Some(field) = multipart.next_field().await.unwrap() {
+#[vespera::route(post, tags = ["uploads"], error_status = [400, 413])]
+pub async fn upload(mut multipart: Multipart) -> Result<Json<UploadResponse>, (StatusCode, String)> {
+    // A malformed or oversized body is the client's error: answer it, do not panic
+    let reject = |e: MultipartError| (e.status(), e.body_text());
+    while let Some(field) = multipart.next_field().await.map_err(reject)? {
         let name = field.name().unwrap_or("unknown").to_string();
-        let data = field.bytes().await.unwrap();
+        let data = field.bytes().await.map_err(reject)?;
         // Process each field dynamically...
     }
-    Json(UploadResponse { success: true })
+    Ok(Json(UploadResponse { success: true }))
 }
 ```
 
@@ -848,8 +850,8 @@ Export a vespera app for merging into other apps:
 // Basic usage (scans "routes" folder by default)
 vespera::export_app!(MyApp);
 
-// Custom directory
-vespera::export_app!(MyApp, dir = "api");
+// Or a custom directory (one export per name and crate)
+// vespera::export_app!(MyApp, dir = "api");
 ```
 
 Generates a struct with:
@@ -940,7 +942,7 @@ schema_type!(UserResponse from crate::models::user::Model, omit = ["password_has
 
 ### Auto-Generated `From` Impl
 
-When `add` is NOT used, a `From` impl is automatically generated:
+When `add` is NOT used and the new type has no relation fields, a `From` impl is automatically generated (every source field it copies must be readable from the call site):
 
 ```rust
 schema_type!(UserResponse from crate::models::user::Model, omit = ["password_hash"]);
@@ -949,6 +951,8 @@ schema_type!(UserResponse from crate::models::user::Model, omit = ["password_has
 let model: Model = db.find_user(id).await?;
 Json(model.into())  // Automatic conversion!
 ```
+
+A type that keeps relation fields of a SeaORM model gets `async fn from_model(model, db: &DatabaseConnection) -> Result<Self, DbErr>` instead, which loads the related rows: `Schema::from_model(memo, &db).await?`.
 
 ### Partial Updates (PATCH)
 
@@ -959,7 +963,7 @@ Use `partial` to make fields optional for PATCH-style updates:
 schema_type!(UserPatch from User, partial);
 
 // Only specific fields become Option<T>
-schema_type!(UserPatch from User, partial = ["name", "email"]);
+schema_type!(UserContactPatch from User, partial = ["name", "email"]);
 ```
 
 SeaORM relation fields (`HasOne` / `HasMany` / `BelongsTo`) keep their
@@ -983,7 +987,11 @@ schema_type!(UserDTO from User, rename_all = "camelCase");
 Automatically omit fields that have database-level defaults — perfect for create DTOs where the database handles `id`, `created_at`, etc.:
 
 ```rust
-#[derive(DeriveEntityModel)]
+// src/models/post.rs
+use sea_orm::entity::prelude::*;
+
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "posts")]
 pub struct Model {
     #[sea_orm(primary_key)]             // ← has default (auto-increment)
@@ -994,6 +1002,9 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
 }
 
+impl ActiveModelBehavior for ActiveModel {}
+
+// src/routes/posts.rs
 // Omits `id` (primary_key) and `created_at` (default_value) automatically
 schema_type!(CreatePostRequest from crate::models::post::Model, omit_default);
 // Generated struct only has: title, content
@@ -1030,34 +1041,40 @@ Fields with database defaults automatically get `default` values in the generate
 
 ### SeaORM Integration
 
-`schema_type!` has first-class support for SeaORM models with relations:
+`schema_type!` has first-class support for SeaORM models with relations (the
+SeaORM 2 entity format, `#[sea_orm::model]`):
 
 ```rust
+// src/models/memo.rs
 use sea_orm::entity::prelude::*;
 
-#[derive(Clone, Debug, DeriveEntityModel)]
+#[sea_orm::model]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 #[sea_orm(table_name = "memos")]
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     pub title: String,
     pub user_id: i32,
-    pub user: BelongsTo<super::user::Entity>,     // → Option<Box<UserSchema>>
-    pub comments: HasMany<super::comment::Entity>, // → Vec<CommentSchema>
+    #[sea_orm(belongs_to, from = "user_id", to = "id")]
+    pub user: BelongsTo<super::user::Entity>,      // → Box<UserSchema>
+    #[sea_orm(has_many)]
+    pub comments: HasMany<super::comment::Entity>, // → left out unless `pick`ed
 }
 
 // Generates Schema with proper relation types
 vespera::schema_type!(Schema from Model, name = "MemoSchema");
+
+impl ActiveModelBehavior for ActiveModel {}
 ```
 
 **Relation Type Conversions:**
 
 | SeaORM Type | Generated Schema Type |
 |-------------|----------------------|
-| `HasOne<Entity>` | `Box<Schema>` or `Option<Box<Schema>>` |
-| `BelongsTo<Entity>` | `Option<Box<Schema>>` |
-| `HasMany<Entity>` | `Vec<Schema>` |
-| `DateTimeWithTimeZone` | `chrono::DateTime<FixedOffset>` |
+| `HasOne<Entity>` / `BelongsTo<Entity>` | `Box<Schema>`, or `Option<Box<Schema>>` when there may be no related row: the key column (`from = ".."`) is an `Option`, the key is on the other table (`has_one`), or the field is a `BelongsTo<Option<Entity>>` |
+| `HasMany<Entity>` | Left out unless `pick`ed; then a `Vec` of the entity's columns, without its own relations |
+| `DateTimeWithTimeZone` | `vespera::chrono::DateTime<FixedOffset>` |
 
 **Circular Reference Handling:** When schemas reference each other (e.g., User ↔ Memo), the macro automatically detects and handles circular references by inlining fields to prevent infinite recursion.
 
@@ -1138,7 +1155,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 
 When `multipart` is enabled:
 - Derives `Multipart` instead of `Serialize`/`Deserialize`
-- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` and the container's `default`; `#[serde(rename_all = "...")]` is emitted with the effective strategy
+- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` and the container's `default`; `#[serde(rename_all = "...")]` is emitted with the macro's `rename_all` or the source's (with neither the fields keep their raw names, not `camelCase`)
 - Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`, so the schema does not require them)
 - Preserves `#[form_data(...)]` attributes from source struct
 - Skips SeaORM relation fields (nested objects can't be represented in multipart forms)
@@ -1162,6 +1179,7 @@ A rule is copied instead, with the paths it names re-rooted at the source module
 | `partial` | Make fields optional: `partial` or `partial = ["field1"]` |
 | `name` | Custom OpenAPI schema name: `name = "UserSchema"` |
 | `rename_all` | Serde rename strategy: `rename_all = "camelCase"`; defaults to the source's `#[serde(rename_all)]`, else `"camelCase"` (a source without one serializes `snake_case` keys, its DTO `camelCase` ones) |
+| `relation_adapters` | Expose a `HasOne` / `BelongsTo` relation through a DTO of the same file: `relation_adapters = [("user", UserInArticle)]` (see [Same-File Relation Adapters](#same-file-relation-adapters)) |
 | `ignore` | Skip Schema derive (bare keyword, no value) |
 | `multipart` | Derive `Multipart` instead of serde (bare keyword) |
 | `omit_default` | Auto-omit fields with DB defaults: `primary_key`, `default_value`, `default_expr` (bare keyword) |
@@ -1555,7 +1573,7 @@ feature of the same name:
 vespera = { version = "0.10", features = ["matched-path", "original-uri"] }
 ```
 
-See [`libs/vespera-bridge`](./libs/vespera-bridge/) for the Java library docs and [`examples/rust-jni-demo`](./examples/rust-jni-demo/) for a complete end-to-end demo.
+See [`libs/vespera-bridge`](https://github.com/dev-five-git/vespera/tree/main/libs/vespera-bridge) for the Java library docs and [`examples/rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) for a complete end-to-end demo.
 
 ## C ABI (C/C++, Go, Python, .NET, Node)
 
@@ -1609,7 +1627,7 @@ int main(void) {
 
 The C ABI has no streaming entry point: `vespera_dispatch`, `vespera_dispatch_into` and `vespera_dispatch_async` all wait for the whole response body. An endless `text/event-stream` therefore never returns until the buffered-response cap or the dispatch timeout (`vespera_configure_dispatch_timeout_ms`, off by default) ends it; `vespera_dispatch_async` holds one shared in-flight permit meanwhile, and `vespera_dispatch_into` answers `500` for a `text/event-stream` response without draining it. Stream SSE from a JVM host through a streaming dispatch mode instead.
 
-Request and response use the [binary wire format](./crates/vespera_inprocess/AGENTS.md#binary-wire-format); every HTTP-expressible
+Request and response use the [binary wire format](https://github.com/dev-five-git/vespera/blob/main/crates/vespera_inprocess/AGENTS.md#binary-wire-format); every HTTP-expressible
 failure (malformed wire `400`, unknown app `404`, too large `413`, handler panic `500`, shut down `503`)
 is a normal wire response returning `VESPERA_OK`. Negative codes mean API misuse
 (`VESPERA_ERR_INVALID_ARGUMENT`) or init failures. All functions are thread-safe; panics never unwind
@@ -1619,8 +1637,8 @@ runtime worker, or inline on the calling thread for an early rejection). Runtime
 `VESPERA_ASYNC_MAX_IN_FLIGHT`, ...). The async in-flight cap is one counter shared with JNI `dispatchAsync`.
 A handler that still blocks its worker thread when `vespera_shutdown` times out is abandoned: its async
 callback never runs and its `user_data` is not released. A cdylib may
-use both `jni_apps!` and `ffi_apps!` — [`examples/rust-jni-demo`](./examples/rust-jni-demo/) does, and
-[`ffi/ctypes_demo.py`](./examples/rust-jni-demo/ffi/ctypes_demo.py) drives it from Python (CI runs it
+use both `jni_apps!` and `ffi_apps!` — [`examples/rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) does, and
+[`ffi/ctypes_demo.py`](https://github.com/dev-five-git/vespera/blob/main/examples/rust-jni-demo/ffi/ctypes_demo.py) drives it from Python (CI runs it
 against the release cdylib on Linux, macOS and Windows, calling every `vespera.h` function, and compiles the header as C99 and C++).
 
 ## Project Structure
@@ -1651,10 +1669,10 @@ the generated router, so they double as executable documentation.
 
 | Example | Demonstrates |
 |---------|--------------|
-| [`axum-example`](./examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, and `serve_with_graceful_shutdown` (`main.rs`) |
-| [`third`](./examples/third) | A child app exported with `export_app!` and merged by `axum-example` |
-| [`rust-jni-demo`](./examples/rust-jni-demo) | Embedding in Spring Boot: `jni_apps!` multi-app routing (`_default` + `admin`, one OpenAPI file per app), urlencoded forms, Latin-1 header round-trips, `ConnectInfo` / scheme forwarding, streaming + `text/event-stream` responses, and `.serve(addr)` standalone mode (`main.rs`); the Java side lives in `java/` |
-| [`testkit`](./examples/testkit) | The tiny in-process (`tower::oneshot`) test client the examples' tests use |
+| [`axum-example`](https://github.com/dev-five-git/vespera/tree/main/examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, and `serve_with_graceful_shutdown` (`main.rs`) |
+| [`third`](https://github.com/dev-five-git/vespera/tree/main/examples/third) | A child app exported with `export_app!` and merged by `axum-example` |
+| [`rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) | Embedding in Spring Boot: `jni_apps!` multi-app routing (`_default` + `admin`, one OpenAPI file per app), urlencoded forms, Latin-1 header round-trips, `ConnectInfo` / scheme forwarding, streaming + `text/event-stream` responses, and `.serve(addr)` standalone mode (`main.rs`); the Java side lives in `java/` |
+| [`testkit`](https://github.com/dev-five-git/vespera/tree/main/examples/testkit) | The tiny in-process (`tower::oneshot`) test client the examples' tests use |
 
 ---
 
@@ -1681,7 +1699,7 @@ cargo run
 # → http://localhost:3000/docs
 ```
 
-See [SKILL.md](./SKILL.md) for development guidelines and architecture details.
+See [SKILL.md](https://github.com/dev-five-git/vespera/blob/main/SKILL.md) for development guidelines and architecture details.
 
 ---
 
@@ -1706,7 +1724,7 @@ See [SKILL.md](./SKILL.md) for development guidelines and architecture details.
 
 ## Security
 
-Report vulnerabilities privately — see [SECURITY.md](./SECURITY.md). Releases
+Report vulnerabilities privately — see [SECURITY.md](https://github.com/dev-five-git/vespera/blob/main/SECURITY.md). Releases
 carry signed GitHub build-provenance and CycloneDX SBOM attestations; verify a
 downloaded artifact with:
 

@@ -9,7 +9,7 @@
   },
   "devDependencies": {
     "@devup-api/fetch": "0.1.28",
-    "@devup-api/generator": "0.1.29",
+    "@devup-api/generator": "0.1.30",
     "typescript": "7.1.2"
   }
 }

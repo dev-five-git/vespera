@@ -103,6 +103,7 @@ function RouteTrigger({
 
   return (
     <Button
+      aria-expanded={route === name}
       bg="transparent"
       border="none"
       p="0"
