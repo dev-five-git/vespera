@@ -1,15 +1,20 @@
 package kr.devfive.vespera
 
+import org.gradle.api.Action
+import org.gradle.api.file.Directory
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.Task
+import org.gradle.api.provider.Provider
 import org.gradle.api.provider.ValueSource
 import org.gradle.api.provider.ValueSourceParameters
 import org.gradle.api.provider.ValueSourceSpec
+import org.gradle.api.specs.Spec
 import org.gradle.api.tasks.Sync
 import org.gradle.language.jvm.tasks.ProcessResources
 import java.io.File
+import java.nio.file.Files
 import java.util.Properties
 
 /**
@@ -98,9 +103,11 @@ class VesperaBridgePlugin : Plugin<Project> {
                     t.packageName.set(ext.packageName)
                     t.profile.set(ext.cargoProfile)
                     t.triples.set(plannedBuilds.map { builds -> builds.map { it.triple ?: "" } })
-                    // Honour a redirected target dir so cargo writes where
-                    // `bundleNativeLib` later looks for the cdylib.
-                    t.cargoTargetDir.set(ext.targetDir.map { it.asFile.absolutePath })
+                    // Cargo writes where `bundleNativeLib` later looks for the
+                    // cdylib, also when the environment or a Cargo config names
+                    // another directory: the one in the default place would be
+                    // an old build, bundled without a word.
+                    t.cargoTargetDir.set(targetBase.map { it.absolutePath })
                     // No file inputs: the task is never UP-TO-DATE (see
                     // CargoBuildTask), so fingerprinting every Rust source on
                     // each run would be pure cost.
@@ -118,39 +125,19 @@ class VesperaBridgePlugin : Plugin<Project> {
                 override fun execute(t: Task) {
                     t.group = "vespera"
                     t.description = "Fail when a cdylib bundleNativeLib should bundle was not built."
-                    // The action captures providers only (no extension /
-                    // project reference — configuration-cache safe), read when
-                    // the task runs: a build script that realises this task
-                    // before its `vespera {}` block (an eager
-                    // `tasks.withType<...> {}`) still sees the final values. A
-                    // native-jar consumer (`crateName` + `bundleNative = false`,
-                    // no cargoRoot / targetDir) realises it on `tasks --all` /
+                    // A native-jar consumer (`crateName` + `bundleNative = false`,
+                    // no cargoRoot / targetDir) realises this task on `tasks --all` /
                     // IDE sync too, so a missing location only fails when the
                     // task runs.
-                    val baseP = targetBase
-                    val crateP = ext.crateName
-                    val profileP = ext.cargoProfile
-                    val extraP = ext.extraNativeLibs
-                    val targetsP = ext.targets
-                    val expectedP = expectedLibraries(targetBase, plannedBuilds)
-                    t.doLast(object : org.gradle.api.Action<Task> {
-                        override fun execute(@Suppress("UNUSED_PARAMETER") task: Task) {
-                            val base = baseP.orNull
-                            val crate = crateP.orNull
-                            val profile = profileP.get()
-                            requireTargetBase(base, targetsP.get())
-                            // Prebuilt-only jar: extraNativeLibs without cargoRoot /
-                            // targetDir bundles just those libraries, no local build.
-                            val prebuiltDir = if (base == null) extraP.orNull?.asFile else null
-                            val expected = expectedP.get()
-                            if (prebuiltDir != null) {
-                                requirePrebuilt(prebuiltDir)
-                                return
-                            }
-                            requireLocation(crate, base)
-                            expected.forEach { lib -> lib.requireExists(crate.orEmpty(), profile) }
-                        }
-                    })
+                    val check = NativeLibraryCheck(
+                        targetBase, ext.crateName, ext.cargoProfile, ext.extraNativeLibs, ext.targets,
+                        ext.autoBuildCargo, expectedLibraries(targetBase, plannedBuilds),
+                    )
+                    t.doLast(check)
+                    // UP-TO-DATE while everything is there. The libraries are no
+                    // inputs: a build that makes them in a task of its own would
+                    // have to declare that task as a dependency of this one.
+                    t.outputs.upToDateWhen(check)
                     // Wire cargoBuild -> verifyNativeLibs -> bundleNativeLib when opt-in.
                     t.dependsOn(
                         ext.autoBuildCargo.map { auto ->
@@ -235,6 +222,7 @@ class VesperaBridgePlugin : Plugin<Project> {
                 // per-platform native jars) leaves bundleNativeLib unrealised.
                 dependsOn(ext.bundleNative.map { if (it) listOf(bundleTask) else emptyList<Any>() })
                 from(ext.bundleNative.map { if (it) listOf(generatedResourcesDir) else emptyList<Any>() })
+                doLast(UnchangedCopyCheck(generatedResourcesDir, ext.bundleNative))
             }
 
             // Repository configuration is intentionally left to
@@ -255,17 +243,91 @@ class VesperaBridgePlugin : Plugin<Project> {
         }
     }
 
+    /**
+     * What `verifyNativeLibs` does, and whether it would find anything
+     * ([isSatisfiedBy]). Holds providers only (no extension / project
+     * reference — configuration-cache safe), read when the task runs: a build
+     * script that realises the task before its `vespera {}` block (an eager
+     * `tasks.withType<...> {}`) still sees the final values.
+     */
+    private class NativeLibraryCheck(
+        private val targetBase: Provider<File>,
+        private val crateName: Provider<String>,
+        private val cargoProfile: Provider<String>,
+        private val extraNativeLibs: Provider<Directory>,
+        private val targets: Provider<Map<String, String>>,
+        private val autoBuildCargo: Provider<Boolean>,
+        private val expectedLibraries: Provider<List<ExpectedLibrary>>,
+    ) : Action<Task>, Spec<Task> {
+        override fun execute(task: Task) {
+            val base = targetBase.orNull
+            val crate = crateName.orNull
+            requireTargetBase(base, targets.get())
+            // Prebuilt-only jar: extraNativeLibs without cargoRoot /
+            // targetDir bundles just those libraries, no local build.
+            val prebuiltDir = if (base == null) extraNativeLibs.orNull?.asFile else null
+            val expected = expectedLibraries.get()
+            if (prebuiltDir != null) {
+                requirePrebuilt(prebuiltDir)
+                return
+            }
+            requireLocation(crate, base)
+            expected.forEach { it.requireExists(crate.orEmpty(), cargoProfile.get(), autoBuildCargo.get()) }
+        }
+
+        override fun isSatisfiedBy(task: Task): Boolean = try {
+            execute(task)
+            true
+        } catch (e: RuntimeException) {
+            false
+        }
+    }
+
     /** One library `bundleNativeLib` expects; plain data, configuration-cache serializable. */
     private data class ExpectedLibrary(val file: File, val triple: String?) : java.io.Serializable {
-        fun requireExists(crate: String, profile: String) {
-            require(file.exists()) {
-                "Native library not found: $file\n" +
-                    "Build the '$crate' cdylib for the '$profile' profile" +
-                    (triple?.let { " and target '$it'" } ?: "") +
-                    " (or set vespera.autoBuildCargo = true). If the " +
+        fun requireExists(crate: String, profile: String, builtByGradle: Boolean) {
+            if (file.exists()) return
+            val build = "the '$crate' cdylib for the '$profile' profile" + (triple?.let { " and target '$it'" } ?: "")
+            val advice = if (builtByGradle) {
+                "`cargo build` ran for $build and did not write it."
+            } else {
+                "Build $build (or set vespera.autoBuildCargo = true). If the " +
                     "workspace redirects Cargo output (CARGO_TARGET_DIR / " +
                     ".cargo/config.toml build.target-dir), set " +
                     "vespera.targetDir to that directory."
+            }
+            throw IllegalArgumentException(
+                "Native library not found: $file\n$advice The crate's Cargo.toml needs crate-type = [\"cdylib\"] " +
+                    "under [lib]; a [lib] name of its own goes into vespera.libName.",
+            )
+        }
+    }
+
+    /**
+     * Names every library `processResources` copied with other bytes: an
+     * `expand` / `filter` for the whole task rewrites it like a text file, and
+     * what reaches the jar neither loads nor belongs to its digest sidecar. A
+     * warning only: a library of the project's own resources may have taken the
+     * place on purpose (`duplicatesStrategy`).
+     */
+    private class UnchangedCopyCheck(
+        private val staged: Provider<Directory>,
+        private val bundleNative: Provider<Boolean>,
+    ) : Action<Task> {
+        override fun execute(task: Task) {
+            if (!bundleNative.get()) return
+            val from = staged.get().asFile
+            from.walk().filter { it.isFile && !it.name.endsWith(SIDECAR_SUFFIX) }.forEach { library ->
+                val path = library.relativeTo(from).invariantSeparatorsPath
+                val copy = File((task as ProcessResources).destinationDir, path)
+                if (copy.isFile && Files.mismatch(library.toPath(), copy.toPath()) >= 0) {
+                    task.logger.warn(
+                        "vespera: {} changed {}. An `expand` or `filter` for the whole task treats the library as " +
+                            "text, and the result does not load: limit it to your own files, for example " +
+                            "filesMatching(\"*.yml\") { expand(...) }.",
+                        task.name, path,
+                    )
+                }
             }
         }
     }
