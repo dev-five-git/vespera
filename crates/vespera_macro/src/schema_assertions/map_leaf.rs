@@ -11,6 +11,7 @@ use syn::visit::Visit;
 
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 use crate::schema_macro::is_crate_local_root;
+use crate::schema_macro::module_scope::Alias;
 use use_tree::{crate_rooted, derives_schema, flatten_use_tree};
 
 /// The derived item the call-site file is read for: its name and, when the
@@ -256,6 +257,15 @@ struct Declared {
     derives: bool,
 }
 
+/// A `type` alias the file declares.
+#[cfg_attr(test, derive(Debug))]
+struct DeclaredAlias {
+    /// The scope it sits in, as in [`Declared`].
+    scope: Vec<String>,
+    name: String,
+    alias: Alias,
+}
+
 /// A name a `#[cfg]` whose value is not decided here binds (an import or an item
 /// of the same name), see [`UseCollector::undecided_shadow`].
 #[cfg_attr(test, derive(Debug))]
@@ -297,6 +307,8 @@ pub struct UseCollector {
     bindings: Vec<(Vec<String>, Binding, Vec<String>)>,
     /// The type, trait and module items the file declares, at any depth, in source order.
     declared: Vec<Declared>,
+    /// Those of them that are `type` aliases.
+    aliases: Vec<DeclaredAlias>,
     /// The names bound under an undecided `#[cfg]` (see [`GatedName`]).
     gated: Vec<GatedName>,
     /// The inline modules (`mod m { .. }`, at any depth) whose body this file holds: a
@@ -387,6 +399,9 @@ impl<'ast> Visit<'ast> for UseCollector {
             let at = self.placed(ident.span().start());
             let (derives, gated) = (derives_schema(attrs), undecided_cfg(attrs));
             self.declare(&ident.to_string(), at, derives, gated);
+        }
+        if let syn::Item::Type(item) = item {
+            self.alias(&item.ident.to_string(), Alias::read(item));
         }
         // An inline module's items are visited inside its own scope: a `use`
         // there binds in that module only.
@@ -485,6 +500,7 @@ impl UseCollector {
     }
 }
 
+mod aliases;
 mod collector_memo;
 mod inherited;
 mod read;
@@ -494,6 +510,7 @@ mod site;
 #[cfg(test)]
 mod test_support;
 mod use_tree;
+pub(super) use aliases::Named;
 pub(super) use inherited::{InheritedName, inherited_errors};
 use rewrite::PathRewriter;
 pub(super) use rewrite::{named_by_the_file, std_aliases};

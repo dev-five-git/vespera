@@ -8,7 +8,14 @@ use std::collections::HashMap;
 use quote::ToTokens;
 
 use super::ident_name;
+use crate::parser::schema::substitute_type;
 use crate::schema_macro::cfg_eval::undecided_cfg;
+
+/// How many aliases one after the other a name is followed through.
+pub const MAX_ALIAS_DEPTH: usize = 8;
+
+/// How many aliases one name is expanded into (`type A = (B, B);`, and so on).
+pub const MAX_ALIAS_EXPANSIONS: usize = 256;
 
 /// What a type default reads off the last segment of a path: whether it has
 /// generic (or parenthesized) arguments, and the last segment's ident of its
@@ -107,8 +114,51 @@ pub struct TypeAlias {
     pub target: String,
 }
 
+impl TypeAlias {
+    /// The type the alias stands for where it is given the `types`; each text of its own, a
+    /// default or the type, goes through `read` first. `None` for more types than it takes,
+    /// or when one it has no default for is missing.
+    pub fn given(
+        &self,
+        mut types: Vec<syn::Type>,
+        mut read: impl FnMut(&mut syn::Type),
+    ) -> Option<syn::Type> {
+        let names: Vec<String> = self
+            .parameters
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        if types.len() > names.len() {
+            return None;
+        }
+        // A default may name the parameters before its own, the type all of them.
+        let defaults = self.parameters.iter().skip(types.len());
+        let defaults = defaults.map(|(_, default)| default.as_deref());
+        for text in defaults.chain([Some(self.target.as_str())]) {
+            let mut ty = syn::parse_str::<syn::Type>(text?).ok()?;
+            read(&mut ty);
+            let given: Vec<&syn::Type> = types.iter().collect();
+            types.push(substitute_type(&ty, &names[..given.len()], &given));
+        }
+        types.pop()
+    }
+}
+
+/// The types among the `arguments` of a path segment, which are what an alias is given.
+pub fn type_arguments(arguments: &syn::PathArguments) -> Vec<syn::Type> {
+    let syn::PathArguments::AngleBracketed(arguments) = arguments else {
+        return Vec::new();
+    };
+    let types = arguments.args.iter().filter_map(|argument| match argument {
+        syn::GenericArgument::Type(ty) => Some(ty.clone()),
+        // A lifetime.
+        _ => None,
+    });
+    types.collect()
+}
+
 impl Alias {
-    fn read(alias: &syn::ItemType) -> Self {
+    pub fn read(alias: &syn::ItemType) -> Self {
         let generics = &alias.generics;
         let shown = matches!(
             &*alias.ty,

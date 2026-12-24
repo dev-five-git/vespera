@@ -32,8 +32,10 @@ pub enum OutlinedItem<'a> {
     },
     Struct(&'a str),
     Enum(&'a str),
-    /// A union, a `type` alias or a trait.
+    /// A union or a trait.
     Named(&'a str),
+    /// A `type` alias, with its text past the attributes.
+    Alias(&'a str, &'a str),
     /// A module, with what its braces hold when it is an inline one.
     Module(&'a str, Option<Within<'a>>),
     /// An item with another one inside, in a body or in a block of its head.
@@ -119,7 +121,8 @@ fn outlined<'a>(text: &'a str, found: &Items, lines: &mut Lines<'a>) -> Option<V
             (Item::Struct, _) => OutlinedItem::Struct(name),
             (Item::Enum, _) => OutlinedItem::Enum(name),
             // Not the alias of a trait, which has no body.
-            (Item::Union | Item::Alias, _) | (Item::Trait, Some(_)) => OutlinedItem::Named(name),
+            (Item::Union, _) | (Item::Trait, Some(_)) => OutlinedItem::Named(name),
+            (Item::Alias, _) => OutlinedItem::Alias(name, text.get(item.head..item.end)?),
             _ => continue,
         };
         let outer = item.start..item.head;
@@ -197,6 +200,7 @@ mod tests {
                 OutlinedItem::Struct(name) => ("struct", (*name).to_owned(), None),
                 OutlinedItem::Enum(name) => ("enum", (*name).to_owned(), None),
                 OutlinedItem::Named(name) => ("named", (*name).to_owned(), None),
+                OutlinedItem::Alias(name, text) => ("alias", format!("{name} {text}"), None),
                 OutlinedItem::Module(name, within) => ("mod", (*name).to_owned(), within.as_ref()),
                 OutlinedItem::Whole(whole) => ("whole", whole.text.to_owned(), None),
             };
@@ -231,7 +235,7 @@ mod tests {
             "struct H @3:11 [|]",
             "enum I @4:5 [|]",
             "named K @5:6 [|]",
-            "named M @6:5 [|]",
+            "alias M type M = u8; @6:5 [|]",
             "named N @7:10 [|]",
             "mod q @8:4 [|]",
         ]
@@ -247,7 +251,7 @@ mod tests {
             "mod b @5:4 gated 5-9 [#[cfg(unix)]|#![allow(x)]]",
             "  enum C @7:34 [#[serde(rename = \"cfg\")]|]",
             "  mod d @8:8 gated 8-8 [|#![cfg(test)]]",
-            "    named E @8:31 [|]",
+            "    alias E type E = u8; @8:31 [|]",
             "struct F @10:7 [|]",
         ]
     )]

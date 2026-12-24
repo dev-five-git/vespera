@@ -11,10 +11,11 @@ use syn::parse::Parser as _;
 use syn::visit::Visit as _;
 
 use super::use_tree::derives_schema;
-use super::{Binding, Declared, GatedName, UseCollector};
+use super::{Binding, Declared, DeclaredAlias, GatedName, UseCollector};
 use crate::collector::{Leaf, Outlined, OutlinedItem, derive_names, leaves, placed};
 use crate::schema_impl::serde_repr::{Declaration, declarations_of, for_each_derive};
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
+use crate::schema_macro::module_scope::Alias;
 
 impl UseCollector {
     /// The bindings and declarations of the file with the outline `items`; `None` when only
@@ -43,6 +44,7 @@ impl UseCollector {
         self.declarations.sort_by_key(Declaration::position);
         self.bindings.shrink_to_fit();
         self.declared.shrink_to_fit();
+        self.aliases.shrink_to_fit();
         self.gated.shrink_to_fit();
         self.inline_modules.shrink_to_fit();
         self.declarations.shrink_to_fit();
@@ -111,6 +113,17 @@ impl UseCollector {
                     self.declarations.push(declaration);
                 }
                 OutlinedItem::Named(name) => declare(name),
+                OutlinedItem::Alias(name, text) => {
+                    declare(name);
+                    if !hidden {
+                        let item = syn::parse_str::<syn::ItemType>(text);
+                        let alias = item.map_or(Alias::Open, |mut item| {
+                            item.attrs = parsed;
+                            Alias::read(&item)
+                        });
+                        self.alias(name, alias);
+                    }
+                }
                 OutlinedItem::Module(name, within) => {
                     declare(name);
                     let Some(within) = within else {
@@ -187,6 +200,15 @@ impl UseCollector {
             name: name.to_owned(),
             at,
             derives,
+        });
+    }
+
+    /// Notes that the item `name` is the alias `alias`.
+    pub(super) fn alias(&mut self, name: &str, alias: Alias) {
+        self.aliases.push(DeclaredAlias {
+            scope: self.scope.clone(),
+            name: name.to_owned(),
+            alias,
         });
     }
 

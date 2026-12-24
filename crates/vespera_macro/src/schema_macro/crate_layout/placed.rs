@@ -23,6 +23,8 @@ thread_local! {
     /// ([`CrateLayout::own_module_of`]).
     static MEMBERS: RefCell<PerLayout<PathBuf, Option<Module>>> =
         const { RefCell::new(PerLayout::new()) };
+    /// File -> its module as far as its path tells ([`CrateLayout::disk_module_of`]).
+    static ON_DISK: RefCell<PerLayout<PathBuf, Module>> = const { RefCell::new(PerLayout::new()) };
 }
 
 impl CrateLayout {
@@ -65,6 +67,21 @@ impl CrateLayout {
             MEMBERS.with(|members| {
                 let mut members = members.borrow_mut();
                 members.insert(Some(self), file.to_path_buf(), entry);
+            });
+            module
+        })
+    }
+
+    /// The module `file` is by its path below `module_dir` alone. No file is read
+    /// for it, so a `#[path]` is not seen.
+    pub fn disk_module_of(&self, file: &Path) -> Module {
+        let kept = ON_DISK.with(|modules| modules.borrow_mut().get(Some(self), file));
+        kept.unwrap_or_else(|| {
+            let entry = Tracked::compute(|| Module::from(self.disk_module_path_of(file)));
+            let module = Rc::clone(entry.peek());
+            ON_DISK.with(|modules| {
+                let mut modules = modules.borrow_mut();
+                modules.insert(Some(self), file.to_path_buf(), entry);
             });
             module
         })

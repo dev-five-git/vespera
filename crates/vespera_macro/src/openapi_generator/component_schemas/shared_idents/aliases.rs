@@ -25,17 +25,12 @@ use crate::collector::{AliasNames, alias_names};
 use crate::metadata::StructMetadata;
 use crate::openapi_generator::component_schemas::request_types::{Words, is_word};
 use crate::parser::is_known_type_name;
-use crate::parser::schema::substitute_type;
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::crate_layout::crate_layout;
 use crate::schema_macro::file_cache::get_file_content;
-use crate::schema_macro::module_scope::{Alias, TypeAlias, alias, file_module};
-
-/// How many aliases one after the other a name is followed through.
-const MAX_DEPTH: usize = 8;
-
-/// How many aliases one name is expanded into (`type A = (B, B);`, and so on).
-pub(super) const MAX_EXPANSIONS: usize = 256;
+use crate::schema_macro::module_scope::{
+    Alias, MAX_ALIAS_DEPTH, TypeAlias, alias, file_module, type_arguments,
+};
 
 /// The aliases the texts of the document name.
 #[derive(Default)]
@@ -328,7 +323,7 @@ pub(super) fn imported(
 impl Qualify<'_> {
     /// The type `alias`, declared in the module at `owner`, stands for where it is given
     /// `arguments` (resolved already). `None` when nothing can be written in its place:
-    /// behind more than [`MAX_DEPTH`] others (or a cycle), for arguments it does not
+    /// behind more than [`MAX_ALIAS_DEPTH`] others (or a cycle), for arguments it does not
     /// take, and where a name of it would be read as a type parameter around the use.
     pub(super) fn expand(
         &mut self,
@@ -336,26 +331,17 @@ impl Qualify<'_> {
         alias: &TypeAlias,
         arguments: &syn::PathArguments,
     ) -> Option<syn::Type> {
-        let mut types: Vec<syn::Type> = match arguments {
-            syn::PathArguments::AngleBracketed(arguments) => {
-                let types = arguments.args.iter().filter_map(|argument| match argument {
-                    syn::GenericArgument::Type(ty) => Some(ty.clone()),
-                    // A lifetime.
-                    _ => None,
-                });
-                types.collect()
-            }
-            _ => Vec::new(),
-        };
-        let parameters = &alias.parameters;
-        if types.len() > parameters.len() || self.depth == MAX_DEPTH || self.expansions == 0 {
+        if self.depth == MAX_ALIAS_DEPTH || self.expansions == 0 {
             return None;
         }
-        let names: Vec<String> = parameters.iter().map(|(name, _)| name.clone()).collect();
         let mut inner = Qualify {
             shared: self.shared,
             module: owner,
-            parameters: names.iter().cloned().collect(),
+            parameters: alias
+                .parameters
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
             around: self.around.union(&self.parameters).cloned().collect(),
             own: None,
             changed: false,
@@ -365,20 +351,9 @@ impl Qualify<'_> {
             depth: self.depth + 1,
             expansions: self.expansions - 1,
         };
-        // A default may name the parameters before its own, the type all of them.
-        let defaults = parameters.iter().skip(types.len());
-        let defaults = defaults.map(|(_, default)| default.as_deref());
-        for text in defaults.chain([Some(alias.target.as_str())]) {
-            let mut ty = syn::parse_str::<syn::Type>(text?).ok()?;
-            inner.visit_type_mut(&mut ty);
-            let given: Vec<&syn::Type> = types.iter().collect();
-            types.push(substitute_type(&ty, &names[..given.len()], &given));
-        }
+        let ty = alias.given(type_arguments(arguments), |ty| inner.visit_type_mut(ty))?;
         self.expansions = inner.expansions;
-        if inner.open || inner.unresolved.is_some() {
-            return None;
-        }
-        types.pop()
+        (!inner.open && inner.unresolved.is_none()).then_some(ty)
     }
 
     /// The path to write for `written`, a name of an alias as it stands, when a type

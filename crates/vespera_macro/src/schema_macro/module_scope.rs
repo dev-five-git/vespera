@@ -34,7 +34,10 @@ mod module_items;
 mod reroot;
 mod struct_index;
 mod tokens;
-pub use aliases::{Alias, AliasTarget, SegmentArgs, TypeAlias};
+pub use aliases::{
+    Alias, AliasTarget, MAX_ALIAS_DEPTH, MAX_ALIAS_EXPANSIONS, SegmentArgs, TypeAlias,
+    type_arguments,
+};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
 use declared::located;

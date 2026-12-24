@@ -42,7 +42,7 @@ fn a_field_has_one_function_and_a_type_one_item(
 fn an_assertion_points_at_the_field_of_its_leaf() {
     let src = "struct S {\n    #[serde(default)]\n    pub a: Wire,\n    pub(crate) b: Other,\n    c: Third,\n    pub d: Fourth,\n}";
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
-    let emitted = emit_field_assertions(&input, &checked(&input), &ScopeFacts::default());
+    let emitted = emit_field_assertions(&input, &checked(&input), &ItemSite::default());
     let mut spans = Vec::new();
     collect_spans(emitted, &mut spans);
     let at = |name: &str| -> Vec<((usize, usize), (usize, usize))> {

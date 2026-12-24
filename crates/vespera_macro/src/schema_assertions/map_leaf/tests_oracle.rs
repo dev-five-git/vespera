@@ -44,9 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use proc_macro2::Span;
 use syn::Type;
 
-use super::test_support::facts_at;
 use super::{
-    DeriveSite, is_serde_json_map_leaf, named_by_the_file, std_aliases, through_crate_alias,
+    ItemSite, is_serde_json_map_leaf, named_by_the_file, std_aliases, through_crate_alias,
 };
 use crate::schema_assertions::{Leaves, is_bare_json_value_leaf, is_serde_json_value_leaf};
 use generate::{Case, CaseLines, Rng};
@@ -115,9 +114,9 @@ struct Finding {
 /// of `emit_field_assertions`, with what the file says about the derive read from `path`
 /// (the macro reads its call-site file).
 fn vespera_verdict(path: &Path, index: usize, field_ty: &Type, is_map: bool) -> Verdict {
-    let facts = facts_at(path, &DeriveSite::named(&format!("Page_{index}")));
-    let generics: HashSet<String> = HashSet::new();
-    let mut leaves = Leaves::new(&generics, &facts);
+    let site = ItemSite::of(&format!("Page_{index}"), None, path);
+    let (generics, facts) = (HashSet::new(), &site.facts);
+    let mut leaves = Leaves::new(&generics, &site);
     leaves.document(field_ty, Span::call_site);
     if !leaves.refused.is_empty() {
         return Verdict::Refused;

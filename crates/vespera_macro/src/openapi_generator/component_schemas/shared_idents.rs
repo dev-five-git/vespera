@@ -42,7 +42,8 @@ use crate::parser::schema::rewrite_attribute_types;
 use crate::parser::{ident_text, is_known_crate, is_known_type_name};
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::module_scope::{
-    Alias, Resolved, TypeAlias, alias, file_module, resolve_name, segment_ident, type_alias,
+    Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, file_module, resolve_name,
+    segment_ident, type_alias,
 };
 
 mod aliases;
@@ -778,7 +779,7 @@ impl<'a> Qualify<'a> {
             Meaning::Undocumented(path) => return self.shared.undocumented(segments, path),
             Meaning::Alias(path, alias) => {
                 if self.depth == 0 {
-                    self.expansions = aliases::MAX_EXPANSIONS;
+                    self.expansions = MAX_ALIAS_EXPANSIONS;
                 }
                 self.target = self.expand(&path[..path.len() - 1], &alias, arguments);
                 if self.target.is_some() {
