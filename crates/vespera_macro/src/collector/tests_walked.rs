@@ -130,13 +130,14 @@ fn a_handler_the_text_does_not_show_is_behind_the_gate_of_its_file() {
 }
 
 /// A handler in the body of another function, a test's own probe, is not
-/// mounted: no path leads to it.
+/// mounted: no path leads to it. A function there that only shares the name of a
+/// handler takes nothing from it.
 #[test]
 fn a_handler_in_a_body_is_left_alone() {
     let folder = Folder::new(
         "pub mod users;\n",
         "#[cfg(unix)] #[route(put)] pub async fn gated() {}\nhandlers!(list);\n\
-         mod tests { fn t() { #[route(get)] pub async fn probe() {} go!(list); } }\n",
+         mod tests { fn t() { #[route(get)] pub async fn probe() {} fn list() {} go!(list); } }\n",
     );
     let storage = [
         folder.stored("get", "async fn probe()"),

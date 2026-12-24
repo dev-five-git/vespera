@@ -227,14 +227,14 @@ pub struct FnIndex {
     nested: NestedFns,
 }
 
-/// `(unraw name, name position)` of the functions of a file that stand anywhere
-/// other than at module level (see [`nested_fns`]).
+/// The functions of a file that stand anywhere other than at module level (see
+/// [`nested_fns`]).
 #[derive(Debug, Default)]
 struct NestedFns {
-    /// Those the file writes.
-    written: HashSet<(String, LineColumn)>,
-    /// Every name a macro invocation there passes: it may generate one of it.
-    passed: HashSet<(String, LineColumn)>,
+    /// `(unraw name, name position)` of each.
+    all: HashSet<(String, LineColumn)>,
+    /// The unraw names of those with a `#[route]`.
+    routes: HashSet<String>,
 }
 
 impl FnIndex {
@@ -291,14 +291,14 @@ impl FnIndex {
     }
 }
 
-/// Whether `file` writes a function `fn_name` (unraw) in the body of another
-/// one (a test's own probe) or in an `impl` / `trait` block, where no path leads
-/// `vespera!` to it.
-pub fn writes_nested_fn(file: &std::path::Path, fn_name: &str) -> bool {
-    fn_index(file).is_some_and(|index| {
-        let mut names = index.nested.written.iter().map(|(name, _)| name);
-        names.any(|name| name == fn_name)
-    })
+/// Whether `file` writes a `#[route]` handler `fn_name` (unraw) in the body of
+/// another function (a test's own probe) or in an `impl` / `trait` block, where
+/// no path leads `vespera!` to it.
+///
+/// Of the handlers alone: the route-cache key holds no fn body, but it holds
+/// what `#[route]` stored of one written there.
+pub fn writes_nested_route(file: &std::path::Path, fn_name: &str) -> bool {
+    fn_index(file).is_some_and(|index| index.nested.routes.contains(fn_name))
 }
 
 /// Reject a cron function `vespera!` could not call as
@@ -312,12 +312,9 @@ pub fn check_free_function(
     at: LineColumn,
 ) -> syn::Result<()> {
     let fn_name = syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string();
-    let declared = (fn_name, at);
     let nested = file
         .and_then(|file| fn_index(std::path::Path::new(file)))
-        .is_some_and(|index| {
-            index.nested.written.contains(&declared) || index.nested.passed.contains(&declared)
-        });
+        .is_some_and(|index| index.nested.all.contains(&(fn_name, at)));
     if nested {
         return Err(syn::Error::new_spanned(
             &item_fn.sig.ident,
@@ -342,9 +339,15 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> NestedFns {
         found: NestedFns,
     }
     impl Finder {
-        fn record(&mut self, sig: &syn::Signature) {
+        fn record(&mut self, attrs: &[syn::Attribute], sig: &syn::Signature) {
             let name = syn::ext::IdentExt::unraw(&sig.ident).to_string();
-            self.found.written.insert((name, sig.ident.span().start()));
+            if attrs
+                .iter()
+                .any(|attr| crate::route::check_route_by_meta(&attr.meta))
+            {
+                self.found.routes.insert(name.clone());
+            }
+            self.found.all.insert((name, sig.ident.span().start()));
         }
         fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
             self.depth += 1;
@@ -355,16 +358,16 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> NestedFns {
     impl<'ast> Visit<'ast> for Finder {
         fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
             if self.depth > 0 {
-                self.record(&function.sig);
+                self.record(&function.attrs, &function.sig);
             }
             self.nested(|this| syn::visit::visit_item_fn(this, function));
         }
         fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
-            self.record(&function.sig);
+            self.record(&function.attrs, &function.sig);
             self.nested(|this| syn::visit::visit_impl_item_fn(this, function));
         }
         fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
-            self.record(&function.sig);
+            self.record(&function.attrs, &function.sig);
             self.nested(|this| syn::visit::visit_trait_item_fn(this, function));
         }
         // An `impl` / `trait` item macro (`impl S { job!(tick); }`) generates
@@ -394,7 +397,7 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> NestedFns {
                 let mut idents = Vec::new();
                 push_ident_tokens(mac.tokens.clone(), "", &mut idents);
                 let names = idents.into_iter().map(|(name, at, _)| (name, at));
-                self.found.passed.extend(names);
+                self.found.all.extend(names);
             }
         }
     }

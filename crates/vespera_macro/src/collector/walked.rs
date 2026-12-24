@@ -2,6 +2,8 @@
 //! file no `#[route]` stored or a production `#[cfg(..)]` gates, and those the
 //! stored entries of any other file do not name.
 
+use std::collections::HashSet;
+
 use super::file_facts::{self, RouteFn};
 use super::gates::Served;
 use super::module_scope::undecided_cfgs;
@@ -27,9 +29,9 @@ impl Place<'_> {
     }
 }
 
-/// Whether `stored` is the entry of a handler called `name` (as written).
-fn is_entry_of(stored: &StoredRouteInfo, name: &str) -> bool {
-    stored.fn_name.trim_start_matches("r#") == name.trim_start_matches("r#")
+/// `names` without the `r#` of the raw ones, which not every reader keeps.
+fn unraw<'n>(names: impl Iterator<Item = &'n String>) -> HashSet<&'n str> {
+    names.map(|name| name.trim_start_matches("r#")).collect()
 }
 
 /// Slow path: pushes the routes of the file at `place`, whose handlers are
@@ -100,20 +102,21 @@ pub(super) fn push_walked_routes(
 /// their file is theirs too.
 ///
 /// One known to stand in an inline module is left out, as the walk leaves out
-/// the others there, and so is one of the name of a function the file writes in
-/// the body of another (a test's own probe): no path leads to it.
+/// the others there, and so is one the file writes in the body of another
+/// function (a test's own probe): no path leads to it.
 pub(super) fn push_unwritten_routes(
     metadata: &mut CollectedMetadata,
     place: Place<'_>,
     route_fns: &[RouteFn],
     stored: &[&StoredRouteInfo],
 ) {
+    let written = unraw(route_fns.iter().map(|handler| &handler.name));
     let unwritten = stored.iter().copied().filter(|stored| {
         let at_the_top = stored.inline_module.as_deref().is_none_or(str::is_empty);
         let name = stored.fn_name.trim_start_matches("r#");
         at_the_top
-            && !route_fns.iter().any(|it| is_entry_of(stored, &it.name))
-            && !crate::cron_impl::writes_nested_fn(place.file, name)
+            && !written.contains(name)
+            && !crate::cron_impl::writes_nested_route(place.file, name)
     });
     let unwritten: Vec<&StoredRouteInfo> = unwritten.collect();
     if place.gates.is_empty() {
@@ -152,8 +155,11 @@ pub(super) fn push_unstored_routes(
     let Some(facts) = file_facts::of(place.file) else {
         return;
     };
-    let is_stored = |it: &&RouteFn| stored.iter().any(|stored| is_entry_of(stored, &it.name));
-    for handler in facts.route_fns.iter().filter(|it| !is_stored(it)) {
+    let stored = unraw(stored.iter().map(|stored| &stored.fn_name));
+    for handler in &facts.route_fns {
+        if stored.contains(handler.name.trim_start_matches("r#")) {
+            continue;
+        }
         match Served::behind(&place.gates_of(handler)) {
             Served::OutsideTests => metadata.documented_twins.push(place.route(handler)),
             Served::Always if place.is_call_site => metadata.routes.push(place.route(handler)),
