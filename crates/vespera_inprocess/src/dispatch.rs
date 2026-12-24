@@ -100,14 +100,16 @@ pub fn cap_and_split(input: Vec<u8>) -> Result<(Bytes, Bytes), Vec<u8>> {
 pub const SHARE_HEADER_MAX_BODY: usize = 16 * 1024;
 
 /// `header_bytes`, or a copy of it in its own allocation when `body_bytes`
-/// is too large to stay pinned by values sliced from the header.
+/// is too large to stay pinned by values sliced from the header (and there is
+/// memory for one).
 #[inline]
 fn detach_header(header_bytes: Bytes, body_bytes: &Bytes) -> Bytes {
-    if body_bytes.len() > SHARE_HEADER_MAX_BODY {
-        Bytes::copy_from_slice(&header_bytes)
-    } else {
-        header_bytes
+    if body_bytes.len() > SHARE_HEADER_MAX_BODY
+        && let Some(copy) = try_copy(&header_bytes)
+    {
+        return Bytes::from(copy);
     }
+    header_bytes
 }
 
 /// The owned-wire request prelude ending in the ROUTED request: ingress cap

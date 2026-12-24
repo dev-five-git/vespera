@@ -4,6 +4,9 @@
 //!
 //! - the request body, by the entry points that only borrow the request: `413`,
 //!   like the copies of the JNI and C ABI layers;
+//! - the header region of a request with a large body, copied only so that the
+//!   request's values do not keep that body alive: they share it then, and the
+//!   request is answered as ever;
 //! - what a resumable direct write has put into `out` when the body turns out
 //!   not to fit: `500`, like the buffered response;
 //! - the response body of the text API when the handler keeps it, and the JSON
@@ -145,6 +148,15 @@ async fn a_request_body_that_cannot_be_copied_is_a_413() {
     assert_eq!(response.body, (LARGE - 1).to_string());
 }
 
+async fn a_header_region_that_cannot_be_copied_is_shared() {
+    let path = format!("/?{}", "q".repeat(54_321));
+    let request = wire("POST", &path, 20_000);
+    let header_len = u32::from_be_bytes(request[..4].try_into().unwrap()) as usize;
+    REFUSED.store(header_len, Ordering::Relaxed);
+    let answer = dispatch_from_bytes_async(request).await;
+    assert_eq!(parse(&answer), (200, "20000".to_owned()));
+}
+
 async fn a_written_prefix_that_cannot_be_kept_is_a_500() {
     let request = wire("GET", "/growing", 0);
     let mut small = vec![0; 1024];
@@ -239,6 +251,7 @@ fn a_copy_without_memory_is_an_answer() {
         .build()
         .unwrap();
     runtime.block_on(a_request_body_that_cannot_be_copied_is_a_413());
+    runtime.block_on(a_header_region_that_cannot_be_copied_is_shared());
     runtime.block_on(a_written_prefix_that_cannot_be_kept_is_a_500());
     runtime.block_on(a_response_text_that_cannot_be_allocated_is_a_500());
     runtime.block_on(a_buffered_response_that_cannot_grow_is_a_500());
