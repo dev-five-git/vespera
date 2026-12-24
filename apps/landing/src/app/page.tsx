@@ -347,6 +347,7 @@ export default function HomePage() {
               bottom="-305px"
               boxSize="500px"
               left="-142px"
+              loading="lazy"
               pos="absolute"
               src="/images/join-us-bg.webp"
             />
