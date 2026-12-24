@@ -106,12 +106,12 @@ pub struct StoredRouteInfo {
     /// other, and lets the collector reject an inline-module handler without
     /// re-parsing the file.
     pub inline_module: Option<String>,
-    /// Whether the handler's OWN attributes carry a test-only `#[cfg(..)]`
-    /// (`cfg(test)`, `all(test, ..)`, ...). `#[route]` sees the item's `cfg`
-    /// attributes only when they hold in the build that expands it, so this
-    /// tells the collector which twin of an identical-signature
-    /// `#[cfg(test)]` / `#[cfg(not(test))]` pair this build stored, with no
-    /// dependence on the compiler's argv (see `collector::test_scope`).
+    /// Whether only a test build has the handler, by a `#[cfg(..)]` of its OWN
+    /// (`cfg(test)`, `all(test, ..)`, ...) or of the macro call that writes it
+    /// (`module_fns::is_test_only`). This tells the collector which twin of an
+    /// identical-signature `#[cfg(test)]` / `#[cfg(not(test))]` pair this
+    /// build stored, with no dependence on the compiler's argv (see
+    /// `collector::test_scope`).
     pub own_test_only: bool,
 }
 
@@ -478,11 +478,11 @@ pub fn process_route_attribute(
     let ident_span = item_fn.sig.ident.span();
     let ident_file = ident_span.local_file();
     let handler_file = ident_file.as_deref().or(source_file.as_deref());
-    let inline_module = module_fns::inline_module_of(
-        handler_file,
-        &crate::parser::ident_text(&item_fn.sig.ident),
+    let (name, at) = (
+        crate::parser::ident_text(&item_fn.sig.ident),
         ident_span.start(),
     );
+    let inline_module = module_fns::inline_module_of(handler_file, &name, at);
     let custom_path = route_args.path.as_ref().map(syn::LitStr::value);
     path_check::check_path_extractors(
         &item_fn.sig,
@@ -553,7 +553,8 @@ pub fn process_route_attribute(
         description,
         fn_sig_str,
         inline_module,
-        own_test_only: crate::collector::test_scope::attrs_test_only(&item_fn.attrs),
+        own_test_only: crate::collector::test_scope::attrs_test_only(&item_fn.attrs)
+            || module_fns::is_test_only(handler_file, &name, at),
         file_path: source_file.map(|p| p.display().to_string()),
     };
     register_route(stored);

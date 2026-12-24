@@ -1,4 +1,5 @@
-//! The inline module each function of a file is declared in.
+//! The inline module each function of a file is declared in, and whether only a
+//! test build has it.
 //!
 //! Every `#[route]` asks where its handler stands: `vespera!` rejects a
 //! handler of an inline module, and a return-type alias is looked up from the
@@ -31,6 +32,17 @@ pub fn inline_module_of(file: Option<&Path>, name: &str, at: LineColumn) -> Opti
         return None;
     }
     cron_impl::inline_module_of(path.to_str(), name, at)
+}
+
+/// Whether only a test build is known to have the function `name` (unraw) whose
+/// name starts at `at` in `file`, by a `#[cfg(test)]` (or the like) of its own or
+/// of the macro call that writes it.
+///
+/// rustc hides a `cfg` that holds from the macros after it: the item a `#[route]`
+/// is given does not tell it, the text does.
+pub fn is_test_only(file: Option<&Path>, name: &str, at: LineColumn) -> bool {
+    let scope = file.and_then(FileScope::of);
+    scope.is_some_and(|scope| scope.fn_test_only(name, (at.line, at.column)))
 }
 
 /// Whether more than one module of `file` may declare a function `name`.
@@ -91,6 +103,7 @@ mod tests {
         assert_eq!(inline_module_of(None, "list", at), None);
         let gone = dir.path().join("gone.rs");
         assert_eq!(inline_module_of(Some(&gone), "list", at), None);
+        assert!(!is_test_only(Some(&gone), "list", at) && !is_test_only(None, "list", at));
         assert!(may_repeat(&gone, "list"));
     }
 }

@@ -148,6 +148,14 @@ impl FileScope {
         self.0.places.as_ref()?.fn_module(name, position)
     }
 
+    /// Whether only a test build is known to have the fn `name` (unraw) whose
+    /// name stands at `position`, by a `cfg` of its own or of the macro call
+    /// that writes it.
+    pub fn fn_test_only(&self, name: &str, position: test_scope::Position) -> bool {
+        let places = self.0.places.as_ref();
+        places.is_some_and(|places| places.fn_test_only(name, position))
+    }
+
     /// Whether more than one module of the file may declare a fn `name`.
     pub fn may_repeat_fn(&self, name: &str) -> bool {
         let places = self.0.places.as_ref();

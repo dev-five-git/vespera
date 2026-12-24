@@ -149,8 +149,13 @@ impl<'ast> syn::visit::Visit<'ast> for Spots {
                 let name = &function.sig.ident;
                 let (line, column) = start(name.span());
                 let (module, name) = (self.chain.join("::"), name.unraw());
+                let test = if crate::collector::test_scope::fn_test_only(&function.attrs) {
+                    " test"
+                } else {
+                    ""
+                };
                 self.functions
-                    .push(format!("{line}:{column} {module}/{name}"));
+                    .push(format!("{line}:{column} {module}/{name}{test}"));
             }
             syn::Item::Macro(call) if self.depth == 0 => {
                 let end = call.span().end();
@@ -186,13 +191,19 @@ fn chain_of_line(items: &[syn::Item], line: usize) -> Vec<String> {
     Vec::new()
 }
 
-/// The fns `places` holds: `line:column module/name`.
+/// The fns `places` holds: `line:column module/name`, and `test` for one only a
+/// test build has.
 fn functions(places: &Places) -> Vec<String> {
     let functions = places.functions.iter().map(|function| {
         let (line, column) = function.at;
         let name = &function.name;
         let module = places.fn_module(name, function.at).unwrap();
-        format!("{line}:{column} {module}/{name}")
+        let test = if places.fn_test_only(name, function.at) {
+            " test"
+        } else {
+            ""
+        };
+        format!("{line}:{column} {module}/{name}{test}")
     });
     functions.collect()
 }
@@ -248,6 +259,10 @@ pub(in crate::collector::item_scan) fn assert_placed_like_the_parse(source: &str
 #[case::comments_and_strings("// fn a\n/* mod m { */ const S: &str = \"fn b\"; fn /* x */ c() {}", &["2:49 /c"])]
 #[case::byte_order_mark("\u{feff}fn a() {}", &["1:3 /a"])]
 #[case::windows_lines("//! docs\r\n\r\nmod m {\r\n    fn a() {}\r\n}\r\n", &["4:7 m/a"])]
+#[case::test_only(
+    "#[cfg(test)] fn a() {} #[test] fn b() {} #[cfg(not(test))] fn a() {}",
+    &["1:16 /a test", "1:34 /b test", "1:62 /a"]
+)]
 #[case::characters_not_bytes("/* 한글 */ fn a() {} fn 이름() {} fn b() {}", &["1:12 /a", "1:22 /이름", "1:33 /b"])]
 fn a_fn_is_placed(#[case] source: &str, #[case] expected: &[&str]) {
     assert_placed_like_the_parse(source);
@@ -257,6 +272,19 @@ fn a_fn_is_placed(#[case] source: &str, #[case] expected: &[&str]) {
     let first = places.functions.first();
     let other_name = first.map(|function| places.fn_module("other", function.at));
     assert_eq!(other_name.flatten(), None);
+}
+
+/// A fn a macro call writes has the gate of the call. One in the body of another
+/// has none that is known.
+#[test]
+fn a_fn_of_a_macro_call_is_gated_like_the_call() {
+    let source = "#[cfg(test)] made!(a); made!(b); #[cfg(test)] fn c() { made!(d); fn e() {} }";
+    let places = places(source);
+    let gated = ["a);", "b);", "d);", "e()"].map(|name| {
+        let position = position(source, name, 0);
+        places.fn_test_only(&name[..1], position)
+    });
+    assert_eq!(gated, [true, false, false, false]);
 }
 
 /// The names more than one module declares; the same module written twice (its

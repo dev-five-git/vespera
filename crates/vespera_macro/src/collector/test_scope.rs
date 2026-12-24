@@ -587,8 +587,8 @@ pub fn route_test_only(
     };
     // Identical-signature twins (`#[cfg(test)]` and `#[cfg(not(test))]` of one
     // fn) cannot be told apart by the stored text. `#[route]` expands only the
-    // twin this build compiles, and it keeps that twin's own `cfg` attributes,
-    // so the entry's own verdict decides. No compiler argument is read: the
+    // twin this build compiles, and it knows which one stands where its handler
+    // does, so the entry's own verdict decides. No compiler argument is read: the
     // document is the same under `cargo build`, `cargo test` and
     // rust-analyzer (which enables `cfg(test)` without the `--test` argv).
     if matching.len() > 1 {
