@@ -551,7 +551,8 @@ class ReactiveStreamBodyTest {
                     }
                 }).handle(served.exchange()).subscribe(ignored -> { }, failure -> { });
                 assertTrue(running.await(10, TimeUnit.SECONDS));
-                for (int spin = round * 37 % 400 * 20; spin > 0; spin--) {
+                long leaves = System.nanoTime() + round * 37 % 400 * 800;
+                while (System.nanoTime() < leaves) {
                     Thread.onSpinWait();
                 }
                 client.dispose();

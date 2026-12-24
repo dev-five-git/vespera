@@ -343,7 +343,7 @@ class ReactiveProxyCallTest {
         assertTrue(failedInputs > 300, "" + failedInputs);
     }
 
-    /** Runs both at the same moment; {@code here} is held back by {@code lag} spins ({@code < 0}: the other one). */
+    /** Runs both at the same moment; {@code here} is held back by {@code lag} ns ({@code < 0}: the other one). */
     private static void race(ExecutorService other, int lag, Runnable here, Runnable there) throws Exception {
         AtomicInteger ready = new AtomicInteger();
         Future<?> second = other.submit(() -> {
@@ -357,11 +357,13 @@ class ReactiveProxyCallTest {
         second.get(10, TimeUnit.SECONDS);
     }
 
-    private static void spinUntil(AtomicInteger ready, int more) {
+    /** By the clock: {@code onSpinWait} is nothing at all on JDK 17 for ARM, and a loop of it is compiled away. */
+    private static void spinUntil(AtomicInteger ready, int nanos) {
         while (ready.get() < 2) {
             Thread.onSpinWait();
         }
-        for (int i = 0; i < more; i++) {
+        long start = System.nanoTime();
+        while (System.nanoTime() - start < nanos) {
             Thread.onSpinWait();
         }
     }
@@ -378,7 +380,7 @@ class ReactiveProxyCallTest {
         ExecutorService other = Executors.newSingleThreadExecutor();
         int answered = 0;
         int dispatchedToo = 0;
-        // The lag of the cancel, moved after each round towards the moment at which either may win.
+        // The lag of the cancel in ns, moved after each round towards the moment at which either may win.
         int lagToAnswer = 0;
         int lagToDispatch = 0;
         try {
@@ -397,7 +399,7 @@ class ReactiveProxyCallTest {
                 };
                 Runnable leaves = run.server.subscription::cancel;
                 String what = "round " + round;
-                int jitter = random.nextInt(200) - 100;
+                int jitter = random.nextInt(4_000) - 2_000;
                 if (round % 2 == 0) {
                     race(other, jitter, bodyEnds, principalArrives);
                     assertEquals(1, run.rust.requests.size(), what);
@@ -412,10 +414,10 @@ class ReactiveProxyCallTest {
                 run.check(what, !run.rust.requests.isEmpty(), status);
                 if (round % 2 == 0) {
                     answered += run.cancelled ? 0 : 1;
-                    lagToAnswer += run.cancelled ? 25 : -25;
+                    lagToAnswer += run.cancelled ? 500 : -500;
                 } else {
                     dispatchedToo += run.rust.requests.size();
-                    lagToDispatch += run.rust.requests.isEmpty() ? 25 : -25;
+                    lagToDispatch += run.rust.requests.isEmpty() ? 500 : -500;
                 }
                 if (run.cancelled && !run.rust.answers.isEmpty()) {
                     assertTrue(run.rust.answers.get(0).isDone(), what + ": answered or aborted, not left running");
