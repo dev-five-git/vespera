@@ -345,9 +345,11 @@ pub fn process_route_attribute(
         source_file,
         inline_module.as_deref(),
     )?;
+    // The aliases it names are those of the file the handler stands in: of one nothing
+    // has told the place of yet `module_fns::place_the_rest` reads them.
     let fn_sig_str = ambiguous_handlers::stored_signature_for_handler(
         &item_fn.sig,
-        source_file,
+        source_file.filter(|_| handler.macro_call.is_none()),
         inline_module.as_deref(),
     );
 

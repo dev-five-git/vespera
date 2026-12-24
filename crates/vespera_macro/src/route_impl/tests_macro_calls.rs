@@ -133,6 +133,24 @@ fn the_handlers_of_one_call_stand_together() {
     assert!(routes.iter().all(|route| !route.own_test_only));
 }
 
+/// The aliases of a signature are those of the file its handler stands in, also when that
+/// is told late: one of the same name that another file has is none of them.
+#[rstest]
+#[case::told_later(Some("/cat"), "CatError")]
+#[case::never_told(None, "OwnError")]
+fn an_alias_is_read_where_the_handler_stands(#[case] path: Option<&str>, #[case] alias: &str) {
+    let krate = Crate::new();
+    let own = format!("type Reply<T> = Result<Json<T>, OwnError>;\n{MACROS}");
+    std::fs::write(krate.file("macros.rs"), own).unwrap();
+    let call = 7_200_300 + u32::from(path.is_some());
+    krate.expand(call, None);
+    if path.is_some() {
+        krate.expand(call, path);
+    }
+    let (_, _, _, signature) = &stored()[0];
+    assert!(signature.contains(alias), "{signature}");
+}
+
 /// One called in an inline module is no route: no path leads `vespera!` to it, and the
 /// macro of another file gives its author no line to move.
 #[rstest]

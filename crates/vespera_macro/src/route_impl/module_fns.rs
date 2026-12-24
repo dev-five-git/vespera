@@ -74,23 +74,31 @@ impl Handler {
 }
 
 /// Puts the handlers whose macro call another item of it has told the place of since
-/// they were stored where they stand. Those out of reach there are no routes.
+/// they were stored where they stand. Those out of reach there are no routes. The
+/// others may stand in the file of the macro.
 pub(super) fn place_the_rest(routes: &mut Vec<StoredRouteInfo>) {
     routes.retain_mut(|route| {
-        let Some((file, at)) = route.macro_call.and_then(place_of_call) else {
+        let Some(call) = route.macro_call else {
             return true;
         };
-        let handler = Handler::at(Some(file), &route.fn_name, at, true);
-        let file = handler.file.as_deref();
-        // An alias in its return type is one of the file it stands in.
-        if let Ok(signature) = syn::parse_str(&route.fn_sig_str) {
-            route.fn_sig_str = stored_signature_for_handler(&signature, file, None);
+        let told = place_of_call(call);
+        let handler = told.map(|(file, at)| Handler::at(Some(file), &route.fn_name, at, true));
+        let mut served = true;
+        if let Some(handler) = handler {
+            let file = handler.file.as_deref();
+            route.file_path = file.map(|file| file.display().to_string());
+            route.inline_module = handler.inline_module;
+            route.own_test_only |= handler.test_only;
+            route.macro_call = None;
+            served = !handler.out_of_reach;
         }
-        route.file_path = file.map(|file| file.display().to_string());
-        route.inline_module = handler.inline_module;
-        route.own_test_only |= handler.test_only;
-        route.macro_call = None;
-        !handler.out_of_reach
+        // Stored as the macro writes it: an alias in it is one of that file.
+        if let Ok(signature) = syn::parse_str(&route.fn_sig_str) {
+            let file = route.file_path.as_deref().map(Path::new);
+            let module = route.inline_module.as_deref();
+            route.fn_sig_str = stored_signature_for_handler(&signature, file, module);
+        }
+        served
     });
     crate::macro_storage::merge_unplaced(routes);
 }
