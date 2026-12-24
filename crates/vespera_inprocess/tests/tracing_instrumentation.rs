@@ -316,6 +316,33 @@ fn spawned_buffered_dispatch_is_async_mode() {
     assert_eq!(field(&capture.dispatch_span(), "mode"), "async");
 }
 
+/// A dispatch made while its thread already unwinds from a panic of its own
+/// (a guard that dispatches from its `Drop`) is not the one that panicked.
+#[test]
+fn a_dispatch_made_while_unwinding_is_not_recorded_as_panicked() {
+    struct DispatchOnDrop;
+    impl Drop for DispatchOnDrop {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking());
+            let resp = dispatch_from_bytes(get_wire("/ok"), &runtime());
+            assert_eq!(status_of(&resp), 200);
+        }
+    }
+    let _guard = setup();
+    let capture = Capture::default();
+    let caught = capture.run(|| {
+        std::panic::catch_unwind(|| {
+            let _dispatching = DispatchOnDrop;
+            panic!("unrelated");
+        })
+    });
+    assert!(caught.is_err());
+    let span = capture.dispatch_span();
+    assert_eq!(field(&span, "panicked"), "false");
+    assert_eq!(field(&span, "status"), "200");
+    assert!(capture.events().is_empty(), "{:?}", capture.events());
+}
+
 #[test]
 fn panic_marks_span_and_emits_error_event() {
     let _guard = setup();

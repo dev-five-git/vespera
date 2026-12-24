@@ -51,7 +51,8 @@
 
 use std::cell::Cell;
 use std::future::Future;
-use std::task::Poll;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use tracing::Span;
@@ -69,8 +70,10 @@ pub fn buffered_mode() -> &'static str {
     }
 }
 
-/// Run `fut` inside a fresh `vespera.dispatch` span (see the module docs).
-pub async fn instrument<F: Future>(mode: &'static str, fut: F) -> F::Output {
+/// Run the future `make` returns inside a fresh `vespera.dispatch` span (see
+/// the module docs).  It is made in here because a future passed in would be
+/// stored twice: as this one's argument, and again where it is pinned.
+pub async fn instrument<F: Future>(mode: &'static str, make: impl FnOnce() -> F) -> F::Output {
     let span = tracing::info_span!(
         "vespera.dispatch",
         mode,
@@ -81,15 +84,11 @@ pub async fn instrument<F: Future>(mode: &'static str, fut: F) -> F::Output {
         duration_ms = Empty,
         panicked = false,
     );
-    let mut fut = std::pin::pin!(fut);
+    let mut fut = std::pin::pin!(make());
     if span.is_disabled() {
         // Nothing to enter or record, but a panic still gets its ERROR event
         // (see the module docs), parentless.
-        return std::future::poll_fn(|cx| {
-            let _panic = PanicGuard(None);
-            fut.as_mut().poll(cx)
-        })
-        .await;
+        return std::future::poll_fn(|cx| PanicGuard(None).poll(fut.as_mut(), cx)).await;
     }
     let _timer = Timer {
         span: &span,
@@ -98,8 +97,7 @@ pub async fn instrument<F: Future>(mode: &'static str, fut: F) -> F::Output {
     std::future::poll_fn(|cx| {
         let _entered = span.enter();
         let _current = DispatchSpanScope::enter(&span);
-        let _panic = PanicGuard(Some(&span));
-        fut.as_mut().poll(cx)
+        PanicGuard(Some(&span)).poll(fut.as_mut(), cx)
     })
     .await
 }
@@ -160,26 +158,33 @@ impl Drop for Timer<'_> {
     }
 }
 
-/// Alive across exactly one poll of the dispatch future: dropped while the
-/// thread is panicking means the panic unwound out of that poll.  Checked in
+/// Alive across exactly one poll of the dispatch future and forgotten when
+/// that poll returns: dropped means a panic unwound out of it.  Noticed in
 /// the poll itself (not on the future's drop) because an executor such as
-/// `tokio::spawn` catches the panic first and drops the future afterwards,
-/// when `std::thread::panicking()` is already `false` again.
+/// `tokio::spawn` catches the panic first and drops the future afterwards.
+/// (`std::thread::panicking()` would not do: it is also `true` for a dispatch
+/// made from a `Drop` while the thread unwinds from an unrelated panic.)
 ///
 /// `None` when the span is disabled (no interested subscriber): there is
 /// nothing to record on, so the event is emitted without a parent.
 struct PanicGuard<'a>(Option<&'a Span>);
 
+impl PanicGuard<'_> {
+    fn poll<F: Future>(self, fut: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let polled = fut.poll(cx);
+        std::mem::forget(self);
+        polled
+    }
+}
+
 impl Drop for PanicGuard<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            if let Some(span) = self.0 {
-                span.record("panicked", true);
-                span.record("status", 500u16);
-                tracing::error!(parent: span, "vespera dispatch panicked");
-            } else {
-                tracing::error!(parent: None, "vespera dispatch panicked");
-            }
+        if let Some(span) = self.0 {
+            span.record("panicked", true);
+            span.record("status", 500u16);
+            tracing::error!(parent: span, "vespera dispatch panicked");
+        } else {
+            tracing::error!(parent: None, "vespera dispatch panicked");
         }
     }
 }
