@@ -163,8 +163,7 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 # `Validated<T>` extractor and the macro-emitted `garde::Validate`
 # impls.  Not pulled into the production build.
 serde = { version = "1.0.230", features = ["derive"] }
-# `test-util`: paused-clock tests of the cron scheduler's sleep slicing.
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "test-util"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
 uuid = "1.29.3"
 tower = { version = "0.5.3", features = ["util"] }
