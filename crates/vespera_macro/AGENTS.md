@@ -75,22 +75,24 @@ Where the macro keeps work between invocations (approximate line counts):
 | File | Lines | Role |
 |------|-------|------|
 | `trust.rs` | ~200 | When metadata may stand in for content: `racy` (git's racy-timestamp rule, 2 s), `change_stamp` (Unix ctime + inode; Windows creation time, which NTFS may keep for a name recreated within ~15 s; FNV-1a 64, `| 1`), `verify_content` (`VESPERA_CACHE_VERIFY=content`), `content_hash` (FNV-1a 64: persisted, so not `DefaultHasher`) |
-| `schema_macro/file_cache.rs` | ~890 | Content + fingerprint cache, epochs (`bump_epoch`), `sources_stable` (inside rustc nothing changes), `read_floor`; module docs say which host keeps what (rust-analyzer expands each macro on a fresh thread: thread-locals start empty there) |
-| `schema_macro/file_cache/contents.rs` | ~260 | The content cache: a text read under a racy fingerprint (`fingerprint.racy(floor)`) is re-read once per epoch and compared, racy tracked inputs carry their text (`tracked::attach_content`), `get_file_content_source` gives the text with its read floor; negative cache keyed by the fingerprint refused |
+| `schema_macro/file_cache.rs` | ~800 | Content + fingerprint cache, epochs (`bump_epoch`), `sources_stable` (inside rustc nothing changes), `read_floor`, `absolute` (the name the process-wide tables know a path by); module docs say which host keeps what (rust-analyzer expands each macro on a fresh thread: thread-locals start empty there) |
+| `schema_macro/file_cache/contents.rs` | ~250 | The content cache: a file has ONE text and one fingerprint however its path is spelled (the entry of the absolute name is stored under a relative one too); a text read under a racy fingerprint (`fingerprint.racy(floor)`) is re-read once per epoch and compared, racy tracked inputs carry their text (`tracked::attach_content`), `get_file_content_source` gives the text with its read floor; negative cache keyed by the fingerprint refused |
 | `schema_macro/file_cache/fingerprint.rs` | ~190 | `FileFingerprint` (mtime, length, change stamp, is-file; a directory has one fingerprint; `racy(floor)`), its `Parts` for records, `is_file` / `content_hash` (tracked probes) |
-| `schema_macro/file_cache/derived.rs` | ~590 | `derived` (plain data per content version), `derived_cutoff` (early cut-off), `canonicalize_cached` (the answer is a tracked input), fallback forcing (`Forced` also pins the thread's call-site file) |
-| `schema_macro/crate_layout/call_site.rs` | ~100 | `call_site_file` and its pin: captured before proc-macro2's fallback is forced and installed on parallel workers, so `crate::` paths resolve in the invoking target's layout everywhere |
-| `schema_macro/crate_layout/handle.rs` | ~160 | `CrateLayout` itself: an `Arc` handle around its paths with their hash computed once (`CrateLayout::new`, fields through `Deref`). It is in the key of every path-keyed memo, so a clone is a count bump, a hash one word, and the handles `crate_layout` hands out compare by address; handles made apart compare by their paths |
-| `schema_macro/file_cache/tracked.rs` | ~540 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, canonical answers, `PlainDep` (the `Send` form of file / listing / canonical inputs) |
-| `schema_macro/file_cache/shared.rs` | ~150 | `Shared`: tracked values shared across threads (module scopes, declared modules), revalidated by fingerprint on the reading thread |
-| `schema_macro/file_cache/facets.rs` | ~120 | ONE fallback parse per file content builds every facet together: `FileLines` (module_scope), `FnIndex` (cron_impl), `GatedItems` (collector::test_scope) and `AmbiguousHandlers` (route_impl). A parse per facet cost a 500-route crate twenty more parses: never split them again |
-| `schema_macro/file_cache/share.rs` | ~190 | Snapshot of the caller's file data installed into parallel `vespera!` workers |
+| `schema_macro/file_cache/derived.rs` | ~640 | `derived` (plain data per content version, one value for every spelling of the path), `derived_cutoff` (early cut-off), `canonicalize_cached` (the answer is a tracked input), fallback forcing (`Forced` also pins the thread's call-site file) |
+| `schema_macro/crate_layout/call_site.rs` | ~310 | The call site of the invocation, asked of the compiler ONCE per epoch (`expansion_site`: file and line; each ask is a bridge round trip): `call_site_file` and its pin, captured before proc-macro2's fallback is forced and installed on parallel workers, so `crate::` paths resolve in the invoking target's layout everywhere. A thread keeps one shared path per file, so "the same call site" is an address comparison |
+| `schema_macro/crate_layout/{current,placed}.rs` | ~230 / ~130 | `crate_layout()`: the layout kept for the call site it was given for (per epoch; under rustc per process), handed to parallel workers (`install_layout`); the module of each source file (`module_path_of`, `own_module_of`), kept per layout |
+| `schema_macro/crate_layout/handle.rs` | ~180 | `CrateLayout` itself: an `Arc` handle around its paths and the binary being built, with their hash computed once (`CrateLayout::new`, fields through `Deref`). It is in the key of every path-keyed memo, so a clone is a count bump, a hash one word, and the handles `crate_layout` hands out compare by address; handles made apart compare by what they hold |
+| `schema_macro/file_cache/{tracked,per_layout}.rs` | ~860 / ~130 | `Tracked` / `TrackedMemo` (results + the inputs they read), groups, cut-offs, canonical answers, `PlainDep` (the `Send` form of file / listing / canonical inputs); `PerLayout`: tracked values per crate layout and key, where a hit clones no key |
+| `schema_macro/file_cache/shared.rs` | ~250 | `Shared`: tracked values shared across threads (module scopes, declared modules), revalidated by fingerprint on the reading thread |
+| `schema_macro/file_cache/facets.rs` | ~370 | ONE fallback parse per file content AND PROCESS builds every facet together: `FileLines` (module_scope: lines, inline `mod` chains, and the `ModuleIndex` every scope, struct lookup and walk of the module tree reads), `FnIndex` (cron_impl), `GatedItems` (collector::test_scope) and `AmbiguousHandlers` (route_impl). A process-wide table keeps the latest version of each file, compared by its text; a facet must stay a pure function of the parsed file and the feature set, and `Send + Sync`. A parse per facet cost a 500-route crate twenty more parses: never split them again |
+| `schema_macro/file_cache/share.rs` | ~190 | Snapshot of the caller's file data installed into parallel `vespera!` workers (tables copied whole, no path hashed again) |
 | `schema_macro/file_cache/profile.rs` | ~220 | `VESPERA_PROFILE` counters and per-macro expansion totals (zero cost when off) |
-| `schema_macro/file_cache/{lookups,shallow,sweep}.rs` | ~750 / ~120 / ~150 | Struct / FK lookups, body-skipping parse, bounded memory under rust-analyzer |
-| `schema_macro/module_scope.rs` | ~780 | Module tree + `ModuleScope` (imports, locals, globs, visibility, `type` aliases), shared across threads |
-| `schema_macro/module_scope/{aliases,declared,file_lines}.rs` | ~140 / ~340 / ~240 | Alias targets of a scope; the module a file is declared as (walks the per-file `mod` index); per-file line index |
-| `schema_macro/module_scope/attribute_macros.rs` | ~250 | `inert`: the attributes of a struct that cannot be an attribute macro (rustc's own, tool attributes, the helpers `serde` / `garde` / `schema` of the derives a struct with a function carries, a `cfg_attr` of those); `inert_on_module`: the same for a `mod` item, where no name is a helper (a `mod` has no derive); `under_attribute_macro`: whether a `mod` between the crate root and a module carries any other attribute, read off the `mod` index of the files on the way (`declared::ModEntry::macro_attr`, `declared::module_mods`: no file is parsed for it and no scope built) |
-| `schema_macro/module_scope/struct_index.rs` | ~390 | `module_struct`: the struct definitions of ONE module as text (of `#[cfg]` twins the first the build keeps), one walk of the module tree per (crate layout, module) while the files it read or looked for are unchanged (`TrackedMemo`, thread-local, swept like the scopes; each worker thread builds its own, nothing is shared). Every struct lookup that goes through the module tree reads it: a source in an inline `mod` or behind `#[path]`, a bare name the call site imports, a re-export, a relation's related model (`file_lookup/lookup.rs`, `same_file_override.rs`). The walk also builds the module's scope from the same items when the thread keeps none (`scope_from` / `keep_scope`: the lookup asks for it next), both entries with the walk's inputs: `ModuleScope::build` reads nothing but the items (a glob's target is opened when a name is resolved), so that scope equals the one `module_scope` builds, names and inputs (`module_scope/tests_round12.rs` holds them against each other for every place a module can live in; "keeps none" asks the memo, so a stale scope is built again). `module_items` itself is never memoized: its `syn` items die with the expansion |
+| `schema_macro/file_cache/{lookups,shallow,sweep}.rs` | ~890 / ~130 / ~150 | Struct / FK lookups, body-skipping parse, bounded memory under rust-analyzer |
+| `schema_macro/module_scope.rs` | ~620 | Module tree + `ModuleScope` (imports, globs, visibility, `type` aliases; the names a module defines are its `ModuleIndex`'s), shared across threads. Imports follow rustc's namespaces: the head of a path is a module or type, never a function (`tests_path_heads.rs`); a glob search visits each module once (`tests_globs.rs`) |
+| `schema_macro/file_lookup/call_site_module.rs` | ~200 | `call_site_module`: the module the macro call stands in (file, then the inline `mod` around its line), kept for the call site it was found for with the inputs it read |
+| `schema_macro/module_scope/{aliases,declared,file_lines,module_items}.rs` | ~150 / ~490 / ~310 / ~280 | Alias targets of a scope; `ModuleIndex` (what one module of a parsed file declares), `located` (the place of a module: one walk of the module tree per crate layout and module path, kept with the files it read or looked for) and the module a file is declared as; per-file line index; the names a module defines and imports |
+| `schema_macro/module_scope/attribute_macros.rs` | ~250 | `inert`: the attributes of a struct that cannot be an attribute macro (rustc's own, tool attributes, the helpers `serde` / `garde` / `schema` of the derives a struct with a function carries, a `cfg_attr` of those); `inert_on_module`: the same for a `mod` item, where no name is a helper (a `mod` has no derive); `under_attribute_macro`: whether a `mod` between the crate root and a module carries any other attribute, read off the `mod` index of the files on the way (`declared::ModEntry::macro_attr`, `declared::located`: no file is parsed for it and no scope built) |
+| `schema_macro/module_scope/struct_index.rs` | ~540 | `module_struct` (a struct of ONE module, of `#[cfg]` twins the first the build keeps), `file_struct` (`file_cache::get_struct_definition`: at the top of a file), `unique_nested_struct`: every struct lookup that reads a file. WHERE a struct is written is part of its module's index, so finding one, or knowing it is not there, parses nothing; its TEXT is cut out of the file's bytes and printed by the asking thread, the first time somebody asks for it. The text must stay the asking thread's own (`Definitions`, thread-local): it is compared with, and replaced by, what the struct's derive stores, and the compiler's lexer prints tokens with other spacing than proc-macro2's fallback, so it never goes into the shared facets. `module_items` is a full parse for the few callers that need `syn` items, and is never memoized: its items die with the expansion |
 | `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, one shallow parse per content |
 | `collector/module_tree.rs` | ~570 | The `mod` chain of every route file: the folder's own declarers, and, only when a scanned route file is left unloaded by them, a second walk from the crate root (`crate_layout`) for `#[path]` declarations outside the folder (`crate_rooted`: the call path then starts at the crate root). Keyed by the scanned file list. A `cfg_attr(p, path = "..")` declares both files whatever the build decides about `p` (`module_scope::gated_path_arms`): the one this build does not load is the module under the `#[cfg(..)]` that would load it, never a module no `mod` declares |
 | `collector/module_scope.rs` (`undecided_cfgs`) | ~700 | A `#[cfg]` predicate the build is known to satisfy (`cfg_eval`: an enabled feature) gates nothing: applied to module chains and handlers on BOTH collection paths, so the stored fast path and the walked slow path agree |
@@ -199,7 +201,7 @@ cargo insta review
   from the crate root may carry an attribute that is not `inert_on_module`
   (`under_attribute_macro`, by name: a `mod x;` declaration under a macro
   counts like an inline one, which stable rustc accepts too). It is read off
-  the `mod` index of the files on the way (`declared::module_mods`), NEVER
+  the `mod` index of the files on the way (`declared::located`), NEVER
   off their scopes: nothing else asks for the scope of the crate root, so
   round 11's version cost one full parse of the root file per process
   (round 12: 23 -> 22 parses for 300 DTOs of sources declared first). A
@@ -329,36 +331,22 @@ cargo insta review
   `crates/vespera/tests/garde_rule_fn_oracle*.rs` is the differential oracle of
   the functions, `garde_reroot_oracle*.rs` the walker's.
 - NEVER LOOK A STRUCT UP THROUGH `module_items` PER CALL (cycle 2 round 10):
-  `module_items` parses every file on the module's path in full and its
-  items cannot be kept (bridge handles), so a lookup that called it paid a
-  parse of the source file per `schema_type!` call. That was every lookup
-  outside the plain `src/a/b.rs` fast path, the common
-  `use crate::models::User; schema_type!(Dto from User)` among them: 300
-  DTOs of one 519 KB file were 320 full parses, 51.3 s of `schema_type!` in
-  a 54.8 s `cargo check`. `module_scope::module_struct` keeps one index per
-  module instead (`struct_index.rs`): 22 parses (10 call-site files twice,
-  the source twice), 1.1 s of `schema_type!`, 4.3 s wall. The walk of an
-  index builds the module's scope from the same parse when the thread keeps
-  none (round 11: 23 -> 22 parses, 1041 -> 875 ms of `schema_type!` for a
-  722 KB module whose DTOs are expanded first); a module whose scope was
-  asked for first (its derives ran before the DTOs) is still parsed once
-  more for its index, and a file once more for its line facets: per
-  content, never per call. What a `schema_type!` call still pays
-  on a warm cache is key construction, not a parse (900 plain DTOs: 0.69 ms
-  per call, of which `call_site_module` 14 calls / 0.16 ms, `crate_layout` 30
-  calls / 0.06 ms, `module_path_of` 0.03 ms). The struct lookup's own
-  `layout_for` (0.05 ms per call) is gone (round 11: it reads
-  `crate_layout`, the same computation for the same call site and the one
-  every later step of the lookup reads anyway), and the paths of the
-  `CrateLayout` are no longer cloned and hashed into every memo key (round
-  12, `crate_layout/handle.rs`: 900 plain DTOs imported by name,
-  `schema_type!` 795 -> 674 ms, 0.88 -> 0.75 ms per call on the same
-  machine). KEEP `CrateLayout` A HANDLE: a key that holds its paths again
-  pays for them on every lookup. A slot in
-  front of `call_site_module` must replay the inputs its memo replays into
-  the enclosing tracked computation: do not cache its answer by epoch alone.
+  `module_items` parses the module's file in full and its items cannot be kept
+  (bridge handles), so a lookup that called it paid a parse of the source file
+  per `schema_type!` call. That was every lookup outside the plain
+  `src/a/b.rs` fast path, the common `use crate::models::User;
+  schema_type!(Dto from User)` among them: 300 DTOs of one 519 KB file were
+  320 full parses, 51.3 s of `schema_type!` in a 54.8 s `cargo check`. Every
+  question about a module (its scope, its structs, the modules around it, where
+  it lives) is now answered from the ONE fallback parse its file gets for its
+  facets, in whatever order they are asked: `module_scope/tests_round12.rs` and
+  `struct_index.rs` lock that none of them parses a file. KEEP `CrateLayout` A
+  HANDLE: a key that holds its paths again pays for them on every lookup. A slot
+  in front of `call_site_module` (`file_lookup/call_site_module.rs`) must replay
+  the inputs its memo replays into the enclosing tracked computation: do not
+  cache its answer by epoch alone.
 - Filesystem I/O happens at compile time (can affect IDE)
-- FILE LINE INDEX IS SHARED ACROSS A PARALLEL FAN-OUT (cycle 2 round 2): the `FileLines` facet (the line index that `storage_module_path` and the module walks read) is `Send + Sync` (`Arc`, not `Rc`) and `file_cache::SharedLines` holds one slot per (path, content allocation) for the life of one `run_parallel` call (`openapi_generator/paths.rs`; the table is dropped with the fan-out). Each worker installs it (`file_cache::install_shared`) and `file_cache::line_index` derives a file's index once for all of them (the others wait on that slot). Before, the thread-local facet cache made every worker derive the index of each route file it touched (about 126 derivations of 20 files on the rich 500-route stress app). A file edit is a new content allocation, hence a new slot; nothing outlives the fan-out. Measured on `gen-stress-app.ps1 -Routes 500 -Rich` (cold miss, 3 interleaved rounds): `openapi component schemas` median 1.22 s -> 0.96 s, `vespera!` total 2.75 s -> 2.48 s. Not shared yet: the other facets (`FnIndex`, `GatedItems`, `AmbiguousHandlers`) are still per thread, and `storage_hash` (about 0.65 s cold) is a separate serial stage. A `file_cache::Shared` table keyed by `storage_module_path` results measured no gain earlier because workers still derived the index before the table was consulted: share the input (the index), not the output.
+- ONE PARSE PER FILE FOR ALL THREADS: the facets of a file (`file_cache/facets.rs`) live in a process-wide table, so the workers of a parallel `vespera!` and rust-analyzer's fresh thread per expansion find what was parsed before them, and a thread that asks while another one parses waits for that parse. A version answers only for the text it was parsed from (compared, never vouched for by a fingerprint). Share the input like this, not the outputs: a `file_cache::Shared` table of `storage_module_path` results measured no gain, because each worker still derived the index before it consulted the table. What is still parsed once per thread or caller lies outside the facets: `schema_assertions/map_leaf/collector_memo.rs`, the shallow parses of the collector and of `route_impl/signatures.rs`.
 
 ## SCHEMA_TYPE! MACRO
 
