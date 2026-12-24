@@ -194,13 +194,12 @@ fn run<T: Sync, R: Send>(jobs: &[T], f: &Job<'_, T, R>, workers: usize) -> Ran<R
         }
     };
     let mut outcomes: Vec<Outcome<R>> = std::thread::scope(|scope| {
+        let spawn = |_| {
+            let thread = std::thread::Builder::new().stack_size(stack_size());
+            thread.spawn_scoped(scope, work).ok()
+        };
         // Fewer threads than asked for run the same jobs.
-        let threads: Vec<_> = (0..workers)
-            .map_while(|_| {
-                let thread = std::thread::Builder::new().stack_size(stack_size());
-                thread.spawn_scoped(scope, work).ok()
-            })
-            .collect();
+        let threads: Vec<_> = (0..workers).map_while(spawn).collect();
         let outcomes = threads.into_iter().map(ScopedJoinHandle::join);
         outcomes.flat_map(Result::unwrap_or_default).collect()
     });

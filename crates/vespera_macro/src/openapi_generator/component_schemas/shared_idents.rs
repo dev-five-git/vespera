@@ -779,16 +779,7 @@ impl<'a> Qualify<'a> {
         match self.shared.meaning(segments, self.module) {
             Meaning::Declaration(path) => return (path != segments).then_some(path),
             Meaning::Undocumented(path) => return self.shared.undocumented(segments, path),
-            Meaning::Alias(path, alias) => {
-                if self.depth == 0 {
-                    self.expansions = MAX_ALIAS_EXPANSIONS;
-                }
-                self.target = self.expand(&path[..path.len() - 1], &alias, arguments);
-                if self.target.is_some() {
-                    return None;
-                }
-                return self.shared.undocumented(segments, path);
-            }
+            Meaning::Alias(path, alias) => return self.alias(segments, path, &alias, arguments),
             Meaning::Open => {}
         }
         let ident = segments.last()?;
@@ -805,6 +796,25 @@ impl<'a> Qualify<'a> {
             self.unresolved = Some(ident.clone());
         }
         None
+    }
+
+    /// [`Self::declaration`] of `segments` when they name the `alias` declared as
+    /// `path`.
+    fn alias(
+        &mut self,
+        segments: &[String],
+        path: Vec<String>,
+        alias: &TypeAlias,
+        arguments: &syn::PathArguments,
+    ) -> Option<Vec<String>> {
+        if self.depth == 0 {
+            self.expansions = MAX_ALIAS_EXPANSIONS;
+        }
+        self.target = self.expand(&path[..path.len() - 1], alias, arguments);
+        if self.target.is_some() {
+            return None;
+        }
+        self.shared.undocumented(segments, path)
     }
 }
 

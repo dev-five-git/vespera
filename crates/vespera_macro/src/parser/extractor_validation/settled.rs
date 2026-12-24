@@ -142,17 +142,15 @@ fn named_types<'a>(
 /// none for a path into another crate or above the root.
 fn crate_path<'p>(path: &'p [impl AsRef<str>], current: &'p str) -> Vec<&'p str> {
     let mut path = path.iter().map(AsRef::as_ref);
-    let mut module = match path.next() {
-        Some("crate") => Vec::new(),
-        Some(first @ ("self" | "super")) => {
-            let mut module: Vec<&str> = current.split("::").collect();
-            if first == "super" {
-                module.pop();
-            }
-            module
-        }
+    let first = path.next().unwrap_or_default();
+    let mut module: Vec<&str> = match first {
+        "crate" => Vec::new(),
+        "self" | "super" => current.split("::").collect(),
         _ => return Vec::new(),
     };
+    if first == "super" {
+        module.pop();
+    }
     for segment in path {
         if segment != "super" {
             module.push(segment);
