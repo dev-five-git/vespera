@@ -21,19 +21,21 @@ use super::{
         extract_field_codec, extract_schema_ref_override, extract_serde_skip_flags, rename_field,
         strip_raw_prefix_owned,
     },
-    type_schema::{documented_ident, parse_type_to_schema_ref},
+    type_schema::parse_type_to_schema_ref,
     wire_override::{codec_field_schema_ref, current_container_override},
 };
 use crate::parser::type_groups::strip_type_groups;
-use crate::schema_macro::type_utils::{first_generic_type_arg, is_option_type, option_inner};
+use crate::schema_macro::type_utils::option_inner;
 
 mod flatten;
+mod missing_key;
 
 use flatten::{FlatPart, flatten_part};
 pub(super) use flatten::{
     flattened_member, flattened_unit_variants, forget_resolutions, peel, resolve_reference,
     resolve_type,
 };
+pub(super) use missing_key::{absent_is_none, read_in_place, reads_missing_as_none};
 
 /// Parses a Rust struct into an `OpenAPI` Schema.
 ///
@@ -635,11 +637,6 @@ pub(super) fn collect_named_fields(
         } else {
             skip_flags.skip_serializing_if
         };
-        let absent_is_none = request
-            && !keys.codec.deserialize
-            && reads_missing_as_none(&field.ty, &|path: &syn::Path| {
-                documented_ident(path, known_schemas)
-            });
 
         // `#[serde(alias = "..")]`: serde's Deserialize also accepts each
         // alias as the key (a second key for the same field is a "duplicate
@@ -662,7 +659,10 @@ pub(super) fn collect_named_fields(
                 .entry(alias.clone())
                 .or_insert_with(|| schema_ref.clone());
         }
-        let required = !absent_is_none && !optional;
+        let required = !optional
+            && !(request
+                && !keys.codec.deserialize
+                && absent_is_none(&field.ty, known_schemas, struct_definitions));
         if aliases.is_empty() {
             if required {
                 out.required.push(field_name.clone());
@@ -676,37 +676,6 @@ pub(super) fn collect_named_fields(
         out.properties.insert(field_name, schema_ref);
     }
     out
-}
-
-/// Whether serde reads a missing `ty` (an absent key of a field, the absent
-/// content of a newtype variant) as `None`. serde's `missing_field` hands the
-/// type a deserializer that answers an `Option` with `None` and any other type
-/// with the "missing field" error, and the std wrappers hand it on, so an
-/// `Option` counts behind them at any depth (`Box<Mutex<Option<T>>>`).
-/// `local` tells whether a path names a documented type: a user's own
-/// `Cell<T>` is read as the struct it is.
-///
-/// Syntactic: only a written `Option<..>` (or a path ending in it) counts. A
-/// type alias of `Option` (`type Nick = Option<String>`) is not resolved, so
-/// its field stays listed as required although serde accepts it missing (a
-/// documented limit, not a spec-accuracy promise). A `$t:ty` fragment or `(T)`
-/// is the same `Option`, so it is looked through first.
-pub(super) fn reads_missing_as_none(ty: &syn::Type, local: &dyn Fn(&syn::Path) -> bool) -> bool {
-    let ty = strip_type_groups(ty);
-    if is_option_type(ty) {
-        return true;
-    }
-    let syn::Type::Path(syn::TypePath { path, .. }) = ty else {
-        return false;
-    };
-    path.segments.last().is_some_and(|segment| {
-        first_generic_type_arg(segment).is_some_and(|inner| reads_missing_as_none(inner, local))
-            && matches!(
-                segment.ident.unraw().to_string().as_str(),
-                "Box" | "Arc" | "Rc" | "Cow" | "Cell" | "RefCell" | "Mutex" | "RwLock"
-            )
-            && !local(path)
-    })
 }
 
 /// `field` documented as the `T` of its `Option<T>` (or of a

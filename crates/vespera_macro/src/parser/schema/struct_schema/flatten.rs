@@ -113,6 +113,9 @@ pub(super) struct ObjectParts {
     pub required: Vec<String>,
     /// Value schema of the unlisted keys (a flattened map).
     pub additional: Option<SchemaRef>,
+    /// A flattened map of any values (`additionalProperties: true`, a
+    /// `serde_json::Map`): serde may write any key there.
+    pub any_values: bool,
     /// `allOf` members constraining listed keys only (alias groups).
     pub constraints: Vec<SchemaRef>,
     /// Members whose keys are unknown (flattened enums, unresolved types).
@@ -278,15 +281,15 @@ fn leaves_keys(
         })
 }
 
-/// The item `path` names among `struct_definitions`, by the key
+/// The definition `path` names among `struct_definitions`, by the key
 /// `definition_key` resolves. A path through an external crate
 /// (`serde_json::Value`) names no local item, so it never falls back to the
 /// bare ident: a local `struct Value` is not that type (as
 /// `request_view::FlatKinds::resolve` does).
-fn local_item(
+pub(super) fn local_definition<'d>(
     path: &syn::Path,
-    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
-) -> Option<std::rc::Rc<syn::Item>> {
+    struct_definitions: &'d HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> Option<&'d str> {
     let scoped =
         super::super::lookup_key(path).filter(|key| struct_definitions.contains_key(key.as_str()));
     let key = match scoped {
@@ -294,9 +297,16 @@ fn local_item(
         None if is_external_crate_path(path) => return None,
         None => path.segments.last()?.ident.unraw().to_string(),
     };
-    struct_definitions
-        .get(key.as_str())
-        .and_then(|definition| crate::parser::schema::item_memo::parse_item(definition.as_ref()))
+    struct_definitions.get(key.as_str()).map(AsRef::as_ref)
+}
+
+/// The item [`local_definition`] names.
+fn local_item(
+    path: &syn::Path,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> Option<std::rc::Rc<syn::Item>> {
+    local_definition(path, struct_definitions)
+        .and_then(crate::parser::schema::item_memo::parse_item)
 }
 
 /// How serde takes the keys of a flattened enum (see [`flat_enum`]).
@@ -579,6 +589,10 @@ fn decompose(
                 Some(AdditionalProperties::Schema(value)) => Some(value.clone()),
                 _ => None,
             },
+            any_values: matches!(
+                schema.additional_properties,
+                Some(AdditionalProperties::Bool(true))
+            ),
             closed: matches!(
                 schema.additional_properties,
                 Some(AdditionalProperties::Bool(false))
@@ -718,6 +732,7 @@ fn merge(
         target.opaque.extend(parts.opaque);
     }
     target.closed |= parts.closed;
+    target.any_values |= parts.any_values;
     // Two flattened maps: serde READS every buffered entry into each map
     // (the value must fit both), but WRITES each map's own entries (the
     // value fits one of them).
@@ -844,7 +859,7 @@ pub(super) fn assemble(
             }
         }
     }
-    let additional_properties = if open {
+    let additional_properties = if open || (own.any_values && !request) {
         None
     } else if deny_unknown_fields && (request || own.additional.is_none()) {
         Some(AdditionalProperties::Bool(false))

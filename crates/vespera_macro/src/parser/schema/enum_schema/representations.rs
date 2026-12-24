@@ -12,10 +12,9 @@ use super::super::{
     schema_attrs::extract_schema_constraints,
     serde_attrs::extract_doc_comment,
     struct_schema::{
-        flattened_unit_variants, peel, reads_missing_as_none, resolve_reference, resolve_type,
+        absent_is_none, flattened_unit_variants, peel, resolve_reference, resolve_type,
         tuple_fields_schema, with_description,
     },
-    type_schema::documented_ident,
 };
 use super::{
     EnumRenames,
@@ -543,15 +542,17 @@ pub(super) fn parse_adjacently_tagged_enum(
             // `missing_field`, which an `Option` payload answers with `None`;
             // a UNIT variant (here: one with a `deserialize_with`) is read
             // without its codec when the content key is missing.
-            let absent_is_none = in_request_view()
+            let may_be_absent = in_request_view()
                 && (matches!(fields, syn::Fields::Unit)
                     || (!variant.keys.codec.deserialize
                         && matches!(fields, syn::Fields::Unnamed(fields)
                         if fields.unnamed.len() == 1
-                            && reads_missing_as_none(&fields.unnamed[0].ty, &|path: &syn::Path| {
-                                documented_ident(path, known_schemas)
-                            }))));
-            if !absent_is_none {
+                            && absent_is_none(
+                                &fields.unnamed[0].ty,
+                                known_schemas,
+                                struct_definitions,
+                            ))));
+            if !may_be_absent {
                 required.push(content_string.clone());
             }
         } else if variant.unit_style {

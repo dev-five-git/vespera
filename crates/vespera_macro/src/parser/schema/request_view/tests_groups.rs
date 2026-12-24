@@ -132,6 +132,136 @@ fn serde_fills_a_missing_wrapped_option() {
     assert_eq!(*s.rw_lock.read().unwrap(), None);
 }
 
+/// A `#[serde(transparent)]` struct and a `from` / `try_from` conversion hand
+/// the missing key on as well, so a field of such a type is not required on
+/// input when serde ends at an `Option`. A plain newtype asks for the key, and
+/// so does a field function.
+#[rstest]
+#[case::transparent("Nick", true)]
+#[case::named_field("Named", true)]
+#[case::generic("Patch<String>", true)]
+#[case::boxed("Box<Nick>", true)]
+#[case::nested("Outer", true)]
+#[case::from("Loose", true)]
+#[case::try_from("Choice", true)]
+#[case::newtype("Plain", false)]
+#[case::no_option("Word", false)]
+#[case::codec("Coded", false)]
+#[case::endless("Endless", false)]
+// A documented limit: no definition says what an alias stands for.
+#[case::alias("Short", false)]
+#[case::array("[Option<u8>; 2]", false)]
+fn a_type_read_as_an_option_is_not_required_on_input(#[case] ty: &str, #[case] absent: bool) {
+    let sources = [
+        ("Nick", "#[serde(transparent)] struct Nick(Option<String>);"),
+        (
+            "Named",
+            "#[serde(transparent)] struct Named { value: Option<String>, #[serde(skip)] own: u8 }",
+        ),
+        ("Patch", "#[serde(transparent)] struct Patch<T>(Option<T>);"),
+        ("Outer", "#[serde(transparent)] struct Outer(Box<Nick>);"),
+        (
+            "Loose",
+            "#[serde(from = \"Option<String>\")] struct Loose(String);",
+        ),
+        (
+            "Choice",
+            "#[serde(try_from = \"Option<String>\")] enum Choice { A, B }",
+        ),
+        ("Plain", "struct Plain(Option<String>);"),
+        ("Word", "#[serde(transparent)] struct Word(String);"),
+        (
+            "Coded",
+            "#[serde(transparent)] struct Coded(#[serde(deserialize_with = \"m\")] Option<String>);",
+        ),
+        (
+            "Endless",
+            "#[serde(transparent)] struct Endless(Box<Endless>);",
+        ),
+        (
+            "Short",
+            "#[serde(transparent)] type Short = Option<String>;",
+        ),
+    ];
+    let known: HashSet<&str> = sources.iter().map(|(name, _)| *name).collect();
+    let definitions: HashMap<&str, &str> = HashMap::from(sources);
+    let documented = sources.map(|(_, source)| syn::parse_str(source).unwrap());
+    let flat = flat_kinds(&sources_of(&documented));
+
+    let item: syn::ItemStruct = syn::parse_str(&format!("struct S {{ y: {ty}, z: u8 }}")).unwrap();
+    let required = || {
+        let schema = parse_struct_to_schema(&item, &known, &definitions);
+        serde_json::to_value(schema).unwrap()["required"].clone()
+    };
+    assert_eq!(required(), json!(["y", "z"]));
+    let expected = if absent {
+        json!(["z"])
+    } else {
+        json!(["y", "z"])
+    };
+    assert_eq!(with_request_view(required), expected);
+    assert_eq!(item_differs(&syn::Item::Struct(item), &flat), absent);
+
+    let tagged = format!(r#"#[serde(tag = "t", content = "c")] enum E {{ A({ty}) }}"#);
+    let item: syn::ItemEnum = syn::parse_str(&tagged).unwrap();
+    let required = || {
+        let schema = parse_enum_to_schema(&item, &known, &definitions);
+        serde_json::to_value(schema).unwrap()["oneOf"][0]["required"].clone()
+    };
+    assert_eq!(required(), json!(["t", "c"]));
+    let expected = if absent {
+        json!(["t"])
+    } else {
+        json!(["t", "c"])
+    };
+    assert_eq!(with_request_view(required), expected);
+    assert_eq!(item_differs(&syn::Item::Enum(item), &flat), absent);
+}
+
+/// The premise of the test above, checked against serde itself.
+#[test]
+fn serde_hands_a_missing_key_on_to_the_type_it_reads() {
+    use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+    fn text<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+        String::deserialize(from).map(Some)
+    }
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Nick(Option<String>);
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Patch<T>(Option<T>);
+    #[derive(Deserialize)]
+    #[serde(from = "Option<String>")]
+    struct Loose(bool);
+    impl From<Option<String>> for Loose {
+        fn from(value: Option<String>) -> Self {
+            Self(value.is_none())
+        }
+    }
+    #[derive(Deserialize)]
+    struct Plain(#[allow(dead_code)] Option<String>);
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Coded(
+        #[serde(deserialize_with = "text")]
+        #[allow(dead_code)]
+        Option<String>,
+    );
+    #[derive(Deserialize)]
+    struct S<T> {
+        y: T,
+    }
+    fn missing<T: DeserializeOwned>() -> Option<T> {
+        serde_json::from_str::<S<T>>("{}").ok().map(|s| s.y)
+    }
+    assert!(missing::<Nick>().is_some_and(|nick| nick.0.is_none()));
+    assert!(missing::<Box<Patch<u8>>>().is_some_and(|patch| patch.0.is_none()));
+    assert!(missing::<Loose>().is_some_and(|loose| loose.0));
+    assert!(missing::<Plain>().is_none());
+    assert!(missing::<Coded>().is_none());
+}
+
 /// The content key of an adjacently tagged newtype variant is read the same
 /// way, and an internally tagged one never carries `None`.
 #[test]

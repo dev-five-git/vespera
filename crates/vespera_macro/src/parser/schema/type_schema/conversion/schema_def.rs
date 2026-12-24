@@ -117,7 +117,7 @@ pub(super) fn ref_override_of(def: &str) -> Option<(String, bool)> {
 /// with some `#[schema(..)]` on a field parsed that whole definition for them.
 /// It may answer yes for other text (`table_name = ..` is not `name`, but a doc
 /// comment may say anything), never no for an argument that is there.
-pub(super) fn may_assign(def: &str, key: &str) -> bool {
+pub(in crate::parser::schema) fn may_assign(def: &str, key: &str) -> bool {
     def.match_indices(key).any(|(at, _)| {
         !def[..at].ends_with(|before: char| before == '_' || before.is_alphanumeric())
             && def[at + key.len()..].trim_start().starts_with('=')

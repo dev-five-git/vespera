@@ -400,6 +400,9 @@ struct FlatKinds {
     /// Generic items over one of their own type parameters (by source index),
     /// see [`ParamUse`].
     param_of: BTreeMap<usize, ParamUse>,
+    /// Items serde reads as another type (by source index), see
+    /// [`read_in_place`](super::struct_schema::read_in_place).
+    read_as: BTreeMap<usize, syn::Type>,
     /// Item index claimed by each scoped key (`b::Foo`, `crate::b::Foo`);
     /// `None` when several items claim it.
     scoped: BTreeMap<String, Option<usize>>,
@@ -436,6 +439,7 @@ impl FlatKinds {
         let mut flat = Self {
             kinds: vec![None; sources.len()],
             param_of: BTreeMap::new(),
+            read_as: BTreeMap::new(),
             scoped: BTreeMap::new(),
             bare: BTreeMap::new(),
         };
@@ -448,6 +452,9 @@ impl FlatKinds {
             }
             if let Some(param) = facts.as_ref().and_then(own_param) {
                 flat.param_of.insert(index, param);
+            }
+            if let Some(ty) = facts.as_ref().and_then(ItemFacts::read_in_place) {
+                flat.read_as.insert(index, ty.clone());
             }
         }
         loop {
@@ -491,6 +498,15 @@ impl FlatKinds {
                 && path.segments.last().is_some_and(|segment| {
                     self.bare.contains_key(&segment.ident.unraw().to_string())
                 }))
+    }
+
+    /// Whether serde reads a missing `ty` as `None`.
+    fn absent_is_none(&self, ty: &syn::Type) -> bool {
+        reads_missing_as_none(ty, &|path| self.claims(path), &|path| {
+            // (The path is resolved only when there is an item to find.)
+            let items = (!self.read_as.is_empty()).then_some(&self.read_as)?;
+            items.get(&self.resolve(path)?).cloned()
+        })
     }
 
     /// An item's kind: a struct is a map when any flattened member reads
@@ -660,7 +676,7 @@ fn field_differs(facts: &FieldFacts<'_>, owner_serializes: bool, flat: &FlatKind
         return true;
     }
     // serde fills the missing key with `None` (unless a codec reads it).
-    let absent_is_none = reads_missing_as_none(&field.ty, &|path: &syn::Path| flat.claims(path));
+    let absent_is_none = flat.absent_is_none(&field.ty);
     field_codec_differs(facts, absent_is_none)
             || field_type_differs(facts, flat)
             || keys.default.is_some()
@@ -675,7 +691,7 @@ fn field_differs(facts: &FieldFacts<'_>, owner_serializes: bool, flat: &FlatKind
             // optional on both sides — and with `Option::is_none` never `null`
             // on output, while input accepts `null`. A flattened `Option` has
             // no key of its own (see [`flatten_differs`]).
-            || (skip.skip_serializing_if && !absent_is_none)
+            || (skip.skip_serializing_if && (keys.flatten || !absent_is_none))
             || (absent_is_none
                 && (!skip.skip_serializing_if
                     || (keys.skips_none && is_option_type(strip_type_groups(&field.ty))))
@@ -824,10 +840,7 @@ fn enum_differs(item: &ItemFacts<'_>, variants: &[VariantFacts<'_>], flat: &Flat
                                 && fields.len() == 1
                                 && !keys.codec.deserialize
                                 && fields[0].read_on_input()
-                                && reads_missing_as_none(
-                                    &fields[0].field.ty,
-                                    &|path: &syn::Path| flat.claims(path),
-                                ))
+                                && flat.absent_is_none(&fields[0].field.ty))
                     }
                     // A content key a unit variant with a `deserialize_with` may omit.
                     syn::Fields::Unit => adjacently_tagged && keys.codec.deserialize,

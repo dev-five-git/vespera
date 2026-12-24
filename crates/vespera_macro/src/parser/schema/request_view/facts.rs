@@ -8,7 +8,7 @@ use std::{ops::Deref, rc::Rc};
 use super::super::{
     schema_attrs::{SchemaValueType, extract_schema_constraints},
     serde_attrs::{SerdeKeys, SerdeSide},
-    struct_schema::flattened_member,
+    struct_schema::{flattened_member, read_in_place},
 };
 use super::flat_keys::{FlatRead, enum_read, struct_read};
 
@@ -134,6 +134,15 @@ impl<'a> ItemFacts<'a> {
         self.value_type
             .as_ref()
             .map_or_else(|| self.keys.conversion(side), |ty| Some(&ty.0))
+    }
+
+    /// The type serde reads in place of the item, if it is another one.
+    pub(super) fn read_in_place(&self) -> Option<&syn::Type> {
+        let fields = match &self.members {
+            Members::Struct { fields, .. } => Some(*fields),
+            Members::Enum(_) => None,
+        };
+        read_in_place(&self.keys, fields)
     }
 
     /// The flattened members of a named struct serde reads on input.

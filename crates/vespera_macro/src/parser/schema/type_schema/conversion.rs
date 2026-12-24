@@ -34,8 +34,9 @@ use super::super::{
 mod relation;
 use relation::relation_target;
 mod schema_def;
+pub(in crate::parser::schema) use schema_def::may_assign;
 use schema_def::{
-    SchemaDef, may_assign, parse_schema_def, ref_override_of, schema_name_of, type_argument_types,
+    SchemaDef, parse_schema_def, ref_override_of, schema_name_of, type_argument_types,
 };
 pub use schema_def::{attribute_types, rewrite_attribute_types};
 pub(in crate::parser) use schema_def::{const_argument_exprs, substitute_const_type};
