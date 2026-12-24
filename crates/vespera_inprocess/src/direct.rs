@@ -221,7 +221,9 @@ impl PendingDirectResponse {
     async fn write_into_inner(mut self, out: &mut [u8]) -> ResumableDirectWrite {
         // `required_bytes` is at least the known bytes, so a fitting
         // requirement always copies.
-        let copied = (self.required_bytes() <= out.len())
+        let required = self.required_bytes();
+        let end = self.is_exact().then_some(required);
+        let copied = (required <= out.len())
             .then(|| self.copy_known(out))
             .flatten();
         let Some(known) = copied else {
@@ -230,7 +232,7 @@ impl PendingDirectResponse {
         let Some(body) = self.body.take() else {
             return ResumableDirectWrite::Complete(known);
         };
-        let written = write_body(&mut *out, self.header_len, known, body).await;
+        let written = write_body(&mut *out, self.header_len, known, end, body).await;
         match written.resumable(out) {
             // Still the same response (an error wire, which has no body to
             // read, is one of its own).
@@ -460,7 +462,8 @@ pub fn write_response(
         // cannot fit is reported before a single frame is drained.
         let room = out.len().checked_sub(header_len);
         if !prefers_streaming && room.is_some_and(|room| exact.is_none_or(|exact| exact <= room)) {
-            return write_body(out, header_len, header_len, body).await;
+            let end = exact.map(|exact| header_len + exact);
+            return write_body(out, header_len, header_len, end, body).await;
         }
         Written::Overflow(Unwritten {
             header: (resumable && room.is_none())
@@ -475,7 +478,8 @@ pub fn write_response(
 }
 
 /// Write the frames of `body` to `out[written..]`, behind the wire header
-/// (`header_len` bytes) and what of the body is there already.
+/// (`header_len` bytes) and what of the body is there already.  A body that
+/// knows its length ends at `end`.
 #[expect(
     clippy::manual_async_fn,
     reason = "an async fn stores an argument used after an await twice (rust-lang/rust#62958)"
@@ -484,11 +488,14 @@ fn write_body(
     out: &mut [u8],
     header_len: usize,
     mut written: usize,
+    end: Option<usize>,
     mut body: Body,
 ) -> impl Future<Output = Written> {
     async move {
         let max = max_buffered_response_bytes();
-        loop {
+        // A body that has delivered all it announced and says that it is at its
+        // end is not asked for another frame.
+        while end != Some(written) || !body.is_end_stream() {
             match body.frame().await {
                 Some(Ok(frame)) => {
                     let Ok(data) = frame.into_data() else {
@@ -524,9 +531,10 @@ fn write_body(
                 Some(Err(_)) => {
                     return Written::Instead(error_wire(500, BODY_STREAM_ERROR_MSG));
                 }
-                None => return Written::Complete(written),
+                None => break,
             }
         }
+        Written::Complete(written)
     }
 }
 
