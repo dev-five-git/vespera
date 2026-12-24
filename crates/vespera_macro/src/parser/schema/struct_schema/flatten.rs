@@ -85,6 +85,7 @@ use vespera_core::schema::{AdditionalProperties, Schema, SchemaRef, SchemaType};
 use super::super::{
     embedded::{open_embedded, unwrap_wrappers, without_unlisted_bounds},
     enum_schema::{without_other_map, without_single_key_bounds},
+    garde_rules::refuses_none,
     request_view::{self, FlatRead},
     schema_attrs::{SchemaValueType, extract_schema_constraints},
     serde_attrs::{FieldCodec, SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
@@ -155,7 +156,9 @@ pub(super) fn flatten_part(
     let constraints = extract_schema_constraints(&field.attrs);
     // serde sees through `Box` / `Arc` / ... to a flattened `Option` too.
     let (ty, optional) = flattened_member(field, constraints.value_type.as_ref());
-    let optional = optional || omittable;
+    // (A member that fails is a `None`, which garde may refuse in a request.)
+    let refused = || side == SerdeSide::Deserialize && refuses_none(field);
+    let optional = optional && !refused() || omittable;
     // `#[schema(value_type = T)]` documents a custom codec's wire shape,
     // exactly as on a field that is not flattened.
     let custom =

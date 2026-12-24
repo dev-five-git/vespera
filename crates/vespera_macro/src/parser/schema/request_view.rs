@@ -31,7 +31,8 @@
 //!   on input, unless a custom deserializer reads it: serde then requires it
 //!   on input too, see `field_codec_differs`) or with
 //!   `skip_serializing_if = "Option::is_none"` (never `null` on output;
-//!   nullable on input),
+//!   nullable on input), or an `Option` with `#[garde(required)]` (garde
+//!   refuses `null` and a missing key on input, a response may have both),
 //! - a tuple position is skipped / custom-converted on one side only, or a
 //!   tuple of two or more fields has a `#[serde(default)]` position (or
 //!   container `default`): trailing items may be omitted, or a
@@ -683,6 +684,7 @@ fn field_differs(facts: &FieldFacts<'_>, owner_serializes: bool, flat: &FlatKind
             || keys.default.is_some()
             || crate::multipart_impl::has_form_data_default(&field.attrs)
             || !keys.aliases.is_empty()
+            || facts.refuses_none
             // `required` differs: a `skip_serializing_if` field may be
             // omitted from output but is a required key on input (serde has
             // no default to fill it in), and an `Option` is always written
@@ -703,13 +705,14 @@ fn field_differs(facts: &FieldFacts<'_>, owner_serializes: bool, flat: &FlatKind
 
 /// A tuple-struct / tuple-variant position reads differently than it
 /// writes: skipped on one side only (the array length differs), a
-/// serialize-side custom serde function, or a type whose schema differs
-/// per side.
+/// serialize-side custom serde function, a type whose schema differs per side,
+/// or an `Option` garde refuses as `None`.
 fn positional_differs(field: &FieldFacts<'_>, flat: &FlatKinds) -> bool {
     let skip = field.keys.skip;
     !skip.fully_skipped()
         && (skip.skip_serializing != skip.skip_deserializing
             || codec_differs(field)
+            || field.refuses_none
             || field_type_differs(field, flat))
 }
 

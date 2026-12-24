@@ -20,6 +20,7 @@
 //! | `prefix("x")` / `suffix("x")` / `contains("x")` | `pattern` `^x` / `x$` / `x` (regex metacharacters escaped) |
 //! | `ascii` | `pattern: ^[\x00-\x7F]*$` |
 //! | `inner(...)` on `Vec<T>` / `[T; N]` / `Box<[T]>` / `&[T]` | the rules land on `items`; on `Option<T>` on the value itself |
+//! | `required` on an `Option<T>` | a request must have the key and no `null` in it ([`refuses_none`]); a response may, so its view stays as it is |
 //!
 //! The first pattern occupies `pattern`; further ones are ANDed via `allOf`
 //! members. The same holds for formats: the first occupies `format` (`ip`:
@@ -28,11 +29,10 @@
 //!
 //! **Skipped** (no deterministic equivalent): `alphanumeric` (Unicode
 //! `char::is_alphanumeric`, not expressible without `\p{..}` regex support),
-//! `required` (one component documents both request and response — a response
-//! may still serialize `None` as `null`), `credit_card`, `phone_number`,
-//! `matches(field)`, `custom(..)`, `if(..)`, `dive`, `skip`, non-literal
-//! arguments (consts / static regexes), and `inner` on maps (garde has no map
-//! `Inner` impl).
+//! `credit_card`, `phone_number`, `matches(field)`, `custom(..)`, `if(..)`,
+//! `dive`, `skip`, `required` under `inner(..)`, non-literal arguments
+//! (consts / static regexes), and `inner` on maps (garde has no map `Inner`
+//! impl).
 //!
 //! **Explicit wins:** a keyword the field's `#[schema(...)]` sets is never
 //! derived (a derived pattern then goes to `allOf` instead). Bounds the type
@@ -46,7 +46,9 @@ use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
 use super::schema_attrs::{SchemaConstraints, expr_to_f64, outward_bound};
 use crate::parser::type_groups::strip_type_groups;
-use crate::schema_macro::type_utils::{first_generic_type_arg, last_path_segment, option_inner};
+use crate::schema_macro::type_utils::{
+    first_generic_type_arg, is_option_type, last_path_segment, option_inner,
+};
 
 /// `pattern` documenting garde's `ascii` rule.
 const ASCII_PATTERN: &str = r"^[\x00-\x7F]*$";
@@ -111,6 +113,15 @@ pub struct GardeRules {
     formats: Vec<FormatRule>,
     patterns: Vec<String>,
     inner: Option<Box<Self>>,
+    /// `required`: garde refuses a `None` (see [`refuses_none`]).
+    required: bool,
+}
+
+/// Whether garde refuses `field` when it is `None`: `#[garde(required)]`, a
+/// rule garde has for an `Option` alone. serde reads that `None` off a missing
+/// key and off a `null`.
+pub fn refuses_none(field: &syn::Field) -> bool {
+    is_option_type(strip_type_groups(&field.ty)) && extract_garde_rules(&field.attrs).required
 }
 
 /// Read every `#[garde(...)]` attribute in `attrs` (lenient: an attribute this
@@ -169,6 +180,8 @@ fn parse_rule(rules: &mut GardeRules, meta: &ParseNestedMeta<'_>) -> syn::Result
     } else if path.is_ident("inner") {
         let inner: &mut GardeRules = rules.inner.get_or_insert_with(Box::default);
         meta.parse_nested_meta(|nested| parse_rule(inner, &nested))?;
+    } else if path.is_ident("required") {
+        rules.required = true;
     } else {
         skip_payload(meta)?;
     }

@@ -8,6 +8,7 @@ use vespera_core::schema::{AdditionalProperties, Discriminator, Schema, SchemaRe
 
 use super::super::{
     embedded::{constrains_unlisted, open_embedded, unwrap_wrappers},
+    garde_rules::refuses_none,
     request_view::in_request_view,
     schema_attrs::extract_schema_constraints,
     serde_attrs::extract_doc_comment,
@@ -603,7 +604,8 @@ pub(super) fn parse_adjacently_tagged_enum(
             properties.insert(content_string.clone(), data_schema);
             // serde reads a missing content key of a newtype variant
             // (without a variant `deserialize_with`) through
-            // `missing_field`, which an `Option` payload answers with `None`;
+            // `missing_field`, which an `Option` payload answers with `None`
+            // (a value `#[garde(required)]` refuses);
             // a UNIT variant (here: one with a `deserialize_with`) is read
             // without its codec when the content key is missing.
             let may_be_absent = in_request_view()
@@ -611,6 +613,7 @@ pub(super) fn parse_adjacently_tagged_enum(
                     || (!variant.keys.codec.deserialize
                         && matches!(fields, syn::Fields::Unnamed(fields)
                         if fields.unnamed.len() == 1
+                            && !refuses_none(&fields.unnamed[0])
                             && absent_is_none(
                                 &fields.unnamed[0].ty,
                                 known_schemas,

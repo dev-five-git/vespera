@@ -118,6 +118,157 @@ fn request_view_stays_nullable(#[case] field: &str) {
     );
 }
 
+/// `#[garde(required)]`: a request without the key, or with a `null` in it, is
+/// refused, whatever fills the key in, unless that may be a `Some`. The view of
+/// a response is the one of the field without the rule.
+#[rstest]
+#[case::plain("", "Option<String>", json!({"type": "string"}), true)]
+#[case::in_parentheses("", "(Option<String>)", json!({"type": "string"}), true)]
+#[case::reference("", "Option<User>", json!({"$ref": "#/components/schemas/User"}), true)]
+#[case::skip_none(SKIP_NONE, "Option<String>", json!({"type": "string"}), true)]
+#[case::default_none("#[serde(default)]", "Option<String>", json!({"type": "string"}), true)]
+#[case::form_default("#[form_data(default)]", "Option<String>", json!({"type": "string"}), true)]
+#[case::default_function(r#"#[serde(default = "name")]"#, "Option<String>", json!({"type": "string"}), false)]
+#[case::rule_of_the_value(
+    "#[garde(inner(length(chars, min = 2)))]",
+    "Option<String>",
+    json!({"type": "string", "minLength": 2}),
+    true
+)]
+#[case::rule_of_the_list(
+    "#[garde(inner(length(min = 1), inner(length(chars, max = 9))))]",
+    "Option<Vec<String>>",
+    json!({"type": "array", "items": {"type": "string", "maxLength": 9}, "minItems": 1}),
+    true
+)]
+#[case::value_type("#[schema(value_type = Option<u8>)]", "Option<String>", json!({
+    "type": "integer", "format": "uint8", "minimum": 0, "maximum": 255
+}), true)]
+#[case::any("#[schema(any)]", "Option<String>", json!({}), true)]
+// What the function makes of a `null` is not known, but it is not asked for a
+// missing key.
+#[case::own_function(
+    r#"#[serde(deserialize_with = "trimmed")]"#,
+    "Option<String>",
+    json!({"type": ["string", "null"]}),
+    true
+)]
+#[case::own_function_and_default(
+    r#"#[serde(default, deserialize_with = "trimmed")]"#,
+    "Option<String>",
+    json!({"type": ["string", "null"]}),
+    true
+)]
+// garde has the rule for an `Option` alone: one a pointer holds has it not.
+#[case::no_option("", "Box<Option<String>>", json!({"type": ["string", "null"]}), false)]
+fn a_required_option_is_asked_for_in_requests(
+    #[case] attrs: &str,
+    #[case] ty: &str,
+    #[case] schema: Value,
+    #[case] asked_for: bool,
+) {
+    let field = format!("{attrs} x: {ty}");
+    let ruled = format!("#[garde(required)] {field}");
+    let required = if asked_for { json!(["x"]) } else { Value::Null };
+    assert_eq!(view(&ruled, true), (schema, required), "{field}");
+    assert_eq!(view(&ruled, false), view(&field, false), "{field}");
+}
+
+/// A container default may be a `Some`: the key may be missing, and holds no
+/// `null`. Each name of an aliased field is asked for as the field is.
+#[test]
+fn a_required_option_of_a_container_default_or_with_an_alias() {
+    let view = |item: &str| {
+        let item = syn::parse_str(item).unwrap();
+        let build = || {
+            parse_struct_to_schema(
+                &item,
+                &HashSet::<&str>::new(),
+                &HashMap::<&str, &str>::new(),
+            )
+        };
+        serde_json::to_value(with_request_view(build)).unwrap()
+    };
+    let text = json!({"type": "string"});
+    let default = view("#[serde(default)] struct S { #[garde(required)] x: Option<String> }");
+    assert_eq!(default["properties"]["x"], text);
+    assert_eq!(default["required"], Value::Null);
+    let alias = r#"struct S { #[serde(alias = "y")] #[garde(required)] x: Option<String> }"#;
+    let alias = view(alias);
+    assert_eq!(alias["properties"], json!({"x": text, "y": text}));
+    let one_of = json!([{"required": ["x"]}, {"required": ["y"]}]);
+    assert_eq!(alias["allOf"][0]["oneOf"], one_of, "{alias}");
+}
+
+/// The same for a position of a tuple, a newtype, and the payload of a variant,
+/// whose content key serde fills in as it does a field.
+#[rstest]
+#[case::position("struct S(u8, #[garde(required)] Option<bool>);", "/prefixItems/1")]
+#[case::newtype("struct S(#[garde(required)] Option<bool>);", "")]
+#[case::transparent(
+    "#[serde(transparent)] struct S { #[garde(required)] x: Option<bool> }",
+    ""
+)]
+#[case::payload(
+    "enum S { V(#[garde(required)] Option<bool>) }",
+    "/oneOf/0/properties/V"
+)]
+#[case::content(
+    r#"#[serde(tag = "t", content = "c")] enum S { V(#[garde(required)] Option<bool>) }"#,
+    "/oneOf/0/properties/c"
+)]
+#[case::field(
+    "enum S { V { #[garde(required)] x: Option<bool> } }",
+    "/oneOf/0/properties/V/properties/x"
+)]
+fn a_required_position_is_asked_for_in_requests(#[case] item: &str, #[case] at: &str) {
+    let (known, defs) = (HashSet::<&str>::new(), HashMap::<&str, &str>::new());
+    let build = |item: &str| {
+        let schema = match syn::parse_str(item).unwrap() {
+            syn::Item::Struct(item) => parse_struct_to_schema(&item, &known, &defs),
+            syn::Item::Enum(item) => {
+                crate::parser::schema::parse_enum_to_schema(&item, &known, &defs)
+            }
+            _ => unreachable!(),
+        };
+        serde_json::to_value(schema).unwrap()
+    };
+    let request = with_request_view(|| build(item));
+    assert_eq!(
+        request.pointer(at),
+        Some(&json!({"type": "boolean"})),
+        "{request}"
+    );
+    let response = build(item);
+    assert_eq!(response, build(&item.replace("#[garde(required)] ", "")));
+    assert_eq!(
+        response.pointer(at).unwrap()["type"],
+        json!(["boolean", "null"])
+    );
+    if item.contains("content") {
+        assert_eq!(request["oneOf"][0]["required"], json!(["t", "c"]));
+    }
+}
+
+/// A flattened `Option` is `None` when its keys do not make the member.
+#[test]
+fn a_required_flattened_option_requires_the_keys_of_its_member() {
+    let known = HashSet::from(["User"]);
+    let defs = HashMap::from([("User", "struct User { id: u8 }")]);
+    let item = "struct S { #[serde(flatten)] #[garde(required)] x: Option<User> }";
+    let build = |item: &str| {
+        serde_json::to_value(parse_struct_to_schema(
+            &syn::parse_str(item).unwrap(),
+            &known,
+            &defs,
+        ))
+        .unwrap()
+    };
+    let member = build("struct S { #[serde(flatten)] x: User }");
+    assert_eq!(with_request_view(|| build(item)), member);
+    assert_ne!(build(item), member);
+}
+
 /// A `$t:ty` fragment (`Type::Group`) around the type.
 fn invisible(ty: &str) -> syn::Type {
     syn::Type::Group(syn::TypeGroup {

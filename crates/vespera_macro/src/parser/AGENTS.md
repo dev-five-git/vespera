@@ -76,7 +76,7 @@ parser/schema/
 | Add schema type support | `schema/type_schema/conversion.rs` | `parse_type_to_schema_ref()` |
 | Add struct/enum schema shape | `schema/struct_schema.rs`, `schema/enum_schema.rs` | Re-exported via `schema/mod.rs` |
 | Change serde attribute handling | `schema/serde_attrs/` | `extract.rs`, `enum_repr.rs`, `rename_case.rs` |
-| Decide whether a key may be left out | `schema/struct_schema/missing_key.rs` | `absent_is_none()`: the fields of a struct and the query parameters (`parameters/query.rs`) both ask it; `flattened_member()` / `peel()` (`flatten.rs`) say what a flattened field or a boxed extractor type is read as |
+| Decide whether a key may be left out | `schema/struct_schema/missing_key.rs` | `may_be_missing()` (serde fills the key in, and garde takes what it fills in): the fields of a struct and the query parameters (`parameters/query.rs`) both ask it. A `None` garde refuses (`#[garde(required)]`, `garde_rules::refuses_none`) is no value of a request in any place: field, position, flattened member, payload, default; `flattened_member()` / `peel()` (`flatten.rs`) say what a flattened field or a boxed extractor type is read as |
 | Handle new extractor | `parameters.rs` | `parse_function_parameter()`, dispatching into `parameters/`; add its name to `known_names.rs` when no list there holds it, or `use .. as ..` of it is not documented |
 | Unwrap `Validated<T>` / `ValidatedWith<C, T>` (last generic argument) / `Result<T, Rejection>` / `WithRejection<T, R>` / `Cached<T>` | `extractors.rs` | `request_extractor()` |
 | Reject non-`Schema` extractor types | `extractor_validation.rs` | Compile-time diagnostic |

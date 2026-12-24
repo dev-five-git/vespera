@@ -1,13 +1,12 @@
 //! What serde and the server make of a type decides what its component says:
-//! the names a map key is written as.
+//! the names a map key is written as, the `Option` garde asks a request for.
 
 use serde_json::{Value, json};
 
 use super::{generate, post, renamed, schema, stored_post};
 use crate::metadata::{CollectedMetadata, StructMetadata};
 
-/// The components of a document in which `Asked` is a request and a response
-/// body (`Both`) or a request body alone.
+/// The components of a document whose handler reads `Asked`, answers it, or both.
 fn components(types: &[(&str, &str)], used: Used) -> Value {
     components_of(types.iter().map(|(name, item)| schema(name, item)), used)
 }
@@ -15,6 +14,7 @@ fn components(types: &[(&str, &str)], used: Used) -> Value {
 #[derive(Clone, Copy)]
 enum Used {
     Request,
+    Response,
     Both,
 }
 
@@ -22,12 +22,12 @@ fn components_of(types: impl IntoIterator<Item = StructMetadata>, used: Used) ->
     let mut metadata = CollectedMetadata::new();
     metadata.structs.extend(types);
     metadata.routes.push(post("/asked", "ask"));
-    let answer = match used {
-        Used::Request => "u8",
-        Used::Both => "Asked",
+    let signature = match used {
+        Used::Request => "async fn ask(Json(asked): Json<Asked>) -> Json<u8>",
+        Used::Response => "async fn ask() -> Json<Asked>",
+        Used::Both => "async fn ask(Json(asked): Json<Asked>) -> Json<Asked>",
     };
-    let signature = format!("async fn ask(Json(asked): Json<Asked>) -> Json<{answer}>");
-    let document = generate(&metadata, &[stored_post("ask", &signature)]);
+    let document = generate(&metadata, &[stored_post("ask", signature)]);
     let document = serde_json::to_value(document).unwrap();
     let text = document.to_string();
     let components = &document["components"]["schemas"];
@@ -101,4 +101,43 @@ fn the_names_of_a_newtype_key_are_written_out() {
             })
         );
     }
+}
+
+/// `#[garde(required)]` refuses a request without the value: the component of a
+/// request requires it, and a response may still hold a `null`. A type used one
+/// way has one component.
+#[test]
+fn a_required_option_is_one_of_requests_alone() {
+    let ruled = [(
+        "Asked",
+        "struct Asked { #[garde(required)] by: Option<String> }",
+    )];
+    let plain = [("Asked", "struct Asked { by: Option<String> }")];
+    let request = json!({
+        "type": "object",
+        "properties": { "by": { "type": "string" } },
+        "required": ["by"]
+    });
+    let response = components(&plain, Used::Response);
+    assert_eq!(components(&ruled, Used::Response), response);
+    assert_eq!(
+        components(&ruled, Used::Request),
+        json!({ "Asked": request })
+    );
+    let both = json!({ "Asked": response["Asked"], "AskedInput": request });
+    assert_eq!(components(&ruled, Used::Both), both);
+}
+
+/// Where a request may leave the value out and a response does so for a `None`,
+/// both say the same: a value that is never `null`.
+#[test]
+fn a_required_option_with_a_default_of_its_own_has_one_component() {
+    let asked = "struct Asked {
+        #[garde(required)]
+        #[serde(default = \"by\", skip_serializing_if = \"Option::is_none\")]
+        by: Option<String>,
+    }";
+    let components = components(&[("Asked", asked)], Used::Both);
+    let asked = json!({ "type": "object", "properties": { "by": { "type": "string" } } });
+    assert_eq!(components, json!({ "Asked": asked }));
 }

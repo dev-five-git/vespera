@@ -6,6 +6,7 @@
 use std::{ops::Deref, rc::Rc};
 
 use super::super::{
+    garde_rules::refuses_none,
     schema_attrs::{SchemaValueType, extract_schema_constraints},
     serde_attrs::{SerdeKeys, SerdeSide},
     struct_schema::{flattened_member, read_in_place},
@@ -67,6 +68,8 @@ pub(super) struct FieldAttrs {
     pub(super) value_type: Option<SchemaValueType>,
     /// `#[schema(any)]`.
     pub(super) any: bool,
+    /// `#[garde(required)]` on an `Option` ([`refuses_none`]).
+    pub(super) refuses_none: bool,
 }
 
 impl Deref for FieldFacts<'_> {
@@ -92,6 +95,7 @@ impl<'a> FieldFacts<'a> {
                         keys: SerdeKeys::of(&field.attrs),
                         any: constraints.is_any(),
                         value_type: constraints.value_type,
+                        refuses_none: refuses_none(field),
                     })
                 };
                 Self { field, attrs }

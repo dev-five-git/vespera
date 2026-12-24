@@ -127,8 +127,9 @@ pub async fn create(
   `ipv6`/`ip` → `format` (`ip` = `anyOf`; `format` is annotation-only under
   OpenAPI 3.1, so schema validators do not enforce it, but garde still does),
   `pattern`/`prefix`/`suffix`/
-  `contains`/`ascii` → `pattern` (+`allOf`), `inner(..)` → `items`. Explicit
-  `#[schema(...)]` keywords win. Not documented: `alphanumeric`, `required`,
+  `contains`/`ascii` → `pattern` (+`allOf`), `inner(..)` → `items`, `required` on
+  an `Option` → `required` and not nullable in requests (responses keep `null`).
+  Explicit `#[schema(...)]` keywords win. Not documented: `alphanumeric`,
   `custom`, `matches`, `credit_card`, `phone_number`, `dive`, `if`, consts.
   `Query<T>` / `Path<T>` struct parameters carry the same constraints.
 - Or skip garde entirely: a runtime `#[schema(...)]` rule (`min_length`,
