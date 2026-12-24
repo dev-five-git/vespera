@@ -584,7 +584,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
     });
     let model_ty = explicit_adapter_model_type(field_name, adapter_name, &dto_name, rel_info)?;
     check_model_fields(field_name, adapter_name, &dto_name, &model_ty, &fields)?;
-    let from_model_assignments = field_assignments(&fields, &quote! { source }, true);
+    let from_model_assignments = field_assignments(&fields, &quote! { source }, false);
     let (deserialize_body, proxy_items) =
         deserialize_items(dto_ident, &proxy_ident, &fields, &dto_serde(&dto_struct));
 
@@ -599,7 +599,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
         #[derive(serde::Serialize, vespera::Schema)]
         #[serde(transparent)]
         #[schema(ref = #schema_ref_name, nullable)]
-        struct #wrapper_ident(pub Option<#dto_ident>);
+        pub(crate) struct #wrapper_ident(pub Option<#dto_ident>);
 
         #clone_impl
 

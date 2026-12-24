@@ -55,3 +55,79 @@ fn bare_name_import_of_an_underived_item(#[case] routes_source: &str, #[case] re
         assert!(result.is_ok(), "a glob import stays lenient");
     }
 }
+
+/// `schema!` of a type named by a keyword: the storage knows it without the
+/// `r#` the path writes (it was "not found").
+#[test]
+fn schema_reads_a_raw_named_type() {
+    let storage = HashMap::from([(
+        "type".to_string(),
+        StructMetadata::new(
+            "type".to_string(),
+            "pub struct r#type { pub email: String }".to_string(),
+        ),
+    )]);
+    let input: SchemaInput = syn::parse_str("r#type").unwrap();
+    let schema = generate_schema_code(&input, &storage).unwrap().to_string();
+    assert!(schema.contains("email"), "{schema}");
+}
+
+/// Two models, each with a `schema_type!(Schema from Model, ..)` of its own:
+/// `schema!` reads the one of the module the path names. It used to find none
+/// (two types named `Schema`), or to report the other module's.
+#[rstest::rstest]
+#[case::qualified("crate::user::Schema", "crate::routes", "", "email")]
+#[case::the_plainly_named("crate::memo::Schema", "crate::routes", "", "title")]
+#[case::beside_it("Schema", "crate::user", "", "email")]
+#[case::imported("Schema", "crate::routes", "use crate::user::Schema;", "email")]
+#[case::renamed_import("Own", "crate::routes", "use crate::user::Schema as Own;", "email")]
+#[case::of_another_crate("types::Schema", "crate::routes", "use other::types;", "")]
+#[case::undeclared("crate::routes::Schema", "crate::routes", "", "")]
+fn schema_reads_the_dto_of_the_named_module(
+    #[case] ty: &str,
+    #[case] call_site: &str,
+    #[case] routes: &str,
+    #[case] field: &str,
+    #[values(false, true)] plain: bool,
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    for (file, content) in [
+        ("lib.rs", "pub mod memo;\npub mod user;\npub mod routes;\n"),
+        ("memo.rs", "schema_type!(Schema from crate::M);\n"),
+        (
+            "user.rs",
+            "schema_type!(Schema from crate::U, name = \"User\");\n",
+        ),
+        ("routes.rs", routes),
+    ] {
+        std::fs::write(dir.path().join("src").join(file), content).unwrap();
+    }
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let _call_site = set_test_call_site_module(call_site);
+    file_cache::bump_epoch();
+    let entry = |name: &str, file: &str, renamed: bool, field: &str| StructMetadata {
+        rust_ident: renamed.then(|| "Schema".to_string()),
+        source_identity: Some(format!(
+            "{}::Schema@1:14",
+            dir.path().join("src").join(file).display()
+        )),
+        ..StructMetadata::new(
+            name.to_string(),
+            format!("pub struct Schema {{ pub {field}: String }}"),
+        )
+    };
+    let memo = if plain { "Schema" } else { "Memo" };
+    let storage = HashMap::from([
+        (memo.to_string(), entry(memo, "memo.rs", !plain, "title")),
+        ("User".to_string(), entry("User", "user.rs", true, "email")),
+    ]);
+    let input: SchemaInput = syn::parse_str(ty).unwrap();
+    let result = generate_schema_code(&input, &storage).map(|tokens| tokens.to_string());
+    if field.is_empty() {
+        assert!(result.is_err(), "{result:?}");
+    } else {
+        let schema = result.unwrap();
+        assert!(schema.contains(field), "{schema}");
+    }
+}

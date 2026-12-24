@@ -218,7 +218,7 @@ fn multipart_vec_fields_default_when_the_container_default_is_dropped() {
         "#[serde(default)] pub struct Up { pub files: Vec<String>, #[serde(default)] pub own: Vec<u8>, pub title: String }",
     );
     let (code, metadata) = generate(
-        r#"UpDto from Up, multipart, name = "UpForm", add = [("extra": String)]"#,
+        r#"UpDto from Up, multipart, ignore, name = "UpForm", add = [("extra": String)]"#,
         &storage,
     );
     assert!(!code.contains("__vespera_UpDto_default"), "{code}");

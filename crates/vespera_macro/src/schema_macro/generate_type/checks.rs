@@ -22,6 +22,8 @@ use super::super::validation::{
 
 /// What the field loop recorded for the checks.
 pub(super) struct Emitted<'a> {
+    /// The source names of the emitted fields ([`emitted_source_names`]).
+    pub names: &'a HashSet<String>,
     /// Source fields `omit` / `pick` keep that the type still does not
     /// emit, with the reason.
     pub dropped: &'a HashMap<String, &'static str>,
@@ -46,11 +48,10 @@ pub(super) fn emitted_source_names(field_mappings: &[FieldMapping]) -> HashSet<S
 /// `omit_default` leaves its sibling twin emitted, so the name is not dropped
 /// (R28-SM2-L1: `rename` / `pick` / `partial` used to reject it).
 fn names_not_emitted(emitted: &Emitted<'_>) -> HashMap<String, &'static str> {
-    let emitted_names = emitted_source_names(emitted.field_mappings);
     emitted
         .dropped
         .iter()
-        .filter(|(name, _)| !emitted_names.contains(name.as_str()))
+        .filter(|(name, _)| !emitted.names.contains(name.as_str()))
         .map(|(name, reason)| (name.clone(), *reason))
         .collect()
 }
@@ -65,11 +66,13 @@ pub(super) fn check_emitted(
 ) -> syn::Result<()> {
     let dropped = names_not_emitted(emitted);
     // Each `pick` name as written (its span and message) with the Rust
-    // identifier it resolves to (the `dropped` key), R43-SM5-V1.
+    // identifier it resolves to (the `dropped` key), R43-SM5-V1. Without a
+    // dropped field no name can be one.
     let mut picked: Vec<(&str, String)> = input
         .pick
         .iter()
         .flatten()
+        .filter(|_| !dropped.is_empty())
         .filter_map(|written| {
             resolve_name(source, written)
                 .ok()
@@ -129,6 +132,10 @@ pub(super) fn check_emitted(
             ),
         ));
     }
+    // Only a `rename` target or an `add` field can reuse another field's name.
+    if input.rename.is_none() && input.add.is_none() {
+        return Ok(());
+    }
     validate_unique_field_names(
         emitted
             .field_mappings
@@ -155,12 +162,12 @@ pub(super) fn check_container_default_path(
     attrs: &[syn::Attribute],
     carried: bool,
     source_module: &[String],
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
     if !carried {
         return Ok(());
     }
-    let call_site = super::super::file_lookup::call_site_module();
-    unreadable_container_serde_path(attrs, source_module, call_site.as_deref()).map_or(Ok(()), Err)
+    unreadable_container_serde_path(attrs, source_module, call_site).map_or(Ok(()), Err)
 }
 
 /// The serde function paths of the emitted fields must name items the call
@@ -171,8 +178,8 @@ pub(super) fn check_serde_paths(
     fields: &syn::Fields,
     peer: &PeerContext<'_>,
     source_module: &[String],
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    let call_site = super::super::file_lookup::call_site_module();
     for field in fields {
         let name = field
             .ident
@@ -187,7 +194,7 @@ pub(super) fn check_serde_paths(
             unreadable_serde_path
         };
         if emitted_field(field, name.as_ref(), peer)
-            && let Some(error) = check(&field.attrs, source_module, call_site.as_deref())
+            && let Some(error) = check(&field.attrs, source_module, call_site)
         {
             return Err(error);
         }
@@ -210,15 +217,15 @@ pub(super) fn check_field_garde_paths(
     fields: &syn::Fields,
     peer: &PeerContext<'_>,
     source: RuleScope<'_>,
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    let call_site = super::super::file_lookup::call_site_module();
     let refused = fields.iter().find_map(|field| {
         let name = field
             .ident
             .as_ref()
             .map(|ident| strip_raw_prefix_owned(ident.to_string()));
         emitted_field(field, name.as_ref(), peer)
-            .then(|| unreadable_garde_path(&field.attrs, source, call_site.as_deref(), true))?
+            .then(|| unreadable_garde_path(&field.attrs, source, call_site, true))?
     });
     refused.map_or(Ok(()), Err)
 }
@@ -229,10 +236,10 @@ pub(super) fn check_container_garde_path(
     attrs: &[syn::Attribute],
     any_garde: bool,
     source: RuleScope<'_>,
+    call_site: Option<&[String]>,
 ) -> syn::Result<()> {
-    let call_site = super::super::file_lookup::call_site_module();
     let container: &[syn::Attribute] = if any_garde { attrs } else { &[] };
-    unreadable_garde_path(container, source, call_site.as_deref(), false).map_or(Ok(()), Err)
+    unreadable_garde_path(container, source, call_site, false).map_or(Ok(()), Err)
 }
 
 /// `#[serde(transparent)]` (copied from the source) is serde's newtype form:

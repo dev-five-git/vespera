@@ -89,6 +89,7 @@ fn decimal_default_needs_an_external_decimal_type() {
     let mut fns = Vec::new();
     let (serde, schema) = generate_sea_orm_default_attrs_in(
         &attrs,
+        &SeaOrmAttrs::read(&attrs),
         &struct_name,
         "price",
         &user_decimal,
@@ -102,6 +103,7 @@ fn decimal_default_needs_an_external_decimal_type() {
     let mut fns = Vec::new();
     let (serde, _schema) = generate_sea_orm_default_attrs_in(
         &attrs,
+        &SeaOrmAttrs::read(&attrs),
         &struct_name,
         "price",
         &external,

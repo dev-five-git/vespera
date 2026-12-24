@@ -188,7 +188,7 @@ fn from_def_has_many_is_not_circular() {
         }";
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
-        &rel("user", "BelongsTo", quote!(super::user::Schema)),
+        &mut rel("user", "BelongsTo", quote!(super::user::Schema)),
         &module_path(&MEMO_MODULE),
         None,
         model_def,
@@ -205,7 +205,7 @@ fn from_def_belongs_to_is_circular_and_strips_the_relation() {
         }";
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
-        &rel("user", "BelongsTo", quote!(super::user::Schema)),
+        &mut rel("user", "BelongsTo", quote!(super::user::Schema)),
         &module_path(&MEMO_MODULE),
         None,
         model_def,
@@ -224,7 +224,7 @@ fn from_def_no_circular_reference_returns_none() {
         }";
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("TestSchema", proc_macro2::Span::call_site()),
-        &rel("other", "BelongsTo", quote!(super::other::Schema)),
+        &mut rel("other", "BelongsTo", quote!(super::other::Schema)),
         &module_path(&["crate", "models", "test"]),
         None,
         model_def,
@@ -240,7 +240,7 @@ fn from_def_schema_name_override_names_the_inline_type() {
         }";
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("Schema", proc_macro2::Span::call_site()),
-        &rel("user", "BelongsTo", quote!(super::user::Schema)),
+        &mut rel("user", "BelongsTo", quote!(super::user::Schema)),
         &module_path(&MEMO_MODULE),
         Some("MemoSchema"),
         model_def,
@@ -253,7 +253,7 @@ fn from_def_schema_name_override_names_the_inline_type() {
 fn from_def_invalid_model_source_returns_none() {
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("TestSchema", proc_macro2::Span::call_site()),
-        &rel("user", "BelongsTo", quote!(super::user::Schema)),
+        &mut rel("user", "BelongsTo", quote!(super::user::Schema)),
         &module_path(&["crate"]),
         None,
         "invalid rust code",
@@ -272,7 +272,7 @@ fn from_def_skips_every_relation_typed_field() {
         }";
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
-        &rel("user", "BelongsTo", quote!(super::user::Schema)),
+        &mut rel("user", "BelongsTo", quote!(super::user::Schema)),
         &module_path(&MEMO_MODULE),
         None,
         model_def,
@@ -296,7 +296,7 @@ fn from_def_skips_serde_skip_fields() {
         }";
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
-        &rel("user", "BelongsTo", quote!(super::user::Schema)),
+        &mut rel("user", "BelongsTo", quote!(super::user::Schema)),
         &module_path(&MEMO_MODULE),
         None,
         model_def,
@@ -315,7 +315,7 @@ fn from_def_converts_datetime_types() {
         }";
     let result = generate_inline_relation_type_from_def(
         &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
-        &rel("user", "BelongsTo", quote!(super::user::Schema)),
+        &mut rel("user", "BelongsTo", quote!(super::user::Schema)),
         &module_path(&MEMO_MODULE),
         None,
         model_def,
@@ -426,6 +426,85 @@ fn no_relations_from_def_converts_datetime_types() {
     );
 }
 
+// ── InlineRelationType::construction ────────────────────────────────
+
+// The exact construction is the contract: the type's own fields, in
+// declaration order (never a relation / `serde(skip)` one), and a field's
+// `#[cfg(..)]` kept on its assignment.
+#[rstest]
+#[case::with_fields(
+    "pub struct Model { pub id: i32, pub name: String, pub memos: HasMany<memo::Entity>, }",
+    "UserSchema_Kind { id : r . id , name : r . name }"
+)]
+#[case::skips_serde_skip(
+    "pub struct Model { pub id: i32, #[serde(skip)] pub internal: String, }",
+    "UserSchema_Kind { id : r . id }"
+)]
+#[case::raw_field(
+    "pub struct Model { pub r#type: i32, }",
+    "UserSchema_Kind { r#type : r . r#type }"
+)]
+#[case::no_field_left(
+    "pub struct Model { pub memos: HasMany<memo::Entity>, }",
+    "UserSchema_Kind { }"
+)]
+#[case::keeps_cfg(
+    r#"pub struct Model { pub id: i32, #[cfg(feature = "x")] #[doc = "d"] pub extra: i32, }"#,
+    "UserSchema_Kind { id : r . id , # [cfg (feature = \"x\")] extra : r . extra }"
+)]
+// M2 (round 16): the inline type hoists a `cfg_attr(p, cfg(q))`, so the
+// assignment is gated alike (it was emitted unconditionally: E0560).
+#[case::hoists_cfg_attr_cfg(
+    r#"pub struct Model { pub id: i32, #[cfg_attr(feature = "a", cfg(feature = "b"), doc = "d")] pub note: String, }"#,
+    "UserSchema_Kind { id : r . id , # [cfg (any (not (feature = \"a\") , feature = \"b\"))] note : r . note }"
+)]
+fn construction_reads_the_kept_fields(#[case] model_def: &str, #[case] expected: &str) {
+    let result = generate_inline_relation_type_no_relations_from_def(
+        &syn::parse_quote!(UserSchema),
+        &rel("kind", "HasMany", quote!(super::memo::Schema)),
+        &[],
+        None,
+        model_def,
+    )
+    .expect("a named struct has an inline type");
+    assert_eq!(result.construction().to_string(), expected);
+}
+
+/// The parse that looks for circular fields also decides whether `to` is the
+/// target's whole primary key (`fk_to` dropped: `find_by_id`), circular or not.
+#[rstest]
+#[case::whole_key("#[sea_orm(primary_key)] pub id: i32, pub code: String", "id", None)]
+#[case::raw_key("#[sea_orm(primary_key)] pub r#type: i32", "type", None)]
+#[case::unique_column(
+    "#[sea_orm(primary_key)] pub id: i32, pub code: String",
+    "code",
+    Some("code")
+)]
+#[case::half_a_key(
+    "#[sea_orm(primary_key)] pub id: i32, #[sea_orm(primary_key)] pub tenant: i32",
+    "id",
+    Some("id")
+)]
+#[case::no_declared_key("pub id: i32", "id", Some("id"))]
+fn to_naming_the_whole_primary_key_is_dropped(
+    #[case] fields: &str,
+    #[case] to: &str,
+    #[case] expected: Option<&str>,
+    #[values("", ", pub memo: BelongsTo<super::memo::Entity>")] back: &str,
+) {
+    let mut info = rel("user", "BelongsTo", quote!(crate::models::user::Schema));
+    info.fk_to = Some(to.to_string());
+    let result = generate_inline_relation_type_from_def(
+        &syn::parse_quote!(MemoSchema),
+        &mut info,
+        &module_path(&MEMO_MODULE),
+        None,
+        &format!("pub struct Model {{ {fields}{back} }}"),
+    );
+    assert_eq!(result.is_some(), !back.is_empty());
+    assert_eq!(info.fk_to.as_deref(), expected);
+}
+
 // ── File-lookup variants (CARGO_MANIFEST_DIR + temp project) ────────
 
 #[test]
@@ -448,7 +527,7 @@ fn file_lookup_generates_inline_type_for_circular_model() {
     let result = with_manifest_dir(temp_dir.path(), || {
         generate_inline_relation_type(
             &syn::Ident::new("MemoSchema", proc_macro2::Span::call_site()),
-            &rel("user", "BelongsTo", quote!(crate::models::user::Schema)),
+            &mut rel("user", "BelongsTo", quote!(crate::models::user::Schema)),
             &module_path(&MEMO_MODULE),
             None,
         )
@@ -489,7 +568,7 @@ fn raw_paths_reroot_and_cfg() {
     let result = with_manifest_dir(temp_dir.path(), || {
         generate_inline_relation_type(
             &syn::Ident::new_raw("Memo", proc_macro2::Span::call_site()),
-            &rel("kind", "BelongsTo", quote!(crate::models::r#type::Schema)),
+            &mut rel("kind", "BelongsTo", quote!(crate::models::r#type::Schema)),
             &module_path(&MEMO_MODULE),
             None,
         )
@@ -534,7 +613,7 @@ fn schema_value_type_reroots_in_the_inline_type() {
     let result = with_manifest_dir(temp_dir.path(), || {
         generate_inline_relation_type(
             &syn::Ident::new_raw("Memo", proc_macro2::Span::call_site()),
-            &rel("kind", "BelongsTo", quote!(crate::models::r#type::Schema)),
+            &mut rel("kind", "BelongsTo", quote!(crate::models::r#type::Schema)),
             &module_path(&MEMO_MODULE),
             None,
         )
@@ -585,6 +664,48 @@ fn file_lookup_no_relations_strips_relations() {
     assert_eq!(field_names(&result), ["id", "title"]);
 }
 
+/// Every DTO of a source asks the same of a relation's target: the model is
+/// parsed for the first of them, and for an inline type, until a file it was
+/// read from changes.
+#[test]
+fn a_related_model_is_parsed_once_per_source() {
+    use crate::schema_macro::file_cache::{bump_epoch, struct_parse_count};
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let models_dir = temp_dir.path().join("src").join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let write = |relation: &str| {
+        let model = format!(
+            "pub struct Model {{ #[sea_orm(primary_key)] pub id: i32, pub name: String, {relation} }}"
+        );
+        std::fs::write(models_dir.join("user.rs"), model).unwrap();
+    };
+    let ask = || {
+        bump_epoch();
+        let mut info = rel("user", "BelongsTo", quote!(crate::models::user::Schema));
+        info.fk_to = Some("id".to_string());
+        let before = struct_parse_count();
+        let inline = generate_inline_relation_type(
+            &syn::Ident::new("Dto", proc_macro2::Span::call_site()),
+            &mut info,
+            &module_path(&MEMO_MODULE),
+            None,
+        );
+        assert_eq!(info.fk_to, None, "`to` names the whole primary key");
+        let parses = struct_parse_count() - before;
+        (inline.map(|inline| field_names(&inline).join(" ")), parses)
+    };
+    write("");
+    with_manifest_dir(temp_dir.path(), || {
+        assert_eq!(ask(), (None, 1));
+        assert_eq!(ask(), (None, 0));
+        write("pub memo: HasOne<super::memo::Entity>");
+        let inline = Some("id name".to_string());
+        assert_eq!(ask(), (inline.clone(), 1));
+        assert_eq!(ask(), (inline, 1));
+    });
+}
+
 #[test]
 fn file_lookup_missing_model_file_returns_none() {
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -593,7 +714,7 @@ fn file_lookup_missing_model_file_returns_none() {
     let result = with_manifest_dir(temp_dir.path(), || {
         generate_inline_relation_type(
             &syn::Ident::new("TestSchema", proc_macro2::Span::call_site()),
-            &rel(
+            &mut rel(
                 "user",
                 "BelongsTo",
                 quote!(crate::models::nonexistent::Schema),
@@ -723,15 +844,15 @@ fn colliding_relation_pair() -> (
     .unwrap();
     let module = module_path(&MEMO_MODULE);
     let parent = syn::Ident::new("MemoSchema", proc_macro2::Span::call_site());
-    let (first_rel, second_rel) = (
+    let (mut first_rel, mut second_rel) = (
         rel("user_1", "BelongsTo", quote!(crate::models::user::Schema)),
         rel("user1", "BelongsTo", quote!(crate::models::user::Schema)),
     );
     let (first, second) = with_manifest_dir(temp_dir.path(), || {
         (
-            generate_inline_relation_type(&parent, &first_rel, &module, None)
+            generate_inline_relation_type(&parent, &mut first_rel, &module, None)
                 .expect("circular reference present"),
-            generate_inline_relation_type(&parent, &second_rel, &module, None)
+            generate_inline_relation_type(&parent, &mut second_rel, &module, None)
                 .expect("circular reference present"),
         )
     });

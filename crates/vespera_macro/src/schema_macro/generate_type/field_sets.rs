@@ -21,9 +21,12 @@ pub(super) fn is_live_relation(field: &syn::Field) -> bool {
 
 /// The names more than one source field carries (`#[cfg]` twins): their
 /// generated helpers are named by field index, the names would collide
-/// otherwise.
-pub(super) fn twin_names(fields: &syn::Fields) -> HashSet<String> {
+/// otherwise. `distinct`: how many names the fields have.
+pub(super) fn twin_names(fields: &syn::Fields, distinct: usize) -> HashSet<String> {
     let mut seen = HashSet::new();
+    if distinct == fields.len() {
+        return seen;
+    }
     fields
         .iter()
         .filter_map(|field| field.ident.as_ref())
@@ -39,6 +42,10 @@ pub(super) fn wrapped_fields(
     partial_all: bool,
     partial_set: &HashSet<String>,
 ) -> HashSet<String> {
+    // Without `partial` no field is wrapped (and no type or attribute read).
+    if !partial_all && partial_set.is_empty() {
+        return HashSet::new();
+    }
     fields
         .iter()
         .filter_map(|field| field.ident.as_ref().map(|ident| (field, ident)))
@@ -101,7 +108,7 @@ pub(super) struct RuleFnNaming<'a> {
     /// `Schema`, or is registered under its `name`). Its derive writes them,
     /// or `schema_type!` itself where nothing is derived ([`Self::own_fns`]).
     pub forwards: bool,
-    /// The fields `partial` wraps (`build_partial_config`).
+    /// The fields `partial` wraps (`build_partial_config`; read with a rule).
     partial: (bool, HashSet<String>),
 }
 
@@ -122,7 +129,11 @@ impl<'a> RuleFnNaming<'a> {
             // of the modules around it (cycle 2 round 11: round 10 asked on
             // every `schema_type!` call).
             forwards: custom_rules && read && !named_anywhere(source_module, source_vis),
-            partial: build_partial_config(&input.partial),
+            partial: if custom_rules {
+                build_partial_config(&input.partial)
+            } else {
+                (false, HashSet::new())
+            },
         }
     }
 

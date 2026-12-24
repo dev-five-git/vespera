@@ -6,7 +6,7 @@ expression: rendered
 ---
 #[doc(hidden)]
 #[allow(non_snake_case, clippy::ref_option)]
-fn __vespera_Dto_x_ser<__S: serde::Serializer>(
+pub(crate) fn __vespera_Dto_x_ser<__S: serde::Serializer>(
     value: &Option<T>,
     serializer: __S,
 ) -> Result<__S::Ok, __S::Error> {

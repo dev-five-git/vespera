@@ -231,7 +231,8 @@ fn a_named_dto_without_a_derive_gets_its_functions_from_schema_type() {
         let input: SchemaTypeInput = syn::parse_str(dsl).unwrap();
         let (tokens, metadata) = generate_schema_type_code(&input, &HashMap::new()).unwrap();
         let dto = tokens.to_string();
-        assert_eq!(metadata.unwrap().rule_fns, written, "{dsl}");
+        let recorded = metadata.map(|metadata| metadata.rule_fns);
+        assert_eq!(recorded.unwrap_or_default(), written, "{dsl}");
         assert_eq!(
             dto.contains("__vespera_rule_fn !"),
             !written.is_empty(),

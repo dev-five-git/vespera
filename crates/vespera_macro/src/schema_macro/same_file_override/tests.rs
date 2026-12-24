@@ -424,7 +424,8 @@ fn test_generate_schema_type_code_normal_mode_relation_rename_and_custom_name() 
     assert!(output.contains("owner"));
     assert!(output.contains("Clone"));
     assert!(output.contains("CustomArticleSchema"));
-    assert_eq!(metadata.unwrap().name, "CustomArticleSchema");
+    // Its own derive registers it.
+    assert!(metadata.is_none());
 }
 
 #[test]

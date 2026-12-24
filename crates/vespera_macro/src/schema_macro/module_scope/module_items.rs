@@ -4,6 +4,9 @@
 
 use std::collections::HashMap;
 
+use proc_macro2::TokenTree;
+
+use super::super::inline_types::inline_type_prefix;
 use super::ident_name;
 
 /// The ident an item defines in its module's type / value namespace.
@@ -38,8 +41,39 @@ pub(super) fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
         syn::Item::Mod(i) => &i.attrs,
         syn::Item::Use(i) => &i.attrs,
         syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
         _ => &[],
     }
+}
+
+/// The `pub struct Dto` a `schema_type!(Dto from ..)` item writes into its
+/// module, and the prefix of its inline relation types (`Dto_<Field>`, or
+/// `Name_<Field>` with `name = "Name"`). No file shows them, so a field type, a
+/// `schema_type!` source or a type of the document naming one found nothing in
+/// the module: the name was taken for one of its external glob import (`use
+/// sea_orm::*;` gave `sea_orm::Dto`, E0425), or for another module's `Dto`.
+pub(super) fn generated_dto(item: &syn::Item) -> Option<(String, String)> {
+    let syn::Item::Macro(syn::ItemMacro { mac, .. }) = item else {
+        return None;
+    };
+    if mac.path.segments.last()?.ident != "schema_type" {
+        return None;
+    }
+    let tokens: Vec<TokenTree> = mac.tokens.clone().into_iter().collect();
+    let Some(TokenTree::Ident(dto)) = tokens.first() else {
+        return None;
+    };
+    let dto = ident_name(dto);
+    let named = tokens.windows(3).find_map(|argument| match argument {
+        [
+            TokenTree::Ident(key),
+            TokenTree::Punct(_),
+            TokenTree::Literal(name),
+        ] if key == "name" => syn::parse_str::<syn::LitStr>(&name.to_string()).ok(),
+        _ => None,
+    });
+    let owner = named.map_or_else(|| dto.clone(), |name| name.value());
+    Some((dto, inline_type_prefix(&owner)))
 }
 
 /// The import an `extern crate` item gives its module (R50-SM3-L1):

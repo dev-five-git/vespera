@@ -195,6 +195,19 @@ pub enum Refusal {
 /// The Rust identifier `name` selects among the schema fields of
 /// `struct_item` (the serialized, `cfg`-active ones), or why it is refused.
 pub fn resolve_name(struct_item: &syn::ItemStruct, name: &str) -> Result<String, Refusal> {
+    // A schema field's own identifier, what nearly every name is: no other
+    // field's attributes are read for it ([`select`] asks for no JSON name).
+    let unraw = name.strip_prefix("r#").unwrap_or(name);
+    if struct_item.fields.iter().any(|field| {
+        field
+            .ident
+            .as_ref()
+            .is_some_and(|ident| strip_raw_prefix_owned(ident.to_string()) == unraw)
+            && !compiled_out(&field.attrs)
+            && serialized_field(&field.attrs)
+    }) {
+        return Ok(unraw.to_string());
+    }
     let (serialized, skipped): (Vec<SourceField>, Vec<SourceField>) = source_fields(struct_item)
         .into_iter()
         .partition(|field| field.serialized);

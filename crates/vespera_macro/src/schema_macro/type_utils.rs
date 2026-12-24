@@ -115,7 +115,10 @@ pub fn extract_type_name(ty: &Type) -> Result<String, syn::Error> {
         Type::Path(type_path) => {
             // Get the last segment (handles paths like crate::User)
             let segment = type_path.path.segments.last().ok_or_else(|| syn::Error::new_spanned(ty, "extract_type_name: type path has no segments. Provide a valid type like `User` or `crate::models::User`."))?;
-            Ok(segment.ident.to_string())
+            // Unraw, like the storage and scope keys it is compared with.
+            Ok(crate::parser::strip_raw_prefix_owned(
+                segment.ident.to_string(),
+            ))
         }
         _ => Err(syn::Error::new_spanned(
             ty,
@@ -242,43 +245,71 @@ pub fn is_primitive_or_known_type(name: &str) -> bool {
     )
 }
 
-/// Re-express `ty`, written inside the module `source_module_path`, so it
-/// names the same type from ANY module of the crate (the generated struct
-/// lives at the macro call site, not next to its source):
-///
-/// - names the module imports with `use` resolve through the import, never
-///   through the module path (a private import re-exported that way is
-///   `E0603`), locally defined items through the module path, and names a
-///   crate-internal glob import brings in through that glob's module;
-/// - relative multi-segment paths (`enums::Status`, `super::x::Y`) are
-///   re-rooted; external crate paths stay as written;
-/// - generic arguments are resolved recursively (`Option<Vec<T>>`,
-///   `HashMap<K, V>`, references, tuples, arrays);
-/// - SeaORM / chrono aliases become `vespera::chrono` types and the
-///   `serde_json::Value` aliases (`Json`, `JsonValue`) become
-///   `vespera::serde_json::Value` — unless the module defines or imports a
-///   type of that name itself. A bare `Value` under a SeaORM glob import
-///   (`use sea_orm::prelude::*;`) is the prelude's `Value`, written as
-///   `sea_orm::prelude::Value`, not `serde_json::Value` (SM4-M1).
+/// One type without generic parameters, re-expressed (see [`ModuleTypes::resolve`]).
+#[cfg(test)]
 pub fn resolve_type_to_absolute_path(ty: &Type, source_module_path: &[String]) -> TokenStream {
     resolve_type_with_params(ty, source_module_path, &[])
 }
 
-/// [`resolve_type_to_absolute_path`] that leaves the listed generic
-/// parameter names untouched (the source struct's own `T`, ...).
+/// One type of the module `source_module_path`, re-expressed for the macro
+/// call site (see [`ModuleTypes::resolve`]).
 pub fn resolve_type_with_params(
     ty: &Type,
     source_module_path: &[String],
     generic_params: &[String],
 ) -> TokenStream {
-    let scope = module_scope(source_module_path);
-    TypeResolver {
-        module: source_module_path,
-        scope: scope.as_deref(),
-        generic_params,
-        call_site: call_site_module(),
+    let call_site = call_site_module();
+    ModuleTypes::of(source_module_path, call_site.as_deref()).resolve(ty, generic_params)
+}
+
+/// The types written in one module: its scope and the module the emitted
+/// types are written in (`None`: unknown) are looked up once for all of them
+/// (every field of a struct).
+pub struct ModuleTypes<'a> {
+    module: &'a [String],
+    scope: Option<std::sync::Arc<ModuleScope>>,
+    call_site: Option<&'a [String]>,
+}
+
+impl<'a> ModuleTypes<'a> {
+    pub fn of(module: &'a [String], call_site: Option<&'a [String]>) -> Self {
+        Self {
+            module,
+            scope: module_scope(module),
+            call_site,
+        }
     }
-    .ty(ty)
+
+    /// Re-express `ty`, written inside the module, so it names the same type
+    /// from ANY module of the crate (the generated struct lives at the macro
+    /// call site, not next to its source):
+    ///
+    /// - names the module imports with `use` resolve through the import, never
+    ///   through the module path (a private import re-exported that way is
+    ///   `E0603`), locally defined items through the module path, and names a
+    ///   crate-internal glob import brings in through that glob's module;
+    /// - relative multi-segment paths (`enums::Status`, `super::x::Y`) are
+    ///   re-rooted; external crate paths stay as written;
+    /// - generic arguments are resolved recursively (`Option<Vec<T>>`,
+    ///   `HashMap<K, V>`, references, tuples, arrays);
+    /// - SeaORM / chrono aliases become `vespera::chrono` types and the
+    ///   `serde_json::Value` aliases (`Json`, `JsonValue`) become
+    ///   `vespera::serde_json::Value` — unless the module defines or imports a
+    ///   type of that name itself. A bare `Value` under a SeaORM glob import
+    ///   (`use sea_orm::prelude::*;`) is the prelude's `Value`, written as
+    ///   `sea_orm::prelude::Value`, not `serde_json::Value` (SM4-M1).
+    ///
+    /// The listed generic parameter names stay untouched (the source struct's
+    /// own `T`, ...).
+    pub fn resolve(&self, ty: &Type, generic_params: &[String]) -> TokenStream {
+        TypeResolver {
+            module: self.module,
+            scope: self.scope.as_deref(),
+            generic_params,
+            call_site: self.call_site,
+        }
+        .ty(ty)
+    }
 }
 
 struct TypeResolver<'a> {
@@ -286,7 +317,7 @@ struct TypeResolver<'a> {
     scope: Option<&'a ModuleScope>,
     generic_params: &'a [String],
     /// The module the emitted type is written in (`None`: unknown).
-    call_site: Option<Vec<String>>,
+    call_site: Option<&'a [String]>,
 }
 
 impl TypeResolver<'_> {
@@ -395,13 +426,8 @@ impl TypeResolver<'_> {
             Resolved::Path(resolved) => {
                 let ident = &path.path.segments.last()?.ident;
                 Some(
-                    refuse_unreadable(
-                        ident,
-                        &resolved,
-                        Namespace::Value,
-                        self.call_site.as_deref(),
-                    )
-                    .unwrap_or_else(|| path_tokens(&resolved)),
+                    refuse_unreadable(ident, &resolved, Namespace::Value, self.call_site)
+                        .unwrap_or_else(|| path_tokens(&resolved)),
                 )
             }
             Resolved::Unknown => None,
@@ -518,12 +544,8 @@ impl TypeResolver<'_> {
         }
         let names: Vec<String> = segments.iter().map(|(name, _)| name.clone()).collect();
         if names.first().is_some_and(|first| first == "crate")
-            && let Some(refusal) = refuse_unreadable(
-                &last.ident,
-                &names,
-                Namespace::Type,
-                self.call_site.as_deref(),
-            )
+            && let Some(refusal) =
+                refuse_unreadable(&last.ident, &names, Namespace::Type, self.call_site)
         {
             return Some(refusal);
         }
@@ -553,8 +575,7 @@ impl TypeResolver<'_> {
         // A crate-internal glob naming it (`use crate::types::*;` defining
         // `Value`) wins over the alias, like an explicit import does.
         if let Resolved::Path(path) = resolve_name(std::slice::from_ref(&name), self.module) {
-            if let Some(refusal) =
-                refuse_unreadable(ident, &path, Namespace::Type, self.call_site.as_deref())
+            if let Some(refusal) = refuse_unreadable(ident, &path, Namespace::Type, self.call_site)
             {
                 return refusal;
             }
@@ -696,8 +717,7 @@ impl TypeResolver<'_> {
     ) -> TokenStream {
         let resolved = resolve_name(&[name.to_string()], self.module);
         if let Resolved::Path(path) = &resolved
-            && let Some(refusal) =
-                refuse_unreadable(ident, path, Namespace::Type, self.call_site.as_deref())
+            && let Some(refusal) = refuse_unreadable(ident, path, Namespace::Type, self.call_site)
         {
             return refusal;
         }
@@ -720,12 +740,12 @@ impl TypeResolver<'_> {
         ident: &syn::Ident,
         args: &TokenStream,
     ) -> TokenStream {
-        if !scope.item_readable_from(name, self.call_site.as_deref()) {
+        if !scope.item_readable_from(name, self.call_site) {
             return unreadable(ident, self.module);
         }
         let mut item = self.module.to_vec();
         item.push(name.to_string());
-        refuse_unreadable(ident, &item, Namespace::Type, self.call_site.as_deref())
+        refuse_unreadable(ident, &item, Namespace::Type, self.call_site)
             .unwrap_or_else(|| self.module_qualified(ident, args))
     }
 

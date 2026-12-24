@@ -67,20 +67,17 @@ fn test_extract_doc_attrs() {
 fn test_determine_rename_all_with_input() {
     let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#[serde(rename_all = "snake_case")])];
 
-    let result = determine_rename_all(
-        Some(&"PascalCase".to_string()),
-        &attrs,
-        SerdeSide::Serialize,
-    );
+    let input = "PascalCase".to_string();
+    let renaming = dto_renaming(Some(&input), false, &attrs, SerdeSide::Serialize);
 
-    assert_eq!(result, "PascalCase");
+    assert_eq!(renaming.effective, "PascalCase");
 }
 
 #[test]
 fn test_determine_rename_all_from_source() {
     let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(#[serde(rename_all = "snake_case")])];
 
-    let result = determine_rename_all(None, &attrs, SerdeSide::Serialize);
+    let result = dto_renaming(None, false, &attrs, SerdeSide::Serialize).effective;
 
     assert_eq!(result, "snake_case");
 }
@@ -91,11 +88,11 @@ fn test_determine_rename_all_deserialize_side() {
     let attrs: Vec<syn::Attribute> = vec![syn::parse_quote!(
         #[serde(rename_all(serialize = "SCREAMING_SNAKE_CASE", deserialize = "kebab-case"))]
     )];
-    let result = determine_rename_all(None, &attrs, SerdeSide::Deserialize);
+    let result = dto_renaming(None, true, &attrs, SerdeSide::Deserialize).effective;
     assert_eq!(result, "kebab-case");
     let only_ser: Vec<syn::Attribute> =
         vec![syn::parse_quote!(#[serde(rename_all(serialize = "PascalCase"))])];
-    let result = determine_rename_all(None, &only_ser, SerdeSide::Deserialize);
+    let result = dto_renaming(None, false, &only_ser, SerdeSide::Deserialize).effective;
     assert_eq!(result, "camelCase");
 }
 
@@ -103,7 +100,7 @@ fn test_determine_rename_all_deserialize_side() {
 fn test_determine_rename_all_default() {
     let attrs: Vec<syn::Attribute> = vec![];
 
-    let result = determine_rename_all(None, &attrs, SerdeSide::Serialize);
+    let result = dto_renaming(None, false, &attrs, SerdeSide::Serialize).effective;
 
     assert_eq!(result, "camelCase");
 }
@@ -241,7 +238,8 @@ fn field_serde_attrs_cases(
         adapter_prefix: "__vespera_Dto_x",
         inner_ty: &inner_ty,
     };
-    let (attrs, adapters) = field_serde_attrs(&attrs, wrapped.then_some(&wrap), strip_rename);
+    let wrap = wrapped.then_some(&wrap);
+    let (attrs, adapters) = field_serde_attrs(&attrs, None, wrap, strip_rename);
     let mut rendered = render(&attrs);
     if !adapters.is_empty() {
         let file: syn::File = syn::parse2(adapters).unwrap();
@@ -331,12 +329,7 @@ fn renamed_field_serde_rename_cases(
 ) {
     let attrs = parse_attrs(field_attrs);
     assert_eq!(
-        renamed_field_serde_rename(
-            &attrs,
-            source,
-            &RenameAll::new(Some(&rename_all.to_string()), &[], rename_all)
-        )
-        .to_string(),
+        renamed_field_serde_rename(&attrs, source, &RenameAll::both(rename_all)).to_string(),
         expected
     );
 }
@@ -512,9 +505,8 @@ fn rename_all_keeps_both_sides(
 ) {
     let attrs = parse_attrs(container);
     let input = input.map(ToString::to_string);
-    let effective = determine_rename_all(input.as_ref(), &attrs, SerdeSide::Serialize);
-    let rename_all = RenameAll::new(input.as_ref(), &attrs, &effective);
-    assert_eq!(rename_all.attr().to_string(), expected);
+    let renaming = dto_renaming(input.as_ref(), false, &attrs, SerdeSide::Serialize);
+    assert_eq!(renaming.rename_all.attr().to_string(), expected);
 }
 
 #[test]

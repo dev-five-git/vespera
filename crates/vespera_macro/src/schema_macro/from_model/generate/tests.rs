@@ -61,11 +61,8 @@ fn rel(
     }
 }
 
-fn with_inline(mut info: RelationFieldInfo, type_name: &str, fields: &[&str]) -> RelationFieldInfo {
-    info.inline_type_info = Some((
-        syn::Ident::new(type_name, proc_macro2::Span::call_site()),
-        fields.iter().map(ToString::to_string).collect(),
-    ));
+fn with_inline(mut info: RelationFieldInfo, construction: TokenStream) -> RelationFieldInfo {
+    info.inline_type_info = Some(construction);
     info
 }
 
@@ -331,7 +328,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("user", "user", false, true)],
         vec![with_inline(
             rel("user", "HasOne", quote! { user::Schema }, true),
-            "MemoSchema_User", &["id", "name"],
+            quote! { MemoSchema_User { id: r.id, name: r.name } },
         )],
         &["crate", "models", "memo"]
     )]
@@ -340,7 +337,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("memos", "memos", false, true)],
         vec![with_inline(
             rel("memos", "HasMany", quote! { memo::Schema }, false),
-            "UserSchema_Memos", &["id", "title"],
+            quote! { UserSchema_Memos { id: r.id, title: r.title } },
         )],
         &["crate", "models", "user"]
     )]
@@ -355,7 +352,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("weird", "weird", false, true)],
         vec![with_inline(
             rel("weird", "UnknownRelationType", quote! { some::Schema }, true),
-            "TestSchema_Weird", &["id"],
+            quote! { TestSchema_Weird { id: r.id } },
         )],
         &["crate"]
     )]
@@ -408,7 +405,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("user", "user", false, true)],
         vec![with_inline(
             rel("user", "BelongsTo", quote! { crate::models::user::Schema }, false),
-            "MemoSchema_User", &["id", "name"],
+            quote! { MemoSchema_User { id: r.id, name: r.name } },
         )],
         &["crate", "models", "memo"]
     )]

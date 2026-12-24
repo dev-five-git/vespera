@@ -233,14 +233,18 @@ fn is_target_primary_key(schema_path: &str, column: &str) -> bool {
     else {
         return column == "id";
     };
-    let keys: Vec<String> = parsed
-        .fields
+    single_primary_key(&parsed.fields).is_some_and(|key| key == column)
+}
+
+/// The column of the only `#[sea_orm(primary_key)]` among a model's `fields`
+/// (a raw field is named by its column); `None` for a composite key.
+pub(in crate::schema_macro) fn single_primary_key(fields: &syn::Fields) -> Option<String> {
+    let mut keys = fields
         .iter()
         .filter(|field| is_sea_orm_primary_key(&field.attrs))
-        .filter_map(|field| field.ident.as_ref())
-        .map(|ident| crate::parser::strip_raw_prefix_owned(ident.to_string()))
-        .collect();
-    keys == [column]
+        .filter_map(|field| field.ident.as_ref());
+    let key = keys.next()?;
+    keys.next().is_none().then(|| key.unraw().to_string())
 }
 
 /// The `Column` variant of a SeaORM column value: `address_id` → `AddressId`,
@@ -252,12 +256,7 @@ fn column_variant(value: &str) -> String {
 
 /// `path::to::Entity` → `path::to::Column`.
 fn column_path(entity_path: &TokenStream) -> TokenStream {
-    let mut path: syn::Path =
-        syn::parse2(entity_path.clone()).unwrap_or_else(|_| syn::parse_quote!(Entity));
-    if let Some(last) = path.segments.last_mut() {
-        last.ident = syn::Ident::new("Column", last.ident.span());
-    }
-    quote! { #path }
+    super::replace_last_ident(entity_path, None, "Column")
 }
 
 /// Parses a `#[sea_orm(key = "value")]` string as an identifier, or a

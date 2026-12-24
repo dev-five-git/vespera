@@ -46,7 +46,7 @@ pub use file_lines::{
 };
 use file_lines::{InlineMod, file_lines};
 pub use inline_chain::inline_chain_in;
-use module_items::{extern_crate_import, item_attrs, item_ident};
+use module_items::{extern_crate_import, generated_dto, item_attrs, item_ident};
 #[cfg(test)]
 pub use struct_index::{index_builds, struct_in_items};
 pub use struct_index::{module_struct, retained as retained_struct_indexes};
@@ -381,6 +381,9 @@ pub struct ModuleScope {
     enum_variants: HashMap<String, Vec<String>>,
     /// What each value-namespace name the module defines is.
     value_kinds: HashMap<String, ValueKind>,
+    /// The prefix of the inline relation types of each DTO a `schema_type!`
+    /// item writes into the module ([`generated_dto`]).
+    generated: Vec<String>,
 }
 
 impl ModuleScope {
@@ -394,6 +397,12 @@ impl ModuleScope {
         scope.type_aliases = aliases::alias_targets(&items);
         for item in &items {
             let Some((ident, vis)) = item_ident(item) else {
+                if let Some((dto, inline_types)) = generated_dto(item) {
+                    scope.generated.push(inline_types);
+                    scope.read_scopes.insert(dto.clone(), None);
+                    scope.type_locals.insert(dto.clone());
+                    scope.locals.insert(dto);
+                }
                 continue;
             };
             let name = ident_name(ident);
@@ -532,9 +541,19 @@ impl ModuleScope {
     /// fn does not stand in for a type of the same name, or the reverse.
     pub(in crate::schema_macro) fn defines(&self, name: &str, ns: Namespace) -> bool {
         match ns {
-            Namespace::Type => self.type_locals.contains(name),
+            Namespace::Type => self.type_locals.contains(name) || self.generates(name),
             Namespace::Value => self.value_locals.contains(name),
         }
+    }
+
+    /// Whether a `schema_type!` of this module writes the type `name` beside its
+    /// DTO: an inline relation type, or a `relation_adapters` wrapper.
+    fn generates(&self, name: &str) -> bool {
+        name.contains('_')
+            && self
+                .generated
+                .iter()
+                .any(|prefix| name.starts_with(prefix) || name.starts_with("__Vespera"))
     }
 
     /// The crate-wide path of `name`, named in `ns`, when this module (at
@@ -886,6 +905,8 @@ pub use tokens::{path_tokens, segment_ident};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod tests_generated;
 #[cfg(test)]
 mod tests_round12;
 #[cfg(test)]

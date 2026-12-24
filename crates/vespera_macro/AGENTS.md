@@ -357,6 +357,21 @@ cargo insta review
   pays for them on every lookup. A slot in
   front of `call_site_module` must replay the inputs its memo replays into
   the enclosing tracked computation: do not cache its answer by epoch alone.
+- WHAT A `schema_type!` WRITES IS IN NO FILE, so every lookup by file has to
+  be told: a module's scope knows the DTO, its inline relation types and its
+  adapter wrappers from the invocation (`module_scope/module_items.rs`,
+  `generated_dto`), and `schema_macro/mod.rs` (`stored_item`) tells the
+  same-named DTOs of several modules apart (every model has its own
+  `schema_type!(Schema from Model, name = "..")`). A function written beside a
+  DTO and named by one of its serde attributes (column default, container
+  default, `partial` codec) is `pub(crate)` and re-rooted by
+  `generate_type/helper_key.rs` (`generated_beside`): a DTO of that DTO
+  carries the attribute. A new kind of helper needs both, or the second DTO is
+  E0425 (`crates/vespera/tests/schema_type_dto_of_dto.rs`).
+- A `schema_type!` call parses its source once and hands the parsed struct on
+  by value; what a relation needs of its target model is kept per (source,
+  target) in a `TrackedMemo` (`inline_types.rs`, `Related`;
+  `from_model/target_shape.rs`), never the model's text or `syn` values.
 - Filesystem I/O happens at compile time (can affect IDE)
 - FILE LINE INDEX IS SHARED ACROSS A PARALLEL FAN-OUT (cycle 2 round 2): the `FileLines` facet (the line index that `storage_module_path` and the module walks read) is `Send + Sync` (`Arc`, not `Rc`) and `file_cache::SharedLines` holds one slot per (path, content allocation) for the life of one `run_parallel` call (`openapi_generator/paths.rs`; the table is dropped with the fan-out). Each worker installs it (`file_cache::install_shared`) and `file_cache::line_index` derives a file's index once for all of them (the others wait on that slot). Before, the thread-local facet cache made every worker derive the index of each route file it touched (about 126 derivations of 20 files on the rich 500-route stress app). A file edit is a new content allocation, hence a new slot; nothing outlives the fan-out. Measured on `gen-stress-app.ps1 -Routes 500 -Rich` (cold miss, 3 interleaved rounds): `openapi component schemas` median 1.22 s -> 0.96 s, `vespera!` total 2.75 s -> 2.48 s. Not shared yet: the other facets (`FnIndex`, `GatedItems`, `AmbiguousHandlers`) are still per thread, and `storage_hash` (about 0.65 s cold) is a separate serial stage. A `file_cache::Shared` table keyed by `storage_module_path` results measured no gain earlier because workers still derived the index before the table was consulted: share the input (the index), not the output.
 

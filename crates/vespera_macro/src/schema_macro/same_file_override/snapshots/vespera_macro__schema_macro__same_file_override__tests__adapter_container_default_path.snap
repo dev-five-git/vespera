@@ -5,7 +5,7 @@ expression: "prettyplease::unparse(&file)"
 #[derive(serde::Serialize, vespera::Schema)]
 #[serde(transparent)]
 #[schema(ref = "UserInArticle", nullable)]
-struct __Vespera15_ArticleResponse_user_Relation(pub Option<UserInArticle>);
+pub(crate) struct __Vespera15_ArticleResponse_user_Relation(pub Option<UserInArticle>);
 impl Clone for __Vespera15_ArticleResponse_user_Relation {
     fn clone(&self) -> Self {
         Self(
@@ -48,11 +48,6 @@ impl<'de> serde::Deserialize<'de> for __Vespera15_ArticleResponse_user_Relation 
 impl From<Option<crate::models::user::Model>>
 for __Vespera15_ArticleResponse_user_Relation {
     fn from(source: Option<crate::models::user::Model>) -> Self {
-        Self(
-            source
-                .map(|source| UserInArticle {
-                    id: source.id.clone(),
-                }),
-        )
+        Self(source.map(|source| UserInArticle { id: source.id }))
     }
 }

@@ -105,7 +105,7 @@ impl TypeResolver<'_> {
         let Resolved::Path(path) = resolve_value_name(&[name.to_string()], self.module) else {
             return None;
         };
-        let refusal = refuse_unreadable(ident, &path, Namespace::Value, self.call_site.as_deref());
+        let refusal = refuse_unreadable(ident, &path, Namespace::Value, self.call_site);
         Some(refusal.unwrap_or_else(|| {
             let path = path_tokens(&path);
             quote! { #path #args }
