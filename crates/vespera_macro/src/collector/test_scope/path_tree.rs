@@ -47,6 +47,7 @@ pub(super) enum Reach {
 
 /// One inline `mod name { .. }` block a `mod` declaration sits in.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Block {
     /// Unique within its file (the blocks are numbered in source order).
     id: usize,
@@ -61,6 +62,7 @@ struct Block {
 
 /// One `mod` declaration of a file.
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct ModDecl {
     /// The inline `mod name { .. }` blocks it sits in, outermost first.
     inline: Vec<Block>,
@@ -76,6 +78,7 @@ struct ModDecl {
 /// It names no file, but the files its own `mod`s load are a tree of their
 /// own, walked from it as a [`TreeRoot::Block`].
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct PathBlock {
     id: usize,
     gated: bool,
@@ -83,6 +86,7 @@ struct PathBlock {
 
 /// The `mod` declarations of a file.
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(in crate::collector) struct ModDecls {
     decls: Vec<ModDecl>,
     path_blocks: Vec<PathBlock>,

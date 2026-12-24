@@ -112,6 +112,50 @@ fn a_deleted_or_edited_output_is_rewritten_on_a_hit(#[case] replacement: Option<
     assert_eq!(fs::read_to_string(&openapi).unwrap(), written);
 }
 
+/// The key of the cache covers the merged specs, so a hit parses none of them:
+/// what the check of them found on the miss is emitted again.
+#[test]
+fn a_hit_of_a_merging_app_parses_no_merged_spec() {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let (mut processed, _) = app(&dir);
+    processed.folder_name = "routes".to_owned();
+    processed.merge = vec![syn::parse_quote!(child::ChildApp)];
+    fs::create_dir_all(dir.path().join("src/routes")).unwrap();
+    fs::write(
+        dir.path().join("src/routes/users.rs"),
+        "#[cfg(feature = \"admin\")]\n#[vespera::route(delete)]\npub async fn purge() {}\n",
+    )
+    .unwrap();
+    let vespera_dir = crate::vespera_impl::path_utils::find_target_dir(dir.path()).join("vespera");
+    fs::create_dir_all(&vespera_dir).unwrap();
+    let child =
+        crate::vespera_impl::merge_lookup::child_spec_path(&vespera_dir, "child", "ChildApp");
+    let spec = |method: &str| {
+        let info = r#""info": {"title": "child", "version": "1"}"#;
+        let paths = format!(r#""paths": {{"/users": {{"{method}": {{"responses": {{}}}}}}}}"#);
+        format!(r#"{{"openapi": "3.1.0", {info}, {paths}}}"#)
+    };
+    fs::write(&child, spec("delete")).unwrap();
+    let tokens = || {
+        crate::schema_macro::file_cache::bump_epoch();
+        let tokens = process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site());
+        let counters = crate::vespera_impl::profile::take_summary();
+        (tokens.expect("vespera! expands").to_string(), counters)
+    };
+    let (miss, counters) = tokens();
+    assert!(miss.contains("compile_error"), "{miss}");
+    assert!(!counters.contains("merge_parse=0 "), "{counters}");
+    let (hit, counters) = tokens();
+    assert_eq!(hit, miss);
+    assert!(counters.contains("merge_parse=0 "), "{counters}");
+    // Another spec is another key.
+    fs::write(&child, spec("put")).unwrap();
+    let (miss, counters) = tokens();
+    assert!(!miss.contains("compile_error"), "{miss}");
+    assert!(!counters.contains("merge_parse=0 "), "{counters}");
+}
+
 /// A miss that regenerates the same specs (an edit that changes no route)
 /// trusts the stale cache's record: no output or sidecar is compared or
 /// rewritten, every mtime stays, and the expansion is unchanged. An output or
@@ -165,10 +209,10 @@ fn a_miss_with_unchanged_specs_rewrites_nothing_intact(
         }
     }
     let output_mtime = fs::metadata(&openapi).unwrap().modified().unwrap();
-    // A whitespace edit of the route file: a miss with the same specs.
+    // A new helper in the route file: a miss with the same specs.
     let route = dir.path().join("users.rs");
     let source = fs::read_to_string(&route).unwrap();
-    fs::write(&route, format!("{source}\n")).unwrap();
+    fs::write(&route, format!("{source}fn helper() {{}}\n")).unwrap();
     crate::schema_macro::file_cache::bump_epoch();
     assert_eq!(tokens(), first);
     let counters = crate::vespera_impl::profile::take_summary();

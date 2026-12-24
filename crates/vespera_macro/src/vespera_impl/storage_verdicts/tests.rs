@@ -90,6 +90,11 @@ fn the_record_is_reused_until_an_input_or_the_key_changes() {
         stored.files.iter().any(|(path, _)| *path == krate.users),
         "the route file is an input"
     );
+    let absent = krate.folder.with_file_name("main.rs");
+    assert!(
+        stored.files.contains(&(absent, None)),
+        "so is a file that is not there"
+    );
     assert!(!stored.canonical.is_empty(), "the src dir is canonicalized");
 
     krate.plant("value", 42.into());
@@ -429,37 +434,53 @@ fn a_crate_root_path_declaration_is_an_input_and_the_scan_is_keyed() {
 
 /// Two documented types sharing a Rust name are part of the key (which of
 /// them a bare use means is part of the hash); a crate without such a pair
-/// keys nothing for it.
+/// keys nothing for it but which type stands where.
 #[test]
 fn the_key_covers_the_types_sharing_a_rust_name() {
     let krate = new_crate();
     let src = krate.folder.parent().unwrap();
-    let schema = |module: &str, name: &str| {
-        let file = src.join(format!("{module}.rs"));
-        fs::write(&file, "pub struct Page;\n").unwrap();
-        let mut meta = StructMetadata::new(name.to_string(), "pub struct Page ;".to_string())
-            .with_source_identity(format!("{}::Page@1:1", file.display()));
-        meta.rust_ident = (name != "Page").then(|| "Page".to_string());
-        (name.to_string(), meta)
+    let key = |shared: bool, definition: &str| {
+        let schema = |module: &str, name: &str| {
+            let file = src.join(format!("{module}.rs"));
+            fs::write(&file, "pub struct Page;\n").unwrap();
+            let ident = if shared { "Page" } else { name };
+            let meta = StructMetadata::new(name.to_string(), definition.to_string())
+                .with_source_identity(format!("{}::{ident}@1:1", file.display()));
+            (name.to_string(), meta)
+        };
+        bump_epoch();
+        let storage = HashMap::from([schema("a", "Page"), schema("b", "RowPage")]);
+        record_key(&storage, &krate.routes, &krate.folder, &[])
     };
-    bump_epoch();
-    let one: HashMap<String, StructMetadata> = HashMap::from([schema("a", "Page")]);
-    let two: HashMap<String, StructMetadata> =
-        HashMap::from([schema("a", "Page"), schema("b", "RowPage")]);
-    let key = |storage: &HashMap<String, StructMetadata>| {
-        // The identities are part of the key on their own: compare without them.
-        let mut plain = storage.clone();
-        for meta in plain.values_mut() {
-            meta.include_in_openapi = false;
-        }
-        record_key(&plain, &krate.routes, &krate.folder, &[])
-    };
+    let apart = key(false, "pub struct Page ;");
     assert_eq!(
-        key(&one),
-        key(&HashMap::new()),
-        "nothing shared: nothing keyed"
+        key(false, "pub struct Page { a : u8 }"),
+        apart,
+        "nothing shared: no definition is keyed"
     );
-    assert_ne!(key(&two), key(&one));
+    assert_ne!(key(true, "pub struct Page ;"), apart);
+}
+
+/// Which stored type stands where is part of the key: two types that swapped
+/// their places are not the same crate, documented or not.
+#[test]
+fn the_key_covers_which_type_stands_where() {
+    let krate = new_crate();
+    let key = |a: &str, b: &str, documented: bool| {
+        let schema = |name: &str, position: &str| {
+            let mut meta = StructMetadata::new(name.to_string(), "struct A ;".to_string())
+                .with_source_identity(format!("src/models.rs::A@{position}"));
+            meta.include_in_openapi = documented;
+            (name.to_string(), meta)
+        };
+        let storage = HashMap::from([schema("A", a), schema("B", b)]);
+        record_key(&storage, &krate.routes, &krate.folder, &[])
+    };
+    for documented in [true, false] {
+        assert_eq!(key("1:7", "2:7", documented), key("1:7", "2:7", documented));
+        assert_ne!(key("1:7", "2:7", documented), key("2:7", "1:7", documented));
+        assert_ne!(key("1:7", "2:7", documented), key("1:7", "3:7", documented));
+    }
 }
 
 /// A `vespera!` expanded before its route modules documents their handlers

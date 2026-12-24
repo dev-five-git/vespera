@@ -283,6 +283,35 @@ impl CollectedMetadata {
         }
     }
 
+    /// What a cache hit reads of this: the routes the router mounts. The types,
+    /// and of each route what the document alone shows, are left out.
+    pub fn mounted(&self) -> Self {
+        let mounted = |route: &RouteMetadata| RouteMetadata {
+            method: route.method.clone(),
+            path: route.path.clone(),
+            function_name: route.function_name.clone(),
+            module_path: route.module_path.clone(),
+            file_path: route.file_path.clone(),
+            deprecated: route.deprecated,
+            success_status: None,
+            error_status: None,
+            typed_responses: None,
+            tags: None,
+            security: None,
+            headers: Vec::new(),
+            operation_id: None,
+            summary: None,
+            request_example: None,
+            response_example: None,
+            description: None,
+        };
+        Self {
+            routes: self.routes.iter().map(mounted).collect(),
+            cfg_routes: self.cfg_routes.clone(),
+            ..Self::new()
+        }
+    }
+
     /// Check for duplicate schema names among `include_in_openapi` structs.
     /// Returns `Err` with a descriptive message if duplicates are found.
     pub fn check_duplicate_schema_names(&self) -> Result<(), String> {
@@ -378,6 +407,57 @@ mod tests {
         let meta = CollectedMetadata::new();
         assert!(meta.routes.is_empty());
         assert!(meta.structs.is_empty());
+    }
+
+    /// A cache hit keeps what the router is generated from, and nothing the
+    /// document alone shows.
+    #[test]
+    fn mounted_keeps_what_the_router_reads() {
+        let route = |deprecated| {
+            let mut route: RouteMetadata = serde_json::from_value(serde_json::json!({
+                "method": "get", "path": "/users", "function_name": "list",
+                "module_path": "routes::users", "file_path": "src/routes/users.rs",
+                "tags": ["people"], "description": "Lists.", "operation_id": "all",
+            }))
+            .unwrap();
+            route.deprecated = deprecated;
+            route
+        };
+        let meta = CollectedMetadata {
+            routes: vec![route(false), route(true)],
+            structs: vec![StructMetadata::new("User".into(), "struct User {}".into())],
+            cfg_routes: vec![CfgRoute {
+                cfg: vec!["windows".into()],
+                method: "get".into(),
+                path: "/windows".into(),
+                function_name: "windows".into(),
+                module_path: "routes".into(),
+                file_path: "src/routes/mod.rs".into(),
+                deprecated: true,
+            }],
+            documented_twins: vec![route(false)],
+            ..CollectedMetadata::new()
+        };
+        let mounted = serde_json::to_value(meta.mounted()).unwrap();
+        let plain = |deprecated: bool| {
+            let mut route = serde_json::to_value(route(deprecated)).unwrap();
+            for field in ["tags", "description", "operation_id"] {
+                route[field] = serde_json::Value::Null;
+            }
+            route
+        };
+        let kept = &mounted["routes"];
+        for (index, deprecated) in [false, true].into_iter().enumerate() {
+            for (field, value) in plain(deprecated).as_object().unwrap() {
+                assert_eq!(&kept[index][field], value, "{field}");
+            }
+        }
+        assert_eq!(
+            mounted["cfg_routes"],
+            serde_json::to_value(&meta.cfg_routes).unwrap()
+        );
+        assert_eq!(mounted["structs"], serde_json::json!([]));
+        assert!(mounted.get("documented_twins").is_none(), "{mounted}");
     }
 
     #[test]

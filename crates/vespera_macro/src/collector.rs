@@ -6,11 +6,14 @@ use std::path::Path;
 use syn::Item;
 
 mod file_facts;
+mod item_scan;
 mod module_scope;
 mod module_tree;
 mod path_scan;
 pub mod test_scope;
 
+pub use file_facts::{inline_modules_at, may_name, renamed_imports, route_file};
+pub use item_scan::{document_hash, job_file};
 pub use path_scan::{fingerprints_from_scan, scan_route_folder};
 
 use crate::{
@@ -253,8 +256,7 @@ fn keep_twin_file_ast(
     file_path: &str,
     has_twins: bool,
 ) {
-    if has_twins && let Some(file_ast) = { crate::schema_macro::file_cache::get_parsed_file(file) }
-    {
+    if has_twins && let Some(file_ast) = route_file(file) {
         file_asts.entry(file_path.to_owned()).or_insert(file_ast);
     }
 }
@@ -486,7 +488,7 @@ fn production_twin_routes(
         .filter(|(_, test_only)| !**test_only)
         .map(|(stored, _)| stored)
         .collect();
-    crate::schema_macro::file_cache::get_parsed_file(file).map_or_else(Vec::new, |file_ast| {
+    route_file(file).map_or_else(Vec::new, |file_ast| {
         twins
             .into_iter()
             .filter_map(|stored| {
@@ -904,7 +906,7 @@ pub fn collect_metadata_from_files<'a>(
             // #[derive(Schema)] already extracts serde(default = "fn") values
             // into SCHEMA_STORAGE.field_defaults (Priority 0 in process_default_functions)
         } else {
-            let parsed = crate::schema_macro::file_cache::get_parsed_file(file);
+            let parsed = route_file(file);
             if !module_cfg.is_empty() {
                 // Never registered by `#[route]` and declared behind
                 // `#[cfg(..)]`: compiled out, or expanded after `vespera!`.

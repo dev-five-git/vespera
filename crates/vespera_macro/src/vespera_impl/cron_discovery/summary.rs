@@ -145,7 +145,7 @@ pub(super) fn file_summary(file: &Path) -> Option<std::rc::Rc<FileSummary>> {
             (content.contains("mod") || collect_jobs)
                 .then(|| {
                     super::super::profile::bump(super::super::profile::Counter::CronParse);
-                    super::summary_parse::parse_summary(content)
+                    crate::collector::job_file(content)
                 })
                 .flatten()
                 .map(|ast| {

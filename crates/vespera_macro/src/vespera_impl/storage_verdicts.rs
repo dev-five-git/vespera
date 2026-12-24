@@ -1,21 +1,23 @@
 //! The test-only verdicts and the route folder's `mod` table of the route-cache
 //! key, kept on disk between rustc runs.
 //!
-//! The storage part of the cache key (`cache::storage_hash`) folds in every
-//! test-only verdict the document depends on
-//! (`collector::test_scope::verdict_hash`), the hash of the route folder's
-//! `mod` table (`collector::module_table_hash`), how the type names several
-//! documented types share resolve (`openapi_generator::shared_ident_key`) and
-//! the alias-expanded signatures of the handlers `#[route]` has not stored yet
-//! (`route_impl::unstored_signatures`). They
-//! read most files of the crate: a fresh rustc process parsed every schema file and every declaring
-//! file again on each expansion, cache hits included.
+//! The storage part of the cache key (`cache::storage_hash`) folds in what the
+//! document reads off the position of each stored type and every test-only
+//! verdict it depends on (`collector::test_scope::verdict_hash`), the hash of
+//! the route folder's `mod` table (`collector::module_table_hash`), how the type
+//! names several documented types share resolve
+//! (`openapi_generator::shared_ident_key`) and the alias-expanded signatures of
+//! the handlers `#[route]` has not stored yet
+//! (`route_impl::unstored_signatures`). They read most files of the crate, so an
+//! expansion that changed none of them takes the hash off its record. One that
+//! did computes it again, from a walk over each file's text
+//! (`collector::item_scan`): the usual edit leaves its value as it was.
 //!
 //! Their combined hash is persisted to `<cache file>.verdicts` with what it was
 //! computed from:
 //!
-//! - the key: the identities and route files it classifies, the route folder
-//!   and the files scanned in it,
+//! - the key: the stored types' identities and the route files it classifies,
+//!   the route folder and the files scanned in it,
 //!   the manifest and working directories, the cfg feature set and the macro
 //!   build ([`record_key`]);
 //! - every file it read, with that file's fingerprint and content hash (a
@@ -46,10 +48,10 @@ use crate::metadata::StructMetadata;
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::file_cache::{self, FileFingerprint, Parts, PlainDep, profile};
 
-use super::stable_hash::{StableHasher, feed_str};
+use super::stable_hash::{StableHasher, feed_opt_str, feed_str, feed_strs};
 
 /// On-disk layout version of the record.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// What the record keeps of a file that existed: its fingerprint parts when
 /// its metadata could be trusted (`None`: unknown, the hash decides) and its
@@ -266,8 +268,8 @@ fn feed_path(hasher: &mut StableHasher, path: &Path) {
 }
 
 /// Everything the hash depends on besides the files it reads: what it
-/// classifies (the documented schemas' identities, the stored route files), the
-/// route folder, the directories paths are resolved against, the cfg feature
+/// classifies (the stored types' identities, the stored route files), the route
+/// folder, the directories paths are resolved against, the cfg feature
 /// set and the macro build.
 fn record_key(
     schema_storage: &std::collections::HashMap<String, StructMetadata>,
@@ -299,23 +301,21 @@ fn record_key(
             }
         }
     }
-    let mut identities: Vec<&str> = schema_storage
-        .values()
-        .filter(|schema| schema.include_in_openapi)
-        .filter_map(|schema| schema.source_identity.as_deref())
-        .collect();
+    // Which type each identity belongs to is part of the hash too.
+    let mut types: Vec<&String> = schema_storage.keys().collect();
+    types.sort_unstable();
+    hasher.write_u64(types.len() as u64);
+    for name in types {
+        feed_str(&mut hasher, name);
+        feed_opt_str(&mut hasher, schema_storage[name].source_identity.as_deref());
+    }
     let mut files: Vec<&str> = route_storage
         .iter()
         .filter_map(|route| route.file_path.as_deref())
         .collect();
-    for list in [&mut identities, &mut files] {
-        list.sort_unstable();
-        list.dedup();
-        hasher.write_u64(list.len() as u64);
-        for item in list.iter() {
-            feed_str(&mut hasher, item);
-        }
-    }
+    files.sort_unstable();
+    files.dedup();
+    feed_strs(&mut hasher, files.iter().copied());
     // The types sharing a Rust name and the definitions naming one (none in
     // the usual crate): which of them a bare use means is part of the hash.
     let structs: Vec<&StructMetadata> = schema_storage.values().collect();

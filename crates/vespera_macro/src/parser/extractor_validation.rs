@@ -84,16 +84,14 @@ pub fn validate_schema_backed_extractors_with_cache(
     metadata: &CollectedMetadata,
     file_cache: &HashMap<String, syn::File>,
 ) -> syn::Result<()> {
-    // Only names, `use` trees and signatures are read: handler bodies are
-    // skipped (`get_shallow_parsed_file`), and the collector's ASTs are
-    // looked up in place instead of deep-cloned into one map.
+    // Only names, `use` trees and signatures are read: handler bodies and
+    // type fields are left out (`collector::route_file`), and the collector's
+    // ASTs are looked up in place instead of deep-cloned into one map.
     let mut missing: HashMap<String, syn::File> = HashMap::new();
     for route in metadata.routes.iter().chain(&metadata.documented_twins) {
         if !file_cache.contains_key(&route.file_path)
             && !missing.contains_key(&route.file_path)
-            && let Some(ast) = crate::schema_macro::file_cache::get_shallow_parsed_file(
-                std::path::Path::new(&route.file_path),
-            )
+            && let Some(ast) = crate::collector::route_file(std::path::Path::new(&route.file_path))
         {
             missing.insert(route.file_path.clone(), ast);
         }
