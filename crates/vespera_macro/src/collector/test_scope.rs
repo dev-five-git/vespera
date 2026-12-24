@@ -613,11 +613,11 @@ fn end_of(span: proc_macro2::Span) -> Position {
 /// `file`'s [`GatedItems`] (empty for an unreadable file), kept while the
 /// file is unchanged (`file_cache::derived`): `vespera!` asks for every
 /// schema file on every invocation, route-cache hits included.
-fn gated_items(file: &Path) -> std::rc::Rc<GatedItems> {
+fn gated_items(file: &Path) -> std::sync::Arc<GatedItems> {
     // `contains("test")`, not a `cfg` filter: a `#[test]` fn gates its body
     // without any `cfg`. A file without the word gates nothing (no parse).
     if !file_cache::get_file_content(file).is_some_and(|content| content.contains("test")) {
-        return std::rc::Rc::default();
+        return std::sync::Arc::default();
     }
     file_cache::facet::<GatedItems>(file).unwrap_or_default()
 }
@@ -788,7 +788,7 @@ impl TestScope {
     fn schema_test_only(
         &mut self,
         identity: &str,
-        items: &mut HashMap<String, std::rc::Rc<GatedItems>>,
+        items: &mut HashMap<String, std::sync::Arc<GatedItems>>,
     ) -> bool {
         let Some((file, ident, position)) = parse_identity(identity) else {
             return false;

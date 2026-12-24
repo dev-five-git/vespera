@@ -87,6 +87,19 @@ fn underived_file_item_fills_an_empty_storage() {
     assert!(chosen.definition.contains("id"));
 }
 
+/// An adapter named by a keyword is the struct `r#type` of the call-site file.
+#[test]
+fn an_adapter_with_a_raw_name_is_found_in_the_call_site_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("routes.rs");
+    let text = "#[derive(Schema)] pub struct r#type { pub id: i32 }";
+    std::fs::write(&file, text).unwrap();
+    let _site = crate::schema_macro::crate_layout::test_call_site::expand_at(file, 1);
+    let ident = syn::Ident::new_raw("type", proc_macro2::Span::call_site());
+    let (name, _, dto) = explicit_adapter_struct("author", &ident, &HashMap::new()).unwrap();
+    assert_eq!((name.as_str(), dto.fields.len()), ("r#type", 1));
+}
+
 /// A name the call-site file does not define falls back to the storage.
 #[test]
 fn explicit_adapter_falls_back_to_storage_when_the_file_lacks_it() {

@@ -787,9 +787,6 @@ fn run_parallel<T: Sync, R: Send>(
     let stored_defaults = super::snapshot_stored_defaults();
     // The caller's current-epoch file reads (contents, fingerprints, listings).
     let files = crate::schema_macro::file_cache::share::snapshot();
-    // The line index of each file, derived once for the whole fan-out (the
-    // workers share it; the table is dropped with this call).
-    let lines = std::sync::Arc::new(crate::schema_macro::file_cache::SharedLines::default());
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk in jobs.chunks(chunk_size) {
@@ -797,7 +794,6 @@ fn run_parallel<T: Sync, R: Send>(
             let test_env = std::sync::Arc::clone(&test_env);
             let stored_defaults = std::sync::Arc::clone(&stored_defaults);
             let files = std::sync::Arc::clone(&files);
-            let lines = std::sync::Arc::clone(&lines);
             let call_site = call_site.clone();
             let call_site_file = call_site_file.clone();
             handles.push(scope.spawn(move || {
@@ -807,7 +803,6 @@ fn run_parallel<T: Sync, R: Send>(
                 crate::schema_macro::install_call_site_module(call_site);
                 crate::schema_macro::crate_layout::install_call_site(call_site_file);
                 crate::schema_macro::file_cache::share::install(&files);
-                crate::schema_macro::file_cache::install_shared(Some(lines));
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let results: syn::Result<Vec<R>> =
                         chunk.iter().filter_map(|job| f(job).transpose()).collect();

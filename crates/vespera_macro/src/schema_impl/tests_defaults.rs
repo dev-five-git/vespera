@@ -211,6 +211,7 @@ fn default_fn_of_a_struct_in_a_fn_body_is_resolved_from_its_module(
 #[case::missing_module("crate::models::nope::default_role", None)]
 #[case::reexported("crate::models::reexported_role", Some("inner"))]
 #[case::reexport_missing("crate::models::absent_role", None)]
+#[case::glob_reexported("crate::models::glob_role", Some("glob"))]
 fn crate_path_default_fn_is_resolved_through_the_module_tree(
     #[case] fn_path: &str,
     #[case] expected: Option<&str>,
@@ -223,7 +224,9 @@ fn crate_path_default_fn_is_resolved_through_the_module_tree(
         models.join("mod.rs"),
         "pub mod user;
 mod inner;
-pub use inner::role as reexported_role;",
+mod shared { pub fn glob_role() -> String { \"glob\".to_string() } }
+pub use inner::role as reexported_role;
+pub use shared::*;",
     )
     .unwrap();
     std::fs::write(

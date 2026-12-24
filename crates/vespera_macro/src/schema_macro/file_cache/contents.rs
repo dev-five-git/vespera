@@ -16,13 +16,18 @@
 //! Paths that cannot be read as content (a directory, a non-UTF-8 file, a
 //! missing file) are negative-cached per epoch, keyed by the fingerprint they
 //! were refused under (`missing_file_content_epoch`).
+//!
+//! A relative path (the call-site file as the compiler spells it) shares the
+//! text of its absolute name: one read and one allocation per file, so what is
+//! derived from the text under one name serves the other too.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::tracked;
-use super::{FILE_CACHE, FileCache, FileFingerprint, get_fingerprint_cached, profile};
+use super::{FILE_CACHE, FileCache, FileFingerprint, absolute_name, profile};
+use super::{get_fingerprint_cached, lookup_fingerprint};
 
 /// One cached content version: the text, the fingerprint it was read under and
 /// the racy-window state of that read (see the module docs).
@@ -48,7 +53,22 @@ pub(super) struct ContentEntry {
 /// computation ([`tracked::attach_content`]) so the computation is checked
 /// against that text, not the fingerprint alone.
 pub(super) fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Option<Arc<String>> {
-    let current_fp = get_fingerprint_cached(cache, path);
+    let fingerprint = get_fingerprint_cached(cache, path);
+    let (content, racy_input) = content_under(cache, path, fingerprint)?;
+    if racy_input {
+        tracked::attach_content(path, &content);
+    }
+    Some(content)
+}
+
+/// The text of `path`, whose fingerprint is `current_fp` in this epoch, and
+/// whether that fingerprint says too little about it (see the module docs).
+/// Records nothing.
+fn content_under(
+    cache: &mut FileCache,
+    path: &Path,
+    current_fp: Option<FileFingerprint>,
+) -> Option<(Arc<String>, bool)> {
     let epoch = cache.epoch;
     let stable = cache.sources_stable;
     let hit = current_fp.and_then(|fp| {
@@ -57,12 +77,9 @@ pub(super) fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Opti
             entry.fingerprint == fp && (!entry.racy || stable || entry.confirmed == epoch);
         trusted.then(|| (Arc::clone(&entry.content), entry.racy && !stable))
     });
-    if let Some((content, racy_input)) = hit {
+    if hit.is_some() {
         cache.content_cache_hits += 1;
-        if racy_input {
-            tracked::attach_content(path, &content);
-        }
-        return Some(content);
+        return hit;
     }
 
     if let Some(&(at, recorded)) = cache.missing_file_content_epoch.get(path)
@@ -70,6 +87,15 @@ pub(super) fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Opti
         && (at == epoch || stable)
     {
         return None;
+    }
+
+    if let Some(absolute) = absolute_name(cache, path) {
+        let fingerprint = lookup_fingerprint(cache, &absolute);
+        let content = content_under(cache, &absolute, fingerprint)?;
+        if let Some(entry) = cache.file_contents.get(&absolute).cloned() {
+            cache.file_contents.insert(path.to_path_buf(), entry);
+        }
+        return Some(content);
     }
 
     #[cfg(test)]
@@ -84,7 +110,7 @@ pub(super) fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Opti
     cache.file_disk_reads += 1;
 
     let Some(fp) = current_fp else {
-        return Some(Arc::new(text));
+        return Some((Arc::new(text), false));
     };
     cache.missing_file_content_epoch.remove(path);
     // A text unchanged since a racy read keeps its allocation: derived values
@@ -107,10 +133,7 @@ pub(super) fn get_file_content_inner(cache: &mut FileCache, path: &Path) -> Opti
             confirmed: epoch,
         },
     );
-    if racy && !stable {
-        tracked::attach_content(path, &content);
-    }
-    Some(content)
+    Some((content, racy && !stable))
 }
 
 /// A text together with the read it came from: the fingerprint it was cached

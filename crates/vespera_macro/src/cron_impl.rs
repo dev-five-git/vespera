@@ -26,7 +26,6 @@
 //! ```
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use proc_macro2::LineColumn;
@@ -260,7 +259,7 @@ pub fn cron_inline_module_of(file: Option<&str>, fn_name: &str, at: LineColumn) 
 /// `file`'s [`FnIndex`] (one of its `file_cache::facet`s; `syn::parse_file`
 /// drops a BOM before it counts columns); `None` when it cannot be read or
 /// parsed.
-fn fn_index(file: &std::path::Path) -> Option<Rc<FnIndex>> {
+fn fn_index(file: &std::path::Path) -> Option<std::sync::Arc<FnIndex>> {
     crate::schema_macro::file_cache::facet::<FnIndex>(file)
 }
 

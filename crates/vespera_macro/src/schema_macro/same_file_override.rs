@@ -74,7 +74,8 @@ fn choose_same_file<'a>(
 
 /// The definition of `struct_name` in the macro call-site file.
 fn same_file_definition(struct_name: &str) -> Option<String> {
-    let file_path = proc_macro2::Span::call_site().local_file();
+    let site = crate::schema_macro::crate_layout::expansion_site();
+    let file_path = site.map(|site| site.file().to_path_buf());
     #[cfg(test)]
     let file_path = file_path.or_else(|| {
         Some(

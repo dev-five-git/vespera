@@ -108,12 +108,82 @@ fn current_dir_is_read_once_per_epoch() {
     let first = current_dir();
     let reads = profile::get(Counter::CurrentDir);
     let second = current_dir();
-    assert!(std::rc::Rc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&first, &second));
     assert_eq!(&*first, std::env::current_dir().unwrap().as_path());
     bump_epoch();
-    assert!(!std::rc::Rc::ptr_eq(&first, &current_dir()));
+    let next = current_dir();
+    assert!(!Arc::ptr_eq(&first, &next));
     // Other test threads read too: the count only ever grows.
     assert!(profile::get(Counter::CurrentDir) > reads);
+
+    // The compiler stays where it is: one read for the process.
+    let _args = crate::env_access::test_env::set_var(
+        crate::env_access::COMPILER_ARGS_KEY,
+        "rustc\n--crate-name\napp",
+    );
+    for _ in 0..3 {
+        bump_epoch();
+        assert!(Arc::ptr_eq(&next, &current_dir()));
+    }
+}
+
+/// The call-site file as the compiler spells it (relative to its current
+/// directory) and as the module tree does (absolute) is one file: one stat,
+/// one read, one text and one value derived from it, whichever name is asked
+/// for first, in every epoch of a host whose files may change too.
+#[test]
+fn a_relative_and_an_absolute_path_are_one_file() {
+    struct Len(usize);
+    let relative = Path::new("src/lib.rs");
+    let absolute = std::env::current_dir().unwrap().join(relative);
+    for (args, epochs) in [("cargo", 2), ("rustc\n--crate-name\napp", 1)] {
+        for (first, second) in [(relative, absolute.as_path()), (&absolute, relative)] {
+            // A thread of its own: the caches start empty.
+            std::thread::scope(|scope| {
+                let run = || {
+                    let key = crate::env_access::COMPILER_ARGS_KEY;
+                    let _args = crate::env_access::test_env::set_var(key, args);
+                    for _ in 0..2 {
+                        bump_epoch();
+                        let one = get_file_content(first).unwrap();
+                        assert!(Arc::ptr_eq(&one, &get_file_content(second).unwrap()));
+                        let compute = |text: &str| Len(text.len());
+                        let value = derived(first, compute).unwrap();
+                        assert!(std::rc::Rc::ptr_eq(
+                            &value,
+                            &derived(second, compute).unwrap()
+                        ));
+                        assert_eq!(value.0, one.len());
+                        assert_eq!(get_file_fingerprint(first), get_file_fingerprint(second));
+                    }
+                    assert_eq!(metadata_call_count(), epochs, "{args}");
+                    assert_eq!((read_attempt_count(), derived_computes()), (1, 1));
+                    let line = FILE_CACHE.with(|cache| retained_line(&cache.borrow()));
+                    let bytes = std::fs::metadata(&absolute).unwrap().len();
+                    assert!(
+                        line.starts_with(&format!("  retained: {bytes} content")),
+                        "{line}"
+                    );
+                };
+                scope.spawn(run).join().unwrap();
+            });
+        }
+    }
+}
+
+/// What an enclosing computation read is the file it asked for, by the name it
+/// asked with, whichever name was read first.
+#[test]
+fn a_file_is_an_input_under_the_name_it_was_asked_for() {
+    let relative = Path::new("src/lib.rs");
+    let absolute = std::env::current_dir().unwrap().join(relative);
+    bump_epoch();
+    for path in [relative, &absolute, relative] {
+        let (_, deps) = tracked(|| get_file_content(path).unwrap());
+        let inputs = deps.plain().unwrap();
+        let fingerprint = get_file_fingerprint(path);
+        assert!(inputs == [PlainDep::File(path.to_path_buf(), fingerprint)]);
+    }
 }
 
 /// `VESPERA_PROFILE=epoch` prints the report at every epoch bump (any other
@@ -127,7 +197,6 @@ fn epoch_profile_prints_at_every_bump() {
     let report = profile_summary_report().expect("VESPERA_PROFILE is set");
     assert!(report.contains("\n  retained: "), "{report}");
     assert!(report.contains("\n  retained derived: "), "{report}");
-    assert!(report.contains("\n  retained struct indexes: "), "{report}");
     assert!(
         report.contains("\n[vespera-profile] Process-wide counters"),
         "{report}"
@@ -207,17 +276,18 @@ fn test_missing_file_content_is_negative_cached_within_epoch() {
         1,
         "missing file should be stat'd once in one epoch"
     );
-    // The negative cache itself: one read attempt, not one per lookup (the
-    // stat count above is 1 through the mtime cache alone).
-    assert_eq!(
-        read_attempt_count() - reads,
-        1,
-        "missing file should be read once in one epoch"
-    );
+    // The stat said that there is nothing to read.
+    assert_eq!(read_attempt_count(), reads);
+
+    // Created: seen by the next epoch.
+    std::fs::write(&missing_path, "pub struct Missing;").unwrap();
+    bump_epoch();
+    assert!(get_struct_definition(&missing_path, "Missing").is_some());
+    assert_eq!(read_attempt_count() - reads, 1);
 }
 
-/// Under rustc a missing file stays missing: it is not read again in later
-/// epochs (elsewhere every epoch re-reads it once, see above).
+/// Under rustc a missing file stays missing: it is not asked about again in
+/// later epochs (elsewhere every epoch stats it once, see above).
 #[test]
 fn stable_sources_keep_a_missing_file_missing() {
     let _args = crate::env_access::test_env::set_var(
@@ -227,11 +297,14 @@ fn stable_sources_keep_a_missing_file_missing() {
     let temp_dir = TempDir::new().unwrap();
     let missing_path = temp_dir.path().join("missing.rs");
     bump_epoch();
-    let reads = read_attempt_count();
+    let (stats, reads) = (metadata_call_count(), read_attempt_count());
     assert!(get_file_content(&missing_path).is_none());
     bump_epoch();
     assert!(get_file_content(&missing_path).is_none());
-    assert_eq!(read_attempt_count() - reads, 1);
+    assert_eq!(
+        (metadata_call_count() - stats, read_attempt_count()),
+        (1, reads)
+    );
 }
 
 /// Verify cross-entry invalidation semantics.
@@ -410,7 +483,7 @@ fn manifest_dir_revalidates_across_epochs() {
 }
 
 #[test]
-fn raw_cache_helpers_reuse_directory_struct_and_content_entries() {
+fn raw_cache_helpers_reuse_directory_and_content_entries() {
     let temp_dir = TempDir::new().unwrap();
     let src_dir = temp_dir.path().join("src");
     std::fs::create_dir_all(&src_dir).unwrap();
@@ -427,15 +500,10 @@ fn raw_cache_helpers_reuse_directory_struct_and_content_entries() {
         let second_files = ensure_file_list(&mut cache, &src_dir);
         assert!(Arc::ptr_eq(&first_files, &second_files));
 
-        assert_eq!(
-            ensure_struct_definitions(&mut cache, &file),
-            Some(StructDefs::Cached)
-        );
         let first_content = get_file_content_inner(&mut cache, &file).expect("content exists");
         let second_content =
             get_file_content_inner(&mut cache, &file).expect("cached content exists");
         assert!(Arc::ptr_eq(&first_content, &second_content));
-        assert_eq!(cache.struct_definitions[&file].1.len(), 1);
         assert_eq!(
             cache.file_contents[&file].content.as_str(),
             "pub struct Model { pub id: i32 }"
@@ -443,10 +511,10 @@ fn raw_cache_helpers_reuse_directory_struct_and_content_entries() {
     });
 }
 
-/// A file without a fingerprint (metadata unavailable) still answers from
-/// its freshly parsed definitions, and a stale cache entry is evicted.
+/// A file without a fingerprint (metadata unavailable) still answers, from the
+/// text it has now.
 #[test]
-fn struct_definitions_without_fingerprint_are_returned_uncached() {
+fn a_struct_of_a_file_without_a_fingerprint_is_found() {
     let temp_dir = TempDir::new().unwrap();
     let file = temp_dir.path().join("model.rs");
     std::fs::write(&file, "pub struct Model { pub id: i32 }").unwrap();
@@ -455,29 +523,13 @@ fn struct_definitions_without_fingerprint_are_returned_uncached() {
         let mut cache = cell.borrow_mut();
         cache.epoch = cache.epoch.wrapping_add(1);
         let epoch = cache.epoch;
-        // A stale entry from an earlier read, then "no fingerprint" this epoch.
-        cache.struct_definitions.insert(
-            file.clone(),
-            (
-                FileFingerprint::stale_for_test(1),
-                HashMap::from([("Stale".to_string(), "struct Stale;".to_string())]),
-            ),
-        );
-        cache.mtime_epoch_cache.insert(file.clone(), (epoch, None));
-        let Some(StructDefs::Uncached(defs)) = ensure_struct_definitions(&mut cache, &file) else {
-            panic!("expected uncached definitions");
-        };
-        assert!(defs["Model"].contains("pub id"));
-        assert!(!cache.struct_definitions.contains_key(&file));
-        assert_eq!(
-            ensure_struct_definitions(&mut cache, &temp_dir.path().join("missing.rs")),
-            None
-        );
         cache.mtime_epoch_cache.insert(file.clone(), (epoch, None));
     });
-    // The public lookup reads the uncached definitions too.
     assert!(get_struct_definition(&file, "Model").is_some_and(|def| def.contains("pub id")));
     assert_eq!(get_struct_definition(&file, "Other"), None);
+    std::fs::write(&file, "pub struct Other { pub name: String }").unwrap();
+    assert!(get_struct_definition(&file, "Other").is_some_and(|def| def.contains("pub name")));
+    assert_eq!(get_struct_definition(&file, "Model"), None);
 }
 
 /// Inside the compiler (`--crate-name` on the command line, not
@@ -513,8 +565,11 @@ fn test_stable_sources_skip_revalidation(#[case] args: &str, #[case] stats: usiz
     bump_epoch();
 }
 
+/// A lookup of a struct by its file parses that struct: the file's one
+/// line-accurate parse says where it is, and it is read once.
 #[test]
-fn readable_file_populates_content_and_all_struct_definition_caches() {
+fn a_struct_is_read_out_of_its_file_once() {
+    let counts = crate::schema_macro::module_scope::definition_counts;
     let temp = tempfile::TempDir::new().unwrap();
     let path = temp.path().join("models.rs");
     std::fs::write(
@@ -523,17 +578,24 @@ fn readable_file_populates_content_and_all_struct_definition_caches() {
     )
     .unwrap();
     bump_epoch();
+    let (before, parses) = (counts(), ast_parse_count());
 
-    let alpha = get_struct_definition(std::hint::black_box(&path), "Alpha")
-        .expect("Alpha must be extracted from the readable file");
-    let beta = get_struct_definition(&path, "Beta")
-        .expect("Beta must be extracted by the same full-file parse");
+    let alpha = get_struct_definition(&path, "Alpha").unwrap();
+    let beta = get_struct_definition(&path, "Beta").unwrap();
+    assert_eq!(get_struct_definition(&path, "Gamma"), None);
 
-    assert!(alpha.contains("id : i32"));
-    assert!(beta.contains("name : String"));
-    FILE_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        assert_eq!(cache.struct_definitions[&path].1.len(), 2);
-        assert!(cache.file_contents[&path].content.contains("struct Alpha"));
-    });
+    assert!(alpha.contains("id : i32") && !alpha.contains("Beta"));
+    assert!(beta.contains("name : String") && !beta.contains("Alpha"));
+    let read = counts();
+    assert_eq!((read.read - before.read, read.hits - before.hits), (2, 0));
+    assert_eq!(read.bytes - before.bytes, alpha.len() + beta.len());
+    for _ in 0..2 {
+        bump_epoch();
+        assert_eq!(get_struct_definition(&path, "Alpha").as_ref(), Some(&alpha));
+    }
+    assert_eq!(
+        (counts().read - before.read, counts().hits - before.hits),
+        (2, 2)
+    );
+    assert_eq!(ast_parse_count(), parses, "the file is not parsed for it");
 }

@@ -1,16 +1,20 @@
-//! The module a file is loaded as, read from the module tree: the reverse
-//! of [`super::module_items`], which honours `#[path = ".."]` and inline
-//! `mod`s, so the two directions agree on where a `#[path]`-loaded file
-//! sits (its place on disk named another module, or the crate root for a
-//! file outside the module directory).
+//! The module tree, read off the files' cached indexes in both directions:
+//! where a module lives ([`locate`]) and which module a file is loaded as
+//! ([`declared_module_of`]). Both honour `#[path = ".."]` and inline `mod`s
+//! through one step ([`descend`]), so they agree on where a
+//! `#[path]`-loaded file sits (its place on disk named another module, or the
+//! crate root for a file outside the module directory).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use super::{file_cache, ident_name};
-use crate::schema_macro::crate_layout::{CrateLayout, path_key};
+use super::module_items::ModuleNames;
+use super::struct_index::Structs;
+use super::{file_cache, file_lines, ident_name};
+use crate::schema_macro::crate_layout::{CrateLayout, crate_layout, path_key};
 
 /// The module `file` is declared as in `layout`'s module tree when the
 /// module its place on disk names (`disk`, `["crate", ..]`) does not load
@@ -19,96 +23,175 @@ use crate::schema_macro::crate_layout::{CrateLayout, path_key};
 /// `None` keeps `disk`: the tree loads the file there, or no module of the
 /// tree loads it (no crate root on disk, a file the crate does not use).
 ///
-/// Memoised across macro invocations while every file the walk opened (or
-/// probed and found missing) is unchanged (`file_cache::Tracked`, re-checked
-/// once per invocation): every `schema_type!`, `schema!` and `vespera!` asks
-/// for its call-site file's module, and the walk parses the crate root and
-/// each module file down to it.
+/// Walked once per process while every file the walk opened (or probed and
+/// found missing) is unchanged (`file_cache::Shared`, re-checked on the
+/// reading thread): it reads the crate root and each module file down to
+/// `file`. A thread asks once per file (`CrateLayout::module_path_of` keeps
+/// the answer).
 pub fn declared_module_of(
     layout: &CrateLayout,
     file: &Path,
     disk: &[String],
 ) -> Option<Vec<String>> {
-    type Key = (CrateLayout, String, Vec<String>);
-    type Memo = file_cache::TrackedMemo<Key, Option<Vec<String>>>;
-    thread_local! {
-        static MEMO: RefCell<Memo> = RefCell::new(file_cache::TrackedMemo::new());
-    }
-    // Another thread may have walked it already (`file_cache::Shared`); the
-    // walk skips `#[cfg]`-disabled modules, so the feature set is keyed too.
-    type SharedKey = (Key, Option<Vec<String>>);
-    static SHARED: file_cache::Shared<SharedKey, Option<Vec<String>>> = file_cache::Shared::new();
+    // The walk skips `#[cfg]`-disabled modules, so the feature set is keyed too.
+    type Key = (CrateLayout, String, Vec<String>, Option<Vec<String>>);
+    static SHARED: file_cache::Shared<Key, Option<Vec<String>>> = file_cache::Shared::new();
     // A missing file is declared nowhere (the fingerprint lookup is the
     // epoch-cached `fs::metadata`, recorded as an input of an enclosing
     // tracked computation). A directory has a fingerprint too, but no module
     // file of the tree is a directory, so the walk finds nothing for it.
     file_cache::get_file_fingerprint(file)?;
-    let key: Key = (layout.clone(), path_key(file), disk.to_vec());
-    let hit = MEMO.with(|memo| memo.borrow_mut().get(&key));
-    if let Some(hit) = hit {
-        return hit;
-    }
-    let shared_key = (key.clone(), crate::schema_macro::cfg_eval::feature_set());
-    let entry = file_cache::Tracked::compute(|| {
-        SHARED.get_or_compute(shared_key, || find(layout, &key.1, disk))
-    });
-    let found = entry.peek().clone();
-    MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
-    found
+    let target = path_key(file);
+    let features = crate::schema_macro::cfg_eval::feature_set();
+    let key: Key = (layout.clone(), target.clone(), disk.to_vec(), features);
+    SHARED.get_or_compute(key, || find(layout, &target, disk))
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many times [`find`] walked the tree (memo misses).
     static FINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`locate`] did.
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// One `mod` item of a module, as [`super::descend`] reads it: its name
+/// How many modules this thread has looked for in the module tree.
+#[cfg(test)]
+pub fn module_walks() -> usize {
+    WALKS.with(std::cell::Cell::get)
+}
+
+/// The inputs the place of `module_path` (`crate::..`) was read from, when this
+/// thread keeps it.
+#[cfg(test)]
+pub fn module_inputs(module_path: &[String]) -> Option<Vec<String>> {
+    let layout = crate_layout();
+    PLACES.with(|places| {
+        let places = places.borrow();
+        places.inputs_of(layout.as_ref(), &module_path.to_vec())
+    })
+}
+
+/// What a file's cached index (`FileLines::top`, one fallback parse per content
+/// version) holds of one of its modules, the file's own or an inline `mod`'s:
+/// everything a lookup in the module reads. The walks below read only these, so
+/// neither they nor the scope of the module they find parse a file.
+pub(super) struct ModuleIndex {
+    /// Its `mod` items.
+    pub(super) mods: Vec<ModEntry>,
+    /// The names its items define and import.
+    pub(super) names: ModuleNames,
+    /// Its struct definitions.
+    pub(super) structs: Structs,
+}
+
+/// One `mod` item of a module, as [`descend`] reads it: its name
 /// (unraw), whether the compiler drops it by `#[cfg]`, its `#[path]` (a
 /// literal, or a statically true `cfg_attr` arm), whether a `cfg_attr` path
-/// is undecided, an inline block's own `mod`s, and whether one of its
+/// is undecided, an inline block's own index, and whether one of its
 /// attributes may be an attribute macro (`attribute_macros.rs`).
 pub(super) struct ModEntry {
     pub(super) name: String,
     pub(super) compiled_out: bool,
     pub(super) path: Option<String>,
     pub(super) undecided: bool,
-    pub(super) inline: Option<Arc<[Self]>>,
+    pub(super) inline: Option<Arc<ModuleIndex>>,
     pub(super) macro_attr: bool,
 }
 
-/// The `mod` items of `items`, kept in a file's cached index
-/// (`FileLines::decls`, one fallback parse per content version): the walk
-/// below reads only these, so it no longer parses the crate root and every
-/// module file down to each file it places.
-pub(super) fn mod_entries(items: &[syn::Item]) -> Arc<[ModEntry]> {
-    items
-        .iter()
-        .filter_map(|item| match item {
+impl ModuleIndex {
+    /// The index of the module of `items`, whose text starts `base` bytes into
+    /// its file's (see [`Structs::of`]).
+    pub(super) fn of(items: &[syn::Item], base: usize) -> Self {
+        let mods = items.iter().filter_map(|item| match item {
             syn::Item::Mod(module) => Some(ModEntry {
                 name: ident_name(&module.ident),
                 compiled_out: crate::schema_macro::cfg_eval::compiled_out(&module.attrs),
                 path: super::path_attr(&module.attrs),
                 undecided: super::path_undecided(&module.attrs),
-                inline: module.content.as_ref().map(|(_, items)| mod_entries(items)),
+                inline: module
+                    .content
+                    .as_ref()
+                    .map(|(_, items)| Arc::new(Self::of(items, base))),
                 macro_attr: !module
                     .attrs
                     .iter()
                     .all(|attr| super::inert_on_module(&attr.meta)),
             }),
             _ => None,
-        })
-        .collect()
+        });
+        Self {
+            mods: mods.collect(),
+            names: ModuleNames::of(items),
+            structs: Structs::of(items, base),
+        }
+    }
 }
 
-/// The `mod` items of the module at `segments` below the crate root, found
-/// as [`super::module_items`] finds a module's items (its own file first,
-/// then the tree from the root) but read off the files' indexes: no file is
-/// parsed for it that a lookup of the module has not indexed already.
-pub(super) fn module_mods(layout: &CrateLayout, segments: &[String]) -> Option<Arc<[ModEntry]>> {
-    let descend_all = |cursor: ModCursor, segments: &[String]| {
+/// Whether the file at `root` (a library's crate root) declares a top-level
+/// `mod <name>;` that the build compiles and loads from `<name>.rs` beside it:
+/// a `src/main.rs` declared that way is a module, not a crate root. An inline
+/// `mod <name> { .. }` or a `#[path]` naming another file loads no
+/// `<name>.rs` (R90-SMA1-L1). Every `layout_for` of a library crate asks: the
+/// answer is read off the file's cached index, an input of an enclosing tracked
+/// computation like every other read (a parse of its own cost one per thread).
+pub fn declares_sibling_file(root: &Path, name: &str) -> bool {
+    let sibling = format!("{name}.rs");
+    let loads = |path: &String| path.trim_start_matches("./") == sibling;
+    file_lines(root).is_some_and(|lines| {
+        lines.top.mods.iter().any(|module| {
+            let own_file = module.inline.is_none() && module.path.as_ref().is_none_or(loads);
+            module.name == name && own_file && !module.compiled_out
+        })
+    })
+}
+
+/// Module path (`crate::..`) -> where the module is, per crate layout.
+type Places = file_cache::PerLayout<Vec<String>, Option<Rc<Cursor>>>;
+
+thread_local! {
+    static PLACES: RefCell<Places> = const { RefCell::new(Places::new()) };
+}
+
+/// The module at `module_path` (`crate::a::b` or `a::b`); `None` when it is not
+/// found.
+///
+/// Kept across macro invocations while every file the walk to it opened, or
+/// probed and found missing, is unchanged (`file_cache::Tracked`, re-checked
+/// once per invocation). A module's scope, its structs and its items all start
+/// here, so one entry has the inputs of each.
+pub(super) fn located(module_path: &[String]) -> Option<Rc<Cursor>> {
+    // One module is one entry, however its path is written: a lookup of a
+    // qualified source asks for `a::b`, one of an import for `crate::a::b`.
+    let module_path = &*super::from_crate_root(module_path)?;
+    let layout = crate_layout()?;
+    let kept = PLACES.with(|places| places.borrow_mut().get(Some(&layout), module_path));
+    kept.unwrap_or_else(|| {
+        let place = file_cache::Tracked::compute(|| {
+            let module = locate(&layout, &module_path[1..])?;
+            Some(Rc::new(module))
+        });
+        let module = place.peek().clone();
+        PLACES.with(|places| {
+            let mut places = places.borrow_mut();
+            places.insert(Some(&layout), module_path.to_vec(), place);
+        });
+        module
+    })
+}
+
+/// The module at `segments` below the crate root.
+///
+/// Fast path: the longest prefix that is a module file of its own, then
+/// inline / nested modules below it. Works for trees without a crate root and
+/// costs no root walk for the common `src/a/b.rs` layout. A prefix a parent
+/// declares with `#[path]` / inline is no file of its own.
+fn locate(layout: &CrateLayout, segments: &[String]) -> Option<Cursor> {
+    #[cfg(test)]
+    WALKS.with(|walks| walks.set(walks.get() + 1));
+    let descend_all = |cursor: Cursor, segments: &[String]| {
         let mut segments = segments.iter();
-        segments.try_fold(cursor, |cursor, segment| descend_index(cursor, segment))
+        segments.try_fold(cursor, |cursor, segment| descend(cursor, segment))
     };
     let src = &layout.module_dir;
     for split in (1..=segments.len()).rev() {
@@ -116,39 +199,44 @@ pub(super) fn module_mods(layout: &CrateLayout, segments: &[String]) -> Option<A
             continue;
         }
         let joined = segments[..split].join("/");
-        let file = open_index(&src.join(format!("{joined}.rs")), false)
-            .or_else(|| open_index(&src.join(&joined).join("mod.rs"), true));
+        let file = open(&src.join(format!("{joined}.rs")), false)
+            .or_else(|| open(&src.join(&joined).join("mod.rs"), true));
         if let Some(cursor) = file {
             if let Some(found) = descend_all(cursor, &segments[split..]) {
-                return Some(found.mods);
+                return Some(found);
             }
             break;
         }
     }
     let mut roots = layout.roots.iter();
-    roots
-        .find_map(|root| descend_all(open_index(root, true)?, segments))
-        .map(|cursor| cursor.mods)
+    roots.find_map(|root| descend_all(open(root, true)?, segments))
 }
 
-/// [`super::Cursor`] over a file's [`ModEntry`] index.
+/// One module: its index plus the location state needed to descend further.
 #[derive(Clone)]
-struct ModCursor {
-    mods: Arc<[ModEntry]>,
+pub(super) struct Cursor {
+    pub(super) index: Arc<ModuleIndex>,
+    /// The file the module's items are in.
+    pub(super) file: PathBuf,
+    /// Directory of that file.
     file_dir: PathBuf,
+    /// `lib.rs` / `main.rs` / `mod.rs` / `#[path]`-loaded file.
     mod_rs: bool,
+    /// File stem of a non-mod-rs file (`b` for `a/b.rs`).
     stem: String,
-    inline: Vec<String>,
-    file: PathBuf,
+    /// The directory of each inline `mod x { .. }` walked inside that file.
+    pub(super) inline: Vec<String>,
 }
 
-/// [`super::open_file`] over the file's [`ModEntry`] index (`None`: the file
-/// cannot be read or does not parse).
-fn open_index(path: &Path, force_mod_rs: bool) -> Option<ModCursor> {
-    let mods = Arc::clone(&super::file_lines(path)?.decls);
+/// The module of the file at `path` (`None`: it cannot be read or does not
+/// parse). A `lib.rs` / `main.rs` below the crate root is an ordinary module
+/// file (rustc reads its children from `<dir>/main/`); the roots are opened
+/// with `force_mod_rs`.
+fn open(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
+    let index = Arc::clone(&file_lines(path)?.top);
     let stem = path.file_stem()?.to_string_lossy().into_owned();
-    Some(ModCursor {
-        mods,
+    Some(Cursor {
+        index,
         file_dir: path.parent()?.to_path_buf(),
         mod_rs: force_mod_rs || stem == "mod",
         stem,
@@ -157,21 +245,22 @@ fn open_index(path: &Path, force_mod_rs: bool) -> Option<ModCursor> {
     })
 }
 
-/// [`super::descend`] over a [`ModEntry`] index: the same rules, read off the
-/// index instead of the parsed items.
-fn descend_index(cursor: ModCursor, segment: &str) -> Option<ModCursor> {
+/// Step from `cursor` into its child module `segment` (a cfg twin the
+/// compiler drops is skipped: `#[cfg(feature = "pg")] #[path = ..] mod m;`).
+fn descend(cursor: Cursor, segment: &str) -> Option<Cursor> {
     let module = cursor
+        .index
         .mods
         .iter()
         .find(|module| module.name == segment && !module.compiled_out)?;
     if module.path.is_none() && module.undecided {
         return None;
     }
-    if let Some(items) = &module.inline {
+    if let Some(index) = &module.inline {
         let mut inline = cursor.inline.clone();
         inline.push(module.path.clone().unwrap_or_else(|| segment.to_string()));
-        return Some(ModCursor {
-            mods: Arc::clone(items),
+        return Some(Cursor {
+            index: Arc::clone(index),
             inline,
             ..cursor
         });
@@ -188,28 +277,23 @@ fn descend_index(cursor: ModCursor, segment: &str) -> Option<ModCursor> {
         } else {
             base.join(custom)
         };
-        return open_index(&file, true);
+        return open(&file, true);
     }
-    open_index(&base.join(format!("{segment}.rs")), false)
-        .or_else(|| open_index(&base.join(segment).join("mod.rs"), true))
+    open(&base.join(format!("{segment}.rs")), false)
+        .or_else(|| open(&base.join(segment).join("mod.rs"), true))
 }
 
 /// [`declared_module_of`] for the file whose path key is `target`.
 fn find(layout: &CrateLayout, target: &str, disk: &[String]) -> Option<Vec<String>> {
     #[cfg(test)]
     FINDS.with(|finds| finds.set(finds.get() + 1));
-    let roots = || {
-        layout
-            .roots
-            .iter()
-            .filter_map(|root| open_index(root, true))
-    };
+    let roots = || layout.roots.iter().filter_map(|root| open(root, true));
     // The common case: the disk path is the declared one (no full walk).
-    let loads = |cursor: ModCursor| {
+    let loads = |cursor: Cursor| {
         disk.get(1..)
             .unwrap_or_default()
             .iter()
-            .try_fold(cursor, |cursor, segment| descend_index(cursor, segment))
+            .try_fold(cursor, |cursor, segment| descend(cursor, segment))
             .is_some_and(|found| found.inline.is_empty() && path_key(&found.file) == target)
     };
     if roots().any(loads) {
@@ -222,14 +306,15 @@ fn find(layout: &CrateLayout, target: &str, disk: &[String]) -> Option<Vec<Strin
 /// The module below `cursor` (the module `module`) whose file is `target`,
 /// every module file opened once (`visited`: a `#[path]` cycle ends).
 fn walk(
-    cursor: &ModCursor,
+    cursor: &Cursor,
     module: &[String],
     target: &str,
     visited: &mut HashSet<String>,
 ) -> Option<Vec<String>> {
-    let children: Vec<String> = cursor.mods.iter().map(|child| child.name.clone()).collect();
+    let children = cursor.index.mods.iter();
+    let children: Vec<String> = children.map(|child| child.name.clone()).collect();
     for name in children {
-        let Some(child) = descend_index(cursor.clone(), &name) else {
+        let Some(child) = descend(cursor.clone(), &name) else {
             continue;
         };
         let mut child_module = module.to_vec();
@@ -301,6 +386,31 @@ mod tests {
         // Dropping the `#[path]` leaves the file to its place on disk.
         write("src/lib.rs", "pub mod generated;");
         assert_eq!(module_of(&file), "crate::generated::models");
+    }
+
+    /// The answer is one of the epoch (an edit is seen by the next one) or,
+    /// under rustc, of the process, and costs no parse once the file's index is
+    /// there, whatever name is asked.
+    #[rstest::rstest]
+    #[case::other_host("target/debug/deps/tests", true)]
+    #[case::compiler("rustc\n--crate-name\napp", false)]
+    fn a_library_root_is_read_once_per_version(#[case] args: &str, #[case] sees_edit: bool) {
+        use super::declares_sibling_file;
+        let _args =
+            crate::env_access::test_env::set_var(crate::env_access::COMPILER_ARGS_KEY, args);
+        let temp = tempfile::TempDir::new().unwrap();
+        let lib = temp.path().join("lib.rs");
+        std::fs::write(&lib, "pub mod main;").unwrap();
+        file_cache::bump_epoch();
+        assert!(declares_sibling_file(&lib, "main"));
+        let computes = file_cache::derived_computes();
+        std::fs::write(&lib, "pub mod other;").unwrap();
+        assert!(declares_sibling_file(&lib, "main"), "same epoch");
+        assert!(!declares_sibling_file(&lib, "other"), "the file as read");
+        assert_eq!(file_cache::derived_computes(), computes, "no parse");
+        file_cache::bump_epoch();
+        assert_eq!(declares_sibling_file(&lib, "main"), !sees_edit);
+        assert!(!declares_sibling_file(&temp.path().join("gone.rs"), "main"));
     }
 
     /// The walk reads the `mod` index with `descend`'s rules: an inline block

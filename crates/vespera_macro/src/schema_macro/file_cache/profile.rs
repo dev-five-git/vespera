@@ -39,7 +39,6 @@ counters! {
     FullParse => "full AST parses (file cache)",
     ShallowParse => "shallow AST parses (file cache)",
     FallbackParse => "fallback parses (with_fallback_parse)",
-    LayoutParse => "crate-root parses (lib_declares_mod)",
     StorageParse => "storage filter parses (macro_storage)",
     StructParse => "struct definition parses",
     DerivedCompute => "derived computes",
@@ -182,19 +181,19 @@ mod tests {
 
     #[test]
     fn counts_accumulate_across_threads_and_are_reported() {
-        let before = get(Counter::LayoutParse);
-        bump(Counter::LayoutParse);
-        std::thread::spawn(|| add(Counter::LayoutParse, 2))
+        let before = get(Counter::StorageParse);
+        bump(Counter::StorageParse);
+        std::thread::spawn(|| add(Counter::StorageParse, 2))
             .join()
             .unwrap();
-        assert!(get(Counter::LayoutParse) >= before + 3);
+        assert!(get(Counter::StorageParse) >= before + 3);
         let lines: Vec<String> = report_lines().collect();
         assert_eq!(lines.len(), COUNT + 2 + Macro::ALL.len());
         assert!(lines[0].starts_with("[vespera-profile] Process-wide"));
         assert!(
             lines
                 .iter()
-                .any(|line| line.starts_with("  crate-root parses (lib_declares_mod): ")),
+                .any(|line| line.starts_with("  storage filter parses (macro_storage): ")),
             "{lines:?}"
         );
     }
