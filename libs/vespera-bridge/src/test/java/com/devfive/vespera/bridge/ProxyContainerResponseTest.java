@@ -94,7 +94,7 @@ class ProxyContainerResponseTest {
         }
     }
 
-    static final class ContainerResponse extends jakarta.servlet.http.HttpServletResponseWrapper {
+    static class ContainerResponse extends jakarta.servlet.http.HttpServletResponseWrapper {
         final ContainerStream stream = new ContainerStream();
 
         ContainerResponse() {
@@ -104,7 +104,7 @@ class ProxyContainerResponseTest {
         boolean failFlushBuffer;
 
         @Override
-        public ServletOutputStream getOutputStream() {
+        public ServletOutputStream getOutputStream() throws IOException {
             return stream;
         }
 
@@ -188,18 +188,25 @@ class ProxyContainerResponseTest {
     }
 
     @Test
-    void aDirectBodyReachesTheContainerStreamAsAByteBuffer() throws IOException {
-        ContainerResponse container = new ContainerResponse();
-        ProxyServletResponse proxy = new ProxyServletResponse(container, null, null);
+    void aStreamedBodyIsWrittenThroughOneProxyStream() throws IOException {
+        ProxyServletResponse proxy = new ProxyServletResponse(new ContainerResponse(), null, null);
         proxy.rawResponse = true;
         ServletOutputStream out = proxy.getOutputStream();
         assertSame(out, proxy.getOutputStream(), "one stream per response");
         assertTrue(out instanceof ProxyOutputStream);
         assertTrue(out.isReady());
         out.setWriteListener(null);
+    }
+
+    /** Written as {@link ProxyOutputStream} would write it, without one: same failures, same refusals. */
+    @Test
+    void aDirectBodyReachesTheContainerStreamAsAByteBuffer() throws IOException {
+        ContainerResponse container = new ContainerResponse();
+        ProxyServletResponse proxy = new ProxyServletResponse(container, null, null);
+        proxy.rawResponse = true;
 
         ByteBuffer body = ByteBuffer.allocateDirect(5).put("hello".getBytes(StandardCharsets.UTF_8)).flip();
-        DirectBodyCopy.writeDirectBody(body, out, BridgeThreadState.current());
+        proxy.writeDirectBody(body, BridgeThreadState.current());
         assertEquals("hello", container.stream.bytes.toString(StandardCharsets.UTF_8));
         boolean servlet61 = ServletByteBufferWrite.available();
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
@@ -207,13 +214,39 @@ class ProxyContainerResponseTest {
         assertEquals(servlet61 ? 0 : DirectBodyCopy.DIRECT_BODY_SCRATCH,
                 DirectBodyCopy.directBodyScratchCapacityForTest());
 
-        // A failing buffer write is translated like any other write.
+        // A failing write is translated like any other, for a heap response as well.
         container.stream.fail = true;
-        ByteBuffer again = ByteBuffer.allocateDirect(2).put((byte) 'o').put((byte) 'k').flip();
-        AsyncRequestNotUsableException failure = assertThrows(AsyncRequestNotUsableException.class,
-                () -> DirectBodyCopy.writeDirectBody(again, out, BridgeThreadState.current()));
-        assertEquals("ServletOutputStream failed to write: Broken pipe", failure.getMessage());
-        assertThrows(AsyncRequestNotUsableException.class, () -> ServletByteBufferWrite.tryWrite(out, again));
+        ByteBuffer direct = ByteBuffer.allocateDirect(2).put((byte) 'o').put((byte) 'k').flip();
+        for (ByteBuffer again : new ByteBuffer[] {direct, ByteBuffer.wrap(new byte[2])}) {
+            ProxyServletResponse fresh = new ProxyServletResponse(container, null, null);
+            fresh.rawResponse = true;
+            AsyncRequestNotUsableException failure = assertThrows(AsyncRequestNotUsableException.class,
+                    () -> fresh.writeDirectBody(again, BridgeThreadState.current()));
+            assertEquals("ServletOutputStream failed to write: Broken pipe", failure.getMessage());
+            assertEquals("Broken pipe", failure.getCause().getMessage());
+            for (Io use : new Io[] {r -> fresh.writeDirectBody(again, null), r -> r.getOutputStream(),
+                r -> r.flushBuffer()}) {
+                assertEquals(AsyncRequestNotUsableException.class.getName()
+                        + ": Response not usable after response errors. / cause=null", outcome(fresh, use));
+            }
+        }
+        // Behind Spring's own wrapper that wrapper translates it.
+        ProxyServletResponse wrapped = new ProxyServletResponse(container, null, null);
+        IOException raw = assertThrows(IOException.class,
+                () -> wrapped.writeDirectBody(ByteBuffer.allocateDirect(2), null));
+        assertEquals(IOException.class, raw.getClass());
+
+        // A stream that cannot be had (the client is gone already).
+        ProxyServletResponse streamless = new ProxyServletResponse(new ContainerResponse() {
+            @Override
+            public ServletOutputStream getOutputStream() throws IOException {
+                throw new IOException("Broken pipe");
+            }
+        }, null, null);
+        streamless.rawResponse = true;
+        assertEquals(AsyncRequestNotUsableException.class.getName()
+                + ": Failed to get ServletResponseOutput: Broken pipe / cause=java.io.IOException: Broken pipe",
+                outcome(streamless, r -> streamless.writeDirectBody(direct, null)));
     }
 
     /**
@@ -231,15 +264,14 @@ class ProxyContainerResponseTest {
         ProxyServletResponse proxy = new ProxyServletResponse(container, null, null);
         proxy.rawResponse = true;
         proxy.containerMayCompress = true;
-        ServletOutputStream out = proxy.getOutputStream();
         boolean servlet61 = ServletByteBufferWrite.available();
 
         ByteBuffer small = ByteBuffer.allocateDirect(bufferSize);
-        DirectBodyCopy.writeDirectBody(small, out, BridgeThreadState.current());
+        proxy.writeDirectBody(small, BridgeThreadState.current());
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites, "fits the response buffer: handed over");
 
         ByteBuffer large = ByteBuffer.allocateDirect(64 * 1024);
-        DirectBodyCopy.writeDirectBody(large, out, BridgeThreadState.current());
+        proxy.writeDirectBody(large, BridgeThreadState.current());
         assertEquals(servlet61 ? 1 : 0, container.stream.byteBufferWrites,
                 "larger than the response buffer: through the heap scratch, no direct chunk for the gzip filter");
         assertEquals(bufferSize + 64 * 1024, container.stream.bytes.size());
@@ -249,7 +281,7 @@ class ProxyContainerResponseTest {
         // Without compression the large body goes straight to the container.
         proxy.containerMayCompress = false;
         large.clear();
-        DirectBodyCopy.writeDirectBody(large, out, BridgeThreadState.current());
+        proxy.writeDirectBody(large, BridgeThreadState.current());
         assertEquals(servlet61 ? 2 : 0, container.stream.byteBufferWrites);
     }
 

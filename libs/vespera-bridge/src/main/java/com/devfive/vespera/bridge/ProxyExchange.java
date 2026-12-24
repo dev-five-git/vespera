@@ -19,9 +19,10 @@ import java.util.function.Supplier;
  * a Spring async timeout against the native completion; the first wins) and
  * runs with the request id in the SLF4J MDC, whichever thread calls it.
  *
- * <p>Package-private: an internal collaborator of the proxy controller.
+ * <p>Package-private: an internal collaborator of the proxy controller. The
+ * servlet proxy's exchange is its {@link ProxyHeaderSource}.
  */
-final class ProxyExchange {
+class ProxyExchange {
     private final Logger log;
     private final List<DispatchObserver> observers;
     private final AppTags appTags;

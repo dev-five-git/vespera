@@ -297,8 +297,8 @@ public class VesperaProxyController {
                 new ProxyServletResponse(servletResponse, requestIdHeader, requestId, cors);
         response.rawResponse = containerResponse;
         response.containerMayCompress = containerMayCompress;
-        final ProxyExchange exchange =
-                new ProxyExchange(log, observers, appTags, request.getMethod(), requestId);
+        final ProxyHeaderSource exchange = new ProxyHeaderSource(
+                log, observers, appTags, request, appSelectionHeader, requestIdHeaderLower, requestId);
         response.exchange = exchange;
         // Restored (not removed) afterwards: a filter that put its own id
         // logs with it after chain.doFilter.
@@ -403,7 +403,7 @@ public class VesperaProxyController {
     /**
      * Whether the servlet container may compress responses: a DIRECT body
      * larger than the response buffer is then not handed to it as a direct
-     * {@code ByteBuffer} (see {@link ProxyOutputStream#tryWriteBuffer}). Set
+     * {@code ByteBuffer} (see {@link ProxyServletResponse#writeDirectBody}). Set
      * once by the autoconfiguration, before the first request.
      */
     void containerMayCompress(boolean mayCompress) {
@@ -442,7 +442,7 @@ public class VesperaProxyController {
 
     /** The routing + dispatch body of {@link #proxy}; {@code null} once the response is written. */
     private Object dispatch(HttpServletRequest request, ProxyServletResponse response,
-            ProxyExchange exchange) throws IOException {
+            ProxyHeaderSource exchange) throws IOException {
         // Exactly the built-in class: a subclass may override
         // resolveMode(HttpServletRequest), which the package-private fast
         // path below would bypass. The built-in resolver gets the shape
@@ -469,7 +469,7 @@ public class VesperaProxyController {
         final DispatchMode mode = smartResolver != null
                 ? smartResolver.resolveMode(request, shape, virtualThread)
                 : modeResolver.resolveMode(request);
-        final String method = shape.method;
+        final String method = exchange.method;
         final String query = Objects.toString(request.getQueryString(), "");
         // Adaptive DIRECT-overflow avoidance: a route that overflowed the
         // pooled direct buffer before is streamed up front instead of paying
@@ -659,9 +659,8 @@ public class VesperaProxyController {
      * client address and the {@link PrincipalResolver}'s trusted principal.
      */
     private VesperaBridge.HeaderSource forwardedHeaders(
-            HttpServletRequest request, String contentLength, ProxyExchange exchange) {
-        return new ProxyHeaderSource(request, appSelectionHeader, contentLength,
-                requestIdHeaderLower, exchange.requestId, principalResolver.resolvePrincipal(request));
+            HttpServletRequest request, String contentLength, ProxyHeaderSource exchange) {
+        return exchange.forward(contentLength, principalResolver.resolvePrincipal(request));
     }
 
     /**

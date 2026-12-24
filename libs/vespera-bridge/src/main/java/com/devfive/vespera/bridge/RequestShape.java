@@ -6,24 +6,26 @@ import jakarta.servlet.http.HttpServletRequest;
  * Per-request servlet metadata snapshot for the proxy hot path.
  *
  * <p>Servlet facades may compute/decode method, content length, protocol, and
- * headers lazily. The Spring proxy and smart resolver need the same values, so
- * capture them once and stash the immutable shape as a request attribute.
+ * headers lazily. The Spring proxy and smart resolver need the same facts, so
+ * capture them once; only a custom resolver finds the immutable shape as a
+ * request attribute.
  */
 final class RequestShape {
 
     private static final String ATTRIBUTE = RequestShape.class.getName();
 
-    final String method;
+    /** {@link HttpMethods#isSafe} of the request method. */
+    final boolean safe;
     final long contentLength;
     final boolean transferEncodingPresent;
     final boolean definitelyBodyless;
 
     private RequestShape(
-            String method,
+            boolean safe,
             long contentLength,
             boolean transferEncodingPresent,
             boolean definitelyBodyless) {
-        this.method = method;
+        this.safe = safe;
         this.contentLength = contentLength;
         this.transferEncodingPresent = transferEncodingPresent;
         this.definitelyBodyless = definitelyBodyless;
@@ -60,11 +62,11 @@ final class RequestShape {
     }
 
     private static RequestShape compute(HttpServletRequest request) {
-        String method = request.getMethod();
+        boolean safe = HttpMethods.isSafe(request.getMethod());
         long contentLength = request.getContentLengthLong();
         boolean transferEncodingPresent = request.getHeader("Transfer-Encoding") != null;
-        return new RequestShape(method, contentLength, transferEncodingPresent,
-                definitelyBodyless(request, method, contentLength, transferEncodingPresent));
+        return new RequestShape(safe, contentLength, transferEncodingPresent,
+                definitelyBodyless(request, safe, contentLength, transferEncodingPresent));
     }
 
     static boolean definitelyBodyless(HttpServletRequest request) {
@@ -73,7 +75,7 @@ final class RequestShape {
 
     private static boolean definitelyBodyless(
             HttpServletRequest request,
-            String method,
+            boolean safe,
             long contentLength,
             boolean transferEncodingPresent) {
         if (transferEncodingPresent) {
@@ -85,7 +87,7 @@ final class RequestShape {
         if (contentLength > 0) {
             return false;
         }
-        if (!HttpMethods.isSafe(method)) {
+        if (!safe) {
             return false;
         }
         String protocol = request.getProtocol();

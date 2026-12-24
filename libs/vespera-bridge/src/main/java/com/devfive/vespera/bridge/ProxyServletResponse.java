@@ -8,7 +8,7 @@ import org.springframework.web.context.request.async.AsyncRequestNotUsableExcept
 import org.springframework.web.context.request.async.DeferredResult;
 
 import java.io.IOException;
-
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -74,7 +74,7 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
     /**
      * The container may compress responses ({@link #rawResponse} only): a
      * direct body larger than the response buffer takes the scratch copy
-     * (see {@link ProxyOutputStream#tryWriteBuffer}).
+     * (see {@link #writeDirectBody}).
      */
     boolean containerMayCompress;
     private ProxyOutputStream stream;
@@ -136,16 +136,54 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         if (!rawResponse) {
             return super.getOutputStream();
         }
-        requireUsable();
         ProxyOutputStream out = stream;
         if (out == null) {
-            try {
-                out = stream = new ProxyOutputStream(super.getOutputStream(), this);
-            } catch (IOException failure) {
-                throw unusable(failure, "Failed to get ServletResponseOutput");
-            }
+            out = stream = new ProxyOutputStream(containerStream(), this);
+        } else {
+            requireUsable();
         }
         return out;
+    }
+
+    /** The container's own stream ({@link #rawResponse} only). */
+    private ServletOutputStream containerStream() throws IOException {
+        requireUsable();
+        try {
+            return super.getOutputStream();
+        } catch (IOException failure) {
+            throw unusable(failure, "Failed to get ServletResponseOutput");
+        }
+    }
+
+    /**
+     * Write a DIRECT response body: straight to the container's stream, which
+     * takes the direct buffer itself on Servlet 6.1
+     * ({@link ServletByteBufferWrite}; Spring's lifecycle stream would not
+     * forward it), with the failures {@link ProxyOutputStream} reports.
+     *
+     * <p>A body larger than the response buffer is copied through the scratch
+     * when the container may compress. Tomcat copies a body that fits its
+     * (empty) response buffer into that heap buffer, but passes a larger one
+     * to its output filters as direct slices of the caller's buffer, and its
+     * {@code GzipOutputFilter} allocates a {@code byte[]} per slice that has no
+     * backing array: about the whole body in garbage per response. The
+     * scratch copy hands the filters heap arrays and allocates nothing.
+     */
+    void writeDirectBody(ByteBuffer body, BridgeThreadState state) throws IOException {
+        if (!rawResponse) {
+            DirectBodyCopy.writeDirectBody(body, super.getOutputStream(), state);
+            return;
+        }
+        ServletOutputStream container = containerStream();
+        try {
+            if (containerMayCompress && !body.hasArray() && body.remaining() > getBufferSize()) {
+                DirectBodyCopy.writeThroughScratch(body, container, state);
+            } else {
+                DirectBodyCopy.writeDirectBody(body, container, state);
+            }
+        } catch (IOException failure) {
+            throw unusable(failure, "ServletOutputStream failed to write");
+        }
     }
 
     @Override

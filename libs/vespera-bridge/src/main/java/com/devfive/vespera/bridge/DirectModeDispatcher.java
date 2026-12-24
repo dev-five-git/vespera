@@ -294,7 +294,11 @@ final class DirectModeDispatcher {
             // state is null on a virtual thread, which never gets one: a heap
             // response is written from its array, anything else through a
             // scratch of its own.
-            DirectBodyCopy.writeDirectBody(wireResp, response.getOutputStream(), state);
+            if (response instanceof ProxyServletResponse proxied) {
+                proxied.writeDirectBody(wireResp, state);
+            } else {
+                DirectBodyCopy.writeDirectBody(wireResp, response.getOutputStream(), state);
+            }
         }
     }
 

@@ -184,7 +184,6 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
         // Content-Length is absent (the common shape of GET) — without this,
         // every length-less GET would miss the fast path.
         boolean bodyless = shape.definitelyBodyless;
-        String method = shape.method;
 
         if (acceptsStreaming(acceptValue(request.getHeaders("Accept")))) {
             // SSE / NDJSON: response-stream it so events reach the client as
@@ -195,7 +194,7 @@ public class SmartDispatchModeResolver implements DispatchModeResolver {
                     : DispatchMode.BIDIRECTIONAL_STREAMING;
         }
 
-        if (HttpMethods.isSafe(method)) {
+        if (shape.safe) {
             // Safe (GET/HEAD/OPTIONS): DIRECT up to the (larger) DIRECT gate,
             // else stream.  A DIRECT response overflow is fetched or streamed
             // from the native stash (the handler runs once).
