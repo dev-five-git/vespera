@@ -6,8 +6,9 @@ import jakarta.servlet.http.HttpServletRequest;
  * The request headers + connection facts {@link VesperaProxyController}
  * forwards to Rust: the {@link HeaderPolicy} filter, minus the app-selection
  * header, with {@code content-length} replaced when the buffered body was
- * rebuilt, the request-id header replaced by the resolved id, and the
- * client's {@code remote_addr} / {@code scheme}, plus the trusted principal.
+ * rebuilt, the request-id header replaced by the resolved id, a {@code host}
+ * for an HTTP/2 request ({@link #authority}), and the client's
+ * {@code remote_addr} / {@code scheme}, plus the trusted principal.
  *
  * <p>It is also the {@link VesperaBridge.HeaderSink} the {@link HeaderPolicy}
  * filter emits into (it filters and forwards to the encoder's sink), so a
@@ -66,12 +67,31 @@ final class ProxyHeaderSource
             } else {
                 HeaderPolicy.forEachRequestHeader(request, this);
             }
+            String protocol = request.getProtocol();
+            if (protocol != null && protocol.length() > 5 && protocol.charAt(5) > '1'
+                    && request.getHeader("host") == null) {
+                String authority = authority();
+                if (authority != null) {
+                    put("host", authority);
+                }
+            }
         } finally {
             downstream = previous;
         }
         if (requestIdHeader != null) {
             sink.put(requestIdHeader, requestId);
         }
+    }
+
+    /**
+     * The {@code Host} value of an {@code HTTP/2} (or later) request, which names its target in
+     * {@code :authority} instead: Tomcat shows that as server name and port only. RFC 9113 8.3.1
+     * asks whoever passes the request on to write the header; axum's {@code Host} extractor needs it.
+     */
+    private String authority() {
+        String host = remoteHost(request.getServerName());
+        int port = request.getServerPort();
+        return host == null || port <= 0 || port == ("https".equals(scheme()) ? 443 : 80) ? host : host + ":" + port;
     }
 
     /** The {@link HeaderPolicy} filter's output: drop the selector / request id, swap the length. */
