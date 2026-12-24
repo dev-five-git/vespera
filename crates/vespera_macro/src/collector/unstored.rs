@@ -9,14 +9,21 @@ use std::sync::Arc;
 use syn::Item;
 
 use super::file_facts::{self, RouteFn};
+use super::gates::Served;
 use super::module_scope::undecided_cfgs;
 use super::module_tree::ModuleTable;
+use super::route_file_key;
 use super::test_scope::TestScope;
-use super::{only_outside_test, route_file_key};
 use crate::file_utils::file_to_segments;
 use crate::metadata::{CollectedMetadata, TestOnlyRoute};
 use crate::route_impl::{StoredRouteInfo, stored_signature_in};
 use crate::schema_macro::file_cache;
+
+/// Whether `file` of a route folder can be a module of the crate: a scan lists
+/// the notes and the queries beside them as well.
+fn is_module(file: &Path) -> bool {
+    file.extension().is_some_and(|extension| extension == "rs")
+}
 
 /// The stored production handlers by the key of their file, however the compiler
 /// spells it.
@@ -65,7 +72,7 @@ pub fn unstored_handlers(
     let mut handlers = Vec::new();
     // One parse of each `src/` file the alias resolutions of their returns read.
     crate::parser::with_parse_memo(|| {
-        for file in files {
+        for file in files.iter().filter(|file| is_module(file)) {
             let is_stored = stored.handlers_of(file);
             let facts = file_facts::of(file);
             if facts.is_none_or(|facts| facts.route_fns.iter().all(&is_stored)) {
@@ -117,15 +124,15 @@ pub fn documented_off_file<'a>(
         let chain = modules.cfg_predicates(&file_to_segments(relative, folder_path));
         let documented = |handler: &RouteFn| {
             let gates = [&chain, &facts.inner_cfgs, &handler.own_cfg].map(Vec::as_slice);
-            let gates = undecided_cfgs(gates.concat());
-            gates.is_empty() || only_outside_test(&gates)
+            Served::behind(&undecided_cfgs(gates.concat())).is_documented()
         };
         unstored.any(documented)
             && !scope
                 .get_or_insert_with(TestScope::current)
                 .file_test_only(file)
     };
-    files.iter().copied().filter(off_file).collect()
+    let scanned = files.iter().copied().filter(|file| is_module(file));
+    scanned.filter(off_file).collect()
 }
 
 /// Leaves out of the document what `metadata` took off `file` since it held
@@ -230,10 +237,13 @@ mod tests {
             ..StoredRouteInfo::default()
         });
         let stored: Vec<StoredRouteInfo> = stored.into_iter().collect();
+        let notes = routes.join("notes.txt");
+        fs::write(&notes, LIST).unwrap();
         let gone = routes.join("gone.rs");
-        let scan = [routes.join("mod.rs"), file.clone(), gone];
+        let scan = [routes.join("mod.rs"), file.clone(), gone, notes.clone()];
         let scan: Vec<&Path> = scan.iter().map(std::path::PathBuf::as_path).collect();
         let expected: Vec<&Path> = off_file.then_some(file.as_path()).into_iter().collect();
         assert_eq!(documented_off_file(&routes, &scan, &stored), expected);
+        assert_eq!(unstored_handlers(&[&notes], &[]).len(), 0);
     }
 }

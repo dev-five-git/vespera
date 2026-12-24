@@ -80,7 +80,7 @@ fn has_invisible_group(tokens: proc_macro2::TokenStream) -> bool {
 fn file_signatures(file: &Path) -> Option<Rc<FileSignatures>> {
     file_cache::derived(file, |content| {
         let mut stored = HashMap::new();
-        if let Some(ast) = file_cache::parse_content_shallow(content) {
+        if let Some(ast) = crate::collector::parse_route_file(content) {
             // One parse of each `src/` file the handlers' resolutions read.
             crate::parser::with_parse_memo(|| collect(&ast.items, file, &ast, &mut stored));
         }
@@ -132,33 +132,21 @@ fn is_route(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// The alias-expanded signatures of the `#[route]` fns of the route `files`
-/// the caller does not `skip` (the ones `#[route]` has stored a handler of, and
-/// the ones this build documents nothing from), sorted: what
-/// `#[route]` will store for them. A `vespera!` expanded before its route
-/// modules (`mod routes;` written below it) documents those handlers from
+/// The alias-expanded signatures of the `#[route]` fns of the route `file`,
+/// sorted: what `#[route]` will store for them. A `vespera!` expanded before its
+/// route modules (`mod routes;` written below it) documents those handlers from
 /// their files and expands their return-type aliases itself, through
 /// definitions outside the route folder; the route-cache key covers those
 /// definitions through this, as it covers the stored signatures. Asked inside
 /// a tracked computation, the files the expansions read are its inputs.
-pub fn unstored_signatures(files: &[&Path], skip: impl Fn(&Path) -> bool) -> Vec<(String, String)> {
-    let mut signatures: Vec<(String, String)> = files
-        .iter()
-        // The scan lists every file of the folder: only a `.rs` one is a module.
-        .filter(|file| file.extension().is_some_and(|extension| extension == "rs"))
-        .filter(|file| !skip(file))
-        .filter_map(|file| file_signatures(file))
-        .flat_map(|signatures| {
-            let stored = &signatures.stored;
-            let pairs: Vec<(String, String)> = stored
-                .iter()
-                .map(|(written, expanded)| (written.clone(), expanded.clone()))
-                .collect();
-            pairs
-        })
-        .collect();
-    signatures.sort_unstable();
-    signatures
+pub fn unstored_signatures(file: &Path) -> Vec<(String, String)> {
+    let mut expanded = Vec::new();
+    if let Some(signatures) = file_signatures(file) {
+        let pair = |(written, stored): (&String, &String)| (written.clone(), stored.clone());
+        expanded.extend(signatures.stored.iter().map(pair));
+    }
+    expanded.sort_unstable();
+    expanded
 }
 
 #[cfg(test)]
@@ -285,43 +273,29 @@ mod tests {
         assert_eq!(stored_signature_string(&one, Some(&file)), expected);
     }
 
-    /// The files `#[route]` has stored no handler of give their expanded
-    /// signatures, sorted; a stored file and an unreadable one give none.
+    /// A file gives the expanded signatures of its handlers, sorted; an unreadable
+    /// one gives none.
     #[test]
-    fn unstored_files_give_their_expanded_signatures() {
+    fn a_file_gives_its_expanded_signatures() {
         let dir = tempfile::tempdir().unwrap();
-        let (users, posts) = (dir.path().join("users.rs"), dir.path().join("posts.rs"));
+        let users = dir.path().join("users.rs");
         std::fs::write(&users, SOURCE).unwrap();
-        std::fs::write(&posts, SOURCE.replace("AppError", "PostError")).unwrap();
-        let gone = dir.path().join("gone.rs");
-        let notes = dir.path().join("notes.txt");
-        std::fs::write(&notes, SOURCE).unwrap();
         let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
         file_cache::bump_epoch();
-        let files = [
-            users.as_path(),
-            posts.as_path(),
-            gone.as_path(),
-            notes.as_path(),
-        ];
-        let all = unstored_signatures(&files, |_| false);
+        let all = unstored_signatures(&users);
         let expanded: Vec<&str> = all.iter().map(|(_, expanded)| expanded.as_str()).collect();
         assert_eq!(
             expanded,
             [
                 "async fn one () -> Result < Json < User > , AppError >",
-                "async fn one () -> Result < Json < User > , PostError >",
                 "async fn three () -> Result < Json < Item > , V2Error >",
-                "async fn three () -> Result < Json < Item > , V2Error >",
-                "async fn two () -> Json < Page >",
                 "async fn two () -> Json < Page >",
             ]
         );
         assert_eq!(all[0].0, "async fn one () -> ApiResult < User >");
-        let only_posts = unstored_signatures(&files, |file| file == users);
-        assert_eq!(only_posts.len(), 3);
-        assert!(only_posts[0].1.ends_with("PostError >"));
+        assert_eq!(unstored_signatures(&dir.path().join("gone.rs")), []);
     }
+
     #[test]
     fn an_invisible_group_is_found_at_any_depth() {
         let plain: syn::Signature = syn::parse_quote!(fn f() -> Json<User>);

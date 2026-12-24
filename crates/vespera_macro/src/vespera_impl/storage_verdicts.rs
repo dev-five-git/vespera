@@ -213,7 +213,7 @@ fn compute(
     // Only a file with such a handler is asked: the alias lookup makes every
     // source file an input of the record (see the module docs).
     for file in crate::collector::documented_off_file(folder_path, route_files, route_storage) {
-        let signatures = crate::route_impl::unstored_signatures(&[file], |_| false);
+        let signatures = crate::route_impl::unstored_signatures(file);
         (file, signatures).hash(&mut hasher);
     }
     hasher.finish()
