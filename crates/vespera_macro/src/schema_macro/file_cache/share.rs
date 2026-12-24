@@ -16,10 +16,11 @@
 //! read itself for the rest of the epoch. A worker never bumps the epoch, so
 //! nothing installed is ever revalidated against a later state.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{ContentEntry, DirEntry, FILE_CACHE, FileFingerprint};
+use crate::schema_macro::crate_layout::{CrateLayout, crate_layout, install_layout};
 
 /// The caller's current-epoch file data, for [`install`] (see the module
 /// docs).
@@ -28,17 +29,22 @@ pub struct Snapshot {
     sources_stable: bool,
     read_floor: std::time::SystemTime,
     manifest_dir: Option<String>,
+    current_dir: Arc<Path>,
     fingerprints: Vec<(PathBuf, Option<FileFingerprint>)>,
     contents: Vec<(PathBuf, ContentEntry)>,
     missing: Vec<(PathBuf, Option<FileFingerprint>)>,
     lists: Vec<(PathBuf, u64, Arc<[PathBuf]>)>,
     /// The canonical forms asked this epoch (`derived::canonical_snapshot`).
     canonical: Vec<(PathBuf, Option<PathBuf>)>,
+    /// The layout the caller's call site resolves `crate::` paths in.
+    layout: Option<CrateLayout>,
 }
 
 /// Snapshot this thread's file data validated in the current epoch.
 pub fn snapshot() -> Arc<Snapshot> {
     let canonical = super::derived::canonical_snapshot();
+    let layout = crate_layout();
+    let current_dir = super::current_dir();
     FILE_CACHE.with(|cache| {
         let cache = cache.borrow();
         let (epoch, stable) = (cache.epoch, cache.sources_stable);
@@ -82,11 +88,13 @@ pub fn snapshot() -> Arc<Snapshot> {
             sources_stable: stable,
             read_floor: cache.read_floor,
             manifest_dir,
+            current_dir,
             fingerprints,
             contents,
             missing,
             lists,
             canonical,
+            layout,
         })
     })
 }
@@ -104,6 +112,7 @@ pub fn install(snapshot: &Snapshot) {
             cache.manifest_dir = Some(dir.clone());
             cache.manifest_dir_epoch = epoch;
         }
+        cache.current_dir = Some((epoch, Arc::clone(&snapshot.current_dir)));
         for (path, fingerprint) in &snapshot.fingerprints {
             cache
                 .mtime_epoch_cache
@@ -131,6 +140,8 @@ pub fn install(snapshot: &Snapshot) {
             );
         }
     });
+    // Of the epoch installed above, for the call site the worker was given.
+    install_layout(snapshot.epoch, snapshot.layout.clone());
 }
 
 #[cfg(test)]

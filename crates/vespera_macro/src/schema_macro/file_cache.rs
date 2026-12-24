@@ -117,6 +117,8 @@ mod facets;
 /// The metadata fingerprint the caches compare.
 mod fingerprint;
 pub use fingerprint::{FileFingerprint, Parts, content_hash, is_file, read_floor};
+/// Tracked values kept beside the crate layout they were read in.
+mod per_layout;
 /// Process-global profiling counters (`VESPERA_PROFILE=1`).
 pub mod profile;
 /// A file parse that skips the bodies of top-level functions.
@@ -129,11 +131,12 @@ mod shared;
 mod sweep;
 /// Results read off several files, reused while none of them changed.
 mod tracked;
-pub use facets::{SharedLines, facet, install_shared, line_index};
+pub use facets::facet;
 pub use lookups::{
     get_circular_analysis, get_fk_column, get_module_path_from_schema_path,
     get_struct_from_schema_path,
 };
+pub use per_layout::PerLayout;
 pub use shared::Shared;
 pub use tracked::{Deps, PlainDep, Tracked, TrackedMemo, plain_still_valid, tracked};
 
@@ -156,11 +159,14 @@ struct DirEntry {
     files: Arc<[PathBuf]>,
 }
 
+/// The crate layout something was looked up in (`None`: no manifest dir).
+type Layout = Option<super::crate_layout::CrateLayout>;
+
 #[derive(Clone)]
 struct PathLookupEntry<T> {
     value: T,
-    /// The crate layout the value was resolved for (`None`: no manifest dir).
-    layout: Option<crate::schema_macro::crate_layout::CrateLayout>,
+    /// The crate layout the value was resolved for.
+    layout: Layout,
     last_epoch_validated: u64,
     /// Every input the value was computed from (the shared crate group, the
     /// files the probe and the resolution read); it is served again while they
@@ -184,12 +190,12 @@ struct FileCache {
     /// copying the entire file body on every lookup.
     file_contents: HashMap<PathBuf, ContentEntry>,
 
-    /// Epoch-scoped negative cache for paths whose content read fails: a
-    /// missing file, a directory, a non-UTF-8 file. Missing `{module}.rs` /
-    /// `{module}/mod.rs` candidates are probed repeatedly during path
-    /// resolution; a path refused in the current epoch under the same
-    /// fingerprint is not read again (the epoch it was refused in, and the
-    /// fingerprint it was refused under).
+    /// Epoch-scoped negative cache for paths without a content: a missing file
+    /// (known by its failed `fs::metadata`, never read), a directory, a
+    /// non-UTF-8 file. Missing `{module}.rs` / `{module}/mod.rs` candidates
+    /// are probed repeatedly during path resolution; a path refused in the
+    /// current epoch under the same fingerprint is not read again (the epoch
+    /// it was refused in, and the fingerprint it was refused under).
     missing_file_content_epoch: HashMap<PathBuf, (u64, Option<FileFingerprint>)>,
 
     // NOTE: We CANNOT cache `syn::File` or `syn::ItemStruct` across proc-macro
@@ -214,8 +220,9 @@ struct FileCache {
     ast_parses: usize,
 
     // --- Phase 4 caches ---
-    /// Circular reference analyses of this epoch: modules → (definition, analysis).
-    circular_analysis: HashMap<String, Vec<(String, CircularAnalysis)>>,
+    /// Circular reference analyses of this epoch (of the process when the
+    /// sources are stable): modules → (crate layout, definition, analysis).
+    circular_analysis: HashMap<String, Vec<(Layout, String, CircularAnalysis)>>,
     /// Cached struct lookups by schema path plus dependency fingerprint.
     /// `None` values are cached (negative cache) to avoid repeated failed lookups.
     /// `Arc` because `StructMetadata.definition` holds the full struct
@@ -235,6 +242,9 @@ struct FileCache {
     /// Epoch [`FileCache::manifest_dir`] was last read in (for the per-epoch
     /// revalidation above).
     manifest_dir_epoch: u64,
+    /// The process's current directory and the epoch it was read in (see
+    /// [`current_dir`]).
+    current_dir: Option<(u64, Arc<Path>)>,
 
     // --- Phase 4 profiling counters ---
     circular_cache_hits: usize,
@@ -279,6 +289,7 @@ thread_local! {
         fk_column_lookup: HashMap::with_capacity(16),
         manifest_dir: None,
         manifest_dir_epoch: 0,
+        current_dir: None,
         circular_cache_hits: 0,
         struct_lookup_cache_hits: 0,
         fk_column_cache_hits: 0,
@@ -311,9 +322,11 @@ pub fn bump_epoch() {
         if !stable {
             cache.read_floor = SystemTime::now();
         }
-        // Readable only within their epoch (a cycle check reads other
+        // Readable only while the sources are (a cycle check reads other
         // models from disk): dropped here, not kept forever.
-        cache.circular_analysis.clear();
+        if !stable {
+            cache.circular_analysis.clear();
+        }
         cache.epoch
     });
     sweep::sweep_if_due(epoch, stable);
@@ -370,24 +383,43 @@ pub fn epoch_and_stability() -> (u64, bool) {
 /// The process's current directory (empty when unreadable), read once per
 /// epoch: a host may change it between macro invocations (rust-analyzer's
 /// proc-macro server sets it per expansion), never during one, so path keys
-/// of one invocation share one `current_dir` call instead of one each.
-pub fn current_dir() -> std::rc::Rc<Path> {
-    thread_local! {
-        static MEMO: RefCell<Option<(u64, std::rc::Rc<Path>)>> = const { RefCell::new(None) };
-    }
-    let epoch = current_epoch();
-    MEMO.with(|memo| {
-        let mut memo = memo.borrow_mut();
-        match memo.as_ref() {
-            Some((at, cwd)) if *at == epoch => std::rc::Rc::clone(cwd),
-            _ => {
-                profile::bump(profile::Counter::CurrentDir);
-                let cwd: std::rc::Rc<Path> = std::env::current_dir().unwrap_or_default().into();
-                *memo = Some((epoch, std::rc::Rc::clone(&cwd)));
-                cwd
-            }
+/// of one invocation share one `current_dir` call instead of one each. The
+/// compiler never changes it: one call per process there.
+pub fn current_dir() -> Arc<Path> {
+    FILE_CACHE.with(|cache| current_dir_inner(&mut cache.borrow_mut()))
+}
+
+/// [`current_dir`] against an already-borrowed [`FileCache`].
+fn current_dir_inner(cache: &mut FileCache) -> Arc<Path> {
+    match &cache.current_dir {
+        Some((at, dir)) if *at == cache.epoch || cache.sources_stable => Arc::clone(dir),
+        _ => {
+            profile::bump(profile::Counter::CurrentDir);
+            let dir: Arc<Path> = std::env::current_dir().unwrap_or_default().into();
+            cache.current_dir = Some((cache.epoch, Arc::clone(&dir)));
+            dir
         }
-    })
+    }
+}
+
+/// `path` from the root of the file system: the name the module tree has for
+/// the call-site file, which the compiler spells relative to its current
+/// directory.
+pub fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    current_dir().join(path)
+}
+
+/// The absolute name of a relative `path` (see [`absolute`]), under which the
+/// file is read once for both names; `None` for a path that is absolute or
+/// cannot be made so (`C:a.rs`, an unreadable current directory).
+fn absolute_name(cache: &mut FileCache, path: &Path) -> Option<PathBuf> {
+    let absolute = path
+        .is_relative()
+        .then(|| current_dir_inner(cache).join(path));
+    absolute.filter(|path| path.is_absolute())
 }
 
 /// Fetch the [`FileFingerprint`] (mtime + byte length) for `path`, using the
@@ -411,12 +443,21 @@ fn lookup_fingerprint(cache: &mut FileCache, path: &Path) -> Option<FileFingerpr
     {
         return fingerprint;
     }
-    #[cfg(test)]
-    METADATA_CALL_COUNT.with(|c| c.set(c.get() + 1));
-    profile::bump(profile::Counter::Stat);
-    let fingerprint = std::fs::metadata(path)
-        .ok()
-        .and_then(|meta| FileFingerprint::of(&meta));
+    let fingerprint = if let Some(absolute) = absolute_name(cache, path) {
+        lookup_fingerprint(cache, &absolute)
+    } else {
+        #[cfg(test)]
+        METADATA_CALL_COUNT.with(|c| c.set(c.get() + 1));
+        profile::bump(profile::Counter::Stat);
+        let metadata = std::fs::metadata(path);
+        if metadata.is_err() {
+            // Nothing there to read either (see `contents`).
+            cache
+                .missing_file_content_epoch
+                .insert(path.to_path_buf(), (current_epoch, None));
+        }
+        metadata.ok().and_then(|meta| FileFingerprint::of(&meta))
+    };
     cache
         .mtime_epoch_cache
         .insert(path.to_path_buf(), (current_epoch, fingerprint));
@@ -798,7 +839,12 @@ fn profile_summary_report() -> Option<String> {
 /// What this thread's caches keep alive: content bytes, entry counts and the
 /// tracked dependencies stored with the path lookups.
 fn retained_line(cache: &FileCache) -> String {
-    let content_bytes: usize = cache.file_contents.values().map(|e| e.content.len()).sum();
+    // A file known by two names (see `absolute_name`) is one text.
+    let texts = cache.file_contents.values();
+    let texts: HashMap<_, _> = texts
+        .map(|entry| (Arc::as_ptr(&entry.content), entry.content.len()))
+        .collect();
+    let content_bytes: usize = texts.values().sum();
     let definition_bytes: usize = cache
         .struct_definitions
         .values()

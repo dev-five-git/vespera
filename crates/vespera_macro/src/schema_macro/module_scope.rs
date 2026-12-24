@@ -38,7 +38,7 @@ mod tokens;
 pub use aliases::{AliasTarget, SegmentArgs};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
-pub use declared::declared_module_of;
+pub use declared::{declared_module_of, declares_sibling_file};
 #[cfg(test)]
 pub use file_lines::item_module_chain;
 pub use file_lines::{
@@ -491,13 +491,11 @@ impl ModuleScope {
                 let ident = ident_name(&name.ident);
                 if ident == "self" {
                     if let Some(last) = prefix.last().cloned() {
-                        let path = normalize_use_path(prefix, module, &self.locals);
+                        let path = normalize_use_path(prefix, module, &self.type_locals);
                         self.add_import(last, path);
                     }
                 } else {
-                    prefix.push(ident.clone());
-                    let path = normalize_use_path(prefix, module, &self.locals);
-                    prefix.pop();
+                    let path = self.item_path(prefix, ident.clone(), module);
                     self.add_import(ident, path);
                 }
             }
@@ -505,20 +503,17 @@ impl ModuleScope {
                 let alias = ident_name(&rename.rename);
                 if alias != "_" {
                     let ident = ident_name(&rename.ident);
-                    if ident == "self" {
-                        let path = normalize_use_path(prefix, module, &self.locals);
-                        self.add_import(alias, path);
+                    let path = if ident == "self" {
+                        normalize_use_path(prefix, module, &self.type_locals)
                     } else {
-                        prefix.push(ident);
-                        let path = normalize_use_path(prefix, module, &self.locals);
-                        prefix.pop();
-                        self.add_import(alias, path);
-                    }
+                        self.item_path(prefix, ident, module)
+                    };
+                    self.add_import(alias, path);
                 }
             }
             syn::UseTree::Glob(_) => {
                 self.globs
-                    .push(normalize_use_path(prefix, module, &self.locals));
+                    .push(normalize_use_path(prefix, module, &self.type_locals));
             }
             syn::UseTree::Group(group) => {
                 for item in &group.items {
@@ -526,6 +521,22 @@ impl ModuleScope {
                 }
             }
         }
+    }
+
+    /// The path of the item `name` a `use prefix::name;` of `module` imports.
+    /// Whatever goes on after its first segment, or globs it, names a module or a
+    /// type there: beside `pub async fn uuid()`, `use uuid::Uuid;` is the
+    /// crate's. Only a lone name is imported from every namespace.
+    fn item_path(&self, prefix: &mut Vec<String>, name: String, module: &[String]) -> Vec<String> {
+        let heads = if prefix.is_empty() {
+            &self.locals
+        } else {
+            &self.type_locals
+        };
+        prefix.push(name);
+        let path = normalize_use_path(prefix, module, heads);
+        prefix.pop();
+        path
     }
 
     /// Whether this module defines `name` in the namespace `ns` (R71-SM3-L1): a
@@ -617,21 +628,30 @@ impl ModuleScope {
     }
 }
 
+/// The module the leading `self` / `super` run of `path` names, written inside
+/// `module`, and what follows the run. `self` is the module itself
+/// (`self::super::x` is `super::x`), each `super` its parent, the crate root
+/// at the least.
+pub fn relative_base<'a>(path: &'a [String], module: &'a [String]) -> (&'a [String], &'a [String]) {
+    let mut run = path.iter();
+    let length = run
+        .position(|s| s != "self" && s != "super")
+        .unwrap_or(path.len());
+    let (run, rest) = path.split_at(length);
+    let supers = run.iter().filter(|s| *s == "super").count();
+    let keep = module.len().saturating_sub(supers).max(1);
+    (&module[..keep.min(module.len())], rest)
+}
+
 /// Re-root a path written inside `module` (absolute `crate::..` segments) so
 /// it resolves from anywhere in the crate. External crate paths stay as
 /// written; a leading `::` is kept as an empty first segment.
 fn normalize_use_path(path: &[String], module: &[String], locals: &HashSet<String>) -> Vec<String> {
     match path.first().map(String::as_str) {
         Some("crate" | "") | None => path.to_vec(),
-        Some("self") => module.iter().chain(&path[1..]).cloned().collect(),
-        Some("super") => {
-            let supers = path.iter().take_while(|s| *s == "super").count();
-            let keep = module.len().saturating_sub(supers).max(1);
-            module[..keep.min(module.len())]
-                .iter()
-                .chain(&path[supers..])
-                .cloned()
-                .collect()
+        Some("self" | "super") => {
+            let (base, rest) = relative_base(path, module);
+            base.iter().chain(rest).cloned().collect()
         }
         Some(first) if locals.contains(first) && !module.is_empty() => {
             module.iter().chain(path).cloned().collect()
@@ -640,13 +660,11 @@ fn normalize_use_path(path: &[String], module: &[String], locals: &HashSet<Strin
     }
 }
 
-/// A scope of this thread: crate layout, module path (`crate::..`).
-type ScopeKey = (Option<super::crate_layout::CrateLayout>, Vec<String>);
-
-type ScopeCache = file_cache::TrackedMemo<ScopeKey, Option<Arc<ModuleScope>>>;
+/// Module path (`crate::..`) -> its scope, per crate layout.
+type ScopeCache = file_cache::PerLayout<Vec<String>, Option<Arc<ModuleScope>>>;
 
 thread_local! {
-    static SCOPES: RefCell<ScopeCache> = RefCell::new(file_cache::TrackedMemo::new());
+    static SCOPES: RefCell<ScopeCache> = const { RefCell::new(file_cache::PerLayout::new()) };
 }
 
 /// A scope shared across threads: crate layout, module path, feature set.
@@ -672,12 +690,14 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
     if module_path.first().is_none_or(|first| first != "crate") {
         return None;
     }
-    let key = (super::crate_layout::crate_layout(), module_path.to_vec());
-    let cached = SCOPES.with(|scopes| scopes.borrow_mut().get(&key));
+    let layout = super::crate_layout::crate_layout();
+    let layout = layout.as_ref();
+    let cached = SCOPES.with(|scopes| scopes.borrow_mut().get(layout, module_path));
     if let Some(scope) = cached {
         return scope;
     }
-    let shared_key = (key.0.clone(), key.1.clone(), super::cfg_eval::feature_set());
+    let features = super::cfg_eval::feature_set();
+    let shared_key = (layout.cloned(), module_path.to_vec(), features);
     let entry = file_cache::Tracked::compute(|| {
         SHARED.get_or_compute(shared_key, || {
             module_items(module_path).map(|items| Arc::new(ModuleScope::build(&items, module_path)))
@@ -685,44 +705,52 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
     });
     let scope = entry.peek().clone();
     SCOPES.with(|scopes| {
-        scopes.borrow_mut().insert(key, entry);
+        let mut scopes = scopes.borrow_mut();
+        scopes.insert(layout, module_path.to_vec(), entry);
     });
     scope
 }
 
-/// The scope of the module at `module_path` (as [`module_items`] reads it)
-/// built from `items`, its items, when this thread keeps none for it:
-/// [`struct_index`] parses a module for its struct definitions, and the
-/// lookup that asked wants the module's scope next. `None` when the thread
-/// has the scope, or the path is one [`module_scope`] does not answer. The
-/// scope comes with the key [`keep_scope`] stores it under (`crate::a::b`
-/// for `a::b` too, as [`module_items`] reads both).
-fn scope_from(module_path: &[String], items: &[syn::Item]) -> Option<(ScopeKey, Arc<ModuleScope>)> {
-    let path = std::iter::once("crate".to_string())
-        .chain(crate_relative(module_path)?.iter().cloned())
-        .collect();
-    let key: ScopeKey = (super::crate_layout::crate_layout(), path);
-    let kept = SCOPES.with(|scopes| scopes.borrow_mut().get(&key).is_some());
-    (!kept).then(|| {
-        let scope = Arc::new(ModuleScope::build(items, &key.1));
-        (key, scope)
-    })
+/// The scope of the module at `module_path` (`crate::a::b`) built from
+/// `items`, its items, when this thread keeps none for it: [`struct_index`]
+/// parses a module for its struct definitions, and the lookup that asked wants
+/// the module's scope next. `None` when the thread has the scope.
+fn scope_from(module_path: &[String], items: &[syn::Item]) -> Option<Arc<ModuleScope>> {
+    let layout = super::crate_layout::crate_layout();
+    let kept = SCOPES.with(|scopes| scopes.borrow_mut().get(layout.as_ref(), module_path));
+    kept.is_none()
+        .then(|| Arc::new(ModuleScope::build(items, module_path)))
 }
 
 /// Keeps a scope of [`scope_from`], computed from the inputs `deps`.
-fn keep_scope(key: ScopeKey, scope: Arc<ModuleScope>, deps: file_cache::Deps) {
+fn keep_scope(module_path: &[String], scope: Arc<ModuleScope>, deps: file_cache::Deps) {
+    let layout = super::crate_layout::crate_layout();
     let entry = file_cache::Tracked::of(Some(scope), deps);
-    SCOPES.with(|scopes| scopes.borrow_mut().insert(key, entry));
+    SCOPES.with(|scopes| {
+        let mut scopes = scopes.borrow_mut();
+        scopes.insert(layout.as_ref(), module_path.to_vec(), entry);
+    });
+}
+
+/// `module_path` (`crate::a::b` or `a::b`, as [`module_items`] reads both)
+/// written from the crate root, one key per module; `None` for a path that
+/// names no module of the crate.
+fn from_crate_root(module_path: &[String]) -> Option<std::borrow::Cow<'_, [String]>> {
+    let segments = crate_relative(module_path)?;
+    Some(if segments.len() < module_path.len() {
+        module_path.into()
+    } else {
+        let root = std::iter::once("crate".to_string());
+        root.chain(segments.iter().cloned()).collect()
+    })
 }
 
 /// The target of the `type name = ..;` alias of the module at `module` (as
 /// [`module_items`] reads it: `crate::a::b` or `a::b`), read off its cached
 /// scope. `None` when the module cannot be found or declares no such alias.
 pub fn type_alias(module: &[String], name: &str) -> Option<AliasTarget> {
-    let path: Vec<String> = std::iter::once("crate".to_string())
-        .chain(crate_relative(module)?.iter().cloned())
-        .collect();
-    module_scope(&path)?.type_aliases.get(name).cloned()
+    let scope = module_scope(&from_crate_root(module)?)?;
+    scope.type_aliases.get(name).cloned()
 }
 
 /// What a name written inside a module refers to.
@@ -776,10 +804,15 @@ fn resolve_name_in(segments: &[String], module_path: &[String], ns: Namespace) -
     };
     if let Some(mut path) = scope.lookup(first, module_path, first_ns) {
         // `use enums::Status;` where `enums` came in through a glob.
+        let head_ns = if path.len() == 1 {
+            first_ns
+        } else {
+            Namespace::Type
+        };
         if let Some(head) = path.first().filter(|head| !is_path_root(head))
             && !scope.imports.contains_key(head)
-            && !scope.locals.contains(head)
-            && let Some(base) = glob_lookup(&scope, head, module_path, Namespace::Type)
+            && !scope.type_locals.contains(head)
+            && let Some(base) = glob_lookup(&scope, head, module_path, head_ns)
         {
             path = base.into_iter().chain(path.into_iter().skip(1)).collect();
         }
@@ -841,22 +874,29 @@ fn glob_lookup(
     glob_lookup_through(scope, name, module_path, ns, &mut Vec::new())
 }
 
-/// [`glob_lookup`] with the glob modules already being searched (`chain`):
-/// a glob target that itself glob-re-exports the name (`pub use self::types::*;`
-/// in the target, R23-SM3-01) is searched one level further, and a glob
-/// already on the chain is skipped so a cycle of globs ends.
+/// [`glob_lookup`] with the glob modules searched so far (`searched`): a
+/// glob target that itself glob-re-exports the name (`pub use self::types::*;`
+/// in the target, R23-SM3-01) is searched one level further, each module once.
+///
+/// A module met again needs no second search: the answer depends on the name
+/// and the importer, so one whose search has ended found nothing, and one still
+/// being searched goes on when this one returns. Modules that glob-import each
+/// other end that way too. (Skipping only the modules still being searched
+/// walked every path through the globs: 8.9 million modules for a name that ten
+/// of them, each importing all the others, do not define.)
 fn glob_lookup_through(
     scope: &ModuleScope,
     name: &str,
     module_path: &[String],
     ns: Namespace,
-    chain: &mut Vec<Vec<String>>,
+    searched: &mut Vec<Vec<String>>,
 ) -> Option<Vec<String>> {
+    let nested = !searched.is_empty();
     for (index, glob) in scope.globs.iter().enumerate() {
-        // A glob reached through another glob (`chain` is not empty) is only
-        // followed when the importer can read that glob (R87-SM3-B3-L1).
-        let unreadable_nested = !chain.is_empty() && !scope.glob_admits(index, module_path);
-        if glob.first().is_none_or(|s| s != "crate") || chain.contains(glob) || unreadable_nested {
+        // A glob reached through another glob is only followed when the
+        // importer can read that glob (R87-SM3-B3-L1).
+        let unreadable = nested && !scope.glob_admits(index, module_path);
+        if glob.first().is_none_or(|s| s != "crate") || unreadable || searched.contains(glob) {
             continue;
         }
         let Some(target) = module_scope(glob) else {
@@ -869,10 +909,8 @@ fn glob_lookup_through(
             continue;
         }
         let found = target.lookup(name, glob, ns).or_else(|| {
-            chain.push(glob.clone());
-            let nested = glob_lookup_through(&target, name, module_path, ns, chain);
-            chain.pop();
-            nested
+            searched.push(glob.clone());
+            glob_lookup_through(&target, name, module_path, ns, searched)
         });
         if found.is_some() {
             return found;
@@ -886,6 +924,10 @@ pub use tokens::{path_tokens, segment_ident};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod tests_globs;
+#[cfg(test)]
+mod tests_path_heads;
 #[cfg(test)]
 mod tests_round12;
 #[cfg(test)]

@@ -488,10 +488,15 @@ impl<K: std::hash::Hash + Eq, T: Clone> TrackedMemo<K, T> {
     /// Store `entry` for `key`, sweeping stale entries first when due.
     pub fn insert(&mut self, key: K, entry: Tracked<T>) {
         if let Some(oldest) = super::sweep::due(&mut self.swept) {
-            self.entries
-                .retain(|_, entry| entry.validated_epoch >= oldest);
+            self.drop_before(oldest);
         }
         self.entries.insert(key, entry);
+    }
+
+    /// Drop the entries last confirmed before epoch `oldest`.
+    pub(super) fn drop_before(&mut self, oldest: u64) {
+        self.entries
+            .retain(|_, entry| entry.validated_epoch >= oldest);
     }
 }
 

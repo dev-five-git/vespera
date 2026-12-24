@@ -36,6 +36,7 @@ use super::{profile, tracked};
 /// One derived value: the content it was computed from, the other inputs
 /// its computation read, the epoch they were last confirmed in, and the
 /// value itself.
+#[derive(Clone)]
 struct Entry {
     source: Arc<String>,
     deps: tracked::Deps,
@@ -72,56 +73,82 @@ pub fn derived_computes() -> usize {
 /// runs with no cache borrowed, so it may read other files through the file
 /// cache; those reads are the value's inputs and are revalidated on reuse.
 pub fn derived<T: 'static>(path: &Path, compute: impl FnOnce(&str) -> T) -> Option<Rc<T>> {
+    derived_from(path, |content| compute(content))
+}
+
+/// [`derived`] whose `compute` gets the content cache's own allocation.
+///
+/// A file has one value whether it is asked for as the compiler spells the
+/// call-site file (relative to its current directory) or as the module tree
+/// does (absolute): the value is kept under both names.
+pub(super) fn derived_from<T: 'static>(
+    path: &Path,
+    compute: impl FnOnce(&Arc<String>) -> T,
+) -> Option<Rc<T>> {
     let content = super::get_file_content(path)?;
-    let epoch = super::current_epoch();
     let type_id = TypeId::of::<T>();
-    let hit = DERIVED.with(|cache| {
-        let cache = cache.borrow();
-        let (_, entry) = cache.get(path)?.iter().find(|(id, _)| *id == type_id)?;
-        Arc::ptr_eq(&entry.source, &content).then(|| {
-            (
-                entry.validated_epoch == epoch,
-                entry.deps.clone(),
-                Rc::clone(&entry.value),
-            )
-        })
-    });
-    if let Some((fresh, deps, value)) = hit
-        && (fresh || deps.still_valid())
-        && let Ok(value) = value.downcast::<T>()
-    {
-        if !fresh {
-            stamp(path, type_id, epoch);
-        }
-        // The enclosing computation depends on the inputs of a served value.
-        profile::bump(profile::Counter::DerivedHit);
-        tracked::replay(&deps);
-        return Some(value);
+    if let Some((_, value)) = kept(path, type_id, &content) {
+        return value.downcast().ok();
+    }
+    let absolute = path.is_relative().then(|| super::absolute(path));
+    let named = absolute.as_deref();
+    if let Some((entry, value)) = named.and_then(|path| kept(path, type_id, &content)) {
+        keep(path.to_path_buf(), type_id, entry);
+        return value.downcast().ok();
     }
     #[cfg(test)]
     COMPUTES.with(|count| count.set(count.get() + 1));
     profile::bump(profile::Counter::DerivedCompute);
     let (value, deps) = tracked::tracked(|| compute(&content));
     let value = Rc::new(value);
-    let erased: Rc<dyn Any> = Rc::clone(&value) as Rc<dyn Any>;
+    let entry = Entry {
+        source: content,
+        deps,
+        validated_epoch: super::current_epoch(),
+        value: Rc::clone(&value) as Rc<dyn Any>,
+    };
+    if let Some(absolute) = absolute {
+        keep(absolute, type_id, entry.clone());
+    }
+    keep(path.to_path_buf(), type_id, entry);
+    Some(value)
+}
+
+/// The `type_id` value of `path` derived from `content`, with its entry, when
+/// what else it was computed from still reads the same (checked once per
+/// epoch; inside rustc nothing changes). Its inputs are recorded in the
+/// enclosing computation, which depends on them like on a value computed there.
+fn kept(path: &Path, type_id: TypeId, content: &Arc<String>) -> Option<(Entry, Rc<dyn Any>)> {
+    let (epoch, stable) = super::epoch_and_stability();
+    let mut entry = DERIVED.with(|cache| {
+        let cache = cache.borrow();
+        let (_, entry) = cache.get(path)?.iter().find(|(id, _)| *id == type_id)?;
+        Arc::ptr_eq(&entry.source, content).then(|| entry.clone())
+    })?;
+    if entry.validated_epoch != epoch && !stable {
+        if !entry.deps.still_valid() {
+            return None;
+        }
+        entry.validated_epoch = epoch;
+        stamp(path, type_id, epoch);
+    }
+    profile::bump(profile::Counter::DerivedHit);
+    tracked::replay(&entry.deps);
+    let value = Rc::clone(&entry.value);
+    Some((entry, value))
+}
+
+/// Keep `entry` as the `type_id` value of `path`.
+fn keep(path: PathBuf, type_id: TypeId, entry: Entry) {
     DERIVED.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let entries = cache.entry(path.to_path_buf()).or_default();
+        let entries = cache.entry(path).or_default();
         // Values of an older content version are stale for good (the content
         // cache never hands that allocation out again): drop them, and the
         // old content with them, instead of keeping both until recomputed.
-        entries.retain(|(id, entry)| *id != type_id && Arc::ptr_eq(&entry.source, &content));
-        entries.push((
-            type_id,
-            Entry {
-                source: content,
-                deps,
-                validated_epoch: epoch,
-                value: erased,
-            },
-        ));
+        entries.retain(|(id, kept)| *id != type_id && Arc::ptr_eq(&kept.source, &entry.source));
+        entries.push((type_id, entry));
     });
-    Some(value)
 }
 
 /// [`derived`] with EARLY CUT-OFF: the enclosing tracked computation records
@@ -187,9 +214,9 @@ pub fn retained() -> (usize, usize) {
     })
 }
 
-/// [`Path::canonicalize`], memoised for the current macro invocation (the
-/// test-scope and cron module-tree walks canonicalize the same files once
-/// per schema / route / module).
+/// [`Path::canonicalize`], memoised for the current macro invocation, for the
+/// process inside rustc (the test-scope and cron module-tree walks canonicalize
+/// the same files once per schema / route / module).
 ///
 /// The answer is an input of the enclosing [`tracked`](super::tracked)
 /// computation (`Dep::Canonical`), like a file read: whatever cache later
@@ -202,7 +229,7 @@ pub fn canonicalize_cached(path: &Path) -> Option<PathBuf> {
     canonical
 }
 
-/// One epoch's canonical forms.
+/// The canonical forms still current in an epoch, and that epoch.
 type CanonicalMemo = (u64, HashMap<PathBuf, Option<PathBuf>>);
 
 thread_local! {
@@ -213,10 +240,10 @@ thread_local! {
 /// ([`install_canonical`]): it validates the values its caller shares against
 /// them instead of asking the file system again for each.
 pub fn canonical_snapshot() -> Vec<(PathBuf, Option<PathBuf>)> {
-    let epoch = super::current_epoch();
+    let (epoch, stable) = super::epoch_and_stability();
     CANONICAL.with(|memo| {
         let memo = memo.borrow();
-        let current = (memo.0 == epoch).then_some(&memo.1);
+        let current = (memo.0 == epoch || stable).then_some(&memo.1);
         current
             .into_iter()
             .flatten()
@@ -233,10 +260,10 @@ pub fn install_canonical(epoch: u64, entries: &[(PathBuf, Option<PathBuf>)]) {
 
 /// [`canonicalize_cached`] without the recording.
 fn canonicalize_memo(path: &Path) -> Option<PathBuf> {
-    let epoch = super::current_epoch();
+    let (epoch, stable) = super::epoch_and_stability();
     let hit = CANONICAL.with(|memo| {
         let mut memo = memo.borrow_mut();
-        if memo.0 != epoch {
+        if memo.0 != epoch && !stable {
             *memo = (epoch, HashMap::new());
         }
         memo.1.get(path).cloned()

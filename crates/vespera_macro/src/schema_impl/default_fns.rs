@@ -81,7 +81,7 @@ fn crate_fn_value(module: &[String], fn_name: &str) -> Option<serde_json::Value>
         return Some(value);
     }
     if let Some(value) =
-        crate::schema_macro::reexported_item(module, fn_name).and_then(|(target, name)| {
+        crate::schema_macro::reexported_value(module, fn_name).and_then(|(target, name)| {
             default_fn_value(&module_scope::module_items(&target)?, &name).into_value()
         })
     {

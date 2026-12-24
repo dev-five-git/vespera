@@ -38,23 +38,20 @@ fn write(dir: &Path, name: &str, text: &str) {
     crate::trust::test_support::backdate(&file);
 }
 
-fn key_of(module: &[String]) -> ScopeKey {
-    (super::super::crate_layout::crate_layout(), module.to_vec())
-}
-
 /// The scope this thread keeps for `module` as stored (not validated), and
 /// the inputs it was computed from.
 fn kept(module: &[String]) -> Option<(Arc<ModuleScope>, Vec<String>)> {
-    let key = key_of(module);
+    let layout = super::super::crate_layout::crate_layout();
+    let layout = layout.as_ref();
     SCOPES.with(|scopes| {
         let mut scopes = scopes.borrow_mut();
-        let inputs = scopes.inputs_of(&key)?;
-        Some((scopes.get(&key)??, inputs))
+        let inputs = scopes.inputs_of(layout, &module.to_vec())?;
+        Some((scopes.get(layout, module)??, inputs))
     })
 }
 
 fn forget_scopes() {
-    SCOPES.with(|scopes| *scopes.borrow_mut() = file_cache::TrackedMemo::new());
+    SCOPES.with(|scopes| *scopes.borrow_mut() = file_cache::PerLayout::new());
 }
 
 /// The six places a module can live in, and the crate root. The scope the
@@ -86,11 +83,11 @@ fn the_scope_of_an_index_walk_is_the_scope(#[case] files: &[(&str, &str)], #[cas
     let (_dir, _guard) = crate_of(files);
     let module = segs(module);
     assert!(kept(&module).is_none());
-    // Asked without `crate::`, as a lookup of `models::A` does: the scope is
-    // kept under the absolute path.
+    // Asked without `crate::`, as a lookup of `models::A` does: the scope and
+    // the index are kept under the absolute path.
     assert!(module_struct(&module[1..], "A").is_some());
     let (by_product, walked) = kept(&module).expect("the walk keeps the scope");
-    assert_eq!(index_inputs(&module[1..]), Some(walked.clone()));
+    assert_eq!(index_inputs(&module), Some(walked.clone()));
     assert!(
         walked.iter().any(|input| input.ends_with(".rs true")),
         "{walked:?}"

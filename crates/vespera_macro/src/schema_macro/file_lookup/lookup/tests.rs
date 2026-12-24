@@ -436,7 +436,7 @@ fn external_crate_renders_the_leading_colon_only_when_written(
 #[rstest::rstest]
 #[case::inside_inline_mod(3, "crate::models::inner")]
 #[case::top_level(1, "crate::models")]
-fn call_site_module_at_is_memoised_per_invocation(#[case] line: usize, #[case] expected: &str) {
+fn the_call_site_module_is_read_once_per_invocation(#[case] line: usize, #[case] expected: &str) {
     let dir = tempfile::TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -448,7 +448,8 @@ fn call_site_module_at_is_memoised_per_invocation(#[case] line: usize, #[case] e
     )
     .unwrap();
     let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
-    let ask = || call_site_module_at(models.clone(), line).map(|module| module.join("::"));
+    let _site = crate::schema_macro::crate_layout::test_call_site::expand_at(models.clone(), line);
+    let ask = || shared_call_site_module().map(|module| module.join("::"));
 
     crate::schema_macro::file_cache::bump_epoch();
     assert_eq!(ask().as_deref(), Some(expected));

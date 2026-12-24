@@ -22,17 +22,18 @@ use std::rc::Rc;
 
 use quote::quote;
 
-use super::super::crate_layout::{CrateLayout, crate_layout};
-use super::super::file_cache::{Tracked, TrackedMemo, tracked};
-use super::{ident_name, module_items};
+use super::super::crate_layout::crate_layout;
+use super::super::file_cache::{PerLayout, Tracked, tracked};
+use super::{from_crate_root, ident_name, module_items};
 
 /// The definitions of a module's structs by name (raw prefix stripped).
 type Index = Rc<HashMap<String, String>>;
 
-type Memo = TrackedMemo<(Option<CrateLayout>, Vec<String>), Option<Index>>;
+/// Module path (`crate::..`) -> its index, per crate layout.
+type Memo = PerLayout<Vec<String>, Option<Index>>;
 
 thread_local! {
-    static INDEXES: RefCell<Memo> = RefCell::new(TrackedMemo::new());
+    static INDEXES: RefCell<Memo> = const { RefCell::new(PerLayout::new()) };
     /// How many indexes this thread built (each is one walk of the module
     /// tree, a full parse of every file on the way).
     #[cfg(test)]
@@ -45,11 +46,14 @@ pub fn index_builds() -> usize {
     BUILDS.with(std::cell::Cell::get)
 }
 
-/// The inputs the index of `module_path` (as asked) was computed from.
+/// The inputs the index of `module_path` (`crate::..`) was computed from.
 #[cfg(test)]
 pub fn index_inputs(module_path: &[String]) -> Option<Vec<String>> {
-    let key = (crate_layout(), module_path.to_vec());
-    INDEXES.with(|memo| memo.borrow().inputs_of(&key))
+    let layout = crate_layout();
+    INDEXES.with(|memo| {
+        let memo = memo.borrow();
+        memo.inputs_of(layout.as_ref(), &module_path.to_vec())
+    })
 }
 
 /// Token-string definition of the top-level struct `name` in `items` (one
@@ -78,8 +82,12 @@ fn index_of(items: &[syn::Item]) -> HashMap<String, String> {
 /// defines (`crate::a::b` or `a::b`, as [`module_items`] reads it). `None`
 /// when the module is not found or defines no such struct.
 pub fn module_struct(module_path: &[String], name: &str) -> Option<String> {
-    let key = (crate_layout(), module_path.to_vec());
-    let cached = INDEXES.with(|memo| memo.borrow_mut().get(&key));
+    // One module is one entry, however its path is written: a lookup of a
+    // qualified source asks for `a::b`, one of an import for `crate::a::b`.
+    let module_path = &*from_crate_root(module_path)?;
+    let layout = crate_layout();
+    let layout = layout.as_ref();
+    let cached = INDEXES.with(|memo| memo.borrow_mut().get(layout, module_path));
     let index = cached.unwrap_or_else(|| {
         #[cfg(test)]
         BUILDS.with(|builds| builds.set(builds.get() + 1));
@@ -92,11 +100,14 @@ pub fn module_struct(module_path: &[String], name: &str) -> Option<String> {
             let scope = items.and_then(|items| super::scope_from(module_path, &items));
             (index, scope)
         });
-        if let Some((key, scope)) = scope {
-            super::keep_scope(key, scope, deps.clone());
+        if let Some(scope) = scope {
+            super::keep_scope(module_path, scope, deps.clone());
         }
         let entry = Tracked::of(index.clone(), deps);
-        INDEXES.with(|memo| memo.borrow_mut().insert(key, entry));
+        INDEXES.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            memo.insert(layout, module_path.to_vec(), entry);
+        });
         index
     });
     index?.get(name).cloned()

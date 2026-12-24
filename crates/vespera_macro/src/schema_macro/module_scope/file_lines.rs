@@ -140,7 +140,7 @@ pub fn renamed_imports(file: &Path) -> Vec<(String, String)> {
 
 /// `file`'s [`FileLines`]; `None` when it cannot be read or parsed.
 pub(super) fn file_lines(file: &Path) -> Option<std::sync::Arc<FileLines>> {
-    file_cache::line_index(file)
+    file_cache::facet(file)
 }
 
 /// The inline `mod` chain whose braces enclose `line` of `file` — where a

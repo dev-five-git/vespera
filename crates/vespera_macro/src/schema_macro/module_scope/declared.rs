@@ -4,7 +4,6 @@
 //! sits (its place on disk named another module, or the crate root for a
 //! file outside the module directory).
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,42 +18,28 @@ use crate::schema_macro::crate_layout::{CrateLayout, path_key};
 /// `None` keeps `disk`: the tree loads the file there, or no module of the
 /// tree loads it (no crate root on disk, a file the crate does not use).
 ///
-/// Memoised across macro invocations while every file the walk opened (or
-/// probed and found missing) is unchanged (`file_cache::Tracked`, re-checked
-/// once per invocation): every `schema_type!`, `schema!` and `vespera!` asks
-/// for its call-site file's module, and the walk parses the crate root and
-/// each module file down to it.
+/// Walked once per process while every file the walk opened (or probed and
+/// found missing) is unchanged (`file_cache::Shared`, re-checked on the
+/// reading thread): it reads the crate root and each module file down to
+/// `file`. A thread asks once per file (`CrateLayout::module_path_of` keeps
+/// the answer).
 pub fn declared_module_of(
     layout: &CrateLayout,
     file: &Path,
     disk: &[String],
 ) -> Option<Vec<String>> {
-    type Key = (CrateLayout, String, Vec<String>);
-    type Memo = file_cache::TrackedMemo<Key, Option<Vec<String>>>;
-    thread_local! {
-        static MEMO: RefCell<Memo> = RefCell::new(file_cache::TrackedMemo::new());
-    }
-    // Another thread may have walked it already (`file_cache::Shared`); the
-    // walk skips `#[cfg]`-disabled modules, so the feature set is keyed too.
-    type SharedKey = (Key, Option<Vec<String>>);
-    static SHARED: file_cache::Shared<SharedKey, Option<Vec<String>>> = file_cache::Shared::new();
+    // The walk skips `#[cfg]`-disabled modules, so the feature set is keyed too.
+    type Key = (CrateLayout, String, Vec<String>, Option<Vec<String>>);
+    static SHARED: file_cache::Shared<Key, Option<Vec<String>>> = file_cache::Shared::new();
     // A missing file is declared nowhere (the fingerprint lookup is the
     // epoch-cached `fs::metadata`, recorded as an input of an enclosing
     // tracked computation). A directory has a fingerprint too, but no module
     // file of the tree is a directory, so the walk finds nothing for it.
     file_cache::get_file_fingerprint(file)?;
-    let key: Key = (layout.clone(), path_key(file), disk.to_vec());
-    let hit = MEMO.with(|memo| memo.borrow_mut().get(&key));
-    if let Some(hit) = hit {
-        return hit;
-    }
-    let shared_key = (key.clone(), crate::schema_macro::cfg_eval::feature_set());
-    let entry = file_cache::Tracked::compute(|| {
-        SHARED.get_or_compute(shared_key, || find(layout, &key.1, disk))
-    });
-    let found = entry.peek().clone();
-    MEMO.with(|memo| memo.borrow_mut().insert(key, entry));
-    found
+    let target = path_key(file);
+    let features = crate::schema_macro::cfg_eval::feature_set();
+    let key: Key = (layout.clone(), target.clone(), disk.to_vec(), features);
+    SHARED.get_or_compute(key, || find(layout, &target, disk))
 }
 
 #[cfg(test)]
@@ -99,6 +84,24 @@ pub(super) fn mod_entries(items: &[syn::Item]) -> Arc<[ModEntry]> {
             _ => None,
         })
         .collect()
+}
+
+/// Whether the file at `root` (a library's crate root) declares a top-level
+/// `mod <name>;` that the build compiles and loads from `<name>.rs` beside it:
+/// a `src/main.rs` declared that way is a module, not a crate root. An inline
+/// `mod <name> { .. }` or a `#[path]` naming another file loads no
+/// `<name>.rs` (R90-SMA1-L1). Every `layout_for` of a library crate asks: the
+/// answer is read off the file's cached index, an input of an enclosing tracked
+/// computation like every other read (a parse of its own cost one per thread).
+pub fn declares_sibling_file(root: &Path, name: &str) -> bool {
+    let sibling = format!("{name}.rs");
+    let loads = |path: &String| path.trim_start_matches("./") == sibling;
+    super::file_lines(root).is_some_and(|lines| {
+        lines.decls.iter().any(|module| {
+            let own_file = module.inline.is_none() && module.path.as_ref().is_none_or(loads);
+            module.name == name && own_file && !module.compiled_out
+        })
+    })
 }
 
 /// The `mod` items of the module at `segments` below the crate root, found
@@ -301,6 +304,31 @@ mod tests {
         // Dropping the `#[path]` leaves the file to its place on disk.
         write("src/lib.rs", "pub mod generated;");
         assert_eq!(module_of(&file), "crate::generated::models");
+    }
+
+    /// The answer is one of the epoch (an edit is seen by the next one) or,
+    /// under rustc, of the process, and costs no parse once the file's index is
+    /// there, whatever name is asked.
+    #[rstest::rstest]
+    #[case::other_host("target/debug/deps/tests", true)]
+    #[case::compiler("rustc\n--crate-name\napp", false)]
+    fn a_library_root_is_read_once_per_version(#[case] args: &str, #[case] sees_edit: bool) {
+        use super::declares_sibling_file;
+        let _args =
+            crate::env_access::test_env::set_var(crate::env_access::COMPILER_ARGS_KEY, args);
+        let temp = tempfile::TempDir::new().unwrap();
+        let lib = temp.path().join("lib.rs");
+        std::fs::write(&lib, "pub mod main;").unwrap();
+        file_cache::bump_epoch();
+        assert!(declares_sibling_file(&lib, "main"));
+        let computes = file_cache::derived_computes();
+        std::fs::write(&lib, "pub mod other;").unwrap();
+        assert!(declares_sibling_file(&lib, "main"), "same epoch");
+        assert!(!declares_sibling_file(&lib, "other"), "the file as read");
+        assert_eq!(file_cache::derived_computes(), computes, "no parse");
+        file_cache::bump_epoch();
+        assert_eq!(declares_sibling_file(&lib, "main"), !sees_edit);
+        assert!(!declares_sibling_file(&temp.path().join("gone.rs"), "main"));
     }
 
     /// The walk reads the `mod` index with `descend`'s rules: an inline block

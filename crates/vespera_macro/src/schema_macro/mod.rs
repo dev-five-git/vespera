@@ -47,7 +47,7 @@ pub use file_cache::print_profile_summary;
 pub use file_lookup::set_test_call_site_module;
 pub use file_lookup::{
     call_site_module, call_site_module_snapshot, install_call_site_module, is_crate_local_root,
-    is_extern_crate, reexported_item, storage_module_path,
+    is_extern_crate, reexported_item, reexported_value, storage_module_path,
 };
 pub use garde_paths::{RuleFn, rule_fns};
 pub use generate_type::generate_schema_type_code;

@@ -27,7 +27,10 @@ pub struct Parts {
     pub module_dir: PathBuf,
     /// Crate root file candidates, most likely first.
     pub roots: Vec<PathBuf>,
-    /// The hash of the two.
+    /// The binary being built (`CARGO_BIN_NAME`): it makes its `src/bin/` file
+    /// a root, so the layout alone tells which module a file is.
+    pub(super) bin: Option<String>,
+    /// The hash of the three.
     hash: u64,
 }
 
@@ -35,12 +38,14 @@ impl CrateLayout {
     /// The layout of a crate whose root's child modules live in
     /// `module_dir`, with the root file candidates `roots`.
     pub fn new(module_dir: PathBuf, roots: Vec<PathBuf>) -> Self {
+        let bin = super::crate_var("CARGO_BIN_NAME");
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (&module_dir, &roots).hash(&mut hasher);
+        (&module_dir, &roots, &bin).hash(&mut hasher);
         let hash = hasher.finish();
         Self(Arc::new(Parts {
             module_dir,
             roots,
+            bin,
             hash,
         }))
     }
@@ -59,7 +64,8 @@ impl PartialEq for CrateLayout {
         Arc::ptr_eq(&self.0, &other.0)
             || (self.hash == other.hash
                 && self.module_dir == other.module_dir
-                && self.roots == other.roots)
+                && self.roots == other.roots
+                && self.bin == other.bin)
     }
 }
 
@@ -110,23 +116,43 @@ mod tests {
         assert_eq!(keyed.len(), 5);
     }
 
-    /// Two layouts whose paths hash alike are still two layouts: the paths
+    /// Two layouts whose parts hash alike are still two layouts: the parts
     /// decide, the hash only says "no" early.
     #[test]
     fn equal_hashes_do_not_make_equal_layouts() {
         let layout = CrateLayout::new(PathBuf::from("src"), Vec::new());
-        let collided = CrateLayout(Arc::new(Parts {
-            module_dir: PathBuf::from("tests"),
-            roots: Vec::new(),
-            hash: layout.hash,
-        }));
-        assert_ne!(layout, collided);
-        let roots = CrateLayout(Arc::new(Parts {
-            module_dir: PathBuf::from("src"),
-            roots: vec![PathBuf::from("src/lib.rs")],
-            hash: layout.hash,
-        }));
-        assert_ne!(layout, roots);
+        let collided = |module_dir: &str, roots: &[&str], bin: Option<&str>| {
+            CrateLayout(Arc::new(Parts {
+                module_dir: PathBuf::from(module_dir),
+                roots: roots.iter().map(PathBuf::from).collect(),
+                bin: bin.map(String::from),
+                hash: layout.hash,
+            }))
+        };
+        assert_eq!(layout, collided("src", &[], None));
+        assert_ne!(layout, collided("tests", &[], None));
+        assert_ne!(layout, collided("src", &["src/lib.rs"], None));
+        assert_ne!(layout, collided("src", &[], Some("tool")));
+    }
+
+    /// The binary being built is part of the layout, though its paths are the
+    /// library's: `src/bin/tool.rs` is a crate root in the build of `tool` and
+    /// a module in the one of the library (one process may serve both).
+    #[test]
+    fn a_layout_belongs_to_the_binary_being_built() {
+        let layout = || CrateLayout::new(PathBuf::from("src"), Vec::new());
+        let module = |of: &CrateLayout| of.module_path_of(Path::new("src/bin/tool.rs")).join("::");
+        let library = layout();
+        let tool = {
+            let _bin = crate::env_access::test_env::set_var("CARGO_BIN_NAME", "tool");
+            layout()
+        };
+        assert_ne!(library, tool);
+        assert_ne!(library.hash, tool.hash);
+        // Whatever the environment says when the layout is asked.
+        assert_eq!(module(&library), "crate::bin::tool");
+        assert_eq!(module(&tool), "crate");
+        assert_eq!(module(&library), "crate::bin::tool");
     }
 
     /// Paths that compare equal without being spelled alike (a trailing

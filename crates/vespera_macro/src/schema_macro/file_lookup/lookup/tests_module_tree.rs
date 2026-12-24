@@ -83,6 +83,7 @@ fn qualified_lookup_walks_module_tree(
 )]
 #[case::super_sibling("super::user::User", "models/user.rs", "crate::models::user")]
 #[case::super_past_root("super::super::RootModel", "models/mod.rs", "crate")]
+#[case::self_super("self::super::RootModel", "models/mod.rs", "crate")]
 #[case::self_from_root("self::inline::InlineModel", "lib.rs", "crate::inline")]
 fn relative_lookup_uses_call_site_module(
     #[case] path: &str,
@@ -404,7 +405,7 @@ fn requested_module_path_absolutizes(#[case] path: &str, #[case] expected: Optio
             .is_none()
     );
     // Unit tests have no call-site file.
-    assert!(call_site_module().is_none());
+    assert!(shared_call_site_module().is_none());
 }
 
 /// M4 (round 13): a source path through an import of another crate
