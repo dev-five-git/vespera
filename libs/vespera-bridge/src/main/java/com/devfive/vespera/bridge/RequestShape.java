@@ -87,11 +87,17 @@ final class RequestShape {
         if (contentLength > 0) {
             return false;
         }
+        boolean http1 = isHttp1(request);
         if (!safe) {
-            return false;
+            // HTTP/1.x framing rules a body out for every method (RFC 9112
+            // 6.3): the DELETE of a browser's fetch, curl or axios. The stream
+            // is asked as well: a filter that replaces the body (request
+            // decompression) hides the lengths of the original, and that body
+            // is read as one of unknown length. Not for HTTP/2, where a body
+            // that something already consumed looks the same as none.
+            return http1 && inputFinished(request);
         }
-        String protocol = request.getProtocol();
-        if (protocol != null && protocol.regionMatches(true, 0, "HTTP/1.", 0, 7)) {
+        if (http1) {
             // HTTP/1.x framing: no Content-Length and no Transfer-Encoding = no body.
             return true;
         }
@@ -103,6 +109,12 @@ final class RequestShape {
         // getParameter() to parse. A container that cannot tell yet answers
         // false: the request is then treated as possibly having a body, as before.
         return inputFinished(request);
+    }
+
+    /** Whether the request came over HTTP/1.x, which frames a body by its header fields alone. */
+    static boolean isHttp1(HttpServletRequest request) {
+        String protocol = request.getProtocol();
+        return protocol != null && protocol.regionMatches(true, 0, "HTTP/1.", 0, 7);
     }
 
     static boolean inputFinished(HttpServletRequest request) {

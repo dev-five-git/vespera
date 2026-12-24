@@ -585,8 +585,8 @@ final class ServletProxyCorpus {
     static DispatchMode expectedMode(Case c) {
         DispatchMode mode = c.forced;
         if (mode == null) {
-            // HTTP/1.x: neither Content-Length nor Transfer-Encoding is no body, which the proxy asks for safe methods only.
-            boolean bodyless = c.framing == Framing.NONE && safe(c) || c.framing == Framing.LENGTH && c.body.length == 0;
+            // HTTP/1.x: neither Content-Length nor Transfer-Encoding is no body, for every method.
+            boolean bodyless = c.framing == Framing.NONE || c.framing == Framing.LENGTH && c.body.length == 0;
             boolean declared = c.framing == Framing.LENGTH;
             boolean small = bodyless || declared && c.body.length <= 256 * 1024;
             String accept = c.header("Accept");

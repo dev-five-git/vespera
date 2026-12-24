@@ -205,11 +205,7 @@ final class MultipartBodySupport {
      * the 500.
      */
     static boolean framedBodyless(HttpServletRequest request, RequestShape shape) {
-        if (shape.contentLength >= 0 || shape.transferEncodingPresent) {
-            return false;
-        }
-        String protocol = request.getProtocol();
-        return protocol != null && protocol.regionMatches(true, 0, "HTTP/1.", 0, 7);
+        return shape.contentLength < 0 && !shape.transferEncodingPresent && RequestShape.isHttp1(request);
     }
 
     private static ResponseStatusException consumed(HttpServletRequest request) {
