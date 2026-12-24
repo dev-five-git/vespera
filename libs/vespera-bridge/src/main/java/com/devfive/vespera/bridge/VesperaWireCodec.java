@@ -355,7 +355,6 @@ final class VesperaWireCodec {
     private static final byte[] PREFIX_OPTIONS = prefixWithMethod("OPTIONS");
     private static final byte[] PREFIX = ExposedByteArrayOutputStream.ascii("{\"v\":" + WIRE_VERSION + ",\"method\":");
     private static final byte[] PATH_KEY = ExposedByteArrayOutputStream.ascii(",\"path\":");
-    private static final byte[] HEADERS_KEY = ExposedByteArrayOutputStream.ascii(",\"headers\":{");
     private static final byte[] APP_KEY = ExposedByteArrayOutputStream.ascii(",\"app\":\"");
     private static final byte[] REMOTE_ADDR_KEY = ExposedByteArrayOutputStream.ascii(",\"remote_addr\":\"");
     private static final byte[] SCHEME_KEY = ExposedByteArrayOutputStream.ascii(",\"scheme\":\"");
@@ -440,19 +439,12 @@ final class VesperaWireCodec {
         buf.filling = true;
         try {
             beginHeaderJson(buf, method, path, query);
-            if (headers != null && !headers.isEmpty()) {
-                buf.putBytes(HEADERS_KEY);
-                boolean first = true;
-                for (Map.Entry<String, String> e : headers.entrySet()) {
-                    if (!first) {
-                        buf.put(',');
-                    }
-                    first = false;
-                    writeJsonString(buf, Objects.requireNonNull(e.getKey(), "header key"));
-                    buf.put(':');
-                    writeJsonString(buf, Objects.requireNonNull(e.getValue(), "header value"));
+            if (headers != null) {
+                buf.headersStarted = false;
+                headers.forEach(buf);
+                if (buf.headersStarted) {
+                    buf.put('}');
                 }
-                buf.put('}');
             }
             finishHeaderJson(buf, normalizedAppName);
             return buf;
@@ -800,9 +792,9 @@ final class VesperaWireCodec {
         if (query instanceof String q) {
             writeJsonStringBody(out, q);
         } else {
-            // A builder (VesperaRequest's query): escaped straight from its
-            // chars, no toString() copy per request.
-            for (int i = 0, n = query.length(); i < n; i++) {
+            // A builder (VesperaRequest's query, percent-encoded): copied
+            // straight from its chars, no toString() copy per request.
+            for (int i = out.putVerbatimStart(query), n = query.length(); i < n; i++) {
                 char c = query.charAt(i);
                 if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\') {
                     out.put(c);
@@ -825,12 +817,17 @@ final class VesperaWireCodec {
      * bench and {@code wire_contract.rs}).
      */
     static void writeJsonStringBody(ExposedByteArrayOutputStream out, String s) {
+        if (!out.putLatin1JsonBody(s)) {
+            writeWideJsonStringBody(out, s);
+        }
+    }
+
+    /** {@link #writeJsonStringBody} for a string with chars above {@code U+00FF}. */
+    private static void writeWideJsonStringBody(ExposedByteArrayOutputStream out, String s) {
         // Accumulate runs of verbatim ASCII chars ([0x20, 0x80) minus " and \)
         // and flush each run as ONE bulk write through putAsciiSlice, instead
         // of paying a per-char bound check via put(int). Mirrors the Rust-side
-        // wire/header_write.rs::write_json_string bulk-run amortisation. The
-        // escape / UTF-8 slow path lives in writeEscaped, so this loop stays
-        // small enough for the JIT to inline at every call site.
+        // wire/header_write.rs::write_json_string bulk-run amortisation.
         int n = s.length();
         int runStart = 0;
         for (int i = 0; i < n; i++) {
