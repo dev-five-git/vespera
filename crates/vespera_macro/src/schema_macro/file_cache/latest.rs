@@ -168,10 +168,10 @@ mod tests {
     /// not take it along.
     #[test]
     fn the_table_is_bounded_and_outlives_a_thread() {
-        static TABLE: Latest<()> = Latest::new();
+        let all = Latest::<()>::new();
         let version = |file: &str, len: usize| {
-            TABLE.version(file.into(), &Arc::new(" ".repeat(len)), None);
-            let table = TABLE.0.lock().unwrap_or_else(PoisonError::into_inner);
+            all.version(file.into(), &Arc::new(" ".repeat(len)), None);
+            let table = all.0.lock().unwrap_or_else(PoisonError::into_inner);
             (table.files.len(), table.bytes)
         };
         assert_eq!(version("a.rs", 10), (1, 10));
@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(version("b.rs", 5), (2, 15));
         assert_eq!(version("a.rs", 30), (2, 35));
         let died = std::panic::catch_unwind(|| {
-            let _held = TABLE.0.lock();
+            let _held = all.0.lock();
             panic!("died holding the table");
         });
         assert!(died.is_err());

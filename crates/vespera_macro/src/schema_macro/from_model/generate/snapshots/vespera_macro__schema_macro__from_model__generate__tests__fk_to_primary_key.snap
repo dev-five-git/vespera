@@ -7,7 +7,7 @@ impl AccountSchema {
     pub async fn from_model(
         __vespera_model: crate::models::account::Model,
         __vespera_db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, sea_orm::DbErr> {
+    ) -> ::core::result::Result<Self, sea_orm::DbErr> {
         let owner = {
             let fk_value = &__vespera_model.owner_id;
             <crate::models::owner::Entity as sea_orm::EntityTrait>::find_by_id(
@@ -16,7 +16,7 @@ impl AccountSchema {
                 .one(__vespera_db)
                 .await?
         };
-        Ok(Self {
+        ::core::result::Result::Ok(Self {
             id: __vespera_model.id,
             owner: owner
                 .ok_or_else(|| sea_orm::DbErr::RecordNotFound(

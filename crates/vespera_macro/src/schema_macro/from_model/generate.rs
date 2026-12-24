@@ -45,7 +45,8 @@ use super::{DB, FieldMapping, MODEL};
 ///
 /// The parameters are named `__vespera_model` / `__vespera_db` so a relation
 /// field called `model` or `db` (whose loaded value is bound to a local of
-/// that name) cannot shadow them.
+/// that name) cannot shadow them. `Result` is written with its path: the module
+/// of the call may have one of its own (`use crate::error::Result;`).
 ///
 /// # Errors
 ///
@@ -102,10 +103,10 @@ pub fn generate_from_model_with_relations(
             pub async fn from_model(
                 #MODEL: #source_type,
                 #DB: &sea_orm::DatabaseConnection,
-            ) -> Result<Self, sea_orm::DbErr> {
+            ) -> ::core::result::Result<Self, sea_orm::DbErr> {
                 #(#relation_loads)*
 
-                Ok(Self {
+                ::core::result::Result::Ok(Self {
                     #(#field_assignments),*
                 })
             }

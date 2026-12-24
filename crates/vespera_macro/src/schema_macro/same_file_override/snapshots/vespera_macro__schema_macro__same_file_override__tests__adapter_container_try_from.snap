@@ -24,7 +24,7 @@ impl Default for __Vespera15_ArticleResponse_user_Relation {
     }
 }
 impl<'de> serde::Deserialize<'de> for __Vespera15_ArticleResponse_user_Relation {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {

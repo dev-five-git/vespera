@@ -48,7 +48,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use proc_macro2::{Span, TokenStream};
-use quote::{quote, quote_spanned};
+use quote::quote;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
@@ -536,13 +536,13 @@ impl<'s> Leaves<'s> {
             self.depth -= 1;
             return true;
         };
-        let Ok(ty) = syn::parse_str::<Type>(&alias.target) else {
-            return false;
-        };
         let none = HashSet::new();
         let mut there = Leaves::new(&none, &site);
         (there.depth, there.expansions) = (self.depth + 1, self.expansions);
-        there.read(&ty);
+        // The text is one of a type.
+        if let Ok(ty) = syn::parse_str::<Type>(&alias.target) {
+            there.read(&ty);
+        }
         self.expansions = there.expansions;
         // The names of another module cannot be written here. A type of the crate alone has
         // the alias for a name; of one inside another type only what the use gives it does.
@@ -550,13 +550,15 @@ impl<'s> Leaves<'s> {
             let called = |name: &str| matches!(found, Type::Path(ty) if ty.path.is_ident(name));
             alias.parameters.iter().position(|(name, _)| called(name))
         };
-        match there.found.as_slice() {
-            [own] if !there.within && parameter(own).is_none() => self.found.push(leaf.clone()),
-            found => {
-                let given = found.iter().filter_map(parameter);
-                let given = given.filter_map(|at| arguments.get(at));
-                given.for_each(|argument| self.walk_into(argument));
-            }
+        if let [own] = there.found.as_slice()
+            && !there.within
+            && parameter(own).is_none()
+        {
+            self.found.push(leaf.clone());
+        } else {
+            let given = there.found.iter().filter_map(parameter);
+            let given = given.filter_map(|at| arguments.get(at));
+            given.for_each(|argument| self.walk_into(argument));
         }
         true
     }
@@ -574,13 +576,23 @@ impl<'s> Leaves<'s> {
             let types: Vec<syn::Ident> = (0..leaves.len())
                 .map(|index| syn::Ident::new(&format!("T{index}"), Span::call_site()))
                 .collect();
-            let bound = quote_spanned! { *span => ::vespera::Schema };
+            let bound = marker_path(*span);
             let f = syn::Ident::new("__vespera_assert_schema", *span);
             quote! { const fn #f<#(#types),*>() where #(#types: #bound),* {} let _ = #f::<#(#leaves),*>; }
         });
         let first = checks.next()?;
         // The functions share a name, so each further one has a block of its own.
         Some(quote! { const _: () = { #first #({ #checks })* }; })
+    }
+}
+
+/// `::vespera::Schema` at `span`: a path, whose tokens join those around it one by one
+/// (a stream among them is a copy and a join, both the compiler's work).
+fn marker_path(span: Span) -> syn::Path {
+    let segments = ["vespera", "Schema"].map(|name| syn::Ident::new(name, span));
+    syn::Path {
+        leading_colon: Some(syn::Token![::](span)),
+        segments: segments.into_iter().map(syn::PathSegment::from).collect(),
     }
 }
 

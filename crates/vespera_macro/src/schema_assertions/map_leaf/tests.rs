@@ -132,12 +132,11 @@ fn resolve_rewrites_attribute_tokens_and_trait_bounds() {
         }
     };
     let aliases = vec![("sj".to_string(), "serde_json".to_string())];
-    PathRewriter {
+    let out = PathRewriter {
         aliases: &aliases,
         targets: &[],
     }
-    .item(&mut input);
-    let out = quote::ToTokens::to_token_stream(&input).to_string();
+    .text(&mut input);
     assert!(out.contains("T : serde_json :: Trait"), "{out}");
     assert!(out.contains("T : serde_json :: Other"), "{out}");
     assert!(out.contains("dyn serde_json :: Trait"), "{out}");
@@ -638,12 +637,12 @@ fn a_bare_name_is_rewritten_in_attribute_types_and_arguments() {
         "#[schema(value_type = Map<u8, u8>)] struct S { m: Map<u8, Map>, q: m::Map, c: ::Map, p: <Map as T>::Map }",
     )
     .unwrap();
-    PathRewriter {
+    let rewritten = PathRewriter {
         aliases: &[],
         targets: &aliased(&[("Map", "vespera::serde_json::Map")]),
     }
-    .item(&mut input);
-    let rewritten = quote::quote!(#input).to_string().replace(' ', "");
+    .text(&mut input)
+    .replace(' ', "");
     let full = "vespera::serde_json::Map";
     for expected in [
         format!("value_type={full}<u8,u8>"),

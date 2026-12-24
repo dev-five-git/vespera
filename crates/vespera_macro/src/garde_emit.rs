@@ -111,24 +111,35 @@ pub fn emit_garde_validate(input: &DeriveInput, checked: &Checked) -> TokenStrea
     // Error paths name the field as the CLIENT sent it: serde's deserialize
     // side (`rename(deserialize = ..)` / `rename_all`, raw `r#` stripped) —
     // the same resolution the request-view schema documents.
-    let rename_all =
-        crate::parser::extract_rename_all_for(&input.attrs, crate::parser::SerdeSide::Deserialize);
+    let container = checked.container_keys;
+    let rename_all = if container.has(SerdeKeys::RENAME) {
+        crate::parser::extract_rename_all_for(&input.attrs, crate::parser::SerdeSide::Deserialize)
+    } else {
+        None
+    };
     // A `#[serde(transparent)]` struct IS its one field on the wire: like a
     // flattened field, its errors keep the parent's path (`""`, or
     // `contact` — not `contact.value`).
-    let transparent = crate::parser::schema::extract_transparent(&input.attrs);
+    let transparent = container.has(SerdeKeys::TRANSPARENT)
+        && crate::parser::schema::extract_transparent(&input.attrs);
+    // The keys any field has: what none of them names is asked of no field.
+    let keys = checked.keys.iter().copied();
+    let keys = keys.fold(SerdeKeys::default(), SerdeKeys::union);
     let checks = read.into_iter().filter_map(|(field, constraints)| {
         let ident = field.ident.as_ref()?;
         let name = ident.to_string();
         // A flattened field's keys sit at the parent's level on the
         // wire, so its errors keep the parent's path.
-        let nested = !transparent && !crate::parser::schema::extract_flatten(&field.attrs);
-        let segment = nested.then(|| {
-            crate::parser::extract_field_rename_for(
-                &field.attrs,
-                crate::parser::SerdeSide::Deserialize,
-            )
-            .unwrap_or_else(|| {
+        let flattened =
+            keys.has(SerdeKeys::FLATTEN) && crate::parser::schema::extract_flatten(&field.attrs);
+        let segment = (!transparent && !flattened).then(|| {
+            let renamed = keys.has(SerdeKeys::RENAME).then(|| {
+                crate::parser::extract_field_rename_for(
+                    &field.attrs,
+                    crate::parser::SerdeSide::Deserialize,
+                )
+            });
+            renamed.flatten().unwrap_or_else(|| {
                 crate::parser::rename_field(
                     &crate::parser::strip_raw_prefix_owned(name.clone()),
                     rename_all.as_deref(),
@@ -396,12 +407,16 @@ impl Rules<'_> {
     ) -> Result<TokenStream, String> {
         let kind = rust_numeric_kind(ty);
         let kind = kind.as_deref();
-        let exact = ExactBounds::from_attrs(attrs);
         // The runtime bound is the documented one: past 2^53 the constraint copy
         // is rounded outward (see `schema_attrs::outward_bound`), and `loosen`
         // below keeps the exact literal only where it is looser, so the validator
         // accepts exactly the advertised range.
         let (minimum, maximum) = (c.minimum, c.maximum);
+        let exact = if literals_matter(kind, [minimum, maximum]) {
+            ExactBounds::from_attrs(attrs)
+        } else {
+            ExactBounds::default()
+        };
         let min = numeric_some(minimum, exact.minimum, Bound::Min, kind)?;
         let max = numeric_some(maximum, exact.maximum, Bound::Max, kind)?;
         empty_integer_range(kind, minimum, maximum, &exact)
@@ -529,6 +544,18 @@ impl ExactInt {
             magnitude,
         })
     }
+}
+
+/// Whether a rule of a field of the numeric type `kind` (`None`: one the macro cannot see
+/// through) can depend on how its `bounds` are written, so that the attributes have to be
+/// read again for their literals: a known float takes the `f64` copies, and an integer
+/// takes the literal a copy below 2^53 is the exact value of.
+#[cfg(feature = "validation")]
+fn literals_matter(kind: Option<&str>, bounds: [Option<f64>; 2]) -> bool {
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    kind.is_none_or(|kind| {
+        integer_range(kind).is_some() && bounds.into_iter().flatten().any(|v| v.abs() >= EXACT)
+    })
 }
 
 /// The integer-literal `minimum` / `maximum` of a field's `#[schema(...)]`

@@ -142,7 +142,17 @@ pub fn first_unreadable_segment(
     ns: Namespace,
     call_site: Option<&[String]>,
 ) -> Option<usize> {
-    (1..path.len()).find(|&end| {
+    first_unreadable_from(1, path, ns, call_site)
+}
+
+/// [`first_unreadable_segment`] of the segments from `start` (at least 1) on.
+pub(super) fn first_unreadable_from(
+    start: usize,
+    path: &[String],
+    ns: Namespace,
+    call_site: Option<&[String]>,
+) -> Option<usize> {
+    (start..path.len()).find(|&end| {
         module_scope(&path[..end]).is_some_and(|scope| {
             if end + 1 == path.len() {
                 !scope.item_readable_in(&path[end], ns, call_site)

@@ -141,7 +141,7 @@ impl ModuleIndex {
         });
         Self {
             mods: mods.collect(),
-            names: ModuleNames::of(items),
+            names: ModuleNames::of(items, base),
             structs: Structs::of(items, base),
             functions: Functions::of(items),
         }

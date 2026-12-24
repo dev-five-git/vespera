@@ -2,15 +2,19 @@
 //! single-value relation schemas without changing handler construction code
 //! (see README "Same-File Relation Adapters").
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use proc_macro2::TokenStream;
 use quote::quote;
 
+use super::cfg_eval::compiled_out;
+use super::crate_layout::{CrateLayout, crate_layout};
 use super::default_checks::default_check;
 use super::field_attrs::field_cfgs;
-use super::file_cache;
-use super::module_scope::segment_ident;
+use super::file_cache::{self, Tracked, TrackedMemo};
+use super::module_scope::{Resolved, module_struct, readable_from, resolve_name, segment_ident};
 use super::seaorm::RelationFieldInfo;
 use super::transformation::{rebuild_serde_attrs, serde_key};
 use crate::metadata::StructMetadata;
@@ -353,26 +357,58 @@ fn explicit_adapter_model_type(
     related_model_type_from_schema_path(&rel_info.schema_path).ok_or_else(|| syn::Error::new_spanned(adapter_name, format!("schema_type!: relation field `{field_name}` explicitly requested adapter `{dto_name}`, but the related model type could not be resolved from its schema path")))
 }
 
-/// The module and the struct of the related model `model_ty` names, read from
-/// the crate's module tree; `None` when the tree does not hold it.
-fn related_model_struct(model_ty: &syn::Type) -> Option<(Vec<String>, syn::ItemStruct)> {
-    use crate::schema_macro::module_scope::{Resolved, module_struct, resolve_name};
+/// The fields of a related model the build keeps, each with whether the call site
+/// reads it.
+type ModelFields = HashMap<String, bool>;
+
+/// The fields of the related model `model_ty` names, read from the crate's module
+/// tree; `None` when the tree does not hold it. Every adapter of a model asks, in
+/// every DTO that has the relation: the answer is kept while the files it was read
+/// from are unchanged.
+fn related_model_fields(model_ty: &syn::Type) -> Option<Rc<ModelFields>> {
+    type Key = (Option<CrateLayout>, Vec<String>, Option<Vec<String>>);
+    thread_local! {
+        static MODELS: RefCell<TrackedMemo<Key, Option<Rc<ModelFields>>>> =
+            RefCell::new(TrackedMemo::new());
+    }
     let syn::Type::Path(path) = model_ty else {
         return None;
     };
-    let names: Vec<String> = path
+    let names = path
         .path
         .segments
         .iter()
-        .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-        .collect();
-    let call_site = crate::schema_macro::call_site_module().unwrap_or_default();
-    let Resolved::Path(mut module) = resolve_name(&names, &call_site) else {
+        .map(|segment| strip_raw_prefix_owned(segment.ident.to_string()));
+    let call_site = crate::schema_macro::call_site_module();
+    let key = (crate_layout(), names.collect(), call_site);
+    let kept = MODELS.with(|memo| memo.borrow_mut().get(&key));
+    kept.unwrap_or_else(|| {
+        let entry = Tracked::compute(|| read_model_fields(&key.1, key.2.as_deref()));
+        let fields = entry.peek().clone();
+        MODELS.with(|memo| memo.borrow_mut().insert(key, entry));
+        fields
+    })
+}
+
+/// [`related_model_fields`] of the model written `names` in the module `call_site`.
+fn read_model_fields(names: &[String], call_site: Option<&[String]>) -> Option<Rc<ModelFields>> {
+    let Resolved::Path(mut module) = resolve_name(names, call_site.unwrap_or_default()) else {
         return None;
     };
     let name = module.pop()?;
-    let model: syn::ItemStruct = syn::parse_str(&module_struct(&module, &name)?).ok()?;
-    Some((module, model))
+    let model = file_cache::parse_struct_cached(&module_struct(&module, &name)?).ok()?;
+    let mut fields = ModelFields::new();
+    for field in model
+        .fields
+        .iter()
+        .filter(|field| !compiled_out(&field.attrs))
+    {
+        let name = field.ident.as_ref().map(ToString::to_string);
+        let readable = readable_from(&field.vis, &module, call_site);
+        // Of `#[cfg]` twins the first is the model's.
+        fields.entry(name.unwrap_or_default()).or_insert(readable);
+    }
+    Some(Rc::new(fields))
 }
 
 /// Refuses an adapter whose `From<Model>` reads a DTO field the related model
@@ -386,34 +422,21 @@ fn check_model_fields(
     model_ty: &syn::Type,
     fields: &[&syn::Field],
 ) -> syn::Result<()> {
-    let Some((module, model)) = related_model_struct(model_ty) else {
+    let Some(model) = related_model_fields(model_ty) else {
         return Ok(());
     };
-    let call_site = crate::schema_macro::call_site_module();
     // `named_fields` admits named fields only, so every field has an ident. A
     // field a known-false `cfg` removes is not read by the generated `From`
     // either, so the model need not have it (R66-S3-M1).
     let live = fields
         .iter()
-        .filter(|field| !crate::schema_macro::cfg_eval::compiled_out(&field.attrs))
+        .filter(|field| !compiled_out(&field.attrs))
         .filter_map(|field| field.ident.as_ref());
     for ident in live {
-        let model_field = model.fields.iter().find(|model_field| {
-            !crate::schema_macro::cfg_eval::compiled_out(&model_field.attrs)
-                && model_field.ident.as_ref() == Some(ident)
-        });
-        let problem = match model_field {
+        let problem = match model.get(&ident.to_string()) {
             None => format!("has no field `{ident}`"),
-            Some(model_field)
-                if !crate::schema_macro::module_scope::readable_from(
-                    &model_field.vis,
-                    &module,
-                    call_site.as_deref(),
-                ) =>
-            {
-                format!("has a field `{ident}` that is not readable from this module")
-            }
-            Some(_) => continue,
+            Some(false) => format!("has a field `{ident}` that is not readable from this module"),
+            Some(true) => continue,
         };
         return Err(syn::Error::new_spanned(
             adapter_name,
@@ -472,7 +495,9 @@ fn deserialize_items(
         } else {
             quote! {
                 #read
-                Ok(Self(value.map(<#dto_ident as ::core::convert::From<#from_ty>>::from)))
+                ::core::result::Result::Ok(Self(
+                    value.map(<#dto_ident as ::core::convert::From<#from_ty>>::from)
+                ))
             }
         };
         return (body, TokenStream::new());
@@ -511,7 +536,7 @@ fn deserialize_items(
     };
     let body = quote! {
         let proxy = <Option<#proxy_ident> as serde::Deserialize>::deserialize(deserializer)?;
-        Ok(Self(proxy.map(|proxy| #dto_ident {
+        ::core::result::Result::Ok(Self(proxy.map(|proxy| #dto_ident {
             #(#proxy_to_dto),*
         })))
     };
@@ -601,7 +626,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
         #proxy_items
 
         impl<'de> serde::Deserialize<'de> for #wrapper_ident {
-            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            fn deserialize<D>(deserializer: D) -> ::core::result::Result<Self, D::Error>
             where
                 D: serde::Deserializer<'de>,
             {

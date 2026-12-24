@@ -709,6 +709,49 @@ fn integer_literal_bounds_are_exact(#[case] name: &str, #[case] input: DeriveInp
     insta::assert_snapshot!(name, emit_pretty(&input));
 }
 
+/// A bound the attributes are not read again for gives the rule its literal would.
+#[rstest::rstest]
+#[case::zero(0)]
+#[case::small(5)]
+#[case::negative(-7)]
+#[case::the_largest_exact_value((1 << 53) - 1)]
+#[case::the_smallest_exact_value(1 - (1 << 53))]
+fn an_exact_copy_stands_for_its_literal(
+    #[case] literal: i64,
+    #[values("i8", "i16", "i32", "i64", "i128", "isize")] signed: &str,
+    #[values("u8", "u16", "u32", "u64", "u128", "usize")] unsigned: &str,
+) {
+    #[allow(clippy::cast_precision_loss)]
+    let copy = literal as f64;
+    let exact = ExactInt {
+        negative: literal < 0,
+        magnitude: u128::from(literal.unsigned_abs()),
+    };
+    for kind in [signed, unsigned] {
+        assert!(!literals_matter(Some(kind), [Some(copy), None]));
+        for bound in [Bound::Min, Bound::Max] {
+            let render = |exact| {
+                numeric_some(Some(copy), exact, bound, Some(kind)).map(|tokens| tokens.to_string())
+            };
+            assert_eq!(render(None), render(Some(exact)), "{literal}{kind}");
+        }
+    }
+}
+
+/// The literal is read where its copy may be another number, or stands for no type.
+#[rstest::rstest]
+#[case::an_alias(None, 1.0, true)]
+#[case::a_float(Some("f64"), 9_007_199_254_740_992.0, false)]
+#[case::past_the_exact_integers(Some("u64"), 9_007_199_254_740_992.0, true)]
+#[case::past_them_below_zero(Some("i64"), -9_007_199_254_740_992.0, true)]
+fn literals_are_read_where_they_matter(
+    #[case] kind: Option<&str>,
+    #[case] bound: f64,
+    #[case] matter: bool,
+) {
+    assert_eq!(literals_matter(kind, [None, Some(bound)]), matter);
+}
+
 /// Only `#[schema]` name-value integer literals are exact; everything else
 /// (floats, other keys, flags, other attributes, unparseable args) is not.
 #[test]

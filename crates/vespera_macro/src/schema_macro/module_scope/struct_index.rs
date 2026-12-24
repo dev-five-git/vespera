@@ -125,7 +125,7 @@ fn definition(path: &Path, written: &Written) -> Option<String> {
         return Some(text.clone());
     }
     let content = file_cache::get_file_content(path)?;
-    let item = file_cache::parse_struct_cached(content.get(written.bytes.clone())?).ok()?;
+    let item = file_cache::parse_struct_text(content.get(written.bytes.clone())?).ok()?;
     let text = quote!(#item).to_string();
     COUNTS.set(DefinitionCounts {
         read: counts.read + 1,

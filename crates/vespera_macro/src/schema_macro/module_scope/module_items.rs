@@ -5,6 +5,7 @@
 //! of its own.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use proc_macro2::TokenTree;
 use quote::quote;
@@ -40,13 +41,26 @@ pub(super) struct ModuleNames {
     pub(super) enum_variants: HashMap<String, Vec<String>>,
     /// What each value-namespace name is.
     pub(super) value_kinds: HashMap<String, ValueKind>,
-    /// The prefix of the inline relation types of each DTO a `schema_type!` item
-    /// writes into the module ([`generated_dto`]).
-    pub(super) generated: Vec<String>,
+    /// The DTOs the `schema_type!` items write into the module, in source order.
+    pub(super) generated: Vec<GeneratedDto>,
+}
+
+/// The `pub struct Dto` a `schema_type!(Dto from ..)` item writes into its module.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct GeneratedDto {
+    /// Its name, without a raw prefix.
+    pub(super) name: String,
+    /// What the names of its inline relation types start with (`Dto_<Field>`, or
+    /// `Name_<Field>` with `name = "Name"`).
+    pub(super) inline_types: String,
+    /// The bytes of the macro's input in the text of the file.
+    pub(super) input: Range<usize>,
 }
 
 impl ModuleNames {
-    pub(super) fn of(items: &[syn::Item]) -> Self {
+    /// The names of `items`, whose spans count the bytes of the file's text from
+    /// `base`.
+    pub(super) fn of(items: &[syn::Item], base: usize) -> Self {
         let items: Vec<&syn::Item> = items
             .iter()
             .filter(|item| !cfg_eval::compiled_out(item_attrs(item)))
@@ -60,17 +74,17 @@ impl ModuleNames {
             match item {
                 syn::Item::Use(item) => names.add_use(item),
                 syn::Item::ExternCrate(item) => names.imports.extend(extern_crate_import(item)),
-                _ => names.add_item(item),
+                _ => names.add_item(item, base),
             }
         }
         names
     }
 
-    fn add_item(&mut self, item: &syn::Item) {
+    fn add_item(&mut self, item: &syn::Item, base: usize) {
         let Some((ident, vis)) = item_ident(item) else {
-            if let Some((dto, inline_types)) = generated_dto(item) {
-                self.generated.push(inline_types);
-                self.types.insert(dto, Vis::Public);
+            if let Some(dto) = generated_dto(item, base) {
+                self.types.insert(dto.name.clone(), Vis::Public);
+                self.generated.push(dto);
             }
             return;
         };
@@ -275,13 +289,12 @@ fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
     }
 }
 
-/// The `pub struct Dto` a `schema_type!(Dto from ..)` item writes into its
-/// module, and the prefix of its inline relation types (`Dto_<Field>`, or
-/// `Name_<Field>` with `name = "Name"`). No file shows them, so a field type, a
-/// `schema_type!` source or a type of the document naming one found nothing in
-/// the module: the name was taken for one of its external glob import (`use
-/// sea_orm::*;` gave `sea_orm::Dto`, E0425), or for another module's `Dto`.
-pub(super) fn generated_dto(item: &syn::Item) -> Option<(String, String)> {
+/// What the `schema_type!` item `item` writes into its module. No file shows it,
+/// so a field type, a `schema_type!` source or a type of the document naming one
+/// found nothing in the module: the name was taken for one of its external glob
+/// import (`use sea_orm::*;` gave `sea_orm::Dto`, E0425), or for another module's
+/// `Dto`.
+pub(super) fn generated_dto(item: &syn::Item, base: usize) -> Option<GeneratedDto> {
     let syn::Item::Macro(syn::ItemMacro { mac, .. }) = item else {
         return None;
     };
@@ -302,7 +315,13 @@ pub(super) fn generated_dto(item: &syn::Item) -> Option<(String, String)> {
         _ => None,
     });
     let owner = named.map_or_else(|| dto.clone(), |name| name.value());
-    Some((dto, inline_type_prefix(&owner)))
+    let braces = mac.delimiter.span();
+    let (open, close) = (braces.open().byte_range(), braces.close().byte_range());
+    Some(GeneratedDto {
+        name: dto,
+        inline_types: inline_type_prefix(&owner),
+        input: base + open.end..base + close.start,
+    })
 }
 
 /// The import an `extern crate` item gives its module (R50-SM3-L1):

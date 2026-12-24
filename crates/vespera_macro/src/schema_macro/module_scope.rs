@@ -31,6 +31,7 @@ mod functions;
 mod import_namespace;
 mod inline_chain;
 mod module_items;
+mod reexport;
 mod reroot;
 mod struct_index;
 mod tokens;
@@ -52,6 +53,7 @@ pub use file_lines::{FileLines, inline_chain_at, item_lines_in_chain, item_modul
 pub use functions::Found;
 pub use inline_chain::{InlineChains, inline_chain_in};
 use module_items::ModuleNames;
+pub(in crate::schema_macro) use reexport::readable_through;
 #[cfg(test)]
 pub use struct_index::struct_in_items;
 pub use struct_index::{definition_counts, file_struct, module_struct, unique_nested_struct};
@@ -161,8 +163,10 @@ fn redirected(file: &Path, segment: &str) -> bool {
 }
 
 /// The items of the module at `module_path` (`crate::a::b` or `a::b`): a full
-/// parse of the file it is in, for a caller that reads more of them than the
-/// module's scope ([`module_scope`]) or its structs ([`module_struct`]).
+/// parse of the file it is in, what the module's index is held against. Nothing a
+/// macro asks reads them: the index has it, or where it is written ([`module_struct`],
+/// [`dto_input`]).
+#[cfg(test)]
 pub fn module_items(module_path: &[String]) -> Option<Vec<syn::Item>> {
     let module = located(module_path)?;
     let file = file_cache::get_parsed_file(&module.file)?;
@@ -270,7 +274,7 @@ impl ModuleScope {
         name.contains('_')
             && generated
                 .iter()
-                .any(|prefix| name.starts_with(prefix) || name.starts_with("__Vespera"))
+                .any(|dto| name.starts_with(&dto.inline_types) || name.starts_with("__Vespera"))
     }
 
     /// The crate-wide path of `name`, named in `ns`, when this module (at
@@ -429,9 +433,8 @@ pub fn module_scope(module_path: &[String]) -> Option<Arc<ModuleScope>> {
     scope
 }
 
-/// `module_path` (`crate::a::b` or `a::b`, as [`module_items`] reads both)
-/// written from the crate root, one key per module; `None` for a path that
-/// names no module of the crate.
+/// `module_path` (`crate::a::b` or `a::b`) written from the crate root, one key per
+/// module; `None` for a path that names no module of the crate.
 fn from_crate_root(module_path: &[String]) -> Option<std::borrow::Cow<'_, [String]>> {
     let segments = crate_relative(module_path)?;
     Some(if segments.len() < module_path.len() {
@@ -442,9 +445,21 @@ fn from_crate_root(module_path: &[String]) -> Option<std::borrow::Cow<'_, [Strin
     })
 }
 
-/// The target of the `type name = ..;` alias of the module at `module` (as
-/// [`module_items`] reads it: `crate::a::b` or `a::b`), read off its cached
-/// scope. `None` when the module cannot be found or declares no such alias.
+/// The input of the `schema_type!` item that writes the type `name` into the module at
+/// `module_path` (`crate::a::b` or `a::b`), as its file has it: the first one the
+/// build keeps. `None` for a type nothing in the file shows to be made by one.
+pub fn dto_input(module_path: &[String], name: &str) -> Option<String> {
+    let module = located(module_path)?;
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    let mut dtos = module.index.names.generated.iter();
+    let input = dtos.find(|dto| dto.name == name)?.input.clone();
+    let content = file_cache::get_file_content(&module.file)?;
+    content.get(input).map(str::to_owned)
+}
+
+/// The target of the `type name = ..;` alias of the module at `module`
+/// (`crate::a::b` or `a::b`), read off its cached scope. `None` when the module cannot
+/// be found or declares no such alias.
 pub fn type_alias(module: &[String], name: &str) -> Option<AliasTarget> {
     let scope = module_scope(&from_crate_root(module)?)?;
     scope.names().type_aliases.get(name).cloned()

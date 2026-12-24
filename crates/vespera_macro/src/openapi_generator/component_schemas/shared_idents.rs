@@ -561,7 +561,7 @@ impl SharedIdents {
     /// nothing changes. An error as for [`Self::qualify_signature`], naming the
     /// schema. A type whose module is not known (an editor's expansion has no
     /// source positions) resolves nothing.
-    fn qualify_definition(&self, meta: &StructMetadata) -> syn::Result<Option<String>> {
+    pub fn qualify_definition(&self, meta: &StructMetadata) -> syn::Result<Option<String>> {
         if !self.may_name(&meta.definition) {
             return Ok(None);
         }

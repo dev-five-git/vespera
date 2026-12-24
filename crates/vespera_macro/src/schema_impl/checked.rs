@@ -33,6 +33,7 @@ fn read_lists(attrs: &[syn::Attribute]) -> (SerdeKeys, bool) {
             // As one string: every comparison of an identifier makes it anew.
             match name.to_string().as_str() {
                 "serde" => keys = keys.union(SerdeKeys::in_list(list.tokens.clone())),
+                "form_data" | "try_from_multipart" => keys = keys.union(SerdeKeys::RENAME),
                 "allow" | "expect" => {
                     allows_deprecated |= list.tokens.clone().into_iter().any(
                         |tree| matches!(&tree, TokenTree::Ident(lint) if lint == "deprecated"),
@@ -56,6 +57,13 @@ impl SerdeKeys {
     pub const CONVERSION: Self = Self(1 << 3);
     /// `tag`.
     pub const TAG: Self = Self(1 << 4);
+    /// `rename` and `rename_all`, also as the names `#[form_data(..)]` and
+    /// `#[try_from_multipart(..)]` give (any such list).
+    pub const RENAME: Self = Self(1 << 5);
+    /// `flatten`.
+    pub const FLATTEN: Self = Self(1 << 6);
+    /// `transparent`.
+    pub const TRANSPARENT: Self = Self(1 << 7);
 
     /// The keys the `#[serde(..)]` lists of `attrs` may name.
     pub fn of(attrs: &[syn::Attribute]) -> Self {
@@ -71,6 +79,9 @@ impl SerdeKeys {
                     "with" | "serialize_with" | "deserialize_with" => Self::CODEC,
                     "into" | "from" | "try_from" => Self::CONVERSION,
                     "tag" => Self::TAG,
+                    "rename" | "rename_all" => Self::RENAME,
+                    "flatten" => Self::FLATTEN,
+                    "transparent" => Self::TRANSPARENT,
                     _ => Self::default(),
                 },
                 TokenTree::Group(_) => Self(u8::MAX),
@@ -79,7 +90,8 @@ impl SerdeKeys {
         })
     }
 
-    const fn union(self, other: Self) -> Self {
+    /// The keys of both.
+    pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
@@ -199,7 +211,10 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::parser::schema::{extract_default, extract_serde_skip_flags};
+    use crate::parser::schema::{
+        extract_default, extract_field_rename_for, extract_flatten, extract_rename_all_for,
+        extract_serde_skip_flags, extract_transparent,
+    };
 
     const NONE: SerdeKeys = SerdeKeys(0);
     const EVERY: SerdeKeys = SerdeKeys(u8::MAX);
@@ -214,9 +229,9 @@ mod tests {
     #[case::no_attribute("", NONE)]
     #[case::other_attributes("#[doc = \"default\"] #[schema(default = 1)] #[garde(skip)]", NONE)]
     #[case::no_list("#[serde] #[serde = \"default\"]", NONE)]
-    #[case::other_keys("#[serde(rename = \"default\", rename_all = \"camelCase\")]", NONE)]
+    #[case::other_keys("#[serde(alias = \"default\", deny_unknown_fields)]", NONE)]
     #[case::skip_if("#[serde(skip_serializing_if = \"Option::is_none\")]", NONE)]
-    #[case::default_key("#[serde(rename = \"a\", default)]", SerdeKeys::DEFAULT)]
+    #[case::default_key("#[serde(alias = \"a\", default)]", SerdeKeys::DEFAULT)]
     #[case::default_fn("#[serde(default = \"f\")]", SerdeKeys::DEFAULT)]
     #[case::raw_default("#[serde(r#default)]", SerdeKeys::DEFAULT)]
     #[case::qualified_default("#[serde(serde::default)]", SerdeKeys::DEFAULT)]
@@ -227,6 +242,12 @@ mod tests {
     #[case::into("#[serde(into = \"T\")]", SerdeKeys::CONVERSION)]
     #[case::try_from("#[serde(try_from = \"T\")]", SerdeKeys::CONVERSION)]
     #[case::tag("#[serde(tag = \"t\", content = \"c\")]", SerdeKeys::TAG)]
+    #[case::rename("#[serde(rename = \"default\")]", SerdeKeys::RENAME)]
+    #[case::rename_all("#[serde(rename_all = \"camelCase\")]", SerdeKeys::RENAME)]
+    #[case::form_name("#[form_data(field_name = \"a\")]", SerdeKeys::RENAME)]
+    #[case::form_case("#[try_from_multipart(rename_all = \"camelCase\")]", SerdeKeys::RENAME)]
+    #[case::flatten("#[serde(flatten)]", SerdeKeys::FLATTEN)]
+    #[case::transparent("#[serde(transparent)]", SerdeKeys::TRANSPARENT)]
     #[case::lists_add_up(
         "#[serde(skip)] #[doc = \"x\"] #[serde(default)]",
         SerdeKeys::SKIP.union(SerdeKeys::DEFAULT)
@@ -258,7 +279,14 @@ mod tests {
             "from = \"T\"",
             "try_from = \"T\"",
             "tag = \"t\"",
+            "rename = \"r\"",
+            "rename_all = \"camelCase\"",
+            "flatten",
+            "a::flatten",
+            "transparent",
+            "rename = \"flatten transparent\"",
             "rename(serialize = \"default\")",
+            "rename(deserialize = \"flatten\")",
             "bound(deserialize = \"T: Default\")"
         )]
         key: &str,
@@ -285,6 +313,13 @@ mod tests {
             ),
             (SerdeKeys::CODEC, codec.serialize || codec.deserialize),
             (SerdeKeys::CONVERSION, converted),
+            (
+                SerdeKeys::RENAME,
+                extract_field_rename_for(&attrs, SerdeSide::Deserialize).is_some()
+                    || extract_rename_all_for(&attrs, SerdeSide::Deserialize).is_some(),
+            ),
+            (SerdeKeys::FLATTEN, extract_flatten(&attrs)),
+            (SerdeKeys::TRANSPARENT, extract_transparent(&attrs)),
             // Only an internally tagged enum has a shape serde refuses.
             (
                 SerdeKeys::TAG,

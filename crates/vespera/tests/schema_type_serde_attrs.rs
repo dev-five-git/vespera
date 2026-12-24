@@ -64,6 +64,27 @@ pub struct Profile {
 
 schema_type!(ProfilePatch from Profile, partial);
 
+/// A module with a `Result` of its own, as `use crate::error::Result;` brings it into
+/// many: what a DTO is generated with must not read it (E0107).
+mod own_result {
+    use super::Profile;
+
+    type Result<T> = std::result::Result<T, String>;
+
+    vespera::schema_type!(ProfileEdit from Profile, partial);
+
+    pub fn read(json: &str) -> Result<ProfileEdit> {
+        serde_json::from_str(json).map_err(|error| error.to_string())
+    }
+}
+
+#[test]
+fn a_codec_does_not_read_the_result_of_its_module() {
+    let edit = own_result::read(r#"{"bigNumber":"7"}"#).unwrap();
+    assert_eq!(edit.big_number, Some(7));
+    assert!(own_result::read(r#"{"bigNumber":7}"#).is_err());
+}
+
 #[test]
 fn partial_keeps_the_source_codec_wire_format() {
     // `with` / `serialize_with` + `deserialize_with` fields travel as strings,

@@ -39,8 +39,8 @@ use super::transformation::{
     renamed_field_serde_rename, should_skip_field, should_wrap_in_option,
 };
 use super::type_utils::{
-    ModuleTypes, SeaOrmRelationKind, extract_module_path, extract_type_name, is_option_type,
-    is_seaorm_model, seaorm_relation_kind,
+    ModuleTypes, SeaOrmRelationKind, extract_module_path, extract_type_name, is_seaorm_model,
+    seaorm_relation_kind,
 };
 use super::validation::{SpannedSource, extract_source_field_names};
 use crate::metadata::StructMetadata;
@@ -245,7 +245,7 @@ pub fn generate_schema_type_code(
     // `#[cfg]` twins (their helpers are named by field index) and the fields
     // `partial` wraps in `Option`.
     let twin_names = field_sets::twin_names(fields, source_field_names.len());
-    let wrapped_fields = field_sets::wrapped_fields(fields, any_garde, partial_all, &partial_set);
+    let wrapped_fields = field_sets::wrapped_fields(input, fields, any_garde, &partial_set);
     let mut all_readable = true;
     // A source container default fills a missing `Vec` part itself (the
     // Multipart derive reads the container's value, not `[]`).
@@ -322,7 +322,7 @@ pub fn generate_schema_type_code(
             };
             // Get field components, applying partial wrapping if needed
             let original_ty = &field.ty;
-            let is_option = is_option_type(original_ty);
+            let is_option = field_sets::is_optional(field, input.multipart);
             let should_wrap_option = should_wrap_in_option(
                 &rust_field_name,
                 partial_all,

@@ -7,7 +7,7 @@ impl MemoSchema {
     pub async fn from_model(
         __vespera_model: Model,
         __vespera_db: &sea_orm::DatabaseConnection,
-    ) -> Result<Self, sea_orm::DbErr> {
+    ) -> ::core::result::Result<Self, sea_orm::DbErr> {
         let target_user = match &__vespera_model.target_user_id {
             Some(fk_value) => {
                 <user::Entity as sea_orm::EntityTrait>::find_by_id(fk_value.clone())
@@ -16,7 +16,7 @@ impl MemoSchema {
             }
             None => None,
         };
-        Ok(Self {
+        ::core::result::Result::Ok(Self {
             id: __vespera_model.id,
             target_user: target_user
                 .map(|r| Box::new(<user::Schema as From<_>>::from(r))),

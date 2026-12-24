@@ -291,15 +291,15 @@ impl ItemSite {
             .is_some_and(|bound| !bound.contains(root))
     }
 
-    /// Rewrites every type path of `input` that its file binds to another name to the item
-    /// it names there. The derive stores the item's text and the `vespera!` expansion parses
-    /// it in whichever file that is, so its paths must already name what the declaring file
-    /// meant: a crate or `std` alias is the crate (or item) it stands for (R82-P4-L1), a bare
+    /// The text of `input`, every type path of it that its file binds to another name
+    /// rewritten to the item it names there. The derive stores it and the `vespera!` expansion
+    /// parses it in whichever file that is, so its paths must already name what the declaring
+    /// file meant: a crate or `std` alias is the crate (or item) it stands for (R82-P4-L1), a bare
     /// `Map` / `JsonValue` that the item's module imports from serde_json / SeaORM the full
     /// path of that item, whatever crate-wide component has that name (R100-SCOPE-1,
     /// R101-SCOPE-3). Only the bindings visible where the item is declared apply
     /// (R97-MR4-M1).
-    pub fn name_the_files_items(&self, input: &mut syn::DeriveInput) {
+    pub fn name_the_files_items(&self, input: &mut syn::DeriveInput) -> String {
         // A type parameter of the item shadows a file alias of its name
         // (`struct Holder<Map> { m: Map }`), so that `Map` is not rewritten (R95-MR4-L1).
         let params: Vec<String> = input
@@ -314,7 +314,7 @@ impl ItemSite {
             aliases: &aliases,
             targets: &targets,
         }
-        .item(input);
+        .text(input)
     }
 }
 

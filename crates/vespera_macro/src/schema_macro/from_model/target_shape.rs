@@ -36,9 +36,9 @@ pub(super) enum TargetShape {
 /// `Schema`, or one generated elsewhere).
 ///
 /// Memoised across invocations while every file the module lookup read is
-/// unchanged (`file_cache::Tracked`): each relation otherwise re-parsed its
-/// target module and every `schema_type!` input in it. The files `model` reads
-/// are among them, so it is asked on a miss only and its text is not kept.
+/// unchanged (`file_cache::Tracked`): each relation otherwise parsed the
+/// input of its target's `schema_type!` and the model again. The files `model`
+/// reads are among them, so it is asked on a miss only and its text is not kept.
 pub(super) fn target_shape(
     module: &[String],
     schema_name: &str,
@@ -68,20 +68,10 @@ fn compute_target_shape(
     schema_name: &str,
     model_def: &str,
 ) -> Option<TargetShape> {
-    let items = crate::schema_macro::module_scope::module_items(module)?;
-    let input = items.iter().find_map(|item| {
-        let syn::Item::Macro(item) = item else {
-            return None;
-        };
-        // A `#[cfg]` twin the build drops is not the invocation the DTO came from
-        // (R31-SM2-01): the other item scans of this crate skip it too.
-        if crate::schema_macro::cfg_eval::compiled_out(&item.attrs) {
-            return None;
-        }
-        (item.mac.path.segments.last()?.ident == "schema_type")
-            .then(|| syn::parse2::<SchemaTypeInput>(item.mac.tokens.clone()).ok())?
-            .filter(|input| input.new_type == schema_name)
-    })?;
+    // (A `#[cfg]` twin the build drops is not the invocation the DTO came from,
+    // R31-SM2-01.)
+    let input = crate::schema_macro::module_scope::dto_input(module, schema_name)?;
+    let input: SchemaTypeInput = syn::parse_str(&input).ok()?;
     if input.add.is_some() || input.multipart {
         return Some(TargetShape::Neither);
     }

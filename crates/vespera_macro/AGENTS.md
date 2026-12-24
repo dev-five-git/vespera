@@ -94,7 +94,8 @@ Where the macro keeps work between invocations (approximate line counts):
 | `schema_macro/file_lookup/call_site_module.rs` | ~200 | `call_site_module`: the module the macro call stands in (file, then the inline `mod` around its line), kept for the call site it was found for with the inputs it read |
 | `schema_macro/module_scope/{aliases,declared,file_lines,module_items}.rs` | ~300 / ~610 / ~280 / ~320 | Alias targets of a scope; `ModuleIndex` (what one module of a parsed file declares), `located` (the place of a module: one walk of the module tree per crate layout and module path, kept with the files it read or looked for) and `declared_module_of`, the module a file is declared as (it opens only the files around the one it places, and none whose text has no word `mod`: `collector::names_modules`); per-file line index; the names a module defines and imports |
 | `schema_macro/module_scope/attribute_macros.rs` | ~250 | `inert`: the attributes of a struct that cannot be an attribute macro (rustc's own, tool attributes, the helpers `serde` / `garde` / `schema` of the derives a struct with a function carries, a `cfg_attr` of those); `inert_on_module`: the same for a `mod` item, where no name is a helper (a `mod` has no derive); `under_attribute_macro`: whether a `mod` between the crate root and a module carries any other attribute, read off the `mod` index of the files on the way (`declared::ModEntry::macro_attr`, `declared::located`: no file is parsed for it and no scope built) |
-| `schema_macro/module_scope/struct_index.rs` | ~540 | `module_struct` (a struct of ONE module, of `#[cfg]` twins the first the build keeps), `file_struct` (`file_cache::get_struct_definition`: at the top of a file), `unique_nested_struct`: every struct lookup that reads a file. WHERE a struct is written is part of its module's index, so finding one, or knowing it is not there, parses nothing; its TEXT is cut out of the file's bytes and printed by the asking thread, the first time somebody asks for it. The text must stay the asking thread's own (`Definitions`, thread-local): it is compared with, and replaced by, what the struct's derive stores, and the compiler's lexer prints tokens with other spacing than proc-macro2's fallback, so it never goes into the shared facets. `module_items` is a full parse for the few callers that need `syn` items, and is never memoized: its items die with the expansion |
+| `schema_macro/module_scope/struct_index.rs` | ~540 | `module_struct` (a struct of ONE module, of `#[cfg]` twins the first the build keeps), `file_struct` (`file_cache::get_struct_definition`: at the top of a file), `unique_nested_struct`: every struct lookup that reads a file. WHERE a struct is written is part of its module's index, so finding one, or knowing it is not there, parses nothing; its TEXT is cut out of the file's bytes and printed by the asking thread, the first time somebody asks for it. The text must stay the asking thread's own (`Definitions`, thread-local): it is compared with, and replaced by, what the struct's derive stores, and the compiler's lexer prints tokens with other spacing than proc-macro2's fallback, so it never goes into the shared facets |
+| `schema_macro/module_scope/reexport.rs` | ~70 | `readable_through`: the path another module can write for an item a private module holds (`mod status; pub use status::Status;`). Every place that writes a path of the source module for the module of the call (`type_utils/refusal.rs`) asks it before it refuses the path as private |
 | `schema_macro/module_scope/functions.rs` | ~280 | What the functions of a module return, as plain data in its `ModuleIndex`: every `#[serde(default = "path")]` a derive documents reads it (`schema_impl/default_fns.rs`). NEVER look one up through `module_items` / `get_parsed_file` per field: a field whose function is not a literal one at the top level of the struct's own file parsed one to three files each time |
 | `collector/item_scan.rs` + `item_scan/{lexer,places,names,outline,use_trees}.rs` | ~650 / ~480 / ~260 / ~190 / ~300 / ~50 | A file cut into items by one walk over its TEXT: no `syn` token buffer, no bridge call (0.7 ms for 100 KB where a parse takes 40..90). `scan`: the few items `file_facts` needs, where the types sit (`Places`), and the names the file binds (`Names`: `use` items, `type` aliases, its own types). `document_hash`: what the document and the router may read off a route file, its tokens without the fn bodies no reader opens. `route_file` / `job_file`: the parse of a file without what its readers never open. `facet_text`: the text the facets are parsed from. `outline`: the items that import or declare a name and the lines they stand on, an item with other items inside parsed alone and only when asked (`every_file_of_the_repository_reads_like_its_parse`, `#[ignore]`d, holds it against the parse). The walk may only give up (`None`: the caller parses the file), never guess |
 | `collector/file_facts.rs` | ~450 | Everything the collector reads off one file, from one parse of the items `item_scan` leaves of it, per content and for ALL threads (a `file_cache::Latest`): plain data, so keep every `syn` value and span out of it |
@@ -358,10 +359,10 @@ attribute and adds none, so no case of that function runs, without a warning.
   "struct not found").
   `crates/vespera/tests/garde_rule_fn_oracle*.rs` is the differential oracle of
   the functions, `garde_reroot_oracle*.rs` the walker's.
-- NEVER LOOK A STRUCT UP THROUGH `module_items` PER CALL (cycle 2 round 10):
-  `module_items` parses the module's file in full and its items cannot be kept
-  (bridge handles), so a lookup that called it paid a parse of the source file
-  per `schema_type!` call. That was every lookup outside the plain
+- NEVER PARSE A MODULE'S FILE PER CALL (cycle 2 round 10; `module_items`, which
+  does, is for tests only): its `syn` items cannot be kept (bridge handles), so
+  a lookup that asked for them paid a parse of the source file per
+  `schema_type!` call. That was every lookup outside the plain
   `src/a/b.rs` fast path, the common `use crate::models::User;
   schema_type!(Dto from User)` among them: 300 DTOs of one 519 KB file were
   320 full parses, 51.3 s of `schema_type!` in a 54.8 s `cargo check`. Every
@@ -376,7 +377,8 @@ attribute and adds none, so no case of that function runs, without a warning.
 - WHAT A `schema_type!` WRITES IS IN NO FILE, so every lookup by file has to
   be told: a module's scope knows the DTO, its inline relation types and its
   adapter wrappers from the invocation (`module_scope/module_items.rs`,
-  `generated_dto`), and `schema_macro/mod.rs` (`stored_item`) tells the
+  `generated_dto`; `dto_input` cuts the invocation of one DTO out of its file),
+  and `schema_macro/mod.rs` (`stored_item`) tells the
   same-named DTOs of several modules apart (every model has its own
   `schema_type!(Schema from Model, name = "..")`). A function written beside a
   DTO and named by one of its serde attributes (column default, container
@@ -387,7 +389,24 @@ attribute and adds none, so no case of that function runs, without a warning.
 - A `schema_type!` call parses its source once and hands the parsed struct on
   by value; what a relation needs of its target model is kept per (source,
   target) in a `TrackedMemo` (`inline_types.rs`, `Related`;
-  `from_model/target_shape.rs`), never the model's text or `syn` values.
+  `from_model/target_shape.rs`; `same_file_override.rs`,
+  `related_model_fields`), never the model's text or `syn` values.
+- proc-macro2 LEXES EVERY TEXT TWICE INSIDE RUSTC: its own lexer first, to know
+  the text is valid (nine tenths of the cost), then the compiler's. A text the
+  macro printed itself (a stored definition) goes straight to the compiler's
+  (`file_cache.rs`, `parse_printed`; a fifth of `schema_type!` in a crate of
+  SeaORM models). Never a text cut out of a file or written by a user: a token
+  the compiler's lexer refuses is a compile error of the crate, not an `Err`.
+- THE DERIVE PRINTS ITS ITEM BEFORE IT ASKS WHETHER TO REWRITE IT
+  (`schema_assertions/map_leaf/rewrite.rs`, `text`). The compiler prints an
+  attribute list with the spaces of the file, and the stored text is part of the
+  route-cache key and what two types of one name are compared by, so a list is
+  stored re-spelled, token by token. One that is spelled so already
+  (`is_plainly_spelled`, read off the printed text) is not taken apart for it;
+  the answer is no for whatever that reader does not know. `garde_emit` asks a
+  serde key only where the derive's one read of the lists
+  (`schema_impl/checked.rs`, `SerdeKeys`) saw it: a key it starts to read must
+  be added there.
 - ASK A FIELD'S ATTRIBUTES ONCE PER CALL: each `path().is_ident(..)` and each
   `ident == ".."` makes a `String` in the compiler. Several names are matched
   on one text (`field_attrs::name_of`), a word the source's text does not have
@@ -401,7 +420,11 @@ attribute and adds none, so no case of that function runs, without a warning.
   wrong schema: a conversion that starts to look into another definition, or to
   derive a name from another one, needs its rule there.
   `reachable_types_answer_as_the_whole_storage` holds generated type sets
-  against the whole storage. A call in a crate of 960 stored types copied,
+  against the whole storage. The names of what it is given, and of the type
+  arguments of the call, are resolved as the document resolves them
+  (`resolved_types`, through `SharedIdents`): a `type` alias, a renaming import
+  and one of two types of one name used to give another schema than the
+  component of the same type. A call in a crate of 960 stored types copied,
   sorted and indexed all of them before: 32 720 allocations and 63 Mcycles, now
   about 1600 and 4. A walk that opens a good part of the types ends and takes
   all of them (a type that names every other one: 4 % more cycles than before,

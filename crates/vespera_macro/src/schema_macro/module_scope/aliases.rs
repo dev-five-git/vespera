@@ -54,9 +54,11 @@ impl SegmentArgs {
 }
 
 /// The target of a module-local `type Alias = a::b::Target<..>;`: its path
-/// segments (unraw) and the arguments of its last segment.
+/// segments (unraw), whether a `::` leads them, and the arguments of its last
+/// segment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AliasTarget {
+    pub rooted: bool,
     pub segments: Vec<String>,
     pub last: SegmentArgs,
 }
@@ -81,6 +83,7 @@ pub(super) fn alias_targets(items: &[&syn::Item]) -> HashMap<String, AliasTarget
         targets
             .entry(alias.ident.to_string())
             .or_insert_with(|| AliasTarget {
+                rooted: target.path.leading_colon.is_some(),
                 segments: target
                     .path
                     .segments
@@ -239,6 +242,7 @@ mod tests {
         assert_eq!(
             targets["F"],
             AliasTarget {
+                rooted: false,
                 segments: vec!["chrono".into(), "DateTime".into()],
                 last: SegmentArgs {
                     has_arguments: true,
