@@ -382,17 +382,6 @@ fn push_parsed_routes(
         module_cfg,
         &[],
     ));
-    // Recorded like the stored ones (`stored_test_only_routes`): the entry a
-    // test build stored for one must not lend its signature to the production
-    // twin the document describes.
-    let test_only = route_fns.iter().filter(|route_fn| route_fn.test_only);
-    metadata
-        .test_only_routes
-        .extend(test_only.map(|route_fn| crate::metadata::TestOnlyRoute {
-            file_path: file_path.clone(),
-            function_name: route_fn.name.clone(),
-            method: route_fn.route.method.clone(),
-        }));
     // Pre-collect (fn_item, owned RouteInfo) pairs so we can
     //   1. detect the last route up-front (symmetric with fast path),
     //   2. MOVE owned RouteInfo fields (method / error_status / tags /
@@ -427,6 +416,27 @@ fn push_parsed_routes(
             });
         }
     }
+
+    // Recorded like the stored ones (`stored_test_only_routes`): the entry a
+    // test build stored for one must not lend its signature to the production
+    // twin the document describes. A twin this build mounts, told apart by a
+    // feature (`cfg(not(feature = "mock"))`), stands in `routes`: a record of
+    // its name and method would take it out of the document.
+    let mounted = |route_fn: &file_facts::RouteFn| {
+        route_entries.iter().any(|(fn_item, route_info)| {
+            fn_item.sig.ident == route_fn.name && route_info.method == route_fn.route.method
+        })
+    };
+    let test_only = route_fns
+        .iter()
+        .filter(|route_fn| route_fn.test_only && !mounted(route_fn));
+    metadata
+        .test_only_routes
+        .extend(test_only.map(|route_fn| crate::metadata::TestOnlyRoute {
+            file_path: file_path.clone(),
+            function_name: route_fn.name.clone(),
+            method: route_fn.route.method.clone(),
+        }));
 
     let n = route_entries.len();
     for (i, (fn_item, route_info)) in route_entries.into_iter().enumerate() {

@@ -43,8 +43,26 @@ struct Table<K, V> {
     swept: u64,
 }
 
+/// The process an entry belongs to: there is one, whose tables start empty.
+/// A unit test that stands for several compiler processes one after the other
+/// (`orchestrator::tests_edits`) names each: a source edited between two of them
+/// may keep its time and length, which a compiler takes for the same file as
+/// long as it runs.
+#[cfg(not(test))]
+type Process = ();
+#[cfg(test)]
+type Process = Option<String>;
+
+#[cfg(not(test))]
+const fn process() -> Process {}
+
+#[cfg(test)]
+fn process() -> Process {
+    crate::env_access::var("VESPERA_TEST_PROCESS").ok()
+}
+
 /// A process-wide table of tracked values (see the module docs).
-pub struct Shared<K, V>(LazyLock<Mutex<Table<K, V>>>);
+pub struct Shared<K, V>(LazyLock<Mutex<Table<(K, Process), V>>>);
 
 impl<K: Hash + Eq, V: Clone> Shared<K, V> {
     /// An empty table.
@@ -57,7 +75,7 @@ impl<K: Hash + Eq, V: Clone> Shared<K, V> {
         }))
     }
 
-    fn table(&self) -> MutexGuard<'_, Table<K, V>> {
+    fn table(&self) -> MutexGuard<'_, Table<(K, Process), V>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -67,6 +85,7 @@ impl<K: Hash + Eq, V: Clone> Shared<K, V> {
     /// computation, exactly as `compute` itself would record them.
     pub fn get_or_compute(&self, key: K, compute: impl FnOnce() -> V) -> V {
         let epoch = super::current_epoch();
+        let key = (key, process());
         if let Some((value, deps)) = self.lookup(&key, epoch)
             && plain_still_valid(&deps)
         {
@@ -83,7 +102,7 @@ impl<K: Hash + Eq, V: Clone> Shared<K, V> {
 
     /// The stored value and inputs of `key`, marked as used at `epoch`, after the
     /// table's sweep when one is due (the lock is held only for this lookup).
-    fn lookup(&self, key: &K, epoch: u64) -> Option<(V, Arc<[PlainDep]>)> {
+    fn lookup(&self, key: &(K, Process), epoch: u64) -> Option<(V, Arc<[PlainDep]>)> {
         let mut table = self.table();
         if let Some(oldest) = sweep::due(&mut table.swept) {
             table.entries.retain(|_, (_, _, used)| *used >= oldest);
@@ -209,7 +228,7 @@ mod tests {
 
         set_epoch(start + STALE_AFTER + SWEEP_EVERY);
         assert_eq!(table.get_or_compute(3, || 3), 3);
-        let mut keys: Vec<u32> = table.table().entries.keys().copied().collect();
+        let mut keys: Vec<u32> = table.table().entries.keys().map(|(key, _)| *key).collect();
         keys.sort_unstable();
         assert_eq!(keys, [3, 4], "the stale ones are gone, the used one stays");
     }
@@ -234,7 +253,10 @@ mod tests {
             }),
             20
         );
-        assert!(!table.table().entries.contains_key(&1), "stale, so swept");
+        assert!(
+            !table.table().entries.contains_key(&(1, None)),
+            "stale, so swept"
+        );
         assert_eq!(
             table.get_or_compute(1, || {
                 computed += 1;
@@ -247,8 +269,27 @@ mod tests {
 
         // The sweep of this epoch has run: an entry that is already stale is kept
         // by a second lookup in the same epoch.
-        table.table().entries.insert(5, (7, Arc::from([]), start));
+        table
+            .table()
+            .entries
+            .insert((5, None), (7, Arc::from([]), start));
         assert_eq!(table.get_or_compute(6, || 0), 0);
-        assert!(table.table().entries.contains_key(&5), "no second sweep");
+        assert!(
+            table.table().entries.contains_key(&(5, None)),
+            "no second sweep"
+        );
+    }
+
+    /// What one process computed is not there for the next.
+    #[test]
+    fn a_process_starts_with_an_empty_table() {
+        use crate::env_access::test_env::set_var;
+        let table: Shared<u8, u8> = Shared::new();
+        let first = set_var("VESPERA_TEST_PROCESS", "first");
+        assert_eq!(table.get_or_compute(1, || 10), 10);
+        assert_eq!(table.get_or_compute(1, || 11), 10, "kept while it runs");
+        drop(first);
+        let _second = set_var("VESPERA_TEST_PROCESS", "second");
+        assert_eq!(table.get_or_compute(1, || 12), 12);
     }
 }
