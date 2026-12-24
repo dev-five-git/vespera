@@ -153,5 +153,44 @@ feature=\"pg\"",
 #[test]
 fn a_non_path_related_type_names_no_model() {
     let array: syn::Type = syn::parse_str("[u8; 2]").unwrap();
-    assert!(related_model_struct(&array).is_none());
+    assert!(related_model_fields(&array).is_none());
+}
+
+/// Of a field's `#[cfg]` twins the first the build keeps is the model's, and one
+/// the build drops is no field of it.
+#[test]
+fn the_first_twin_the_build_keeps_is_the_models() {
+    let dir = user_crate(
+        "pub struct Model {\n    pub id: i32,\n    #[cfg(any())]\n    pub gone: u8,\n    \
+         #[cfg(feature = \"a\")]\n    pub name: String,\n    #[cfg(not(feature = \"a\"))]\n    \
+         name: String,\n}\n",
+    );
+    let read = |dto: &str| adapter(&dir, dto).map(|_| ());
+    assert!(read("pub struct UserInArticle { pub id: i32, pub name: String }").is_ok());
+    let error = read("pub struct UserInArticle { pub gone: u8 }").unwrap_err();
+    assert!(error.to_string().contains("has no field `gone`"), "{error}");
+}
+
+/// The related model is read once per state of its file, however many adapters of it
+/// there are: each used to parse the model again.
+#[test]
+fn the_related_model_is_read_once_per_state_of_its_file() {
+    use crate::schema_macro::file_cache::struct_parse_count;
+    let dir = user_crate("pub struct Model { pub id: i32 }");
+    let dto = "pub struct UserInArticle { pub id: i32 }";
+    let parses = || {
+        let before = struct_parse_count();
+        adapter(&dir, dto).unwrap();
+        struct_parse_count() - before
+    };
+    let (first, second) = (parses(), parses());
+    // The stored DTO is parsed by each call; the model's text and its print once.
+    assert_eq!((first, second), (3, 1));
+    std::fs::write(
+        dir.path().join("src/models/user.rs"),
+        "pub struct Model { pub other_key: i32 }",
+    )
+    .unwrap();
+    let error = adapter(&dir, dto).unwrap_err().to_string();
+    assert!(error.contains("has no field `id`"), "{error}");
 }

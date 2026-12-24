@@ -10,8 +10,9 @@ use quote::quote;
 use syn::{Type, ext::IdentExt};
 
 use super::super::{
-    file_cache::{get_fk_column, get_struct_from_schema_path},
+    file_cache::{get_fk_column, get_struct_from_schema_path, parse_struct_cached},
     file_lookup::names_other_crate,
+    inline_types::related,
     seaorm::{RelationFieldInfo, is_composite_columns, is_sea_orm_primary_key, normalize_columns},
     type_utils::{normalize_token_str, snake_to_pascal_case},
 };
@@ -74,7 +75,7 @@ pub(super) fn relation_load(
         )?;
         let fk_ident = ident("from", fk_col)?;
         let select = match rel.fk_to.as_deref() {
-            Some(to) if !is_target_primary_key(&schema_path_str, to) => {
+            Some(to) if !is_target_primary_key(rel, source_module_path, to) => {
                 let column = column_path(&entity_path);
                 // The raw value first: the diagnostic quotes what was written.
                 let to_ident = ident("to", to).and_then(|_| ident("to", &column_variant(to)))?;
@@ -222,18 +223,26 @@ fn source_key_column(source_fields: &syn::Fields) -> String {
     }
 }
 
-/// Whether `column` is the whole primary key of the `Model` behind
-/// `schema_path` (`find_by_id` selects by it). Without the model on disk,
-/// SeaORM's conventional `id` is assumed.
-fn is_target_primary_key(schema_path: &str, column: &str) -> bool {
-    let model_path = super::model_path_of(schema_path);
-    // A stored definition always parses.
-    let Some(parsed) = get_struct_from_schema_path(&model_path)
-        .and_then(|model| super::super::file_cache::parse_struct_cached(&model.definition).ok())
-    else {
-        return column == "id";
-    };
-    single_primary_key(&parsed.fields).is_some_and(|key| key == column)
+/// Whether `column` is the whole primary key of the model `rel` targets
+/// (`find_by_id` selects by it). Without the model on disk, SeaORM's
+/// conventional `id` is assumed.
+fn is_target_primary_key(
+    rel: &RelationFieldInfo,
+    source_module_path: &[String],
+    column: &str,
+) -> bool {
+    // Every DTO of the source asks: what the relation's model says is kept.
+    if let Some(model) = related(rel, source_module_path) {
+        return model.primary_key.as_deref() == Some(column);
+    }
+    // A target of another name than its module's `Entity` (a stored definition
+    // always parses).
+    let model_path = super::model_path_of(&normalize_token_str(&rel.schema_path));
+    let model = get_struct_from_schema_path(&model_path)
+        .and_then(|model| parse_struct_cached(&model.definition).ok());
+    model.map_or(column == "id", |model| {
+        single_primary_key(&model.fields).is_some_and(|key| key == column)
+    })
 }
 
 /// The column of the only `#[sea_orm(primary_key)]` among a model's `fields`
@@ -387,6 +396,31 @@ mod tests {
         let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
         crate::schema_macro::file_cache::bump_epoch();
         check();
+    }
+
+    /// `to` naming the whole primary key of its target selects by it, whatever the target
+    /// is called; without the target on disk the key is taken to be `id`.
+    #[rstest::rstest]
+    #[case::its_key("Schema", "code", true)]
+    #[case::another_column("Schema", "id", false)]
+    #[case::key_of_another_name("Record", "number", true)]
+    #[case::another_column_of_another_name("Record", "id", false)]
+    #[case::id_of_no_model("Missing", "id", true)]
+    #[case::column_of_no_model("Missing", "code", false)]
+    fn a_target_key_is_read_off_its_model(
+        #[case] name: &str,
+        #[case] column: &str,
+        #[case] expected: bool,
+    ) {
+        let model = "pub struct Model { #[sea_orm(primary_key)] pub code: String, pub id: i32 }
+             pub struct Record { #[sea_orm(primary_key)] pub number: i32, pub id: i32 }";
+        with_notification_model(model, || {
+            let name = quote::format_ident!("{name}");
+            let mut rel = notifications_rel();
+            rel.schema_path = quote::quote! { crate::models::notification::#name };
+            let module = ["crate", "models", "user"].map(String::from);
+            assert_eq!(is_target_primary_key(&rel, &module, column), expected);
+        });
     }
 
     /// A relation with `to` names that source column, not the key.

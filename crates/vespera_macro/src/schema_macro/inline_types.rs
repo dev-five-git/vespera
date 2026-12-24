@@ -162,12 +162,15 @@ pub struct InlineField {
 }
 
 /// How a relation to a model is emitted, read off that model.
-struct Related {
+pub struct Related {
     /// Its fields that lead back to the source ([`analyze_related_fields`]).
     circular_fields: Vec<String>,
     /// Its primary key column, when it is one column.
-    primary_key: Option<String>,
+    pub primary_key: Option<String>,
 }
+
+/// A related model: the struct, and the definition it was parsed from.
+type RelatedModel = (syn::ItemStruct, String);
 
 impl Related {
     fn read(model: &syn::ItemStruct, source_module: &[String], module: &[String]) -> Self {
@@ -185,6 +188,51 @@ impl Related {
         }
         !self.circular_fields.is_empty()
     }
+
+    /// What the model behind `rel_info` says of the relation, and the model where
+    /// it had to be read for that; `None` when the crate holds no such model.
+    ///
+    /// Every DTO of a source asks this of each relation it keeps, so the answer is
+    /// kept while the files it was read from are unchanged (`Tracked`): the target
+    /// model is parsed once per source, and again only for an inline type.
+    fn of(
+        rel_info: &RelationFieldInfo,
+        source_module_path: &[String],
+    ) -> (Option<Rc<Self>>, Option<RelatedModel>) {
+        type Key = (Option<CrateLayout>, Vec<String>, String);
+        thread_local! {
+            static RELATED: RefCell<TrackedMemo<Key, Option<Rc<Related>>>> =
+                RefCell::new(TrackedMemo::new());
+        }
+        let schema_path = rel_info.schema_path.to_string();
+        let key = (crate_layout(), source_module_path.to_vec(), schema_path);
+        if let Some(related) = RELATED.with(|memo| memo.borrow_mut().get(&key)) {
+            return (related, None);
+        }
+        let mut parsed = None;
+        let entry = Tracked::compute(|| {
+            parsed = related_model(&key.2);
+            let (model, _) = parsed.as_ref()?;
+            let module = get_module_path_from_schema_path(&rel_info.schema_path);
+            Some(Rc::new(Self::read(model, source_module_path, &module)))
+        });
+        let related = entry.peek().clone();
+        RELATED.with(|memo| memo.borrow_mut().insert(key, entry));
+        (related, parsed)
+    }
+}
+
+/// What the model behind the relation `rel_info` of a source in
+/// `source_module_path` says of it ([`Related::of`]).
+pub fn related(rel_info: &RelationFieldInfo, source_module_path: &[String]) -> Option<Rc<Related>> {
+    Related::of(rel_info, source_module_path).0
+}
+
+/// The `Model` beside the relation target `schema_path` names.
+fn related_model(schema_path: &str) -> Option<RelatedModel> {
+    let found = find_model_from_schema_path(schema_path)?;
+    let model = parse_struct_cached(&found.definition).ok()?;
+    Some((model, found.definition))
 }
 
 /// Generate inline relation type definition for circular references.
@@ -200,10 +248,6 @@ impl Related {
 /// primary key is dropped, which is how `from_model` loads a relation without
 /// `to` (`find_by_id`).
 ///
-/// Every DTO of a source asks this of each relation it keeps, so the answer is
-/// kept while the files it was read from are unchanged (`Tracked`): the target
-/// model is parsed once per source, and again only for an inline type.
-///
 /// The `schema_name_override` parameter allows using a custom schema name (e.g., "`MemoSchema`")
 /// instead of the Rust struct name (e.g., "Schema") for the inline type name.
 pub fn generate_inline_relation_type(
@@ -212,39 +256,14 @@ pub fn generate_inline_relation_type(
     source_module_path: &[String],
     schema_name_override: Option<&str>,
 ) -> Option<InlineRelationType> {
-    type Key = (Option<CrateLayout>, Vec<String>, String);
-    thread_local! {
-        static RELATED: RefCell<TrackedMemo<Key, Option<Rc<Related>>>> =
-            RefCell::new(TrackedMemo::new());
-    }
-    let module = get_module_path_from_schema_path(&rel_info.schema_path);
-    let schema_path = rel_info.schema_path.to_string();
-    let model = || {
-        let found = find_model_from_schema_path(&schema_path)?;
-        let model = parse_struct_cached(&found.definition).ok()?;
-        Some((model, found.definition))
-    };
-    let key = (
-        crate_layout(),
-        source_module_path.to_vec(),
-        schema_path.clone(),
-    );
-    let mut parsed = None;
-    let kept = RELATED.with(|memo| memo.borrow_mut().get(&key));
-    let related = kept.unwrap_or_else(|| {
-        let entry = Tracked::compute(|| {
-            parsed = model();
-            let (model, _) = parsed.as_ref()?;
-            Some(Rc::new(Related::read(model, source_module_path, &module)))
-        });
-        let related = entry.peek().clone();
-        RELATED.with(|memo| memo.borrow_mut().insert(key, entry));
-        related
-    })?;
+    let (related, parsed) = Related::of(rel_info, source_module_path);
+    let related = related?;
     if !related.settle(rel_info) {
         return None;
     }
-    let (model, model_def) = parsed.or_else(model)?;
+    let read = || related_model(&rel_info.schema_path.to_string());
+    let (model, model_def) = parsed.or_else(read)?;
+    let module = get_module_path_from_schema_path(&rel_info.schema_path);
     generate_inline_type_core(
         parent_type_name,
         rel_info,
