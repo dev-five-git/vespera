@@ -8,7 +8,7 @@ use std::{
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use vespera_core::schema::Schema;
+use vespera_core::schema::{Reference, Schema, SchemaRef};
 
 use super::*;
 use crate::parser::{
@@ -127,6 +127,42 @@ fn a_request_may_leave_a_default_out(#[case] field: &str, #[case] default: Optio
         let (schema, _) = key_of(view, key);
         assert_eq!(schema.get("default"), default.as_ref());
     }
+}
+
+/// A codec or a `value_type` may give a key another type than its field has: no
+/// default is documented then, for what the wire makes of the Rust value is not
+/// known (`"type": "string", "default": []`). One the field names itself is.
+#[rstest]
+#[case::array_as_text("default, with = \"hex\"", "value_type = String", "Vec<u8>", None)]
+#[case::text_as_number("default", "value_type = f64", "Decimal", None)]
+#[case::object_as_text("default", "value_type = String", "HashMap<String, u8>", None)]
+#[case::from_a_function("default = \"f\"", "value_type = String", "Vec<u8>", None)]
+#[case::of_the_type("default", "value_type = Vec<String>", "Vec<u8>", Some(json!([])))]
+#[case::number_as_text("default", "value_type = String", "u8", Some(json!("0")))]
+#[case::none("default", "value_type = Option<String>", "Option<u8>", Some(json!(null)))]
+#[case::named("default", "value_type = String, default = \"00\"", "Vec<u8>", Some(json!("00")))]
+fn a_default_is_of_the_documented_type(
+    #[case] serde: &str,
+    #[case] schema: &str,
+    #[case] ty: &str,
+    #[case] expected: Option<Value>,
+) {
+    let field = format!("#[serde({serde})] #[schema({schema})] a: {ty}");
+    let stored = if serde.contains("= \"f\"") {
+        BTreeMap::from([("a".to_string(), json!([1, 2]))])
+    } else {
+        BTreeMap::new()
+    };
+    for view in views(&field, None, &stored) {
+        assert_eq!(key_of(view, "a").0.get("default"), expected.as_ref());
+    }
+}
+
+/// What a `$ref` stands for is not looked up: its default is documented.
+#[test]
+fn a_reference_takes_the_default_it_is_given() {
+    let reference = SchemaRef::Ref(Reference::schema("Status"));
+    assert!(is_of_documented_type(Some(&reference), &json!("active")));
 }
 
 /// The request and the response view of a struct of these `fields`, with the
