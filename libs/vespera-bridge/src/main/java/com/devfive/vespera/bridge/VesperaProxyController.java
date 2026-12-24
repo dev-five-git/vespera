@@ -347,8 +347,8 @@ public class VesperaProxyController {
                     response.panicked(), fatal);
             throw fatal;
         } finally {
-            // Pooled header arrays the response borrowed (DIRECT) go back to
-            // this thread's pool; a no-op for every other mode.
+            // Pooled header arrays the response borrowed go back to this
+            // thread's pool; a no-op when it borrowed none (ASYNC, a virtual thread).
             response.returnWrittenStorage();
             if (requestId != null) {
                 ProxyExchange.restoreMdc(previousMdcId);
