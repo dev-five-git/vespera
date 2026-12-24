@@ -27,6 +27,12 @@ import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
  *       caller can mark the connection non-reusable
  *       ({@code Connection: close}).</li>
  * </ul>
+ *
+ * <p>It also holds the body to its declared {@code Content-Length}: a servlet
+ * filter that read (part of) the body leaves a stream that just ends early,
+ * which Rust would take for a complete, shorter body. Such an end is an
+ * {@link IOException}, so the handler sees a failed body (the buffered modes
+ * answer {@code 400}, see {@link ProxyRequestBody#shortBody}).
  */
 final class GatedRequestInputStream extends InputStream {
 
@@ -40,9 +46,19 @@ final class GatedRequestInputStream extends InputStream {
     private volatile boolean closed;
     /** Whether a read failure was logged (at most once per stream). */
     private volatile boolean readFailureLogged;
+    /** Declared body length; {@code <= 0}: the stream may end anywhere. */
+    private final long declared;
+    /** Bytes read so far (one reader at a time; {@link #inFlight} orders readers on different threads). */
+    private long delivered;
 
     GatedRequestInputStream(InputStream delegate) {
+        this(delegate, -1);
+    }
+
+    /** @param declaredLength the request's {@code Content-Length}, {@code -1} when it declares none */
+    GatedRequestInputStream(InputStream delegate, long declaredLength) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.declared = declaredLength;
     }
 
     @Override
@@ -52,7 +68,15 @@ final class GatedRequestInputStream extends InputStream {
         }
         IN_FLIGHT.incrementAndGet(this);
         try {
-            return closed ? -1 : delegate.read();
+            if (closed) {
+                return -1;
+            }
+            int value = delegate.read();
+            count(value < 0 ? -1 : 1);
+            return value;
+        } catch (IOException failure) {
+            logReadFailure(failure);
+            throw failure;
         } finally {
             IN_FLIGHT.decrementAndGet(this);
         }
@@ -69,13 +93,23 @@ final class GatedRequestInputStream extends InputStream {
         }
         IN_FLIGHT.incrementAndGet(this);
         try {
-            return closed ? -1 : delegate.read(b, off, len);
+            return closed ? -1 : count(delegate.read(b, off, len));
         } catch (IOException failure) {
             logReadFailure(failure);
             throw failure;
         } finally {
             IN_FLIGHT.decrementAndGet(this);
         }
+    }
+
+    /** Accounts for one delegate read ({@code -1}: its end of stream) and returns it. */
+    private int count(int read) throws IOException {
+        if (read >= 0) {
+            delivered += read;
+        } else if (delivered < declared) {
+            throw new IOException(ProxyRequestBody.shortBodyMessage(delivered, declared));
+        }
+        return read;
     }
 
     /**
@@ -127,6 +161,11 @@ final class GatedRequestInputStream extends InputStream {
     boolean detach() {
         closed = true;
         return inFlight > 0;
+    }
+
+    /** The proxy's answer to a body that turned out to be consumed while Rust read it, else {@code null}. */
+    RuntimeException rejection() {
+        return MultipartBodySupport.consumedWhileRead(delegate);
     }
 
     /** Whether the gate is closed (reads return {@code -1}). */

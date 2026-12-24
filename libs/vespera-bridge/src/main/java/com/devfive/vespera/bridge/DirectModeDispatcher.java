@@ -3,6 +3,7 @@ package com.devfive.vespera.bridge;
 import jakarta.servlet.http.HttpServletResponse;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.Objects;
@@ -45,6 +46,8 @@ final class DirectModeDispatcher {
      * the heap fallback (see {@link #dispatch}).
      */
     long maxBufferedResponseBytes;
+    /** The controller's native calls, for a request this class streams instead. */
+    ProxyNatives natives = ProxyNatives.JNI;
 
     /** The pooled native dispatch, a seam so tests can stand in for the native call. */
     @FunctionalInterface
@@ -205,7 +208,7 @@ final class DirectModeDispatcher {
             ProxyExchange.servedAs(exchange, DispatchMode.STREAMING);
             StreamSink sink;
             try {
-                sink = new StreamSink(response, method, null, stashed);
+                sink = new StreamSink(natives, response, method, null, null, stashed);
             } catch (IOException | RuntimeException | Error noStream) {
                 // The response stream cannot be had (a filter already took
                 // the writer, the client is gone): nobody will stream this
@@ -291,7 +294,11 @@ final class DirectModeDispatcher {
             // state is null on a virtual thread, which never gets one: a heap
             // response is written from its array, anything else through a
             // scratch of its own.
-            DirectBodyCopy.writeDirectBody(wireResp, response.getOutputStream(), state);
+            if (response instanceof ProxyServletResponse proxied) {
+                proxied.writeDirectBody(wireResp, state);
+            } else {
+                DirectBodyCopy.writeDirectBody(wireResp, response.getOutputStream(), state);
+            }
         }
     }
 
@@ -325,13 +332,12 @@ final class DirectModeDispatcher {
      * with the stream's failure when the proxy answers it (see
      * {@link #streamHeaderFirst(HttpServletResponse, ProxyExchange, HeaderFailures, HeaderFirstStream)}).
      */
-    static void streamResponse(
+    private void streamResponse(
             HttpServletResponse response,
             String appName, String method, String path, String query,
             VesperaBridge.HeaderSource headers, byte[] body, ProxyExchange exchange) throws IOException {
-        byte[] wireReq = VesperaBridge.encodeRequest(
-                appName, method, path, query, headers, body);
-        StreamSink sink = new StreamSink(response, method, wireReq, null);
+        StreamSink sink = new StreamSink(natives, response, method,
+                VesperaBridge.encodeRequest(appName, method, path, query, headers, body), null, null);
         streamHeaderFirst(response, exchange, sink, sink);
     }
 
@@ -344,29 +350,39 @@ final class DirectModeDispatcher {
     }
 
     /**
-     * Everything one header-first response stream of this class needs, in one
-     * object: the header callback (applies the wire header, remembers what it
-     * threw), the body sink (drops writes once the committed status / method
-     * forbids a body) and the native call itself.
+     * Everything one header-first response stream needs, in one object: the
+     * header callback (applies the wire header, remembers the
+     * {@link RuntimeException} it threw), the body sink (drops writes once the
+     * committed status / method forbids a body) and the native call itself.
+     *
+     * <p>The native side clears a Java exception thrown by the callback and
+     * aborts with a cause-less {@link VesperaStreamAbortedException};
+     * {@link #suppressInto} attaches the callback's own failure to that abort so
+     * the WARN line shows it.
      */
     static final class StreamSink extends OutputStream
             implements Consumer<byte[]>, HeaderFirstStream, HeaderFailures {
+        private final ProxyNatives natives;
         private final HttpServletResponse response;
         private final String method;
         private final OutputStream out;
-        /** The wire request to stream ({@code null} when streaming {@link #stashed}). */
+        /** The wire request, or only its header with {@link #requestBody} ({@code null} when streaming {@link #stashed}). */
         private final byte[] wireReq;
+        /** The body Rust pulls while it answers (bidirectional streaming), else {@code null}. */
+        private final InputStream requestBody;
         private final StashedOverflowException stashed;
         private boolean permitsBody = true;
         /** Written by the callback thread, read once the native call returned. */
         private volatile RuntimeException thrown;
 
-        StreamSink(HttpServletResponse response, String method, byte[] wireReq,
-                StashedOverflowException stashed) throws IOException {
+        StreamSink(ProxyNatives natives, HttpServletResponse response, String method, byte[] wireReq,
+                InputStream requestBody, StashedOverflowException stashed) throws IOException {
+            this.natives = natives;
             this.response = response;
             this.method = method;
             this.out = Objects.requireNonNull(response.getOutputStream(), "delegate");
             this.wireReq = wireReq;
+            this.requestBody = requestBody;
             this.stashed = stashed;
         }
 
@@ -374,8 +390,10 @@ final class DirectModeDispatcher {
         public void run() throws IOException {
             if (stashed != null) {
                 stashed.streamTo(this, this);
+            } else if (requestBody != null) {
+                natives.streamBoth(wireReq, this, requestBody, this);
             } else {
-                VesperaBridge.dispatchStreamingWithHeader(wireReq, this, this);
+                natives.stream(wireReq, this, this);
             }
         }
 
@@ -419,39 +437,6 @@ final class DirectModeDispatcher {
     static void suppress(RuntimeException failure, Throwable aborted) {
         if (failure != null && failure != aborted && aborted.getCause() != failure) {
             aborted.addSuppressed(failure);
-        }
-    }
-
-    /**
-     * The header callback of a header-first native call, remembering the
-     * {@link RuntimeException} it threw.  The native side clears a Java
-     * exception thrown by the callback and aborts with a cause-less
-     * {@link VesperaStreamAbortedException}; {@link #suppressInto} attaches the
-     * callback's own failure to that abort so the WARN line shows it.
-     */
-    static final class HeaderConsumer implements Consumer<byte[]>, HeaderFailures {
-        private final Consumer<byte[]> delegate;
-        /** Written by the callback thread, read once the native call returned. */
-        private volatile RuntimeException thrown;
-
-        HeaderConsumer(Consumer<byte[]> delegate) {
-            this.delegate = delegate;
-        }
-
-        @Override
-        public void accept(byte[] header) {
-            try {
-                delegate.accept(header);
-            } catch (RuntimeException failure) {
-                thrown = failure;
-                throw failure;
-            }
-        }
-
-        /** Attach the callback's failure, if any, to {@code aborted} as a suppressed exception. */
-        @Override
-        public void suppressInto(Throwable aborted) {
-            suppress(thrown, aborted);
         }
     }
 

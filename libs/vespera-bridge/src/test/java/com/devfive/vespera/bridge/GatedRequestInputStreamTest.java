@@ -26,6 +26,10 @@ import org.springframework.mock.web.MockHttpServletResponse;
  */
 class GatedRequestInputStreamTest {
 
+    private static ProxyServletResponse proxied(MockHttpServletResponse response) {
+        return new ProxyServletResponse(response, null, null);
+    }
+
     /** Counts delegate reads so a post-detach read can be proven absent. */
     private static final class CountingStream extends InputStream {
         final AtomicInteger reads = new AtomicInteger();
@@ -122,12 +126,12 @@ class GatedRequestInputStreamTest {
         assertTrue(entered.await(10, TimeUnit.SECONDS));
 
         MockHttpServletResponse uncommitted = new MockHttpServletResponse();
-        assertTrue(VesperaProxyController.detachRequestBody(gate, uncommitted));
+        assertTrue(VesperaProxyController.detachRequestBody(gate, proxied(uncommitted)));
         assertEquals("close", uncommitted.getHeader("Connection"));
 
         MockHttpServletResponse committed = new MockHttpServletResponse();
         committed.setCommitted(true);
-        assertTrue(VesperaProxyController.detachRequestBody(gate, committed),
+        assertTrue(VesperaProxyController.detachRequestBody(gate, proxied(committed)),
                 "best effort once committed");
         assertNull(committed.getHeader("Connection"));
 
@@ -139,7 +143,7 @@ class GatedRequestInputStreamTest {
         GatedRequestInputStream drained = new GatedRequestInputStream(InputStream.nullInputStream());
         assertEquals(-1, drained.read(), "the request body is fully drained");
         MockHttpServletResponse idle = new MockHttpServletResponse();
-        assertFalse(VesperaProxyController.detachRequestBody(drained, idle));
+        assertFalse(VesperaProxyController.detachRequestBody(drained, proxied(idle)));
         assertNull(idle.getHeader("Connection"), "a fully drained request keeps keep-alive");
     }
 

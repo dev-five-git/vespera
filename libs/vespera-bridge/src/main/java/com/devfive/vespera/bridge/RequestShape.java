@@ -6,24 +6,26 @@ import jakarta.servlet.http.HttpServletRequest;
  * Per-request servlet metadata snapshot for the proxy hot path.
  *
  * <p>Servlet facades may compute/decode method, content length, protocol, and
- * headers lazily. The Spring proxy and smart resolver need the same values, so
- * capture them once and stash the immutable shape as a request attribute.
+ * headers lazily. The Spring proxy and smart resolver need the same facts, so
+ * capture them once; only a custom resolver finds the immutable shape as a
+ * request attribute.
  */
 final class RequestShape {
 
     private static final String ATTRIBUTE = RequestShape.class.getName();
 
-    final String method;
+    /** {@link HttpMethods#isSafe} of the request method. */
+    final boolean safe;
     final long contentLength;
     final boolean transferEncodingPresent;
     final boolean definitelyBodyless;
 
     private RequestShape(
-            String method,
+            boolean safe,
             long contentLength,
             boolean transferEncodingPresent,
             boolean definitelyBodyless) {
-        this.method = method;
+        this.safe = safe;
         this.contentLength = contentLength;
         this.transferEncodingPresent = transferEncodingPresent;
         this.definitelyBodyless = definitelyBodyless;
@@ -60,11 +62,11 @@ final class RequestShape {
     }
 
     private static RequestShape compute(HttpServletRequest request) {
-        String method = request.getMethod();
+        boolean safe = HttpMethods.isSafe(request.getMethod());
         long contentLength = request.getContentLengthLong();
         boolean transferEncodingPresent = request.getHeader("Transfer-Encoding") != null;
-        return new RequestShape(method, contentLength, transferEncodingPresent,
-                definitelyBodyless(request, method, contentLength, transferEncodingPresent));
+        return new RequestShape(safe, contentLength, transferEncodingPresent,
+                definitelyBodyless(request, safe, contentLength, transferEncodingPresent));
     }
 
     static boolean definitelyBodyless(HttpServletRequest request) {
@@ -73,7 +75,7 @@ final class RequestShape {
 
     private static boolean definitelyBodyless(
             HttpServletRequest request,
-            String method,
+            boolean safe,
             long contentLength,
             boolean transferEncodingPresent) {
         if (transferEncodingPresent) {
@@ -85,11 +87,17 @@ final class RequestShape {
         if (contentLength > 0) {
             return false;
         }
-        if (!HttpMethods.isSafe(method)) {
-            return false;
+        boolean http1 = isHttp1(request);
+        if (!safe) {
+            // HTTP/1.x framing rules a body out for every method (RFC 9112
+            // 6.3): the DELETE of a browser's fetch, curl or axios. The stream
+            // is asked as well: a filter that replaces the body (request
+            // decompression) hides the lengths of the original, and that body
+            // is read as one of unknown length. Not for HTTP/2, where a body
+            // that something already consumed looks the same as none.
+            return http1 && inputFinished(request);
         }
-        String protocol = request.getProtocol();
-        if (protocol != null && protocol.regionMatches(true, 0, "HTTP/1.", 0, 7)) {
+        if (http1) {
             // HTTP/1.x framing: no Content-Length and no Transfer-Encoding = no body.
             return true;
         }
@@ -101,6 +109,12 @@ final class RequestShape {
         // getParameter() to parse. A container that cannot tell yet answers
         // false: the request is then treated as possibly having a body, as before.
         return inputFinished(request);
+    }
+
+    /** Whether the request came over HTTP/1.x, which frames a body by its header fields alone. */
+    static boolean isHttp1(HttpServletRequest request) {
+        String protocol = request.getProtocol();
+        return protocol != null && protocol.regionMatches(true, 0, "HTTP/1.", 0, 7);
     }
 
     static boolean inputFinished(HttpServletRequest request) {

@@ -1,6 +1,8 @@
 package com.devfive.vespera.bridge;
 
+import jakarta.servlet.ServletRequestWrapper;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.web.server.ResponseStatusException;
@@ -80,19 +82,23 @@ final class ProxyRequestBody {
      * The wire request with the body of {@code request} (eligible per
      * {@link #singleCopy}) read straight into it: one wire-sized array, no
      * body-sized array or chunk copies.  A body that ends before its declared
-     * length is answered {@code 400}, exactly like {@link #readBody}.
+     * length is answered {@code 400}, exactly like {@link #readBody}; one that
+     * goes on is a {@link LongerBody}, bounded by {@code cap}.
      */
     static byte[] encodeWithBody(String appName, String method, String path, String query,
-            VesperaBridge.HeaderSource headers, HttpServletRequest request, RequestShape shape)
+            VesperaBridge.HeaderSource headers, HttpServletRequest request, RequestShape shape, long cap)
             throws IOException {
         int length = (int) shape.contentLength;
-        ServletBodyReader reader = new ServletBodyReader(request, length);
+        ServletBodyReader reader = new ServletBodyReader(request, length, cap);
         byte[] wire = VesperaWireCodec.encodeRequest(appName, method, path, query, headers, length, reader);
         if (reader.failure != null) {
             throw reader.failure;
         }
         if (reader.read < length) {
             throw shortBody(reader.read, shape.contentLength);
+        }
+        if (reader.longer != null) {
+            throw new LongerBody(reader.longer);
         }
         return wire;
     }
@@ -101,12 +107,15 @@ final class ProxyRequestBody {
     private static final class ServletBodyReader implements VesperaWireCodec.BodyWriter {
         private final HttpServletRequest request;
         private final int length;
+        private final long cap;
         int read;
+        byte[] longer;
         IOException failure;
 
-        ServletBodyReader(HttpServletRequest request, int length) {
+        ServletBodyReader(HttpServletRequest request, int length, long cap) {
             this.request = request;
             this.length = length;
+            this.cap = cap;
         }
 
         @Override
@@ -114,10 +123,68 @@ final class ProxyRequestBody {
             try (InputStream in = request.getInputStream()) {
                 // Stops at `length` bytes or EOF: never reads past the declared length.
                 read = in.readNBytes(wire, offset, length);
+                if (read == length) {
+                    longer = pastDeclared(request, in, length, cap);
+                    if (longer != null) {
+                        System.arraycopy(wire, offset, longer, 0, length);
+                    }
+                }
             } catch (IOException ioFailure) {
                 failure = ioFailure;
             }
         }
+    }
+
+    /**
+     * The whole body of a request that turned out longer than it declares
+     * ({@link #pastDeclared}), for the array path, which forwards the real
+     * length. Stackless: control flow of the paths that read a body straight
+     * into a frame whose header is encoded already.
+     */
+    static final class LongerBody extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        final transient byte[] body;
+
+        LongerBody(byte[] body) {
+            super("request body longer than declared", null, false, false);
+            this.body = body;
+        }
+    }
+
+    /**
+     * What {@code in} holds behind the {@code declared} bytes already read:
+     * {@code null} for nothing, else the body's array with that rest in place
+     * and the first {@code declared} bytes for the caller to fill.
+     *
+     * <p>A container ends its stream at the declared length. A servlet filter
+     * that unpacks or rewrites the body and overrides only
+     * {@code getInputStream()} (the usual request-decompression wrapper) leaves
+     * the client's {@code Content-Length} in place, which Spring's own
+     * converters never look at: cut there, Rust got a truncated body that
+     * looked complete. So only a wrapped request is asked, and not when its
+     * stream still is Tomcat's (Spring Security wraps every request).
+     */
+    static byte[] pastDeclared(HttpServletRequest request, InputStream in, int declared, long cap)
+            throws IOException {
+        if (!(request instanceof ServletRequestWrapper)
+                || in.getClass().getName().startsWith("org.apache.catalina.")) {
+            return null;
+        }
+        int next = in.read();
+        if (next < 0) {
+            return null;
+        }
+        // The declared length says nothing: bounded like a body without one.
+        long bound = cap > 0 ? Math.min(cap, VesperaWireCodec.MAX_FRAME_BODY) : MAX_FIXED_BODY;
+        byte[] rest = in.readNBytes((int) Math.max(0, bound - declared));
+        if (declared + 1L + rest.length > bound) {
+            throw cap <= 0 ? undeclaredAboveDefaultBufferedLimit()
+                    : cap > bound ? undeclaredAboveFrameBound(cap, bound) : undeclaredPayloadTooLarge(cap);
+        }
+        byte[] body = new byte[declared + 1 + rest.length];
+        body[declared] = (byte) next;
+        System.arraycopy(rest, 0, body, declared + 1, rest.length);
+        return body;
     }
 
     /** {@link #readBody(HttpServletRequest, RequestShape, long)} without a cap, for the request's own shape. */
@@ -169,6 +236,13 @@ final class ProxyRequestBody {
         try (InputStream in = request.getInputStream()) {
             drainedBeforeRead = recoverable && FormBodySupport.drainedBeforeRead(in);
             raw = readBufferedBody(in, contentLength, cap, VesperaWireCodec.MAX_FRAME_BODY);
+            if (contentLength > 0 && raw.length == contentLength) {
+                byte[] longer = pastDeclared(request, in, raw.length, cap);
+                if (longer != null) {
+                    System.arraycopy(raw, 0, longer, 0, raw.length);
+                    raw = longer;
+                }
+            }
         }
         // Spring's FormContentFilter / an earlier getParameter() call may have
         // consumed a form-urlencoded body into request parameters already.
@@ -192,8 +266,42 @@ final class ProxyRequestBody {
 
     /** {@code 400} for a body of known length that ended early (client-triggerable: stackless). */
     static ResponseStatusException shortBody(long read, long contentLength) {
-        return new ProxyRejection(HttpStatus.BAD_REQUEST,
-                "request body ended after " + read + " of the declared " + contentLength + " bytes");
+        return new ProxyRejection(HttpStatus.BAD_REQUEST, shortBodyMessage(read, contentLength));
+    }
+
+    static String shortBodyMessage(long read, long contentLength) {
+        return "request body ended after " + read + " of the declared " + contentLength + " bytes";
+    }
+
+    /**
+     * The status a request ends with when the <em>container</em> could not read
+     * its body: {@code 499} for a client that went away, {@code 408} for a body
+     * that stalled (Tomcat marks it on {@code response}, then throws the same
+     * exception), {@code 400} for malformed chunks. {@code 0} for every other
+     * failure, that of a stream a servlet filter put in place (a corrupt gzip
+     * body, a store that dropped its connection): the client is still connected
+     * and waits for an answer.
+     *
+     * <p>By class name, a container being no dependency of the bridge, and not
+     * with Spring's {@code DisconnectedClientHelper}: that takes any
+     * {@code EOFException} (a truncated gzip body) and any connection reset for
+     * a client that went away. Spring 6.2's {@code DefaultHandlerExceptionResolver}
+     * does ask it and then leaves the response alone, so such a failure must
+     * not be rethrown either: the client got an empty {@code 200}.
+     */
+    static int endedByContainer(IOException failure, HttpServletResponse response) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            switch (cause.getClass().getName()) {
+                case "org.apache.catalina.connector.ClientAbortException", "org.eclipse.jetty.io.EofException" -> {
+                    return response.getStatus() == 408 ? 408 : VesperaReactiveProxyHandler.CLIENT_CLOSED_REQUEST;
+                }
+                case "org.apache.coyote.BadRequestException", "org.eclipse.jetty.http.BadMessageException" -> {
+                    return Math.max(400, response.getStatus());
+                }
+                default -> { }
+            }
+        }
+        return 0;
     }
 
     /** {@link #readBufferedBody(InputStream, long, long, long)} with the production frame bound. */
@@ -282,12 +390,16 @@ final class ProxyRequestBody {
 
     static void rejectAboveDefaultBufferedLimit(long bodyLength) {
         if (bodyLength > MAX_FIXED_BODY) {
-            throw new ProxyRejection(
-                    CONTENT_TOO_LARGE,
-                    "buffered request body of unknown length exceeds the built-in " + MAX_FIXED_BODY
-                            + "-byte bound (vespera.bridge.max-buffered-request-bytes=0; more than "
-                            + MAX_FIXED_BODY + " bytes, length not declared)");
+            throw undeclaredAboveDefaultBufferedLimit();
         }
+    }
+
+    private static ResponseStatusException undeclaredAboveDefaultBufferedLimit() {
+        return new ProxyRejection(
+                CONTENT_TOO_LARGE,
+                "buffered request body of unknown length exceeds the built-in " + MAX_FIXED_BODY
+                        + "-byte bound (vespera.bridge.max-buffered-request-bytes=0; more than "
+                        + MAX_FIXED_BODY + " bytes, length not declared)");
     }
 
     static ResponseStatusException undeclaredPayloadTooLarge(long capBytes) {

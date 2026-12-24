@@ -1,5 +1,6 @@
 package com.devfive.vespera.bridge;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -87,7 +88,44 @@ class RequestShapeTest {
                 "unsafe methods are never assumed bodyless without framing");
     }
 
+    /**
+     * RFC 9112 6.3: an HTTP/1.x request with neither Content-Length nor
+     * Transfer-Encoding has no body, whatever its method. Every {@code DELETE}
+     * of a browser's {@code fetch}, curl or axios looks like that, and took the
+     * bidirectional streaming path. The stream must agree that it ended: a
+     * filter that replaces the body (request decompression) hides the original
+     * lengths, and that body must still be read.
+     */
+    @Test
+    void anUnsafeHttpOneRequestWithoutFramingIsBodylessOnceItsStreamHasEnded() {
+        for (String method : new String[] {"DELETE", "POST", "PATCH", "PROPFIND"}) {
+            assertTrue(RequestShape.capture(unframed(method, "HTTP/1.1", () -> true)).definitelyBodyless, method);
+            assertFalse(RequestShape.capture(unframed(method, "HTTP/1.1", () -> false)).definitelyBodyless,
+                    method + " with a body its wrapper does not declare");
+            assertFalse(RequestShape.capture(unframed(method, "HTTP/1.1", () -> {
+                throw new IllegalStateException("getReader() has already been called");
+            })).definitelyBodyless, method);
+        }
+        MockHttpServletRequest chunked = unframed("DELETE", "HTTP/1.1", () -> true);
+        chunked.addHeader("Transfer-Encoding", "chunked");
+        assertFalse(RequestShape.capture(chunked).definitelyBodyless, "framed: a filter may have drained it");
+    }
+
+    @Test
+    void theSmartResolverSendsAnUnframedUnsafeRequestThroughDirect() {
+        SmartDispatchModeResolver smart = new SmartDispatchModeResolver();
+        assertEquals(DispatchMode.DIRECT, smart.resolveMode(unframed("DELETE", "HTTP/1.1", () -> true), false));
+        assertEquals(DispatchMode.SYNC, smart.resolveMode(unframed("DELETE", "HTTP/1.1", () -> true), true));
+        assertEquals(DispatchMode.BIDIRECTIONAL_STREAMING,
+                smart.resolveMode(unframed("DELETE", "HTTP/1.1", () -> false), false));
+    }
+
     private static MockHttpServletRequest http2(String method, java.util.function.BooleanSupplier finished) {
+        return unframed(method, "HTTP/2.0", finished);
+    }
+
+    private static MockHttpServletRequest unframed(String method, String protocol,
+            java.util.function.BooleanSupplier finished) {
         return new MockHttpServletRequest(method, "/items") {
             @Override
             public long getContentLengthLong() {
@@ -96,7 +134,7 @@ class RequestShapeTest {
 
             @Override
             public String getProtocol() {
-                return "HTTP/2.0";
+                return protocol;
             }
 
             @Override

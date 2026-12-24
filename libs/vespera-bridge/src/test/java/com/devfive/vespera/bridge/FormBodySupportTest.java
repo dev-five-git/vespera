@@ -97,6 +97,28 @@ class FormBodySupportTest {
         assertEquals("tag=body-tag&note=hi", text(body));
     }
 
+    /**
+     * Servlet 6.1: every parameter method throws an {@code IllegalStateException}
+     * when the parameters cannot be parsed. On Tomcat 11 a PUT form (already
+     * consumed by {@code FormContentFilter}) with a malformed query such as
+     * {@code ?q=100%} ends up here: the client's mistake, not a proxy failure.
+     */
+    @Test
+    void parametersTheContainerCannotParseAreABadRequest() {
+        MockHttpServletRequest req = new MockHttpServletRequest("PUT", "/form") {
+            @Override
+            public Map<String, String[]> getParameterMap() {
+                throw new IllegalStateException("Character decoding failed. Parameter [q] with value [100%]");
+            }
+        };
+        req.setContentType(FORM);
+        ResponseStatusException refused = assertThrows(ResponseStatusException.class,
+                () -> ProxyRequestBody.readBody(consumed(req, 25), 0));
+        assertEquals(HttpStatus.BAD_REQUEST, refused.getStatusCode());
+        assertEquals(FormBodySupport.UNREADABLE_PARAMETERS_MSG, refused.getReason());
+        assertEquals(0, refused.getStackTrace().length, "a client can trigger it at will");
+    }
+
     @Test
     void withoutCharacterEncodingEachDecodersDefaultCharsetIsUsed() {
         // POST: parsed by the container, servlet default ISO-8859-1.
