@@ -232,29 +232,16 @@ impl Deadline {
     }
 }
 
-/// Append `data` to the buffered response `out`, enforcing the body cap
-/// (`max == 0` → unlimited) and growing the buffer **fallibly**.
-///
-/// `body_len` is the running body byte count (header bytes excluded).  On
-/// failure the ready-to-return `500` wire response is in `Err`.
-pub fn append_capped(
-    out: &mut Vec<u8>,
-    data: &[u8],
-    body_len: &mut usize,
-    max: usize,
-) -> Result<(), Vec<u8>> {
-    let next = body_len.saturating_add(data.len());
-    if max != 0 && next > max {
-        return Err(response_too_large_wire(max));
-    }
-    // `data` is a real, already-allocated frame, so this cannot fail short of
-    // genuine memory exhaustion — kept fallible (one expression) so that case
-    // degrades to a 500 instead of aborting the host.
-    out.try_reserve(data.len())
-        .map_err(|_| response_alloc_failed_wire(out.len().saturating_add(data.len())))?;
-    out.extend_from_slice(data);
-    *body_len = next;
-    Ok(())
+/// Whether `body_len` body bytes already produced plus a `frame_len` frame
+/// pass the [`crate::max_buffered_response_bytes`] cap `max` (`0` = unlimited).
+pub const fn exceeds_cap(max: usize, body_len: usize, frame_len: usize) -> bool {
+    max != 0 && body_len.saturating_add(frame_len) > max
+}
+
+/// The length of a body that knows it.
+pub fn exact_len(body: &Body) -> Option<usize> {
+    let exact = body.size_hint().exact()?;
+    Some(usize::try_from(exact).unwrap_or(usize::MAX))
 }
 
 /// Outcome of [`prefetch_422_body`].
@@ -390,41 +377,6 @@ mod tests {
         let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
         let header: serde_json::Value = serde_json::from_slice(&wire[4..4 + len]).unwrap();
         header["status"].as_u64().unwrap()
-    }
-
-    #[rstest]
-    #[case::unlimited(0, &[b"abc".as_slice(), b"defg"], Ok(7))]
-    #[case::exactly_at_cap(7, &[b"abc".as_slice(), b"defg"], Ok(7))]
-    #[case::one_over_cap(6, &[b"abc".as_slice(), b"defg"], Err(500))]
-    fn append_capped_enforces_body_cap(
-        #[case] max: usize,
-        #[case] chunks: &[&[u8]],
-        #[case] expected: Result<usize, u64>,
-    ) {
-        let mut out = b"HDR".to_vec();
-        let mut body_len = 0;
-        let mut result = Ok(());
-        for chunk in chunks {
-            result = append_capped(&mut out, chunk, &mut body_len, max);
-            if result.is_err() {
-                break;
-            }
-        }
-        match (result, expected) {
-            (Ok(()), Ok(len)) => {
-                assert_eq!(body_len, len);
-                assert_eq!(out.len(), 3 + len, "header bytes are not counted");
-            }
-            (Err(wire), Err(status)) => {
-                assert_eq!(status_of(&wire), status);
-                let text = String::from_utf8_lossy(&wire);
-                assert!(
-                    text.contains("VESPERA_MAX_BUFFERED_RESPONSE_BYTES"),
-                    "{text}"
-                );
-            }
-            (got, want) => panic!("got {got:?}, want {want:?}"),
-        }
     }
 
     fn multi_frame_body(frames: Vec<Vec<u8>>) -> Body {

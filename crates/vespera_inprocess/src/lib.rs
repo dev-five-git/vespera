@@ -122,6 +122,7 @@ macro_rules! traced {
 
 mod app_names;
 mod bounded;
+mod buffered;
 mod cancel;
 mod config;
 mod direct;
@@ -157,8 +158,12 @@ pub use app_names::{__app_names_unique, __app_names_valid};
 /// Re-export `axum::Router` so consumers don't need a direct axum dependency.
 pub use axum::Router;
 pub use bounded::DISPATCH_TIMEOUT_MSG;
+/// For `vespera_jni`.
 #[doc(hidden)]
 pub use bounded::request_alloc_failed_msg as __request_alloc_failed_msg;
+/// For `vespera_jni`.
+#[doc(hidden)]
+pub use buffered::WireResponse as __WireResponse;
 pub use cancel::{cancel, cancellable, cancellable_in_flight};
 /// For `ffi_apps!` and `vespera_jni`.
 #[doc(hidden)]
@@ -187,6 +192,9 @@ pub use direct::{
     DirectWriteResult, MIN_DIRECT_OUT_BYTES, PendingDirectResponse, ResumableDirectWrite,
     resumable_from_wire,
 };
+/// For `vespera_jni`.
+#[doc(hidden)]
+pub use dispatch::dispatch_apart as __dispatch_apart;
 pub use dispatch::{
     check_ingress_cap, dispatch, dispatch_from_bytes, dispatch_from_bytes_async, dispatch_into,
     dispatch_into_async, dispatch_into_async_borrowed, dispatch_into_async_borrowed_resumable,

@@ -4,6 +4,7 @@ use std::ptr;
 use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jbyteArray, jint};
+use vespera_inprocess::__WireResponse as WireResponse;
 
 use crate::raw_jni::{self, LocalEnv};
 use crate::streaming_closures::{
@@ -115,20 +116,37 @@ fn invalid_input_array_err(detail: &str) -> Vec<u8> {
 /// empty `byte[]`) which only the outer panic landing pads want.
 ///
 /// Two raw JNI calls (`NewByteArray` + `SetByteArrayRegion`, see
-/// [`raw_jni::byte_array_from_slice`]).
+/// [`raw_jni::byte_array_from_pieces`]).
+fn wire_byte_array(env: LocalEnv<'_>, bytes: &[u8]) -> jbyteArray {
+    pieces_byte_array(env, [bytes, &[]])
+}
+
+/// From this size on, a response body that is one frame goes into the Java
+/// `byte[]` straight from where the handler left it, behind the wire header by a
+/// `SetByteArrayRegion` of its own.  A smaller one is copied behind the header
+/// in Rust first, so that one call moves both: up to 2 KiB that copy is cheaper
+/// than the call, at this size it costs several times as much.
+const APART_FROM: usize = 8 * 1024;
+
+/// The buffered dispatch of every mode that answers with a Java `byte[]`.
+fn dispatch_for_array(input: Vec<u8>) -> impl Future<Output = WireResponse> {
+    vespera_inprocess::__dispatch_apart(input, APART_FROM)
+}
+
+/// [`wire_byte_array`] of a response that may be in two pieces.
 ///
 /// A wire longer than a Java array can be (`> i32::MAX` bytes: a buffered
 /// response under a `maxBufferedResponseBytes` raised past 2 GiB) is answered
 /// with [`oversized_response_wire`] instead.
-fn wire_byte_array(env: LocalEnv<'_>, bytes: &[u8]) -> jbyteArray {
-    let oversized = oversized_response_wire(bytes.len());
-    let bytes = oversized.as_deref().unwrap_or(bytes);
+fn pieces_byte_array(env: LocalEnv<'_>, pieces: [&[u8]; 2]) -> jbyteArray {
+    let oversized = oversized_response_wire(pieces[0].len() + pieces[1].len());
+    let pieces = oversized.as_deref().map_or(pieces, |wire| [wire, &[]]);
     // SAFETY: `env` is the running native method's.  `CLEAN`: every caller
     // reaches this with no pending exception — the native method was entered
     // clean, and each JNI interaction before it (the ingress read, the stream
     // setup, the streaming callbacks, the scrub on the setup-failure paths)
     // leaves the thread clean.
-    unsafe { raw_jni::byte_array_from_slice(env.raw(), bytes) }.unwrap_or(ptr::null_mut())
+    unsafe { raw_jni::byte_array_from_pieces(env.raw(), pieces) }.unwrap_or(ptr::null_mut())
 }
 
 /// The `500` wire answering a response of `len` bytes that cannot be handed
@@ -389,7 +407,7 @@ use support::{
 /// **Synchronous** binary wire-format JNI entry point.  Blocks the
 /// calling thread until the Rust dispatch completes.  The request-array
 /// read, the dispatch and the final byte-array conversion
-/// (`wire_byte_array`) all run inside `guard_byte_array_symbol`, so a panic
+/// (`pieces_byte_array`) all run inside `guard_byte_array_symbol`, so a panic
 /// anywhere in that work degrades to a valid wire-format `500` response rather
 /// than surfacing as a thrown Java exception or unwinding into the JVM.
 ///
@@ -413,13 +431,11 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_dispatchByt
         // length (`wireRequest.length`).
         let input = unsafe { read_request_byte_array_sized(env, &request_bytes, request_len) };
         let response = match input {
-            Ok(input) => {
-                block_on_shared_runtime(vespera_inprocess::dispatch_from_bytes_async(input))
-                    .unwrap_or_else(runtime_unavailable_wire)
-            }
-            Err(err_wire) => err_wire,
+            Ok(input) => block_on_shared_runtime(dispatch_for_array(input))
+                .unwrap_or_else(|| runtime_unavailable_wire().into()),
+            Err(err_wire) => err_wire.into(),
         };
-        wire_byte_array(env, &response)
+        pieces_byte_array(env, response.pieces())
     })
 }
 

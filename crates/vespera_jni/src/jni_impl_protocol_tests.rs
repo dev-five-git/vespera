@@ -499,6 +499,14 @@ impl Requests {
             case("direct", b"ok", || direct(&self.ok, 4096)),
             case("async", b"ok", || future(Some(&self.ok), false)),
             rejected,
+            // The body goes into the array from where the handler left it.
+            case("sync 100 KiB", &self.big_body, || sync(&self.big)),
+            case("async 100 KiB", &self.big_body, || {
+                future(Some(&self.big), false)
+            }),
+            case("poll-first 100 KiB", &self.big_body, || {
+                future(Some(&self.big), true)
+            }),
             case("poll-first ready", b"ok", || future(Some(&self.ok), true)),
             case("poll-first pending", b"later", || {
                 future(Some(&self.later), true)
@@ -624,6 +632,9 @@ sync: GetArrayLength*1 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*1
 direct: GetDirectBufferAddress*2 GetDirectBufferCapacity*2
 async: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 GetEnv*1 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*1
 async rejected: CallBooleanMethodA*1 DeleteLocalRef*1 ExceptionCheck*2 NewByteArray*1 SetByteArrayRegion*1
+sync 100 KiB: GetArrayLength*1 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
+async 100 KiB: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 GetEnv*1 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*2
+poll-first 100 KiB: GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
 poll-first ready: GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*1
 poll-first pending: CallBooleanMethodA*1 DeleteGlobalRef*1 DeleteLocalRef*1 ExceptionCheck*2 GetArrayLength*2 GetByteArrayRegion*1 GetEnv*1 NewByteArray*1 NewGlobalRef*1 SetByteArrayRegion*1
 streaming: CallVoidMethodA*1 ExceptionCheck*1 GetArrayLength*2 GetByteArrayRegion*1 NewByteArray*1 SetByteArrayRegion*2
@@ -689,7 +700,7 @@ fn a_pooled_direct_dispatch_makes_no_jni_call() {
 /// first of all, before anything was resolved and cached), with that call
 /// failing alone, and with one allocation more, and note what broke.
 fn survive_every_fault(case: &Case<'_>, problems: &mut Vec<String>) {
-    let by_worker = matches!(case.name, "async" | "poll-first pending");
+    let by_worker = matches!(case.name, "async" | "async 100 KiB" | "poll-first pending");
     for more in [if by_worker { 6 } else { u32::MAX }, 0, 1] {
         for n in 0.. {
             jvm::fail_nth(n, more);

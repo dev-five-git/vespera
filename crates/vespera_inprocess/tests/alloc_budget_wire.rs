@@ -19,9 +19,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
 use vespera_inprocess::{
-    DirectWriteResult, dispatch_from_bytes, dispatch_into_async_borrowed, dispatch_streaming_async,
-    dispatch_streaming_with_header_async, error_wire, handler_ran_error_wire, panic_error_wire,
-    register_app,
+    __dispatch_apart as dispatch_apart, DirectWriteResult, dispatch_from_bytes,
+    dispatch_into_async_borrowed, dispatch_streaming_async, dispatch_streaming_with_header_async,
+    error_wire, handler_ran_error_wire, panic_error_wire, register_app,
 };
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -180,6 +180,22 @@ fn wire_headers_cost_what_they_must() {
         (allocs, reallocs, bytes - response.len())
     });
     assert_eq!(valid, wrong, "the response aside");
+
+    // Handed over apart from its header, the body is not copied at all: what is
+    // allocated in its place is the header and the box of the two pieces.
+    let wire = get_wire("/plain", "");
+    let header = dispatch(&wire).len() - FILE.len();
+    let apart = cost(|| {
+        let response = runtime.block_on(dispatch_apart(wire.clone(), FILE.len()));
+        assert_eq!(response.pieces().map(<[u8]>::len), [header, FILE.len()]);
+        assert_eq!(response.pieces()[1].as_ptr(), FILE.as_ptr());
+        response
+    });
+    let pieces = size_of::<(Vec<u8>, Bytes)>();
+    assert_eq!(apart, (plain.0 + 1, 0, plain.2 + header + pieces));
+    // A body one byte short of that is behind its header in one allocation.
+    let whole = cost(|| runtime.block_on(dispatch_apart(wire.clone(), FILE.len() + 1)));
+    assert_eq!(whole, (plain.0, 0, plain.2 + header + FILE.len()));
 
     // A streamed response lends its header to the host's callback without an
     // allocation; only the variant that returns the header makes one.  (Both

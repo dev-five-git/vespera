@@ -5,7 +5,8 @@
 //! header-first streams. Each delivery is compared with the script and with the
 //! others:
 //!
-//! - a complete answer is the buffered answer, byte for byte;
+//! - a complete answer is the buffered answer, byte for byte, in one piece or
+//!   apart from its header;
 //! - a body that fails or passes the cap is a `500`, never a shorter success;
 //! - an overflow asks for more than it was given, for the exact size when that
 //!   is knowable, and following it ends;
@@ -29,10 +30,11 @@ use http::HeaderMap;
 use http_body::{Frame, SizeHint};
 use serde_json::Value;
 use vespera_inprocess::{
-    DirectWriteResult, RequestEnvelope, ResumableDirectWrite, StreamOutcome,
-    dispatch_from_bytes_async, dispatch_into_async, dispatch_into_async_borrowed,
-    dispatch_into_async_borrowed_resumable, dispatch_streaming_with_header_async, dispatch_typed,
-    register_app, set_max_buffered_response_bytes,
+    __WireResponse as WireResponse, __dispatch_apart as dispatch_apart, DirectWriteResult,
+    RequestEnvelope, ResumableDirectWrite, StreamOutcome, dispatch_from_bytes_async,
+    dispatch_into_async, dispatch_into_async_borrowed, dispatch_into_async_borrowed_resumable,
+    dispatch_streaming_with_header_async, dispatch_typed, register_app,
+    set_max_buffered_response_bytes,
 };
 
 const CAP: usize = 100;
@@ -205,8 +207,9 @@ fn status(wire: &[u8]) -> u64 {
 type Seen = BTreeMap<&'static str, usize>;
 
 /// The kinds the generator must reach.
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 11] = [
     "whole",
+    "apart",
     "failed",
     "over the cap",
     "hoisted",
@@ -231,6 +234,8 @@ struct Check<'a> {
     streamed: Vec<u8>,
     /// Whether the hint and the body leave only one possible answer.
     certain: bool,
+    /// Whether the body claims to be over the cap, and is not or fails.
+    overclaims: bool,
 }
 
 impl Check<'_> {
@@ -284,7 +289,7 @@ impl Check<'_> {
                 let sizes = [self.buffered.len(), self.streamed.len()];
                 assert!(sizes.contains(&need), "exactly {need}, not {sizes:?}");
             }
-            if need > 1 << 20 {
+            if need > 1 << 20 || self.overclaims && pending.prefers_streaming() {
                 // Only an event stream claims more than the cap unanswered.
                 assert!(pending.prefers_streaming());
                 return;
@@ -345,13 +350,26 @@ async fn check(script: &Script, seen: &mut Seen) {
         note(seen, ["over the cap", "failed"][usize::from(failed)]);
     }
 
+    let apart = dispatch_apart(WIRE.to_vec(), 2).await;
+    assert_eq!(apart.pieces().concat(), buffered);
+    if let WireResponse::Apart(pieces) = &apart {
+        // Not copied, so the body is one frame of it, and no other.
+        assert!(pieces.1.len() >= 2 && pieces.1 == whole);
+        assert_eq!(pieces.0.len(), pieces.0.capacity());
+        note(seen, "apart");
+    } else if let ([Step::Data(data)], Hint::Exact) = (script.steps.as_slices().0, script.hint) {
+        assert!(data.len() < 2 || data.len() > CAP || script.status == 422);
+    }
+    assert_eq!(apart.into_vec(), buffered);
+
     let request = RequestEnvelope {
         method: "GET".to_owned(),
         path: "/".to_owned(),
         ..RequestEnvelope::default()
     };
     let text = dispatch_typed(router(), &request).await;
-    if whole.len() <= CAP && claims > CAP as u64 {
+    let overclaims = claims > CAP as u64 && (whole.len() <= CAP || script.fails());
+    if overclaims {
         // A wrong claim: the wire refuses it, the text path counts the bytes.
         assert_eq!(text.status == 500, script.fails() || script.status == 500);
     } else {
@@ -395,6 +413,7 @@ async fn check(script: &Script, seen: &mut Seen) {
     let check = Check {
         script,
         certain: !script.fails() && !matches!(script.hint, Hint::Wrong(_)),
+        overclaims,
         buffered,
         streamed,
     };
@@ -414,7 +433,7 @@ fn every_tail_delivers_the_same_answer() {
         .unwrap();
     let mut rng = Rng(0x7A11);
     let mut seen = Seen::default();
-    for case in 0..600 {
+    for case in 0..1000 {
         let script = rng.script();
         SCRIPT.set(Some(script.clone()));
         let run = std::panic::AssertUnwindSafe(|| runtime.block_on(check(&script, &mut seen)));

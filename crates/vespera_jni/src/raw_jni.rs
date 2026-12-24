@@ -328,30 +328,39 @@ pub unsafe fn get_byte_array_region(env: *mut JNIEnv, array: jbyteArray, len: js
 
 /// A new local `byte[]` holding a copy of `bytes`: `NewByteArray` +
 /// `SetByteArrayRegion` (2 raw calls; the region is the whole array that was
-/// just allocated with this exact length, so it cannot throw).
+/// just allocated with this exact length, so it cannot throw).  A second piece
+/// that is not empty follows the first one with a `SetByteArrayRegion` of its
+/// own.
 ///
 /// `Err(JavaException)` when the allocation failed — the
 /// `OutOfMemoryError` is left PENDING, as `jni`'s `byte_array_from_slice`
 /// leaves it, so each caller keeps its existing policy (clear and fall back,
 /// or let the guard hand it to Java).  `Err(InvalidArguments)` (nothing
-/// pending, no JNI call made) when `bytes` is longer than a Java array can be.
+/// pending, no JNI call made) when the bytes are more than a Java array can
+/// hold.
 ///
 /// # Safety
 ///
 /// Common contract.
-pub unsafe fn byte_array_from_slice(
+pub unsafe fn byte_array_from_pieces(
     env: *mut JNIEnv,
-    bytes: &[u8],
+    [first, second]: [&[u8]; 2],
 ) -> jni::errors::Result<jbyteArray> {
-    let len = jsize::try_from(bytes.len())
-        .map_err(|_| jni::errors::Error::JniCall(jni::errors::JniError::InvalidArguments))?;
+    let invalid = |_| jni::errors::Error::JniCall(jni::errors::JniError::InvalidArguments);
+    let len = jsize::try_from(first.len() + second.len()).map_err(invalid)?;
+    let start = jsize::try_from(first.len()).map_err(invalid)?;
     // SAFETY: common contract; `len >= 0`.
     let Some(array) = (unsafe { new_byte_array(env, len) }) else {
         return Err(jni::errors::Error::JavaException);
     };
-    // SAFETY: `array` was just allocated with exactly `bytes.len()` elements,
-    // so `[0, len)` is in bounds.
-    unsafe { set_byte_array_region(env, array, 0, bytes) };
+    // SAFETY: `array` was just allocated with exactly as many elements as the
+    // pieces have together, so `[0, start)` and `[start, len)` are in bounds.
+    unsafe {
+        set_byte_array_region(env, array, 0, first);
+        if !second.is_empty() {
+            set_byte_array_region(env, array, start, second);
+        }
+    }
     Ok(array)
 }
 

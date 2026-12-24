@@ -16,8 +16,9 @@ use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jboolean, jlong};
 
 use super::{
-    RUNTIME_SHUT_DOWN_MSG, async_overloaded_wire, caught_panic_wire, guard_void_symbol, panic_wire,
-    read_request_byte_array, runtime, runtime_unavailable_wire, try_acquire_async_permit,
+    RUNTIME_SHUT_DOWN_MSG, WireResponse, async_overloaded_wire, caught_panic_wire,
+    dispatch_for_array, guard_void_symbol, panic_wire, read_request_byte_array, runtime,
+    runtime_unavailable_wire, try_acquire_async_permit,
 };
 use crate::daemon_env::{GlobalRef, with_cached_daemon_raw_env};
 use crate::raw_jni::LocalEnv;
@@ -99,7 +100,7 @@ fn complete_on_thread(env: LocalEnv<'_>, future: &JObject<'_>, wire: &[u8]) {
     env.clear_exception();
     // SAFETY: this native method's own env, clean (scrubbed above, and by each
     // attempt); `future` is the caller's non-null local ref.
-    let complete = |bytes: &[u8]| unsafe { complete_future(env, future.as_raw(), bytes) };
+    let complete = |bytes: &[u8]| unsafe { complete_future(env, future.as_raw(), [bytes, &[]]) };
     if complete_with_fallback(complete, wire) == CompleteAttempt::NotReached {
         env.throw_new(
             jni::jni_str!("java/lang/OutOfMemoryError"),
@@ -277,16 +278,15 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             let completion = AsyncCompletion(Some(future_for_task));
             // Registered BEFORE the spawn, so a cancel can never miss it.
             let (cancel_token, dispatch) = vespera_inprocess::cancellable(
-                std::panic::AssertUnwindSafe(vespera_inprocess::dispatch_from_bytes_async(input))
-                    .catch_unwind(),
+                std::panic::AssertUnwindSafe(dispatch_for_array(input)).catch_unwind(),
             );
-            let wire = |dispatched: Option<std::thread::Result<Vec<u8>>>| {
+            let wire = |dispatched: Option<std::thread::Result<WireResponse>>| {
                 dispatched.map_or_else(
                     // Cancelled: the handler was dropped; the Java future
                     // is already done, so this completion is a no-op that
                     // only keeps the always-complete contract.
-                    || vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG),
-                    |response| response.unwrap_or_else(caught_panic_wire),
+                    || vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG).into(),
+                    |response| response.unwrap_or_else(|panic| caught_panic_wire(panic).into()),
                 )
             };
             let handle = runtime.handle();
@@ -345,7 +345,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_cancel0<'lo
 /// it captured and as the future it awaits.
 pub(super) fn deliver<D: Future>(
     dispatch: D,
-    wire: impl FnOnce(D::Output) -> Vec<u8>,
+    wire: impl FnOnce(D::Output) -> WireResponse,
     permit: impl Sized,
     lease: impl Sized,
     completion: AsyncCompletion,
@@ -377,12 +377,13 @@ impl AsyncCompletion {
     #[must_use]
     pub(super) fn complete(
         mut self,
-        response: Vec<u8>,
+        response: WireResponse,
     ) -> Option<Pin<Box<impl Future<Output = ()>>>> {
+        let pieces = response.pieces();
         // A response no Java `byte[]` can hold is answered with its `500` wire
         // (the handler ran) instead of the generic completion-failure fallback.
-        let response = super::oversized_response_wire(response.len()).unwrap_or(response);
-        if self.attempt(&response) {
+        let oversized = super::oversized_response_wire(pieces[0].len() + pieces[1].len());
+        if self.attempt(oversized.as_deref().map_or(pieces, |wire| [wire, &[]])) {
             return None;
         }
         Some(Box::pin(self.retry()))
@@ -394,14 +395,15 @@ impl AsyncCompletion {
     async fn retry(mut self) {
         let fallback = completion_failed_wire();
         let mut pause = Duration::from_millis(1);
-        while !self.attempt(&fallback) {
+        while !self.attempt([&fallback, &[]]) {
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_secs(1));
         }
     }
 
-    /// One `complete(wire)` on the (daemon-attached) current thread; `true`
-    /// once `complete()` was invoked, by this attempt or an earlier one.
+    /// One `complete(wire)` on the (daemon-attached) current thread, the wire
+    /// being the two `pieces`; `true` once `complete()` was invoked, by this
+    /// attempt or an earlier one.
     ///
     /// `CompletableFuture.complete()` is invoked **at most once**: an attempt
     /// that never reached it (allocating the `byte[]` or attaching the thread
@@ -410,7 +412,7 @@ impl AsyncCompletion {
     /// the same broken Java method and would complete the same future twice.
     /// An invoked future is released right there, on the env that completed
     /// it (one raw `DeleteGlobalRef`).
-    fn attempt(&mut self, wire: &[u8]) -> bool {
+    fn attempt(&mut self, pieces: [&[u8]; 2]) -> bool {
         let Some(vm) = self.0.as_ref().map(|future| future.vm().clone()) else {
             return true;
         };
@@ -422,7 +424,7 @@ impl AsyncCompletion {
                 // SAFETY: `env` is this worker's env from the daemon wrapper,
                 // clean on entry (`CLEAN`); `future` owns its non-null global
                 // ref.
-                match unsafe { complete_future(env, future.as_raw(), wire) } {
+                match unsafe { complete_future(env, future.as_raw(), pieces) } {
                     CompleteAttempt::Invoked => future.delete(env),
                     CompleteAttempt::NotReached => self.0 = Some(future),
                 }
@@ -442,7 +444,7 @@ impl Drop for AsyncCompletion {
         }
         if self.0.is_some() {
             let wire = vespera_inprocess::error_wire(503, RUNTIME_SHUT_DOWN_MSG);
-            let _ = self.attempt(&wire) || self.attempt(&wire);
+            let _ = self.attempt([&wire, &[]]) || self.attempt([&wire, &[]]);
         }
     }
 }
@@ -570,7 +572,8 @@ mod tests {
     #[test]
     fn a_task_stores_the_dispatch_future_once() {
         let dispatch = std::future::ready([0_u8; 4096]);
-        let task = deliver(dispatch, |_| Vec::new(), (), (), AsyncCompletion(None));
+        let wire = |_| Vec::new().into();
+        let task = deliver(dispatch, wire, (), (), AsyncCompletion(None));
         let size = size_of_val(&task);
         assert!(size < 4096 + 128, "{size} bytes");
     }

@@ -357,8 +357,13 @@ pub fn deliver_header_local(
 /// `bytes` as a Java `byte[]`, a local ref of the current frame; `None` when
 /// it could not be allocated (cleared).
 pub fn local_byte_array(env: LocalEnv<'_>, bytes: &[u8]) -> Option<jbyteArray> {
+    local_byte_array_of(env, [bytes, &[]])
+}
+
+/// [`local_byte_array`] of two pieces, one behind the other.
+fn local_byte_array_of(env: LocalEnv<'_>, pieces: [&[u8]; 2]) -> Option<jbyteArray> {
     // SAFETY: the current thread's env, clean on entry.
-    let array = unsafe { raw_jni::byte_array_from_slice(env.raw(), bytes) }.ok();
+    let array = unsafe { raw_jni::byte_array_from_pieces(env.raw(), pieces) }.ok();
     if array.is_none() {
         env.clear_exception();
     }
@@ -483,12 +488,14 @@ pub enum CompleteAttempt {
     NotReached,
 }
 
-/// Call `CompletableFuture.complete(byte[])`, from a worker thread (the
-/// `dispatchAsync` completion) or on the JNI entry thread (a dispatch that was
-/// never spawned), and leave the thread clean.
+/// Call `CompletableFuture.complete(byte[])` with the wire response the two
+/// pieces are, from a worker thread (the `dispatchAsync` completion) or on the
+/// JNI entry thread (a dispatch that was never spawned), and leave the thread
+/// clean.
 ///
 /// `NewByteArray` + `SetByteArrayRegion` + `CallBooleanMethodA` + one
-/// `ExceptionCheck` + `DeleteLocalRef` (5 raw JNI calls; plus the
+/// `ExceptionCheck` + `DeleteLocalRef` (5 raw JNI calls, one more
+/// `SetByteArrayRegion` for a second piece; plus the
 /// daemon wrapper's `GetEnv`).  The explicit `DeleteLocalRef` of the single
 /// `byte[]` replaces the previous per-completion `PushLocalFrame` /
 /// `PopLocalFrame`: on a daemon-attached worker there is no native frame to
@@ -502,8 +509,12 @@ pub enum CompleteAttempt {
 ///
 /// `raw_jni` common contract (`env` is this thread's env, clean); `future`
 /// is a live non-null `CompletableFuture` reference.
-pub unsafe fn complete_future(env: LocalEnv<'_>, future: jobject, bytes: &[u8]) -> CompleteAttempt {
-    let Some(array) = local_byte_array(env, bytes) else {
+pub unsafe fn complete_future(
+    env: LocalEnv<'_>,
+    future: jobject,
+    pieces: [&[u8]; 2],
+) -> CompleteAttempt {
+    let Some(array) = local_byte_array_of(env, pieces) else {
         return CompleteAttempt::NotReached;
     };
     // A throw is cleared by the helper and still means "invoked".

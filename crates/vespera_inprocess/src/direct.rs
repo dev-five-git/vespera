@@ -14,7 +14,7 @@ use http_body::Body as HttpBody;
 use http_body_util::BodyExt;
 
 use crate::bounded::{
-    Deadline, Prefetched422, prefetch_422_body, response_alloc_failed_wire,
+    Deadline, Prefetched422, exact_len, exceeds_cap, prefetch_422_body, response_alloc_failed_wire,
     response_too_large_wire, timeout_wire, try_copy,
 };
 use crate::config::max_buffered_response_bytes;
@@ -280,12 +280,6 @@ impl PendingDirectResponse {
     }
 }
 
-/// Whether `body_len` body bytes already produced plus a `frame_len` frame
-/// pass the [`max_buffered_response_bytes`] cap `max` (`0` = unlimited).
-const fn exceeds_cap(max: usize, body_len: usize, frame_len: usize) -> bool {
-    max != 0 && body_len.saturating_add(frame_len) > max
-}
-
 /// Whether the response is an event stream with events still to come.  One
 /// whose body has already ended (axum's answer to a `HEAD`) is complete: there
 /// is nothing to wait for, so it is delivered like any other response.
@@ -391,12 +385,6 @@ impl Written {
     }
 }
 
-/// The length of a body that knows it.
-fn exact_len(body: &Body) -> Option<usize> {
-    let exact = body.size_hint().exact()?;
-    Some(usize::try_from(exact).unwrap_or(usize::MAX))
-}
-
 /// Direct-write tail: write status + headers + body frames straight into
 /// `out`.  The caller ends it with [`Written::resumable`] (`resumable`) or
 /// [`Written::direct`].
@@ -440,9 +428,9 @@ pub fn write_response(
             // through to the ordinary direct write below, unhoisted.
             match prefetch_422_body(body).await {
                 Prefetched422::Small(bytes) => {
-                    // Same cap check as the buffered `finish_buffered_wire` 422
-                    // branch (and `write_body`), so the two modes agree when the
-                    // cap is below the hoist prefetch bound.
+                    // Same cap check as the 422 branch of `finish_buffered_wire`
+                    // (and `write_body`), so the two modes agree when the cap is
+                    // below the hoist prefetch bound.
                     return Written::Instead(if exceeds_cap(max, 0, bytes.len()) {
                         response_too_large_wire(max)
                     } else {

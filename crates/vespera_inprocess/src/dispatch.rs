@@ -7,30 +7,24 @@ use std::pin::pin;
 use axum::body::Body;
 use axum::extract::Request;
 use bytes::Bytes;
-use http_body::Body as HttpBody;
-use http_body_util::BodyExt;
 
 use crate::Router;
 use crate::bounded::{
-    Deadline, Prefetched422, append_capped, prefetch_422_body, request_alloc_failed_msg,
-    response_alloc_failed_msg, response_alloc_failed_wire, response_too_large_wire, timeout_wire,
-    try_copy,
+    Deadline, request_alloc_failed_msg, response_alloc_failed_msg, timeout_wire, try_copy,
 };
-use crate::config::max_buffered_response_bytes;
+use crate::buffered::{WireResponse, finish_buffered_wire};
 use crate::direct::{
     DirectWriteResult, ResumableDirectWrite, resumable_from_wire, write_response, write_wire_into,
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, ConnectionInfo, Routed, SplitResponse, TextResponse, body_from_bytes,
-    build_request_from_bytes, build_split_request, collect_text_response, oneshot_and_split,
-    response_envelope, route,
+    ConnectionInfo, Routed, SplitResponse, TextResponse, body_from_bytes, build_request_from_bytes,
+    build_split_request, collect_text_response, oneshot_and_split, response_envelope, route,
 };
 use crate::registry::{AppRouter, resolve_app};
 use crate::wire::{
     MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, envelope_text,
-    error_wire, parse_wire_header_into, split_wire_borrowed, split_wire_request, to_wire_bytes,
-    with_wire_header,
+    error_wire, parse_wire_header_into, split_wire_borrowed, split_wire_request,
 };
 
 // ── Shared wire prelude (used by every wire entry point) ─────────────
@@ -553,13 +547,26 @@ pub fn dispatch_from_bytes(input: Vec<u8>, runtime: &tokio::runtime::Runtime) ->
 pub async fn dispatch_from_bytes_async(input: Vec<u8>) -> Vec<u8> {
     traced!(crate::obs::buffered_mode(), {
         Deadline::start()
-            .run(pin!(dispatch_from_bytes_inner(input)))
+            .run(pin!(dispatch_buffered(input, usize::MAX)))
             .await
-            .unwrap_or_else(timeout_wire)
+            .map_or_else(timeout_wire, WireResponse::into_vec)
     })
 }
 
-async fn dispatch_from_bytes_inner(input: Vec<u8>) -> Vec<u8> {
+/// [`dispatch_from_bytes_async`] for a host that copies the response into
+/// memory of its own (`vespera_jni`): a single-frame body of `apart_from` bytes
+/// or more is handed over as it is, apart from the header.
+#[doc(hidden)]
+pub async fn dispatch_apart(input: Vec<u8>, apart_from: usize) -> WireResponse {
+    traced!(crate::obs::buffered_mode(), {
+        Deadline::start()
+            .run(pin!(dispatch_buffered(input, apart_from)))
+            .await
+            .unwrap_or_else(|| timeout_wire().into())
+    })
+}
+
+async fn dispatch_buffered(input: Vec<u8>, apart_from: usize) -> WireResponse {
     // Shared owned-wire prelude: ingress cap → split → parse/validate/resolve
     // → zero-copy URI fast-path → request build + router.  Centralised in
     // [`dispatch_owned_to_parts`] so the two owned-wire dispatchers cannot
@@ -568,111 +575,9 @@ async fn dispatch_from_bytes_inner(input: Vec<u8>) -> Vec<u8> {
     // caller).
     let (status, headers, metadata, body) = match dispatch_owned_to_parts(input).await {
         Ok(response) => response,
-        Err(wire) => return wire,
+        Err(wire) => return wire.into(),
     };
-    finish_buffered_wire(status, headers, metadata, body).await
-}
-
-/// Buffered sibling of [`write_response`]: assemble the full wire
-/// response `Vec` by streaming the response body **frames straight into
-/// the final buffer**, instead of collecting the body into an intermediate
-/// `Bytes` (via `http_body_util::Collected::to_bytes`) and copying it again
-/// in [`to_wire_bytes`].
-///
-/// * Single-frame body (the common `Json`/`Bytes`/`String` response): the
-///   emitted bytes and the single body copy are identical to the previous
-///   `collect()` + `to_wire_bytes` path, minus the `Collected` / `to_bytes`
-///   layer.
-/// * Multi-frame body: also removes the `to_bytes` concatenation copy and
-///   keeps peak memory at ~one body (the growing `Vec`) instead of
-///   body-plus-collected.
-///
-/// `status == 422` first prefetches whole frames until the total exceeds
-/// `MAX_HOIST_BODY_BYTES` (overshooting by at most one frame,
-/// [`prefetch_422_body`]): a small body is materialised via [`to_wire_bytes`]
-/// so `validation_errors` hoisting is preserved byte-for-byte, while an
-/// oversized 422 continues through the ordinary (non-hoisting) drain below —
-/// a huge 422 body is never collected just to be skipped by the hoist.  A
-/// body-stream error discards the partial buffer and returns
-/// `error_wire(500, ...)` (never a truncated success), and a body larger than
-/// [`max_buffered_response_bytes`] returns a `500` naming the limit.
-#[expect(
-    clippy::manual_async_fn,
-    reason = "an async fn stores an argument used after an await twice (rust-lang/rust#62958)"
-)]
-fn finish_buffered_wire(
-    status: u16,
-    headers: http::HeaderMap,
-    metadata: ResponseMetadata,
-    mut body: Body,
-) -> impl Future<Output = Vec<u8>> {
-    async move {
-        let max = max_buffered_response_bytes();
-        if status == 422 {
-            match prefetch_422_body(body).await {
-                Prefetched422::Small(bytes) => {
-                    if max != 0 && bytes.len() > max {
-                        return response_too_large_wire(max);
-                    }
-                    return to_wire_bytes((status, headers, bytes, metadata));
-                }
-                Prefetched422::Large(rest) => body = rest,
-                Prefetched422::Failed => return error_wire(500, BODY_STREAM_ERROR_MSG),
-            }
-        }
-
-        // The body's size when it reports one (`Full` bodies do): a response of
-        // known size is one allocation of that size.
-        let body_cap = usize::try_from(body.size_hint().exact().unwrap_or(0)).unwrap_or(usize::MAX);
-        // A body that announces (exact size hint) more than the cap is rejected
-        // before a single frame is drained.
-        if max != 0 && body_cap > max {
-            return response_too_large_wire(max);
-        }
-        // Saturating so a pathological exact body hint cannot wrap the capacity
-        // arithmetic; the reservation is FALLIBLE so an unallocatable response
-        // degrades to a `500` wire response instead of aborting the host process.
-        let started = with_wire_header(status, &headers, &metadata, &[], |header| {
-            let header = header?;
-            let want = header.len().saturating_add(body_cap);
-            let mut out = Vec::new();
-            if out.try_reserve_exact(want).is_err() {
-                return Err(response_alloc_failed_wire(want));
-            }
-            out.extend_from_slice(header);
-            Ok(out)
-        });
-        match started {
-            Ok(out) => drain_buffered_body(out, body, max).await,
-            Err(wire) => wire,
-        }
-    }
-}
-
-/// Appends complete body frames — capped at `max` body bytes (`0` =
-/// unlimited) and grown fallibly — while replacing any failed stream with a
-/// 500 wire response.
-async fn drain_buffered_body(mut out: Vec<u8>, mut body: Body, max: usize) -> Vec<u8> {
-    let mut body_len = 0usize;
-    loop {
-        match body.frame().await {
-            Some(Ok(frame)) => {
-                if let Some(data) = frame.data_ref()
-                    && !data.is_empty()
-                    && let Err(wire) = append_capped(&mut out, data, &mut body_len, max)
-                {
-                    return wire;
-                }
-            }
-            // Body aborted mid-stream: nothing has been handed to the caller
-            // yet (we return only at the end), so discard the partial buffer
-            // and emit a 500 rather than a truncated body — mirrors the
-            // collect_text_response 500-on-body-error contract.
-            Some(Err(_)) => return error_wire(500, BODY_STREAM_ERROR_MSG),
-            None => break,
-        }
-    }
-    out
+    finish_buffered_wire(status, headers, metadata, body, apart_from).await
 }
 
 /// Sync wrapper around [`dispatch_into_async`] for FFI callers that

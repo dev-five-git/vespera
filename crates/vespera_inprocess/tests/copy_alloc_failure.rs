@@ -7,7 +7,8 @@
 //! - what a resumable direct write has put into `out` when the body turns out
 //!   not to fit: `500`, like the buffered response;
 //! - the response body of the text API when the handler keeps it, and the JSON
-//!   text around it: `500` as well.
+//!   text around it: `500` as well;
+//! - the buffer of a buffered response, when its body turns out to be longer.
 //!
 //! Own test binary, with one test: its global allocator refuses one size.
 #![allow(unsafe_code)]
@@ -23,8 +24,8 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use vespera_inprocess::{
     DirectWriteResult, PendingDirectResponse, RequestEnvelope, ResumableDirectWrite, dispatch,
-    dispatch_into_async_borrowed, dispatch_into_async_borrowed_resumable, dispatch_typed,
-    register_app,
+    dispatch_from_bytes_async, dispatch_into_async_borrowed,
+    dispatch_into_async_borrowed_resumable, dispatch_typed, register_app,
 };
 
 /// A size nothing else asks for.
@@ -184,6 +185,24 @@ async fn a_written_prefix_that_cannot_be_kept_is_a_500() {
     assert_eq!((status, body.len()), (200, 2 * LARGE + 1));
 }
 
+async fn a_buffered_response_that_cannot_grow_is_a_500() {
+    let request = wire("GET", "/growing", 0);
+    REFUSED.store(usize::MAX, Ordering::Relaxed);
+    let whole = dispatch_from_bytes_async(request.clone()).await;
+    let (status, body) = parse(&whole);
+    assert_eq!((status, body.len()), (200, 2 * LARGE + 1));
+
+    // The buffer is made for the header and the first frame, and doubled for
+    // the second one.
+    let first = whole.len() - LARGE - 1;
+    for (size, needed) in [(first, first), (2 * first, first + 1)] {
+        REFUSED.store(size, Ordering::Relaxed);
+        let answer = dispatch_from_bytes_async(request.clone()).await;
+        let refused = format!("response buffer of {needed} bytes could not be allocated");
+        assert_eq!(parse(&answer), (500, refused));
+    }
+}
+
 async fn a_response_text_that_cannot_be_allocated_is_a_500() {
     let envelope = RequestEnvelope {
         method: "GET".to_owned(),
@@ -222,4 +241,5 @@ fn a_copy_without_memory_is_an_answer() {
     runtime.block_on(a_request_body_that_cannot_be_copied_is_a_413());
     runtime.block_on(a_written_prefix_that_cannot_be_kept_is_a_500());
     runtime.block_on(a_response_text_that_cannot_be_allocated_is_a_500());
+    runtime.block_on(a_buffered_response_that_cannot_grow_is_a_500());
 }

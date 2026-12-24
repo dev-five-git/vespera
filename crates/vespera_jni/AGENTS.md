@@ -11,7 +11,7 @@ Wire format, Rust dispatch API, C ABI: `crates/vespera_inprocess/AGENTS.md`. Jav
 
 | Symbol | Java native | Mode | Memory |
 |---|---|---|---|
-| `Java_...dispatchBytes0` | `byte[] dispatchBytes(byte[])` (public Java wrapper passing `wireRequest.length`: no `GetArrayLength`) | sync | full body (buffered: an endless `text/event-stream` never returns; SSE belongs on `STREAMING`, which `SmartDispatchModeResolver` picks for `Accept: text/event-stream`) |
+| `Java_...dispatchBytes0` | `byte[] dispatchBytes(byte[])` (public Java wrapper passing `wireRequest.length`: no `GetArrayLength`) | sync | full body, copied into the `byte[]` straight from the handler's buffer when it is one frame of 8 KiB or more (`APART_FROM` in `jni_impl.rs`, one more `SetByteArrayRegion`; `dispatchAsync` and `dispatchPollFirst0` too) (buffered: an endless `text/event-stream` never returns; SSE belongs on `STREAMING`, which `SmartDispatchModeResolver` picks for `Accept: text/event-stream`) |
 | `Java_...AsyncDispatch_{dispatch0,cancel0}` | `void dispatchAsync(CompletableFuture<byte[]>, byte[])` (public Java wrapper over package-private `AsyncDispatch`) | async, cancellable | full body |
 | `Java_...dispatchStreaming` | `byte[] dispatchStreaming(byte[], OutputStream)` | sync response-streaming | chunk-bounded response |
 | `Java_...dispatchFullStreaming` | `byte[] dispatchFullStreaming(byte[], InputStream, OutputStream)` | sync bidirectional streaming | chunk-bounded both directions |
