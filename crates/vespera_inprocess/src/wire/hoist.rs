@@ -1,666 +1,449 @@
-//! 422 validation-error hoisting, split out of `wire.rs` (1000-line cap):
-//! the strict typed fast path plus the lenient raw-JSON fallback.
+//! 422 validation-error hoisting: copies the errors of a JSON validation
+//! envelope (`{"errors":[{"path","code"?,"message"?}]}`) from the response body
+//! into the wire header's `validation_errors`, in one pass over the body and
+//! without an allocation of its own.
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+use super::header_read::{Parser, RawText, Rejected, split_escape};
+use super::header_write::write_text;
 
-use bytes::Bytes;
-use serde::Deserialize;
-use serde_json::value::RawValue;
-
-use super::ValidationErrorItem;
-
-/// Upper bound on a `422` response body that [`try_hoist_validation_errors`]
-/// will reparse to hoist validation errors into the wire header.  A
-/// canonical validation envelope is at most a few KiB even with many field
-/// errors; beyond this the (cold-path) hoist is skipped and the body is
-/// surfaced verbatim, so a large 422 body never forces a full
-/// `serde_json::Value` reparse.
+/// Upper bound on a `422` response body that is parsed to hoist validation
+/// errors into the wire header.  A canonical validation envelope is at most a
+/// few KiB even with many field errors; beyond this the (cold-path) hoist is
+/// skipped and the body is surfaced verbatim, so a large 422 body never forces
+/// a full parse.
 pub const MAX_HOIST_BODY_BYTES: usize = 64 * 1024;
 
-/// First content-type value decides whether a 422 body is JSON for the
-/// validation-error hoist (matches the previous first-of-`Multi`
-/// behaviour).  Comparisons are case-insensitive in place — no
-/// lowercased copy.
+/// What the first hoisted error is written after.
+const OPEN: &[u8] = b",\"validation_errors\":[";
+
+/// Most bytes [`append_validation_errors`] adds beyond the length of the body
+/// it reads.  The body spells at least `{"errors":[…]}` around the errors, and
+/// no field takes more bytes in the header than in the body: an error keeps
+/// only fields it had, each written in the shortest JSON form of its text.
+/// Exact for the compact envelope the framework writes.
+pub(super) const GROWTH: usize = OPEN.len() + "]".len() - "{\"errors\":[]}".len();
+
+/// The media type of the first `content-type` value, without its parameters.
+fn media_type(headers: &http::HeaderMap) -> Option<&str> {
+    let value = headers.get(http::header::CONTENT_TYPE)?.to_str().ok()?;
+    let media_type = value.split_once(';').map_or(value, |(head, _)| head);
+    Some(media_type.trim())
+}
+
+/// Whether the body is JSON for the validation-error hoist: any
+/// `application/json`, `*/json` or `*+json` media type.  Compared in place,
+/// case-insensitively, on raw bytes (a value is not cut inside a character).
 fn body_is_json(headers: &http::HeaderMap) -> bool {
-    headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| {
-            // Any `application/json`, `*/json`, or `*+json` media type. The
-            // trailing-5-byte suffix is compared on raw bytes (not a `str`
-            // slice), so an exotic non-ASCII value can never panic on a
-            // non-char-boundary index — and `/json` (e.g. `text/json`) now
-            // hoists too, matching the documented contract.
-            //
-            // `split_once(';')` returns `Some((head, _))` when a parameter
-            // list is present (`application/json; charset=utf-8`) and
-            // `None` when it isn't (`application/json`), so the media type
-            // is the head slice or the whole string — no dead `Split::next`
-            // fallback (`.next()` on `&str` never yields `None`).
-            let mime = s
-                .split_once(';')
-                .map_or(s, |(head, _)| head)
-                .trim()
-                .as_bytes();
-            mime.len() >= 5 && {
-                let suffix = &mime[mime.len() - 5..];
-                suffix.eq_ignore_ascii_case(b"/json") || suffix.eq_ignore_ascii_case(b"+json")
-            }
+    media_type(headers)
+        .and_then(|media_type| media_type.as_bytes().last_chunk::<5>())
+        .is_some_and(|suffix| {
+            suffix.eq_ignore_ascii_case(b"/json") || suffix.eq_ignore_ascii_case(b"+json")
         })
 }
 
-/// Typed shape of the validation envelope, deserialized **directly** from the
-/// 422 body — skips building the intermediate `serde_json::Value` DOM (the
-/// object map + array vec + per-error maps + interned string keys) the
-/// previous reparse allocated, going straight to the `Vec<HoistErrorIn>` whose
-/// owned strings [`ValidationErrorItem`] needs anyway.
+/// Whether the response is an event stream (ASCII case-insensitive, parameters
+/// ignored): it may never end, and is never a validation envelope.
+pub fn is_event_stream(headers: &http::HeaderMap) -> bool {
+    media_type(headers)
+        .is_some_and(|media_type| media_type.eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// The body to hoist from: `body` when `headers` declare it JSON (a media type
+/// ending in `/json` or `+json`) and it is small enough to parse.
+pub(super) fn hoistable<'b>(headers: &http::HeaderMap, body: &'b [u8]) -> Option<&'b [u8]> {
+    (body.len() <= MAX_HOIST_BODY_BYTES && body_is_json(headers)).then_some(body)
+}
+
+/// Append `,"validation_errors":[…]` to `out` with the errors of the
+/// validation envelope in `body`, or nothing when the body is not such an
+/// envelope or none of its errors has a `path`.
 ///
-/// This is the **fast strict path**: the common, framework-generated envelope
-/// has all-string fields, so the plain derive parses it with no per-field
-/// visitor overhead.  A body with a wrong-typed field (`"code": 123`) fails
-/// this strict parse and is retried via the lenient raw-JSON fallback walk
-/// ([`hoist_from_raw`]), so the hoist stays
-/// genuinely best-effort without taxing the common case.
-///
-/// Unknown values go through [`SkippedValue`]: it skips the value without
-/// converting it (so an out-of-range number such as `1e400` is accepted, as
-/// `IgnoredAny` accepts it) but still validates every `\u` surrogate pairing
-/// in its strings, which `IgnoredAny` does not and the `Value` walk does.  A
-/// lone surrogate therefore fails the strict parse and the body is rejected
-/// by both paths, while an out-of-range number no longer costs the hoist.
-///
-/// Both `Deserialize` impls are hand-written **map-only** visitors: a derive
-/// would also accept a JSON array through `visit_seq` (positional
-/// `[path, code, message]` / `[errors]`), hoisting fields the lenient walk
-/// never sees.  An array now fails the strict parse and falls through to
-/// [`hoist_from_raw`], which skips it.  The bench-only `hoist_from_value`
-/// twin skips it the same way, so the two paths stay accept-identical.
-struct HoistEnvelope<'a> {
-    errors: Vec<HoistErrorIn<'a>>,
-}
-
-struct HoistErrorIn<'a> {
-    path: Option<&'a str>,
-    code: Option<&'a str>,
-    message: Option<&'a str>,
-}
-
-/// One error field as read from the map: outer `None` = key absent, inner
-/// `None` = explicit `null` (both hoist as an absent field).
-type Opt<'a> = Option<Option<&'a str>>;
-
-/// Store `slot`'s value, rejecting a repeated key like the derive did (the
-/// body then retries through the `Value` walk, where the last key wins).
-fn set_once<'de, A: serde::de::MapAccess<'de>, T: Deserialize<'de>>(
-    access: &mut A,
-    slot: &mut Option<T>,
-    name: &'static str,
-) -> Result<(), A::Error> {
-    if slot.is_some() {
-        return Err(serde::de::Error::duplicate_field(name));
-    }
-    *slot = Some(access.next_value()?);
-    Ok(())
-}
-
-/// An unknown value, skipped without converting it.  The raw text is captured
-/// (`RawValue`, so no number is converted and an out-of-range `1e400` is fine)
-/// and checked by [`surrogates_paired`]: a `\u` escape pair must be valid
-/// UTF-16, the rule the `serde_json::Value` walk applies to strings.
-struct SkippedValue;
-
-impl<'de> Deserialize<'de> for SkippedValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = <&serde_json::value::RawValue as Deserialize>::deserialize(deserializer)?;
-        if surrogates_paired(raw.get().as_bytes()) {
-            Ok(Self)
-        } else {
-            Err(serde::de::Error::custom(
-                "lone surrogate in an unknown value",
-            ))
-        }
+/// Best effort by design — a malformed 422 body must never degrade to a 5xx,
+/// and it is still surfaced verbatim:
+/// - a body that is not one well-formed JSON object (invalid UTF-8 and lone
+///   `\u` surrogates included, wherever they are) hoists nothing; a number is
+///   only checked for its grammar, so an out-of-range one (`1e400`) is fine;
+/// - the last occurrence of a repeated key wins, and a last `errors` that is
+///   not an array hoists nothing;
+/// - an element that is not an object or has no string `path` is skipped, and
+///   a `code` / `message` that is not a string reads as absent.
+pub(super) fn append_validation_errors(out: &mut Vec<u8>, body: &[u8]) {
+    let start = out.len();
+    let Ok(text) = std::str::from_utf8(body) else {
+        return;
+    };
+    let mut hoist = Hoist {
+        json: Parser::new(text),
+        out,
+        start,
+    };
+    if hoist.envelope().is_err() {
+        hoist.out.truncate(start);
+    } else if hoist.out.len() > start {
+        hoist.out.push(b']');
     }
 }
 
-/// `true` when every `\u` escape in `raw` (a syntactically valid JSON value)
-/// is a scalar value or a high surrogate directly followed by its low
-/// surrogate.  A backslash in valid JSON always opens an escape, so the scan
-/// steps over each escape whole (`\\` included).
-fn surrogates_paired(raw: &[u8]) -> bool {
-    // A high surrogate was the previous escape, so the next one must be a low
-    // `\u` escape starting exactly where the high one ended (`at`).
-    let mut high_open = false;
-    let mut at = 0;
-    while let Some(off) = raw
-        .get(at..)
-        .and_then(|rest| rest.iter().position(|&b| b == b'\\'))
-    {
-        let esc = at + off;
-        let is_u = raw.get(esc + 1) == Some(&b'u');
-        let unit = if is_u {
-            raw.get(esc + 2..esc + 6).and_then(hex_unit)
-        } else {
-            None
-        };
-        let high = matches!(unit, Some(0xD800..=0xDBFF));
-        let low = matches!(unit, Some(0xDC00..=0xDFFF));
-        if (high_open && (esc != at || !low)) || (low && !high_open) {
-            return false;
-        }
-        high_open = high;
-        at = if is_u { esc + 6 } else { esc + 2 };
-    }
-    !high_open
+/// Reason of a rejected body: never reported, the hoist is only skipped.
+const MALFORMED: Rejected = "malformed 422 body";
+
+/// One [`append_validation_errors`] pass.
+struct Hoist<'b, 'o> {
+    /// The body, read once from front to back.
+    json: Parser<'b>,
+    /// The wire header, up to its last field.
+    out: &'o mut Vec<u8>,
+    /// Length of `out` before the first hoisted error.
+    start: usize,
 }
 
-/// The UTF-16 code unit of four hex digits.
-fn hex_unit(digits: &[u8]) -> Option<u16> {
-    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
-}
-
-/// Map-only visitor behind [`HoistEnvelope`]'s `Deserialize`.
-struct EnvelopeVisitor;
-
-impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
-    type Value = HoistEnvelope<'de>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a validation envelope object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(
-        self,
-        mut access: A,
-    ) -> Result<Self::Value, A::Error> {
-        let mut errors = None;
-        while let Some(key) = access.next_key::<&'de str>()? {
-            if key == "errors" {
-                set_once(&mut access, &mut errors, "errors")?;
-            } else {
-                access.next_value::<SkippedValue>()?;
-            }
-        }
-        let errors = errors.ok_or_else(|| serde::de::Error::missing_field("errors"))?;
-        Ok(HoistEnvelope { errors })
-    }
-}
-
-impl<'de> Deserialize<'de> for HoistEnvelope<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(EnvelopeVisitor)
-    }
-}
-
-/// Map-only visitor behind [`HoistErrorIn`]'s `Deserialize`.
-struct ErrorVisitor;
-
-impl<'de> serde::de::Visitor<'de> for ErrorVisitor {
-    type Value = HoistErrorIn<'de>;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a validation error object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(
-        self,
-        mut access: A,
-    ) -> Result<Self::Value, A::Error> {
-        let (mut path, mut code, mut message): (Opt<'de>, Opt<'de>, Opt<'de>) = (None, None, None);
-        while let Some(key) = access.next_key::<&'de str>()? {
-            match key {
-                "path" => set_once(&mut access, &mut path, "path")?,
-                "code" => set_once(&mut access, &mut code, "code")?,
-                "message" => set_once(&mut access, &mut message, "message")?,
-                _ => {
-                    access.next_value::<SkippedValue>()?;
+impl<'b> Hoist<'b, '_> {
+    /// Read the whole body, writing the errors of each `errors` array.
+    fn envelope(&mut self) -> Result<(), Rejected> {
+        self.json.expect(b'{', MALFORMED)?;
+        if !self.json.eat(b'}') {
+            loop {
+                let key = self.json.read_string()?;
+                self.json.expect(b':', MALFORMED)?;
+                if key == "errors" {
+                    // Only the last value of a repeated key counts.
+                    self.out.truncate(self.start);
+                    self.errors()?;
+                } else {
+                    self.json.skip_value()?;
+                }
+                if self.json.closes(b'}', MALFORMED)? {
+                    break;
                 }
             }
         }
-        let (path, code, message) = (path.flatten(), code.flatten(), message.flatten());
-        Ok(HoistErrorIn {
-            path,
-            code,
-            message,
-        })
+        self.json.finish(MALFORMED)
+    }
+
+    /// Read the value of an `errors` key.
+    fn errors(&mut self) -> Result<(), Rejected> {
+        if !self.json.eat(b'[') {
+            return self.json.skip_value();
+        }
+        if self.json.eat(b']') {
+            return Ok(());
+        }
+        loop {
+            if self.json.eat(b'{') {
+                self.error()?;
+            } else {
+                self.json.skip_value()?;
+            }
+            if self.json.closes(b']', MALFORMED)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Read one error object (its `{` is consumed) and write it when it has a
+    /// `path`.
+    fn error(&mut self) -> Result<(), Rejected> {
+        let [mut path, mut code, mut message] = [None; 3];
+        if !self.json.eat(b'}') {
+            loop {
+                let key = self.json.read_string()?;
+                self.json.expect(b':', MALFORMED)?;
+                match key.as_ref() {
+                    "path" => path = self.text_field()?,
+                    "code" => code = self.text_field()?,
+                    "message" => message = self.text_field()?,
+                    _ => self.json.skip_value()?,
+                }
+                if self.json.closes(b'}', MALFORMED)? {
+                    break;
+                }
+            }
+        }
+        if let Some(path) = path {
+            if self.out.len() == self.start {
+                self.out.extend_from_slice(OPEN);
+            } else {
+                self.out.push(b',');
+            }
+            self.out.extend_from_slice(b"{\"path\":\"");
+            self.text(path);
+            if let Some(code) = code {
+                self.out.extend_from_slice(b"\",\"code\":\"");
+                self.text(code);
+            }
+            if let Some(message) = message {
+                self.out.extend_from_slice(b"\",\"message\":\"");
+                self.text(message);
+            }
+            self.out.extend_from_slice(b"\"}");
+        }
+        Ok(())
+    }
+
+    /// The JSON text of a string field, `None` for a value of another type.
+    fn text_field(&mut self) -> Result<Option<RawText<'b>>, Rejected> {
+        if self.json.peek() == Some(b'"') {
+            self.json.raw_string().map(Some)
+        } else {
+            self.json.skip_value().map(|()| None)
+        }
+    }
+
+    /// Write a string (without its quotes) in the form `serde_json` writes it.
+    fn text(&mut self, raw: RawText<'_>) {
+        let mut rest = raw.text;
+        if raw.escaped {
+            while let Some((plain, escaped, after)) = split_escape(rest) {
+                self.out.extend_from_slice(plain.as_bytes());
+                write_text::<_, false>(self.out, escaped.encode_utf8(&mut [0; 4]).as_bytes());
+                rest = after;
+            }
+        }
+        self.out.extend_from_slice(rest.as_bytes());
     }
 }
 
-impl<'de> Deserialize<'de> for HoistErrorIn<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(ErrorVisitor)
-    }
-}
-
-/// Collect hoistable `(path, code, message)` triples into wire items,
-/// skipping any error that lacks a usable `path` (matches the previous
-/// `e.get("path")?.as_str()?` behaviour).  Shared by the strict fast path
-/// and the lenient fallback so both apply identical selection rules.
-fn hoist_items<'a>(
-    errors: impl Iterator<
-        Item = (
-            Option<Cow<'a, str>>,
-            Option<Cow<'a, str>>,
-            Option<Cow<'a, str>>,
-        ),
-    >,
-) -> Vec<ValidationErrorItem<'a>> {
-    errors
-        .filter_map(|(path, code, message)| {
-            Some(ValidationErrorItem {
-                path: path?,
-                code,
-                message,
-            })
-        })
-        .collect()
-}
-
-/// Lenient fallback walk over a 422 body, used by [`try_hoist_validation_errors`]
-/// when the strict parse aborts.  It works on raw JSON, not a
-/// `serde_json::Value` DOM, so an out-of-range number (`1e400`) in any value is
-/// accepted (`RawValue` converts no number), exactly as the strict path accepts
-/// it.  The selection rules are those of the `Value` walk
-/// ([`hoist_from_value`]): the last occurrence of a repeated key wins, a
-/// non-array `errors` or a non-object element hoists nothing, and a known field
-/// hoists only as a JSON string (a wrong type reads as absent).  A lone
-/// surrogate anywhere in the body rejects it, as the `Value` parse does.
-///
-/// `None` means the body isn't a JSON object with an `errors` array at all;
-/// `Some(vec![])` means it is, but nothing in it was hoistable.  Callers apply
-/// the empty→`None` collapse themselves.
-fn hoist_from_raw(body_bytes: &Bytes) -> Option<Vec<ValidationErrorItem<'_>>> {
-    if !surrogates_paired(body_bytes) {
-        return None;
-    }
-    let envelope: BTreeMap<String, &RawValue> = serde_json::from_slice(body_bytes).ok()?;
-    let elements: Vec<&RawValue> = serde_json::from_str(envelope.get("errors")?.get()).ok()?;
-    Some(hoist_items(elements.into_iter().map(raw_error_fields)))
-}
-
-/// One raw error's hoistable `(path, code, message)`, each owned.
-type RawErrorFields = (
-    Option<Cow<'static, str>>,
-    Option<Cow<'static, str>>,
-    Option<Cow<'static, str>>,
-);
-
-/// `(path, code, message)` of one raw error.  A non-object element has none of
-/// them, so it is skipped by [`hoist_items`] like a missing `path`.
-fn raw_error_fields(element: &RawValue) -> RawErrorFields {
-    let Ok(fields) = serde_json::from_str::<BTreeMap<String, &RawValue>>(element.get()) else {
-        return (None, None, None);
-    };
-    let text = |key: &str| {
-        fields
-            .get(key)
-            .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
-            .map(Cow::Owned)
-    };
-    (text("path"), text("code"), text("message"))
-}
-
-/// Bench-only `serde_json::Value` walk over a 422 body: parse the DOM, read the
-/// `errors` key, coerce it to an array, and extract `path`/`code`/`message`
-/// with `as_str` (wrong types → `None`), SKIPPING any element lacking a usable
-/// `path` (non-objects: `Value::get` returns `None`).  This is the DOM reference
-/// that [`try_hoist_validation_errors_value_old`] measures against the typed
-/// path.  It rejects an out-of-range number anywhere in the body, which
-/// production's fallback ([`hoist_from_raw`]) accepts; otherwise both select the
-/// same errors.
-///
-/// `None` means the body isn't a JSON document with an `errors` array at all;
-/// `Some(vec![])` means it is, but nothing in it was hoistable.  Callers apply
-/// the empty→`None` collapse themselves.
-#[cfg(any(test, feature = "bench-support"))]
-fn hoist_from_value<'a>(body_bytes: &Bytes) -> Option<Vec<ValidationErrorItem<'a>>> {
-    let parsed: serde_json::Value = serde_json::from_slice(body_bytes).ok()?;
-    let errors = parsed.get("errors")?.as_array()?;
-    Some(hoist_items(errors.iter().map(|e| {
-        let field = |key| {
-            e.get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(|text| Cow::Owned(text.to_owned()))
-        };
-        (field("path"), field("code"), field("message"))
-    })))
-}
-
-/// Best-effort extract validation errors from a 422 JSON body.
-///
-/// Returns `None` (silently) for:
-/// - non-JSON content-types (anything that doesn't end in `/json` or
-///   `+json`)
-/// - body bytes that don't parse as the `{"errors":[...]}` envelope
-/// - an envelope whose hoistable errors (those carrying a `path`) are empty
-///
-/// The strict path and the lenient fallback ([`hoist_from_raw`], used when a
-/// known field has the wrong type or an element is not an object) reject the
-/// same lone surrogates and accept the same out-of-range numbers (`1e400`) in
-/// unknown values, so the hoist does not depend on an unrelated value's shape.
-///
-/// This is intentionally lenient — a malformed 422 body must never
-/// degrade to a 5xx; the original body is still surfaced verbatim.
-pub(super) fn try_hoist_validation_errors<'a>(
-    headers: &http::HeaderMap,
-    body_bytes: &'a Bytes,
-) -> Option<Vec<ValidationErrorItem<'a>>> {
-    if !body_is_json(headers) {
-        return None;
-    }
-    // Cold-path guard: a 422 validation envelope is framework-generated and
-    // tiny.  For an unexpectedly large body, skip the parse + per-item owned
-    // allocations rather than churning heap on it; the original body is still
-    // surfaced verbatim on the wire.
-    if body_bytes.len() > MAX_HOIST_BODY_BYTES {
-        return None;
-    }
-    // Fast path: strict typed deserialize (no intermediate `serde_json::Value`
-    // DOM, no per-field visitor) — the common all-string framework envelope
-    // parses here directly.
-    let items = if let Ok(envelope) = serde_json::from_slice::<HoistEnvelope<'_>>(body_bytes) {
-        hoist_items(envelope.errors.into_iter().map(|e| {
-            (
-                e.path.map(Cow::Borrowed),
-                e.code.map(Cow::Borrowed),
-                e.message.map(Cow::Borrowed),
-            )
-        }))
-    } else {
-        // The strict typed parse aborted — either a wrong-typed field
-        // (`"code": 123`) OR a non-object array element (`null`, a bare
-        // string). Retry through the lenient [`hoist_from_raw`] walk, which
-        // keeps every still-valid error. Cold (only a hand-crafted 422 body
-        // reaches here) and size-capped at `MAX_HOIST_BODY_BYTES`, so it never
-        // touches the common all-string fast path.
-        hoist_from_raw(body_bytes)?
-    };
-    if items.is_empty() { None } else { Some(items) }
-}
-
-/// **Bench-only** `serde_json::Value` twin of [`try_hoist_validation_errors`],
-/// retained as the "before" arm of the `hoist_422_ab` criterion A/B
-/// (same-run, noise-robust — mirroring the `wire_header_serde` /
-/// `request_build_ab` twins).  Parses the body into a full `Value` DOM then
-/// re-extracts each field — the allocation-heavier path the typed deserialize
-/// replaced; byte-identical result for the framework-generated envelope.  Not
-/// used on any production path.
-#[cfg(any(test, feature = "bench-support"))]
-fn try_hoist_validation_errors_value_old<'a>(
-    headers: &http::HeaderMap,
-    body_bytes: &Bytes,
-) -> Option<Vec<ValidationErrorItem<'a>>> {
-    if !body_is_json(headers) {
-        return None;
-    }
-    if body_bytes.len() > MAX_HOIST_BODY_BYTES {
-        return None;
-    }
-    // No strict fast path here, by design: this arm must ALWAYS pay the
-    // `serde_json::Value` DOM so the A/B measures exactly what the typed
-    // deserialize replaced.
-    let items = hoist_from_value(body_bytes)?;
-    if items.is_empty() { None } else { Some(items) }
-}
-
-/// Sum every hoisted item's field byte lengths so neither `hoist_422_ab` arm
-/// can be optimised down to a partial parse.  `None` (no hoist) sums to 0.
-#[cfg(any(test, feature = "bench-support"))]
-fn hoist_field_len_sum(items: Option<Vec<ValidationErrorItem<'_>>>) -> usize {
-    items.map_or(0, |v| {
-        v.iter()
-            .map(|i| {
-                i.path.len()
-                    + i.code.as_deref().map_or(0, str::len)
-                    + i.message.as_deref().map_or(0, str::len)
-            })
-            .sum()
-    })
-}
-
-/// Bench A/B: production typed-deserialize 422 validation hoist cost.
-/// Bench-only.
+/// Bench A/B: production 422 hoist cost, returned as the number of bytes it
+/// writes.  Bench-only.
 #[cfg(any(test, feature = "bench-support"))]
 #[doc(hidden)]
 #[must_use]
-pub fn bench_hoist_new(headers: &http::HeaderMap, body: &Bytes) -> usize {
-    hoist_field_len_sum(try_hoist_validation_errors(headers, body))
+pub fn bench_hoist_new(headers: &http::HeaderMap, body: &bytes::Bytes) -> usize {
+    let mut out = Vec::with_capacity(body.len() + GROWTH);
+    if let Some(body) = hoistable(headers, body) {
+        append_validation_errors(&mut out, body);
+    }
+    out.len()
 }
 
-/// Bench A/B: previous `serde_json::Value` DOM 422 validation hoist cost.
-/// Bench-only.
+/// Bench A/B: the same hoist through a `serde_json::Value` DOM.  Bench-only.
 #[cfg(any(test, feature = "bench-support"))]
 #[doc(hidden)]
 #[must_use]
-pub fn bench_hoist_old(headers: &http::HeaderMap, body: &Bytes) -> usize {
-    hoist_field_len_sum(try_hoist_validation_errors_value_old(headers, body))
+pub fn bench_hoist_old(headers: &http::HeaderMap, body: &bytes::Bytes) -> usize {
+    let mut out = Vec::with_capacity(body.len() + GROWTH);
+    if let Some(errors) =
+        hoistable(headers, body).and_then(super::bench_serde::hoist_validation_errors_value)
+    {
+        super::bench_serde::write_validation_errors(&mut out, &errors);
+    }
+    out.len()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
+    use super::super::bench_serde::{
+        ValidationErrorItem, hoist_validation_errors_value, write_validation_errors,
+    };
     use super::*;
 
-    fn json_headers() -> http::HeaderMap {
+    fn headers(content_type: &'static str) -> http::HeaderMap {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("application/problem+json; charset=utf-8"),
+            http::HeaderValue::from_static(content_type),
         );
         headers
     }
 
+    /// What the hoist adds to the wire header for `body`.
+    fn hoisted(body: impl AsRef<[u8]>) -> String {
+        let mut out = b"head".to_vec();
+        append_validation_errors(&mut out, body.as_ref());
+        assert!(out.starts_with(b"head"), "what was there is kept");
+        assert!(
+            out.len() <= 4 + body.as_ref().len() + GROWTH,
+            "{} bytes past the bound",
+            out.len()
+        );
+        String::from_utf8(out.split_off(4)).expect("UTF-8")
+    }
+
+    /// The hoist through a `serde_json::Value` DOM, written by `serde_json`.
+    fn through_value(body: &[u8]) -> String {
+        let mut out = Vec::new();
+        if let Some(items) = hoist_validation_errors_value(body) {
+            write_validation_errors(&mut out, &items);
+        }
+        String::from_utf8(out).expect("UTF-8")
+    }
+
+    /// `,"validation_errors":[…]` around `items`, nothing for no item.
+    fn wrapped(items: &str) -> String {
+        if items.is_empty() {
+            return String::new();
+        }
+        format!(r#","validation_errors":[{items}]"#)
+    }
+
+    /// Every shape against the `Value` walk and the literal bytes.
+    #[rstest::rstest]
+    #[case::fields_in_any_order(
+        r#"{"errors":[{"path":"name","code":"short","message":"bad"},{"message":"m","path":"email"}]}"#,
+        r#"{"path":"name","code":"short","message":"bad"},{"path":"email","message":"m"}"#
+    )]
+    #[case::whitespace(
+        " { \"errors\" : [ { \"path\" : \"a\" , \"code\" : \"c\" } , { \"path\" : \"b\" } ] } \n",
+        r#"{"path":"a","code":"c"},{"path":"b"}"#
+    )]
+    #[case::unknown_keys(
+        r#"{"v":1,"errors":[{"extra":[1,{"path":"x"}],"path":"b"}],"trace":{"errors":[{"path":"y"}]}}"#,
+        r#"{"path":"b"}"#
+    )]
+    // A wrong-typed field reads as absent, and never costs the other errors.
+    #[case::wrong_types(
+        r#"{"errors":[{"path":"b","code":123,"message":{"nested":true}},{"path":"c","code":[1,2],"message":null}]}"#,
+        r#"{"path":"b"},{"path":"c"}"#
+    )]
+    #[case::path_not_a_string(r#"{"errors":[{"path":7,"code":"c"},{"path":null}]}"#, "")]
+    #[case::no_path(r#"{"errors":[{"message":"missing path"}]}"#, "")]
+    #[case::empty_path(r#"{"errors":[{"path":""}]}"#, r#"{"path":""}"#)]
+    #[case::elements_that_are_no_object(
+        r#"{"errors":[{"path":"email"},null,"oops",42,["path"],{}]}"#,
+        r#"{"path":"email"}"#
+    )]
+    // Only an object is an envelope / an error: an array is never read by position.
+    #[case::array_element(r#"{"errors":[["email","is invalid"]]}"#, "")]
+    #[case::top_level_array(r#"[[{"path":"x"}]]"#, "")]
+    #[case::no_errors_key(r#"{"other":[{"path":"x"}]}"#, "")]
+    #[case::errors_null(r#"{"errors":null}"#, "")]
+    #[case::errors_object(r#"{"errors":{"path":"x"}}"#, "")]
+    #[case::empty_errors(r#"{"errors":[]}"#, "")]
+    #[case::empty_object("{}", "")]
+    #[case::empty_body("", "")]
+    #[case::not_json("not json", "")]
+    // The last occurrence of a repeated key wins, whatever its type.
+    #[case::dup_errors(
+        r#"{"errors":[{"path":"a"}],"errors":[{"path":"b"}]}"#,
+        r#"{"path":"b"}"#
+    )]
+    #[case::dup_errors_last_empty(r#"{"errors":[{"path":"a"}],"errors":[]}"#, "")]
+    #[case::dup_errors_last_wrong_type(r#"{"errors":[{"path":"a"}],"errors":1}"#, "")]
+    #[case::dup_fields(
+        r#"{"errors":[{"path":"a","path":"b","code":"x","code":"y","message":"m","message":1}]}"#,
+        r#"{"path":"b","code":"y"}"#
+    )]
+    #[case::dup_path_last_wrong_type(r#"{"errors":[{"path":"a","path":1}]}"#, "")]
+    // Escapes: keys are compared decoded, values written in serde_json's form.
+    #[case::escaped_keys(r#"{"\u0065rrors":[{"p\u0061th":"a"}]}"#, r#"{"path":"a"}"#)]
+    #[case::escaped_values(
+        r#"{"errors":[{"path":"user\"name","code":"\/\u0041\u00e9\ud83d\ude00","message":"\b\f\n\r\t\\\u0001\u0022\u005c\u000a\u007f"}]}"#,
+        "{\"path\":\"user\\\"name\",\"code\":\"/Aé\u{1F600}\",\"message\":\"\\b\\f\\n\\r\\t\\\\\\u0001\\\"\\\\\\n\u{7f}\"}"
+    )]
+    #[case::raw_utf8(r#"{"errors":[{"path":"이름"}]}"#, r#"{"path":"이름"}"#)]
+    // Anything malformed anywhere drops the hoist, after errors were read too.
+    #[case::trailing_text(r#"{"errors":[{"path":"a"}]}x"#, "")]
+    #[case::unclosed(r#"{"errors":[{"path":"a"}]"#, "")]
+    #[case::bad_unknown_value(r#"{"errors":[{"path":"a"}],"x":tru}"#, "")]
+    #[case::missing_colon(r#"{"errors" [{"path":"a"}]}"#, "")]
+    #[case::missing_colon_in_an_error(r#"{"errors":[{"path" "a"}]}"#, "")]
+    #[case::missing_comma(r#"{"errors":[{"path":"a"} {"path":"b"}]}"#, "")]
+    #[case::missing_comma_in_an_error(r#"{"errors":[{"path":"a" "code":"b"}]}"#, "")]
+    #[case::lone_low_surrogate_unknown_key(r#"{"errors":[{"path":"a"}],"x":"\udc00"}"#, "")]
+    #[case::lone_high_surrogate_nested_unknown(r#"{"errors":[{"path":"a","extra":"\ud800"}]}"#, "")]
+    #[case::lone_surrogate_known_key(r#"{"errors":[{"path":"\udc00"}]}"#, "")]
+    #[case::high_surrogate_then_text(r#"{"errors":[{"path":"a","extra":"\ud800x\udc00"}]}"#, "")]
+    #[case::high_surrogate_then_another_escape(
+        r#"{"errors":[{"path":"a","extra":"\ud800\n"}]}"#,
+        ""
+    )]
+    #[case::two_high_surrogates(r#"{"errors":[{"path":"a","extra":"\ud800\ud800\udc00"}]}"#, "")]
+    #[case::escaped_backslash_is_no_surrogate(
+        r#"{"errors":[{"path":"a","extra":"\\ud800"}]}"#,
+        r#"{"path":"a"}"#
+    )]
+    #[case::surrogate_pair_in_an_ignored_value(
+        r#"{"errors":[{"path":"a","extra":"\ud83d\ude00"}],"x":"\ud83d\ude00"}"#,
+        r#"{"path":"a"}"#
+    )]
+    fn hoists_like_the_value_walk(#[case] body: &str, #[case] items: &str) {
+        assert_eq!(hoisted(body), wrapped(items));
+        assert_eq!(hoisted(body), through_value(body.as_bytes()));
+    }
+
+    /// Invalid UTF-8 anywhere, inside an ignored value too, drops the hoist.
+    #[rstest::rstest]
+    #[case::ignored_value(b"{\"errors\":[{\"path\":\"a\"}],\"x\":\"\xff\"}")]
+    #[case::hoisted_value(b"{\"errors\":[{\"path\":\"a\xc3\"}]}")]
+    #[case::after_the_object(b"{\"errors\":[{\"path\":\"a\"}]}\xff")]
+    fn invalid_utf8_hoists_nothing(#[case] body: &[u8]) {
+        assert_eq!(hoisted(body), "");
+        assert_eq!(through_value(body), "");
+    }
+
+    /// Regression (rounds 24 / 25): a number is never converted, so one that no
+    /// `f64` holds does not cost the hoist, next to a wrong-typed field either
+    /// (the `Value` walk refuses such a body).
+    #[rstest::rstest]
+    #[case::top_level_unknown(r#"{"errors":[{"path":"email"}],"debug":1e400}"#)]
+    #[case::nested_unknown(r#"{"errors":[{"path":"email","extra":[-1e400,2]}]}"#)]
+    #[case::wrong_typed_field(r#"{"errors":[{"path":"email","code":1e400}],"debug":1e400}"#)]
+    fn out_of_range_numbers_do_not_block_the_hoist(#[case] body: &str) {
+        assert_eq!(hoisted(body), wrapped(r#"{"path":"email"}"#));
+        assert_eq!(through_value(body.as_bytes()), "");
+    }
+
+    /// The bound is exact for the compact envelope the framework writes.
     #[test]
-    fn strict_and_value_hoisters_sum_the_same_optional_fields() {
-        let headers = json_headers();
-        let body = Bytes::from_static(
+    fn growth_is_exact_for_the_framework_envelope() {
+        let body = r#"{"errors":[{"path":"age","message":"greater than 120"},{"path":"b"}]}"#;
+        assert_eq!(hoisted(body).len(), body.len() + GROWTH);
+    }
+
+    #[rstest::rstest]
+    #[case::json("application/json", true)]
+    #[case::parameters("application/problem+json; charset=utf-8", true)]
+    #[case::upper_case("APPLICATION/JSON", true)]
+    #[case::any_json("text/json", true)]
+    #[case::text("text/plain", false)]
+    #[case::shorter_than_the_suffix("json", false)]
+    #[case::other_suffix("application/jsonl", false)]
+    fn only_a_json_body_is_hoistable(#[case] content_type: &'static str, #[case] json: bool) {
+        let body = b"{}".as_slice();
+        assert_eq!(
+            hoistable(&headers(content_type), body),
+            json.then_some(body)
+        );
+        assert_eq!(hoistable(&http::HeaderMap::new(), body), None);
+    }
+
+    /// A body past the hoist cap is surfaced verbatim, never parsed.
+    #[test]
+    fn an_oversized_body_is_not_hoistable() {
+        let json = headers("application/json");
+        let body = vec![b' '; MAX_HOIST_BODY_BYTES + 1];
+        assert!(hoistable(&json, &body).is_none());
+        assert!(hoistable(&json, &body[1..]).is_some(), "at the cap");
+    }
+
+    #[test]
+    fn both_bench_arms_write_the_same_errors() {
+        let json = headers("application/json");
+        let body = bytes::Bytes::from_static(
             br#"{"errors":[{"path":"name","code":"short","message":"bad"},{"path":"email"}]}"#,
         );
-
-        assert_eq!(bench_hoist_new(&headers, &body), 17);
-        assert_eq!(bench_hoist_old(&headers, &body), 17);
+        assert_eq!(bench_hoist_new(&json, &body), body.len() + GROWTH);
+        assert_eq!(bench_hoist_old(&json, &body), body.len() + GROWTH);
+        let text = headers("text/plain");
+        assert_eq!(bench_hoist_new(&text, &body), 0);
+        assert_eq!(bench_hoist_old(&text, &body), 0);
     }
 
+    /// The writer half on its own: `serde_json`'s form for every field shape.
     #[test]
-    fn value_hoister_rejects_non_json_oversized_and_empty_envelopes() {
-        let mut text_headers = http::HeaderMap::new();
-        text_headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("text/plain"),
+    fn value_twin_writes_what_serde_writes() {
+        let items = [ValidationErrorItem {
+            path: Cow::Borrowed("a"),
+            code: None,
+            message: Some(Cow::Borrowed("b\"")),
+        }];
+        let mut out = Vec::new();
+        write_validation_errors(&mut out, &items);
+        assert_eq!(
+            out,
+            br#","validation_errors":[{"path":"a","message":"b\""}]"#
         );
-        let valid = Bytes::from_static(br#"{"errors":[{"path":"x"}]}"#);
-        assert_eq!(bench_hoist_old(&text_headers, &valid), 0);
-
-        let oversized = Bytes::from(vec![b' '; MAX_HOIST_BODY_BYTES + 1]);
-        assert_eq!(bench_hoist_old(&json_headers(), &oversized), 0);
-
-        for body in [
-            Bytes::from_static(b"not json"),
-            Bytes::from_static(br"{}"),
-            Bytes::from_static(br#"{"errors":null}"#),
-            Bytes::from_static(br#"{"errors":[]}"#),
-            Bytes::from_static(br#"{"errors":[{"message":"missing path"}]}"#),
-        ] {
-            assert_eq!(bench_hoist_old(&json_headers(), &body), 0);
-        }
-    }
-
-    #[test]
-    fn hoisting_skips_non_json_and_oversized_bodies() {
-        let valid = Bytes::from_static(br#"{"errors":[{"path":"name","message":"bad"}]}"#);
-
-        let mut text_headers = http::HeaderMap::new();
-        text_headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("text/plain"),
-        );
-        assert!(
-            try_hoist_validation_errors(&text_headers, &valid).is_none(),
-            "a non-JSON content-type must not be parsed as a validation envelope"
-        );
-
-        let oversized = Bytes::from(vec![b'x'; MAX_HOIST_BODY_BYTES + 1]);
-        assert!(
-            try_hoist_validation_errors(&json_headers(), &oversized).is_none(),
-            "a body past the hoist cap must be surfaced verbatim, never parsed"
-        );
-
-        let hoisted = try_hoist_validation_errors(&json_headers(), &valid)
-            .expect("a JSON 422 envelope within the cap must hoist");
-        assert_eq!(hoisted.len(), 1);
-        assert_eq!(hoisted[0].path, "name");
-    }
-
-    #[test]
-    fn hoisting_rejects_content_types_shorter_than_a_json_suffix() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("json"),
-        );
-        let body = Bytes::from_static(br#"{"errors":[{"path":"name"}]}"#);
-
-        assert!(try_hoist_validation_errors(&headers, &body).is_none());
-    }
-
-    /// Regression (round 11): the strict fast path must accept ONLY JSON
-    /// objects.  A derived `Deserialize` also takes a JSON array through
-    /// `visit_seq` (positional `[path, code, message]` / `[errors]`), so an
-    /// array element or a top-level array used to hoist fields the lenient
-    /// `Value` walk (and the bench twin) skip.  Both paths must now agree.
-    #[rstest::rstest]
-    #[case::array_element(br#"{"errors":[["email","is invalid"]]}"#.as_slice())]
-    #[case::top_level_array(br#"[[{"path":"x"}]]"#.as_slice())]
-    #[case::array_element_full(br#"{"errors":[["p","c","m"]]}"#.as_slice())]
-    #[case::no_errors_key(br#"{"other":[{"path":"x"}]}"#.as_slice())]
-    fn hoisting_never_reads_arrays_as_objects(#[case] body: &'static [u8]) {
-        let body = Bytes::from_static(body);
-        assert!(
-            try_hoist_validation_errors(&json_headers(), &body).is_none(),
-            "an array is not a validation envelope / error object"
-        );
-        assert_eq!(bench_hoist_old(&json_headers(), &body), 0);
-    }
-
-    /// The map-only visitors keep the derive's duplicate-key rejection (the
-    /// body then retries through the `Value` walk, last key wins) and skip
-    /// unknown keys; an array element next to a valid object is skipped.
-    #[rstest::rstest]
-    #[case::dup_errors(br#"{"errors":[{"path":"a"}],"errors":[{"path":"b"}]}"#.as_slice())]
-    #[case::dup_path(br#"{"errors":[{"path":"a","path":"b"}]}"#.as_slice())]
-    #[case::dup_code(br#"{"errors":[{"path":"b","code":"x","code":"y"}]}"#.as_slice())]
-    #[case::dup_message(br#"{"errors":[{"path":"b","message":"x","message":"y"}]}"#.as_slice())]
-    #[case::unknown_keys(br#"{"v":1,"errors":[{"extra":[1],"path":"b"}]}"#.as_slice())]
-    #[case::array_next_to_object(br#"{"errors":[["a"],{"path":"b"}]}"#.as_slice())]
-    fn hoisting_map_visitors_match_the_value_walk(#[case] body: &'static [u8]) {
-        let body = Bytes::from_static(body);
-        let items = try_hoist_validation_errors(&json_headers(), &body).expect("must hoist");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].path, "b");
-        assert_same_hoist(&body);
-    }
-
-    /// Every hoisted item as `(path, code, message)`.  The differential tests
-    /// compare these, not summed lengths: two different errors of equal
-    /// length would sum the same.
-    fn hoisted_fields(
-        items: Vec<ValidationErrorItem<'_>>,
-    ) -> Vec<(String, Option<String>, Option<String>)> {
-        items
-            .into_iter()
-            .map(|i| {
-                (
-                    i.path.to_string(),
-                    i.code.as_deref().map(str::to_owned),
-                    i.message.as_deref().map(str::to_owned),
-                )
-            })
-            .collect()
-    }
-
-    /// The strict typed hoister and the `Value`-walk twin hoist the same
-    /// items (the same fields, in the same order), or both hoist nothing.
-    fn assert_same_hoist(body: &Bytes) {
-        let strict = try_hoist_validation_errors(&json_headers(), body).map(hoisted_fields);
-        let value =
-            try_hoist_validation_errors_value_old(&json_headers(), body).map(hoisted_fields);
-        assert_eq!(strict, value);
-    }
-
-    /// Regression (round 23): a lone surrogate inside a value the strict path
-    /// reads as unknown used to be accepted there while the `Value` walk
-    /// rejects the whole body.  Both paths must now reject it.
-    #[rstest::rstest]
-    #[case::lone_low_surrogate_unknown_key(br#"{"errors":[{"path":"a"}],"x":"\udc00"}"#.as_slice())]
-    #[case::lone_high_surrogate_nested_unknown(br#"{"errors":[{"path":"a","extra":"\ud800"}]}"#.as_slice())]
-    #[case::lone_surrogate_known_key(br#"{"errors":[{"path":"\udc00"}]}"#.as_slice())]
-    fn hoisting_rejects_what_the_value_walk_rejects(#[case] body: &'static [u8]) {
-        let body = Bytes::from_static(body);
-        assert!(try_hoist_validation_errors(&json_headers(), &body).is_none());
-        assert_eq!(bench_hoist_old(&json_headers(), &body), 0);
-    }
-
-    /// A valid surrogate pair in an ignored value is still accepted, and both
-    /// paths hoist the same errors.
-    #[test]
-    fn hoisting_accepts_valid_surrogate_pairs_in_ignored_values() {
-        // The escaped pair is assembled from pieces, so the source holds no
-        // `\u` sequence the reader or a formatter could decode.
-        let body = Bytes::from(
-            r#"{"errors":[{"path":"a","extra":"PAIR"}],"x":"PAIR"}"#
-                .replace("PAIR", concat!("\\", "ud83d", "\\", "ude00")),
-        );
-        let items = try_hoist_validation_errors(&json_headers(), &body).expect("valid pairs hoist");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].path, "a");
-        assert_same_hoist(&body);
-    }
-
-    /// Regression (round 24): an out-of-range number in an unknown value is
-    /// accepted by the strict path (as `IgnoredAny` accepted it before round
-    /// 23), so the envelope still hoists.  The fallback cases (a wrong-typed
-    /// known field, which the strict parse aborts on) must accept it too, so
-    /// the hoist does not depend on an unrelated value's shape (round 25).
-    #[rstest::rstest]
-    #[case::top_level_unknown(br#"{"errors":[{"path":"email","message":"bad"}],"debug":1e400}"#.as_slice())]
-    #[case::nested_unknown(br#"{"errors":[{"path":"email","extra":[-1e400,2]}]}"#.as_slice())]
-    #[case::fallback_top_level_unknown(br#"{"errors":[{"path":"email","code":123}],"debug":1e400}"#.as_slice())]
-    #[case::fallback_nested_unknown(br#"{"errors":[{"path":"email","code":123,"extra":[-1e400]}]}"#.as_slice())]
-    fn hoisting_accepts_out_of_range_numbers_in_unknown_values(#[case] body: &'static [u8]) {
-        let body = Bytes::from_static(body);
-        let items = try_hoist_validation_errors(&json_headers(), &body)
-            .expect("an out-of-range number in an unknown value must not block the hoist");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].path, "email");
-    }
-
-    /// The surrogate scan over one raw unknown value: escapes are stepped over
-    /// whole, a high surrogate must be followed directly by a low one, and a
-    /// lone low surrogate is rejected.
-    #[rstest::rstest]
-    #[case::plain_text(br#""abc""#.as_slice(), true)]
-    #[case::number_out_of_range(b"1e400".as_slice(), true)]
-    #[case::escaped_backslash_then_u(br#""\\ud800""#.as_slice(), true)]
-    #[case::simple_escape_before_pair(br#""\n\ud83d\ude00""#.as_slice(), true)]
-    #[case::valid_pair(br#""\ud83d\ude00""#.as_slice(), true)]
-    #[case::lone_low(br#""\udc00""#.as_slice(), false)]
-    #[case::lone_high_at_end(br#""\ud800""#.as_slice(), false)]
-    #[case::high_then_plain_text(br#""\ud800x\udc00""#.as_slice(), false)]
-    #[case::high_then_other_escape(br#""\ud800\n""#.as_slice(), false)]
-    #[case::high_then_non_low(br#""\ud800\u0041""#.as_slice(), false)]
-    #[case::two_highs_then_low(br#""\ud800\ud800\udc00""#.as_slice(), false)]
-    fn surrogate_scan_matches_the_value_walk(#[case] raw: &[u8], #[case] paired: bool) {
-        assert_eq!(surrogates_paired(raw), paired);
-        // The `Value` walk decides the same string cases.
-        if raw.starts_with(b"\"") {
-            let text = std::str::from_utf8(raw).unwrap();
-            assert_eq!(serde_json::from_str::<String>(text).is_ok(), paired);
-        }
-    }
-
-    #[test]
-    fn hoisting_collapses_an_empty_validation_envelope_to_none() {
-        let body = Bytes::from_static(br#"{"errors":[]}"#);
-
-        assert!(try_hoist_validation_errors(&json_headers(), &body).is_none());
     }
 }
