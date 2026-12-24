@@ -40,7 +40,7 @@ use crate::wire::{
 /// size with `-(MIN_DIRECT_OUT_BYTES)` **without** dispatching.
 pub const MIN_DIRECT_OUT_BYTES: usize = 1024;
 
-/// Body of the `500` the legacy direct-write tail answers for a
+/// Body of the `500` the legacy direct-write tail answers for an open
 /// `text/event-stream` response (see [`write_response`]).
 pub const EVENT_STREAM_LEGACY_MSG: &str =
     "text/event-stream needs a streaming dispatch mode (the direct-write API cannot deliver it)";
@@ -175,9 +175,9 @@ impl PendingDirectResponse {
         self.body.is_none() || self.exact_remaining.is_some()
     }
 
-    /// Whether the response is an incremental stream (`text/event-stream`)
-    /// that should be delivered through [`Self::stream`] rather than
-    /// buffered — it may never end.
+    /// Whether the response is an incremental stream (a `text/event-stream`
+    /// whose body has not ended) that should be delivered through
+    /// [`Self::stream`] rather than buffered — it may never end.
     #[must_use]
     pub const fn prefers_streaming(&self) -> bool {
         self.prefers_streaming

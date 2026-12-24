@@ -25,14 +25,14 @@
  * byte (including obs-text >= 0x80) is one char, so re-encoding the chars as
  * Latin-1 restores the exact bytes.  ASCII is byte-identical either way.
  * Every failure that can be expressed as HTTP (malformed wire / request
- * 400, unknown app 404, invalid HTTP method 405, body too large 413, more
- * than 1024 request headers 431, handler panic 500 with metadata
- * "panicked":"true", shared runtime could not be built 500, response over
- * the buffered response cap or not allocatable 500, response body stream
- * error 500, response header too large 500, text/event-stream answered by
- * vespera_dispatch_into 500, async in-flight cap 503, async dispatch dropped
- * by shutdown 503, runtime shut down 503, deadline 504) is returned as a
- * normal wire response with
+ * 400, unknown app 404, invalid HTTP method 405, body too large or not
+ * allocatable 413, more than 1024 request headers 431, handler panic 500
+ * with metadata "panicked":"true", shared runtime could not be built 500,
+ * response over the buffered response cap or not allocatable 500, response
+ * body stream error 500, response header too large 500, open
+ * text/event-stream in vespera_dispatch_into 500, async in-flight cap 503,
+ * async dispatch dropped by shutdown 503, runtime shut down 503, deadline
+ * 504) is returned as a normal wire response with
  * VESPERA_OK.  Negative return codes are reserved for API misuse and
  * conditions where no response can be produced.
  *
@@ -149,15 +149,17 @@ int vespera_dispatch(const uint8_t *request, size_t request_len, uint8_t **respo
  *      VESPERA_MIN_OUT_BYTES.
  *   3. Otherwise the request is dispatched.  A NULL `request` or a
  *      `request_len` above PTRDIFF_MAX is answered with a 400 wire
- *      response; VESPERA_OK / VESPERA_OVERFLOW describe that response.
+ *      response, a request there is no memory to copy with a 413 one;
+ *      VESPERA_OK / VESPERA_OVERFLOW describe that response.
  * Every call that dispatches runs the handler, so a retry after an
  * overflow runs it again (and its response, hence its size, may differ):
  * send non-idempotent requests through vespera_dispatch instead.  Like
  * vespera_dispatch, a shut-down runtime answers a 503 wire response and a
  * runtime that could not be built a 500 one.
- * A text/event-stream response (any status) is never drained, because it
- * may never end: the call answers a 500 wire response whose error names the
- * streaming mode, and the body is not read.  The C ABI has no streaming
+ * An open text/event-stream response (any status) is never drained, because
+ * it may never end: the call answers a 500 wire response whose error names
+ * the streaming mode, and the body is not read.  One that has already ended,
+ * such as the answer to a HEAD request, is written.  The C ABI has no streaming
  * entry point, so it cannot deliver such a response: the other C calls
  * (vespera_dispatch, vespera_dispatch_async) wait for the whole body and are
  * bounded by the buffered response cap and the dispatch timeout (see

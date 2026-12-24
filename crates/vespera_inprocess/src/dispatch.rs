@@ -819,7 +819,9 @@ async fn dispatch_into_borrowed_inner(input: &[u8], out: &mut [u8]) -> DirectWri
 /// blocks or buffers more than that frame here.  The one exception is a
 /// non-event-stream `422`, which first reads up to the hoist bound
 /// (`validation_errors` hoisting; 64 KiB, overshot by at most one frame, see
-/// `bounded::prefetch_422_body`) before `out` is checked.  A `text/event-stream` response is returned pending immediately
+/// `bounded::prefetch_422_body`) before `out` is checked.  A
+/// `text/event-stream` response whose body has not ended is returned pending
+/// immediately
 /// ([`PendingDirectResponse::prefers_streaming`](crate::PendingDirectResponse::prefers_streaming))
 /// because it may never end, and skips that prefetch.  A configured [`crate::dispatch_timeout`]
 /// bounds the call (expiry → `504` wire, written into `out`).  The body
