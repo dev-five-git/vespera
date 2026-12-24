@@ -569,7 +569,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - name: scripts/expand-diff.sh
-        run: scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
+        # The Rust cache is saved by a cancelled run as well, with the lock and
+        # the planted cache file that run could not remove.
+        run: |
+          rm -rf target/vespera
+          scripts/expand-diff.sh examples/axum-example examples/rust-jni-demo
 
   # OBSERVATIONAL PERCENTAGE ONLY — this job never gates on the percentage.
   # "observational" applies only to the percentage: instrumented test failures
