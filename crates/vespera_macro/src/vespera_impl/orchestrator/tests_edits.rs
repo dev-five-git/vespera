@@ -394,6 +394,12 @@ fn build(root: &Path, target: &str, mode: Mode) -> Built {
     build_with(root, target, mode, |_| ())
 }
 
+/// How many times this thread has parsed a file.
+fn parses() -> usize {
+    use crate::schema_macro::file_cache::{ast_parse_count, facet_parses};
+    ast_parse_count() + facet_parses()
+}
+
 /// [`build`] with what the attribute macros stored put through `change`.
 fn build_with(
     root: &Path,
@@ -422,10 +428,10 @@ fn build_with(
             title: Some("Edits".to_owned()),
             ..ProcessedVesperaInput::default()
         };
-        let parsed = crate::schema_macro::file_cache::ast_parse_count();
+        let parsed = parses();
         let expanded =
             process_vespera_macro(&input, &stored.schemas, &stored.routes, Span::call_site());
-        let parsed = crate::schema_macro::file_cache::ast_parse_count() - parsed;
+        let parsed = parses() - parsed;
         let counters = crate::vespera_impl::profile::take_summary();
         let counters = format!("{counters} parses={parsed}");
         let expanded = expanded
@@ -839,8 +845,9 @@ const PLAIN: Mode = Mode {
 };
 
 /// The edits of a normal day: the build after one is a hit and serialises
-/// nothing but its own header, if anything. It parses no file; where two types
-/// share a name, the one route file that names it.
+/// nothing but its own header, if anything. It parses no file but, where two
+/// types share a name, an edited crate root: the attribute macros have parsed
+/// the files their items are in.
 #[rstest::rstest]
 #[case::a_handler_body("src/routes/users.rs", "todo!()", "let text = \"}\"; todo!()")]
 #[case::a_test("src/routes/users.rs", "assert!(true);", "assert!(1 < 2);")]
@@ -870,7 +877,7 @@ fn an_edit_that_shows_nowhere_is_a_hit_without_a_parse(
     assert_eq!((&after.0, &after.1), (&before.0, &before.1));
     assert_eq!((&after.0, &after.1), (&scratch.0, &scratch.1));
     assert!(is_hit(&after.2), "{}", after.2);
-    let parses = format!(" parses={}", u8::from(shared));
+    let parses = format!(" parses={}", u8::from(shared && file == "src/lib.rs"));
     assert!(after.2.ends_with(&parses), "{}", after.2);
 }
 

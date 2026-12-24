@@ -75,7 +75,7 @@ thread_local! {
 
 /// How many files this thread has parsed for their facets.
 #[cfg(test)]
-fn facet_parses() -> usize {
+pub fn facet_parses() -> usize {
     PARSES.with(std::cell::Cell::get)
 }
 

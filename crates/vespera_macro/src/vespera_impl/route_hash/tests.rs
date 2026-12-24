@@ -14,12 +14,12 @@ fn route() -> StoredRouteInfo {
 /// alone is another hash.
 #[test]
 fn every_stored_field_is_hashed() {
+    type Mutation = (&'static str, fn(&mut StoredRouteInfo));
     let header = |name: &str, required, description: Option<&str>| HeaderParam {
         name: name.to_owned(),
         required,
         description: description.map(str::to_owned),
     };
-    type Mutation = (&'static str, fn(&mut StoredRouteInfo));
     let mutations: [Mutation; 18] = [
         ("fn_name", |route| route.fn_name.push('s')),
         ("method", |route| route.method = Some("post".to_owned())),
