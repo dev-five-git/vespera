@@ -554,10 +554,34 @@ class ReactiveProxyCallTest {
         assertEquals(List.of("stream alice"), seen);
     }
 
-    /** An observer that dies of an {@link Error} must not leave the exchange (and its connection) open. */
+    /** What is wrong with an observer is no business of the client, a missing class or a checked exception neither. */
+    @Test
+    void whateverAnObserverThrowsNeverReachesTheClient() {
+        for (Throwable thrown : List.of(new IllegalStateException("bug"), new IOException("audit log full"),
+                new NoClassDefFoundError("com/example/Audit"))) {
+            Rust rust = new Rust();
+            Server server = new Server();
+            List<DispatchEvent> events = new ArrayList<>();
+            MockServerWebExchange exchange = exchange(HttpMethod.GET, null, 0);
+            handler(rust, null, List.of(event -> ReactiveProxyCallTest.<RuntimeException>sneak(thrown), events::add))
+                    .handle(exchange).subscribe(server);
+            rust.answers.get(0).complete(OK);
+            assertEquals(List.of(), server.errors, thrown.toString());
+            assertEquals(1, server.completions);
+            assertEquals(200, exchange.getResponse().getStatusCode().value());
+            assertEquals(1, events.size(), "and the other observers are still told");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneak(Throwable thrown) throws T {
+        throw (T) thrown;
+    }
+
+    /** An observer that dies with the JVM must not leave the exchange (and its connection) open. */
     @Test
     void anObserverThatThrowsAnErrorStillEndsTheExchange() {
-        AssertionError dying = new AssertionError("observer");
+        OutOfMemoryError dying = new OutOfMemoryError("observer");
         Rust rust = new Rust();
         AtomicInteger calls = new AtomicInteger();
         Server server = new Server();
@@ -568,7 +592,7 @@ class ReactiveProxyCallTest {
                 throw dying;
             })).handle(exchange(HttpMethod.GET, null, 0)).subscribe(server);
             rust.answers.get(0).complete(OK);
-        } catch (AssertionError propagated) {
+        } catch (OutOfMemoryError propagated) {
             thrown = propagated;
         }
         assertEquals(1, server.terminals(), "the server is told");

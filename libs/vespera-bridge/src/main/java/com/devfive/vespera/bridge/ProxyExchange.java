@@ -177,7 +177,11 @@ class ProxyExchange {
             DispatchObserver observer = observers.get(i);
             try {
                 observer.onComplete(event);
-            } catch (RuntimeException failure) {
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable failure) {
+                // Not only what Java lets it throw: Kotlin declares no checked exceptions, and its
+                // TODO() and a class that is missing at run time are Errors.
                 log.warn("DispatchObserver {} failed", observer, failure);
             }
         }

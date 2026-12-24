@@ -172,15 +172,16 @@ class AsyncAdmissionTest {
 
     /**
      * R68-J1-L1: an inline executor runs the settle inside {@code execute}; an Error
-     * thrown there (here by an observer, which only RuntimeExceptions are contained
-     * from) must not escape, the settled answer stays, and the permit is released once.
+     * thrown there (here by an observer, from which everything but an error of the JVM
+     * is contained) must not escape, the settled answer stays, and the permit is
+     * released once.
      */
     @Test
     void failureInSettleOnAnInlineExecutorIsContainedAndTheResultStaysSettled() {
         AsyncAdmission admission = AsyncAdmission.of(syncPool(1));
         assertTrue(admission.tryAcquire());
         DispatchObserver failing = event -> {
-            throw new AssertionError("observer boom");
+            throw new OutOfMemoryError("observer boom");
         };
         ProxyExchange exchange = new ProxyExchange(
                 LoggerFactory.getLogger(AsyncAdmissionTest.class), List.of(failing), "POST", "rid-9");
@@ -200,7 +201,7 @@ class AsyncAdmissionTest {
         ILoggingEvent error = logged.stream().findFirst()
                 .orElseThrow(() -> new AssertionError("the settle failure was dropped silently"));
 
-        assertEquals("java.lang.AssertionError", error.getThrowableProxy().getClassName());
+        assertEquals("java.lang.OutOfMemoryError", error.getThrowableProxy().getClassName());
         assertEquals("rid-9", error.getMDCPropertyMap().get(VesperaProxyController.MDC_REQUEST_ID),
                 "the ERROR carries the request id");
         assertEquals(200, ((ResponseEntity<?>) result.getResult()).getStatusCode().value());
