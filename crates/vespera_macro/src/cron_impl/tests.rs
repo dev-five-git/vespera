@@ -863,6 +863,35 @@ fn tz_without_cron_tz_feature_is_a_compile_error() {
     assert!(error.contains("requires the `cron-tz` feature"), "{error}");
 }
 
+/// So it does when the other item is a job whose name the call gives.
+#[test]
+fn a_job_named_by_the_call_tells_the_others() {
+    use crate::schema_macro::crate_layout::test_call_site::expand_at;
+    let dir = tempfile::TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let macros = dir.path().join("macros.rs");
+    let calls = dir.path().join("jobs.rs");
+    std::fs::write(
+        &macros,
+        "macro_rules! jobs { ($n:ident) => { fn daily() {} }; }\n",
+    )
+    .unwrap();
+    std::fs::write(&calls, "pub mod nightly {\n    jobs!(sweep);\n}\n").unwrap();
+    for name in ["daily", "sweep"] {
+        let _site = expand_at(macros.clone(), 1)
+            .with_token_of(7_300_011, "daily", &macros, "fn ")
+            .with_token("sweep", &calls, "jobs!(")
+            .in_call(7_300_011);
+        file_cache::bump_epoch();
+        let item = format!("pub async fn {name}() {{}}");
+        process_cron_attribute(quote!("0 0 * * * *"), item.parse().unwrap()).unwrap();
+    }
+    let jobs = current_crate_crons();
+    let daily = jobs.iter().find(|job| job.fn_name == "daily").unwrap();
+    assert_eq!(daily.file_path.as_deref(), calls.to_str());
+    assert_eq!(daily.inline_module.as_deref(), Some("nightly"));
+}
+
 /// A job a macro of another file writes stands in the module of the macro call, told by
 /// what the macro is given or, later, by another item of the same call.
 #[test]
@@ -883,7 +912,7 @@ fn a_job_stands_in_the_module_of_the_macro_call() {
     );
     let expand = |attribute: &str, name: &str| {
         let _site = expand_at(macros.clone(), 3)
-            .with_token("hourly", &macros, "async fn ")
+            .with_token_of(7_300_001, "hourly", &macros, "async fn ")
             .with_token("\"0 0 3 * * *\"", &calls, "jobs!")
             .in_call(7_300_001);
         file_cache::bump_epoch();

@@ -14,7 +14,7 @@ use proc_macro2::{LineColumn, TokenStream};
 use crate::collector::FileScope;
 use crate::cron_impl;
 use crate::schema_macro::crate_layout::{
-    call_site_file, item_position, place_at, place_of_call, written_elsewhere,
+    call_site_file, item_position, place_at, place_of_call, tell_the_call, written_elsewhere,
 };
 use crate::schema_macro::file_cache;
 
@@ -35,40 +35,53 @@ pub struct Handler {
     pub out_of_reach: bool,
     /// The number of the macro call that writes it, when nothing tells where that is.
     pub macro_call: Option<u32>,
+    /// Whether the text of the file has it: a macro writes any other one.
+    declared: bool,
 }
 
 impl Handler {
-    /// The handler called `name`, `others` being the rest of what is written of it.
+    /// The handler of the signature `sig`, `others` being the rest of what is written
+    /// of it.
     ///
-    /// It stands where the name is written, which is in the file of the call when a
+    /// It stands where its name is written, which is in the file of the call when a
     /// macro of another file writes the rest (`crud!(list);`), its attribute and with
     /// it the call site included.
-    pub fn of(name: &syn::Ident, others: impl FnOnce() -> TokenStream) -> Self {
-        let told = place_at(name.span(), others);
-        let at = item_position(name.span());
-        let name = crate::parser::ident_text(name);
+    pub fn of(sig: &syn::Signature, others: impl FnOnce() -> TokenStream) -> Self {
+        let told = place_at(sig.ident.span(), sig.fn_token.span, others);
+        let at = item_position(sig.ident.span());
+        let name = crate::parser::ident_text(&sig.ident);
+        let handler = Self::at(call_site_file(), &name, at, told.is_a_call());
+        if !handler.declared {
+            tell_the_call();
+        }
         Self {
             macro_call: told.unplaced(),
-            ..Self::at(call_site_file(), &name, at, told.is_a_call())
+            ..handler
         }
     }
 
     /// The handler called `name` that stands at `at` of `file`: where its name is, or
     /// (`in_a_call`) in the call of the macro that writes it.
     fn at(file: Option<PathBuf>, name: &str, at: LineColumn, in_a_call: bool) -> Self {
-        let inline_module = inline_module_of(file.as_deref(), name, at);
-        let test_only = is_test_only(file.as_deref(), name, at);
-        let call = inline_module.is_none().then(|| {
-            let scope = file.as_deref().and_then(FileScope::of)?;
-            scope.call_module((at.line, at.column))
-        });
-        let in_a_module = call.flatten().is_some_and(|module| !module.is_empty());
+        let position = (at.line, at.column);
+        let scope = file.as_deref().and_then(FileScope::of);
+        let scope = scope.as_ref();
+        let declared = scope.and_then(|scope| scope.fn_module(name, position));
+        let test_only = scope.is_some_and(|scope| scope.fn_test_only(name, position));
+        let (declared, inline_module) = match declared {
+            Some(module) => (true, Some(module)),
+            None => (false, inline_module_of(file.as_deref(), name, at)),
+        };
+        let unknown = scope.filter(|_| inline_module.is_none());
+        let call = unknown.and_then(|scope| scope.call_module(position));
+        let in_a_module = call.is_some_and(|module| !module.is_empty());
         Self {
             out_of_reach: in_a_module && (in_a_call || test_only || written_elsewhere()),
             file,
             inline_module,
             test_only,
             macro_call: None,
+            declared,
         }
     }
 }

@@ -52,7 +52,7 @@ fn a_name_that_is_given_tells_the_place() {
     let (_dir, macros, call) = files();
     let _site = test_call_site::expand_at(macros, 4).with_token("Cat", &call, "crud!");
     bump_epoch();
-    let told = place_at(name("Cat"), || {
+    let told = place_at(name("Cat"), name("Cat"), || {
         unreachable!("the name is written at the call")
     });
     assert!(matches!(told, Told::Name));
@@ -74,7 +74,10 @@ fn the_items_of_one_call_tell_each_other_where_it_is() {
             .with_token("Cat", &call, "crud!")
             .in_call(number)
     };
-    let list = || place_at(name("list"), || tokens("pub async fn list() {}"));
+    let list = || {
+        let list = name("list");
+        place_at(list, list, || tokens("pub async fn list() {}"))
+    };
 
     // The handler is expanded first here: nothing is known of its call yet.
     let first = site(7_100_001);
@@ -88,7 +91,7 @@ fn the_items_of_one_call_tell_each_other_where_it_is() {
     drop(first);
 
     let second = site(7_100_001);
-    let told = place_at(name("Page"), || {
+    let told = place_at(name("Page"), name("struct_"), || {
         tokens("pub struct Page { pub items: Vec<Cat> }")
     });
     let Told::Token(token) = told else {
@@ -115,16 +118,74 @@ fn the_items_of_one_call_tell_each_other_where_it_is() {
     assert_eq!(list().unplaced(), Some(7_100_002));
 }
 
+/// An item whose name the call gives tells the others where it is, when it says so; one
+/// of no call, or placed by another token, says nothing.
+#[test]
+fn an_item_placed_by_its_name_can_tell_the_call() {
+    let (_dir, macros, call) = files();
+    let place_cat = |keyword: &str, number: u32| {
+        bump_epoch();
+        let _site = test_call_site::expand_at(macros.clone(), 4)
+            .with_token("Cat", &call, "crud!")
+            .in_call(number);
+        assert!(matches!(
+            place_at(name("Cat"), name(keyword), TokenStream::new),
+            Told::Name
+        ));
+        assert_eq!(place_of_call(number), None);
+        tell_the_call();
+        place_of_call(number)
+    };
+    // `Cat` is a token the call gives: no number.
+    assert_eq!(place_cat("Cat", 7_100_011), None);
+    let (file, at) = place_cat("fn_", 7_100_012).unwrap();
+    assert_eq!((file, at.line, at.column), (call.clone(), 4, 10));
+
+    let _site = test_call_site::expand_at(macros, 4).in_call(7_100_013);
+    bump_epoch();
+    let told = place_at(name("list"), name("fn_"), TokenStream::new);
+    assert_eq!(told.unplaced(), Some(7_100_013));
+    tell_the_call();
+    assert_eq!(place_of_call(7_100_013), None);
+}
+
+/// Two calls that write one item between them are at one place, whichever of them was
+/// told first.
+#[test]
+fn calls_that_share_an_item_are_at_one_place() {
+    let place = |line| (PathBuf::from("a.rs"), LineColumn { line, column: 0 });
+    let mut calls = Calls {
+        places: BTreeMap::new(),
+        same: BTreeMap::new(),
+    };
+    assert_eq!(calls.of_item(None, None), None);
+    assert_eq!(calls.of_item(Some(1), None), Some(1));
+    assert_eq!(calls.of_item(None, Some(1)), Some(1));
+    assert_eq!(calls.of_item(Some(1), Some(1)), Some(1));
+    // Told before they are known to be together, and after.
+    calls.tell(1, place(3));
+    assert_eq!(calls.of_item(Some(1), Some(2)), Some(2));
+    assert_eq!(calls.of_item(Some(4), Some(1)), Some(2));
+    for call in [1, 2, 4] {
+        assert_eq!(calls.places.get(&calls.for_all(call)), Some(&place(3)));
+    }
+    assert_eq!(calls.of_item(Some(5), Some(6)), Some(6));
+    calls.tell(5, place(9));
+    assert_eq!(calls.places.get(&calls.for_all(6)), Some(&place(9)));
+    assert_eq!(calls.places.len(), 2);
+}
+
 /// Without a number the items of a call know nothing of each other.
 #[test]
 fn a_call_without_a_number_tells_its_own_items_only() {
     let (_dir, macros, call) = files();
     let _site = test_call_site::expand_at(macros.clone(), 4).with_token("Cat", &call, "crud!");
     bump_epoch();
-    let told = place_at(name("Page"), || tokens("struct Page(Cat);"));
+    let page = name("Page");
+    let told = place_at(page, page, || tokens("struct Page(Cat);"));
     assert!(matches!(told, Told::Token(_)));
     bump_epoch();
-    let told = place_at(name("list"), TokenStream::new);
+    let told = place_at(name("list"), name("list"), TokenStream::new);
     assert!(matches!(told, Told::Nothing(None)));
     assert_eq!(place(), (macros, 4, 0));
 }
@@ -137,7 +198,7 @@ fn a_name_in_no_file_leaves_the_call_site(#[case] editor: bool, #[case] asked: u
     let _ide = editor.then(test_ide::force);
     bump_epoch();
     let before = local_file_calls();
-    let told = place_at(name("list"), || tokens("fn list"));
+    let told = place_at(name("list"), name("fn_"), || tokens("fn list"));
     assert!(matches!(told, Told::Nothing(None)));
     assert_eq!(local_file_calls() - before, asked);
     assert_eq!(call_site_file(), None);

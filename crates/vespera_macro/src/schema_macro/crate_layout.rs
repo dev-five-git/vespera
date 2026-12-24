@@ -19,7 +19,7 @@ mod call_site;
 pub use call_site::test_call_site;
 pub use call_site::{
     CallSite, CallSitePin, Told, call_site_file, expansion_site, install_call_site, item_position,
-    name_in_macro, pin_call_site, place_at, place_of_call, written_elsewhere,
+    name_in_macro, pin_call_site, place_at, place_of_call, tell_the_call, written_elsewhere,
 };
 /// The layout of the current macro invocation, kept with its call site.
 mod current;

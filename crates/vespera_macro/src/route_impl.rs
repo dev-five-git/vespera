@@ -335,7 +335,7 @@ pub fn process_route_attribute(
         let path = quote::ToTokens::to_token_stream(&route_args.path);
         path.into_iter().chain(item.clone()).collect()
     };
-    let handler = module_fns::Handler::of(&item_fn.sig.ident, rest);
+    let handler = module_fns::Handler::of(&item_fn.sig, rest);
     let source_file = handler.file.as_deref();
     let inline_module = handler.inline_module;
     let custom_path = route_args.path.as_ref().map(syn::LitStr::value);

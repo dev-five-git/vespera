@@ -268,6 +268,11 @@ impl ItemSite {
         }
     }
 
+    /// Whether the file declares the item: one a macro writes is in no text of it.
+    pub fn is_declared(&self) -> bool {
+        self.facts.scopes.is_some()
+    }
+
     /// The position of the item's name, when the compiler reports one.
     pub const fn position(&self) -> Option<LineColumn> {
         self.position

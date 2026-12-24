@@ -30,9 +30,14 @@ pub fn call_site_file() -> Option<PathBuf> {
 /// invocation tells nothing of where it is called, but another item of the same call
 /// may have (`struct $model` beside a handler that names it by an alias). Without one
 /// the place is that of the macro.
-pub fn place_at(name: Span, others: impl FnOnce() -> TokenStream) -> Told {
-    let named = CallSite::of(name);
-    if named.as_ref().is_some_and(|site| !site.in_macro_rules()) {
+///
+/// `keyword` is a token no call hands to the macro that writes the item (its `fn` or
+/// `struct`): it has the number of the call where the name has none, one that is given
+/// but stands in the macro (`$name:tt`, written a second time or handed on).
+pub fn place_at(name: Span, keyword: Span, others: impl FnOnce() -> TokenStream) -> Told {
+    let mut named = CallSite::of(name);
+    if let Some(site) = named.as_mut().filter(|site| !site.in_macro_rules()) {
+        site.keyword = Some(keyword);
         keep(named);
         return Told::Name;
     }
@@ -40,12 +45,12 @@ pub fn place_at(name: Span, others: impl FnOnce() -> TokenStream) -> Told {
         // An editor's host tells the file of no token.
         return Told::Nothing(None);
     }
-    let call = call_of(name);
+    let call = calls().of_item(call_of(keyword), call_of(name));
     let mut given = spans(others()).filter_map(CallSite::of);
     let (told, mut site) = if let Some(given) = given.find(|site| !site.in_macro_rules()) {
         if let Some(call) = call {
             let place = (given.file.to_path_buf(), given.start());
-            calls().insert(call, place);
+            calls().tell(call, place);
         }
         (Told::Token(given.token), given)
     } else if let Some((file, start)) = call.and_then(place_of_call) {
@@ -54,6 +59,7 @@ pub fn place_at(name: Span, others: impl FnOnce() -> TokenStream) -> Told {
             start: OnceCell::from(start),
             token: name,
             name: None,
+            keyword: None,
         };
         (Told::Sibling, sibling)
     } else {
@@ -63,6 +69,18 @@ pub fn place_at(name: Span, others: impl FnOnce() -> TokenStream) -> Told {
     site.name = named.map(Box::new);
     keep(Some(site));
     told
+}
+
+/// Tells the other items of a macro call where it is, of an item that is placed by its
+/// name and that its file declares nowhere: the call hands the name to the macro. (Of
+/// any other one there is nothing to tell, or [`place_at`] has.)
+pub fn tell_the_call() {
+    let site = expansion_site();
+    let call = site.as_ref().and_then(|site| call_of(site.keyword?));
+    if let Some((call, site)) = call.zip(site) {
+        let place = (site.file.to_path_buf(), site.start());
+        calls().tell(call, place);
+    }
 }
 
 /// What told [`place_at`] where an invocation stands.
@@ -94,17 +112,59 @@ impl Told {
     }
 }
 
-/// The `macro_rules!` calls something told the place of, by their numbers
-/// ([`call_of`]).
-static CALLS: Mutex<BTreeMap<u32, (PathBuf, LineColumn)>> = Mutex::new(BTreeMap::new());
+/// The `macro_rules!` calls by their numbers ([`call_of`]).
+struct Calls {
+    /// Where one is, when something told.
+    places: BTreeMap<u32, (PathBuf, LineColumn)>,
+    /// The call that stands for one at the same place: they write an item between them
+    /// (a macro calls another one with a name of its own).
+    same: BTreeMap<u32, u32>,
+}
 
-fn calls() -> std::sync::MutexGuard<'static, BTreeMap<u32, (PathBuf, LineColumn)>> {
+impl Calls {
+    /// The call that stands for `call`.
+    fn for_all(&self, mut call: u32) -> u32 {
+        while let Some(other) = self.same.get(&call) {
+            call = *other;
+        }
+        call
+    }
+
+    /// The call of an item two calls write tokens of, or one of them.
+    fn of_item(&mut self, one: Option<u32>, other: Option<u32>) -> Option<u32> {
+        let (Some(one), Some(other)) = (one, other) else {
+            return one.or(other);
+        };
+        let (one, other) = (self.for_all(one), self.for_all(other));
+        if one != other {
+            self.same.insert(one, other);
+            if let Some(place) = self.places.remove(&one) {
+                self.tell(other, place);
+            }
+        }
+        Some(other)
+    }
+
+    /// Notes where `call` is.
+    fn tell(&mut self, call: u32, place: (PathBuf, LineColumn)) {
+        let call = self.for_all(call);
+        self.places.insert(call, place);
+    }
+}
+
+static CALLS: Mutex<Calls> = Mutex::new(Calls {
+    places: BTreeMap::new(),
+    same: BTreeMap::new(),
+});
+
+fn calls() -> std::sync::MutexGuard<'static, Calls> {
     CALLS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Where the macro call of that number is, when one of its items told.
 pub fn place_of_call(call: u32) -> Option<(PathBuf, LineColumn)> {
-    calls().get(&call).cloned()
+    let calls = calls();
+    calls.places.get(&calls.for_all(call)).cloned()
 }
 
 /// The number the compiler gives the `macro_rules!` call that writes `token`, as the
@@ -188,6 +248,9 @@ pub struct CallSite {
     token: Span,
     /// Where the macro has the name, when another token tells the place.
     name: Option<Box<Self>>,
+    /// The token that tells of which macro call the item is, when its name tells the
+    /// place ([`tell_the_call`]).
+    keyword: Option<Span>,
 }
 
 impl CallSite {
@@ -204,6 +267,7 @@ impl CallSite {
             start: OnceCell::new(),
             token,
             name: None,
+            keyword: None,
         })
     }
 
@@ -394,10 +458,14 @@ pub mod test_call_site {
 
     type Place = (PathBuf, LineColumn);
 
+    /// A token by its text, where it stands and the number of the macro call that writes
+    /// it (`0` for one the call is given).
+    type Token = (String, Place, u32);
+
     thread_local! {
         static OVERRIDE: RefCell<Option<Rc<Path>>> = const { RefCell::new(None) };
         static EXPANSION: RefCell<Option<Place>> = const { RefCell::new(None) };
-        static TOKENS: RefCell<Vec<(String, Place)>> = const { RefCell::new(Vec::new()) };
+        static TOKENS: RefCell<Vec<Token>> = const { RefCell::new(Vec::new()) };
         static CALL: RefCell<Option<u32>> = const { RefCell::new(None) };
     }
 
@@ -415,7 +483,8 @@ pub mod test_call_site {
 
     /// The `Debug` of the span of `token`, as the compiler has it.
     pub(super) fn written_as(token: Span) -> String {
-        let call = CALL.with(|call| *call.borrow());
+        let known = known(token).map(|(.., call)| call);
+        let call = known.or_else(|| CALL.with(|call| *call.borrow()));
         call.map_or_else(
             || format!("{token:?}"),
             |call| format!("#{call} bytes(0..4)"),
@@ -430,17 +499,23 @@ pub mod test_call_site {
         }
 
         /// With the token `text` written where `file` has it first after `mark`, as
-        /// the compiler tells of what a `macro_rules!` is given.
+        /// the compiler tells of what a `macro_rules!` is given, or right after `mark`
+        /// (what it is given as a `tt` and writes a second time is where its `$name` is).
         pub fn with_token(self, text: &str, file: &Path, mark: &str) -> Self {
+            self.with_token_of(0, text, file, mark)
+        }
+
+        /// [`Self::with_token`] of one the macro call of that number writes.
+        pub fn with_token_of(self, call: u32, text: &str, file: &Path, mark: &str) -> Self {
             let content = std::fs::read_to_string(file).unwrap();
             let after = content.find(mark).unwrap() + mark.len();
-            let at = after + content[after..].find(text).unwrap();
+            let at = after + content[after..].find(text).unwrap_or(0);
             let start = content[..at].rfind('\n').map_or(0, |end| end + 1);
             let place = LineColumn {
                 line: content[..at].matches('\n').count() + 1,
                 column: content[start..at].chars().count(),
             };
-            let token = (text.to_owned(), (file.to_path_buf(), place));
+            let token = (text.to_owned(), (file.to_path_buf(), place), call);
             TOKENS.with(|tokens| tokens.borrow_mut().push(token));
             self
         }
@@ -471,15 +546,19 @@ pub mod test_call_site {
         OVERRIDE.with(|value| value.borrow().clone())
     }
 
-    /// Where `token` stands: what [`Guard::with_token`] says of its text, else the
-    /// call site [`expand_at`] made up.
-    pub(super) fn place_of(token: Span) -> Option<Place> {
-        let text = token.source_text();
-        let written = TOKENS.with(|tokens| {
+    /// What [`Guard::with_token`] says of the text of `token`.
+    fn known(token: Span) -> Option<Token> {
+        let text = token.source_text()?;
+        TOKENS.with(|tokens| {
             let tokens = tokens.borrow();
-            let mut tokens = tokens.iter();
-            tokens.find_map(|(known, place)| (Some(known) == text.as_ref()).then(|| place.clone()))
-        });
+            tokens.iter().find(|(known, ..)| *known == text).cloned()
+        })
+    }
+
+    /// Where `token` stands: what is [`known`] of it, else the call site
+    /// [`expand_at`] made up.
+    pub(super) fn place_of(token: Span) -> Option<Place> {
+        let written = known(token).map(|(_, place, _)| place);
         written.or_else(|| EXPANSION.with(|value| value.borrow().clone()))
     }
 }
@@ -509,6 +588,7 @@ mod tests {
             start: OnceCell::new(),
             token: Span::call_site(),
             name: None,
+            keyword: None,
         };
         assert_eq!(site.start(), Span::call_site().start());
     }

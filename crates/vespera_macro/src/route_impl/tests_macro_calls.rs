@@ -68,7 +68,7 @@ impl Crate {
         let macros = self.file("macros.rs");
         let quoted = format!("\"{}\"", path.unwrap_or("/cat"));
         let _site = expand_at(macros.clone(), 4)
-            .with_token("list", &macros, "async fn ")
+            .with_token_of(call, "list", &macros, "async fn ")
             .with_token(&quoted, &self.file("routes/cats.rs"), "crud!(")
             .in_call(call);
         // Read off a text, as the compiler's own tokens are: with a place.
@@ -149,6 +149,109 @@ fn an_alias_is_read_where_the_handler_stands(#[case] path: Option<&str>, #[case]
     }
     let (_, _, _, signature) = &stored()[0];
     assert!(signature.contains(alias), "{signature}");
+}
+
+/// A macro that is given a name and writes another handler beside it.
+const NAMED: &str = "\
+macro_rules! named {
+    ($name:tt, $path:literal) => {
+        pub async fn $name() {}
+        pub async fn one() {}
+        pub async fn ping() {}
+    };
+}
+";
+const NAMED_CALL: &str = "named!(list, \"/cat\");\n";
+
+/// Expands the handler `name` below `#[route(<attribute>)]` with an `fn` the macro call
+/// `fn_of` writes. The call `name_of` writes the name (`0`: it is given), which stands
+/// after `mark` of `file`.
+fn expand_named(
+    krate: &Crate,
+    (name, attribute): (&str, &str),
+    [fn_of, name_of]: [u32; 2],
+    (file, mark): (&str, &str),
+) {
+    let _site = expand_at(krate.file("macros.rs"), 4)
+        .with_token_of(name_of, name, &krate.file(file), mark)
+        .with_token("\"/cat\"", &krate.file("routes/cats.rs"), "named!(")
+        .in_call(fn_of);
+    let item = format!("pub async fn {name}() {{}}");
+    bump_epoch();
+    process_route_attribute(attribute.parse().unwrap(), item.parse().unwrap()).unwrap();
+}
+
+/// Name, file and macro call of the stored handlers.
+fn placed() -> Vec<(String, String, Option<u32>)> {
+    let entries = stored().into_iter();
+    let entries = entries.map(|(name, file, call, _)| (name, file, call));
+    entries.collect()
+}
+
+fn named_crate() -> Crate {
+    let krate = Crate::new();
+    std::fs::write(krate.file("macros.rs"), NAMED).unwrap();
+    std::fs::write(krate.file("routes/cats.rs"), NAMED_CALL).unwrap();
+    krate
+}
+
+/// A name given as a `tt` that the macro writes twice, or hands on to another one, is
+/// said to stand in the macro. Its handler is one of the call all the same: named in the
+/// warning, and told where it is by another item.
+#[test]
+fn a_name_at_second_hand_is_one_of_the_call() {
+    const CALL: u32 = 7_200_401;
+    let krate = named_crate();
+    let in_macro = ("macros.rs", "async fn ");
+    expand_named(&krate, ("list", "get"), [CALL, 0], in_macro);
+    let list = |file: &str, call| ("list".to_owned(), file.to_owned(), call);
+    assert_eq!(placed(), [list("macros.rs", Some(CALL))]);
+    let scanned = [(krate.file("routes/cats.rs"), 0)];
+    let warning = module_fns::unplaced(&current_crate_routes(), &scanned).unwrap();
+    assert!(warning.contains("not served: `list`"), "{warning}");
+
+    let given = ("one", "get, path = \"/cat\"");
+    expand_named(&krate, given, [CALL, CALL], in_macro);
+    let one = ("one".to_owned(), "cats.rs".to_owned(), None);
+    assert_eq!(placed(), [list("cats.rs", None), one]);
+}
+
+/// The name a call hands to the macro tells the other items where the call is, those
+/// expanded before it included.
+#[test]
+fn a_name_that_is_given_tells_the_others() {
+    const CALL: u32 = 7_200_411;
+    let krate = named_crate();
+    let in_macro = ("macros.rs", "async fn ");
+    expand_named(&krate, ("ping", "get"), [CALL, CALL], in_macro);
+    assert_eq!(placed()[0].2, Some(CALL));
+    let at_the_call = ("routes/cats.rs", "named!(");
+    expand_named(&krate, ("list", "get"), [CALL, 0], at_the_call);
+    expand_named(&krate, ("one", "get"), [CALL, CALL], in_macro);
+    let stored = placed();
+    assert_eq!(stored.len(), 3);
+    for (name, file, call) in stored {
+        assert_eq!((file.as_str(), call), ("cats.rs", None), "{name}");
+    }
+}
+
+/// A macro that calls another one with a name of its own is at the place of that call:
+/// what tells one of them tells the other.
+#[rstest]
+#[case::by_the_inner_call([7_200_422, 0], [7_200_421, 7_200_423])]
+#[case::by_the_outer_call([7_200_431, 7_200_431], [7_200_432, 7_200_431])]
+fn a_macro_calling_another_one_is_at_one_place(#[case] told: [u32; 2], #[case] ping: [u32; 2]) {
+    let krate = named_crate();
+    let in_macro = ("macros.rs", "async fn ");
+    // The inner call of the first case is given its name by the outer one of `ping`.
+    let [inner, outer] = [told[0], ping[1]];
+    expand_named(&krate, ("list", "get"), [inner, outer], in_macro);
+    expand_named(&krate, ("ping", "get"), ping, in_macro);
+    assert!(placed().iter().all(|(_, _, call)| call.is_some()));
+    expand_named(&krate, ("one", "get, path = \"/cat\""), told, in_macro);
+    for (name, file, call) in placed() {
+        assert_eq!((file.as_str(), call), ("cats.rs", None), "{name}");
+    }
 }
 
 /// One called in an inline module is no route: no path leads `vespera!` to it, and the
