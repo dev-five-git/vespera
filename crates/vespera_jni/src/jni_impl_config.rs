@@ -380,10 +380,10 @@ pub const NATIVE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// the bridge JAR's own version (a `major.minor` mismatch fails the init).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_VesperaBridge_nativeVersion0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jbyteArray {
-    super::guard_byte_array_symbol(&mut unowned_env, |env| {
+    super::guard_byte_array_symbol(&unowned_env, |env, _| {
         super::byte_array_or_empty(env, native_version_bytes())
     })
 }

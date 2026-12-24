@@ -35,6 +35,19 @@ async fn boom() -> &'static str {
     panic!("ffi test handler panic")
 }
 
+/// A panic payload that panics once more when it is dropped.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        panic!("ffi test payload panic");
+    }
+}
+
+async fn bomb() -> &'static str {
+    std::panic::panic_any(Bomb)
+}
+
 /// An event stream that never ends (round 46, IP3-L2): the legacy
 /// direct-write call must refuse it without reading the body.
 async fn events() -> axum::response::Response {
@@ -87,6 +100,7 @@ fn app() -> Router {
         .route("/hello", get(hello))
         .route("/big", get(big))
         .route("/boom", get(boom))
+        .route("/bomb", get(bomb))
         .route("/count", get(count))
         .route("/events", get(events))
         .route("/events-422", get(events_422))
@@ -259,6 +273,23 @@ fn handler_panic_answers_500_with_panicked_metadata() {
     let (status, header, _) = parse(&dispatch_async(req.as_ptr(), req.len()));
     assert_eq!(status, 500);
     assert_eq!(header["metadata"]["panicked"], "true");
+}
+
+/// A handler that panics with a payload whose own `Drop` panics answers the
+/// same `500` everywhere: the second panic used to unwind out of the two
+/// synchronous functions (an abort of the host process) and to turn the
+/// asynchronous one's answer into the `503` of a dropped dispatch.
+#[test]
+fn a_panic_payload_that_panics_when_dropped_answers_500() {
+    init();
+    let req = request("/bomb", None);
+    let by_callback = parse(&dispatch_async(req.as_ptr(), req.len()));
+    let (code, written, buf) = dispatch_into(&req, 4096);
+    assert_eq!(code, VESPERA_OK);
+    for (status, header, _) in [by_callback, dispatch(&req), parse(&buf[..written])] {
+        assert_eq!(status, 500);
+        assert_eq!(header["metadata"]["panicked"], "true");
+    }
 }
 
 #[test]

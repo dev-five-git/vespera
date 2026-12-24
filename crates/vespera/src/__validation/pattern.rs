@@ -23,9 +23,7 @@ fn report_uncompilable(message: &str) {
 }
 
 #[cfg(not(feature = "tracing"))]
-fn report_uncompilable(message: &str) {
-    eprintln!("vespera: {message}");
-}
+use crate::warn as report_uncompilable;
 
 /// Compile the regex of a `#[schema(pattern = "...")]` rule (the emitted
 /// `LazyLock` calls this once per pattern), with the ECMA-262 classes of

@@ -3,12 +3,13 @@ use std::borrow::Cow;
 use crate::envelope::ResponseMetadata;
 
 use super::bench_serde::{
-    WireHeaders, WireResponseHeader, parse_wire_header_serde, write_wire_header_into_slice_serde,
+    DecodedHeader, ValidationErrorItem, WireHeaders, WireResponseHeader, parse_wire_header_serde,
+    write_wire_header_into_slice_serde,
 };
 use super::{
-    ValidationErrorItem, WIRE_VERSION, WireRequestHeader, build_wire_header_bytes,
-    build_wire_header_bytes_hoisting, parse_wire_header, split_wire_request, to_wire_bytes,
-    write_wire_header_into, write_wire_header_into_slice,
+    HEADER, KEPT_HEADER_BYTES, WIRE_VERSION, build_wire_header_bytes, length_prefix,
+    parse_wire_header, split_wire_request, to_wire_bytes, with_wire_header,
+    write_wire_header_into_slice,
 };
 
 #[rstest::rstest]
@@ -33,6 +34,14 @@ use super::{
     "duplicate field `app`"
 )]
 #[case(br#"{"v":1,"v":1,"method":"GET","path":"/p"}"#, "duplicate field `v`")]
+#[case(
+    br#"{"v":1,"method":"GET","path":"/p","remote_addr":null,"remote_addr":"b"}"#,
+    "duplicate field `remote_addr`"
+)]
+#[case(
+    br#"{"v":1,"method":"GET","path":"/p","scheme":"http","scheme":null}"#,
+    "duplicate field `scheme`"
+)]
 #[case(
     br#"{"v":-1,"method":"GET","path":"/p"}"#,
     "invalid negative value for `v`"
@@ -73,6 +82,26 @@ fn hand_parser_reports_specific_edge_error(#[case] input: &[u8], #[case] expecte
     );
 }
 
+/// The header is checked for UTF-8 in one go, and still a stray byte is reported
+/// by what it breaks, never as the end of the input.
+#[rstest::rstest]
+#[case::in_a_string(b"{\"path\":\"/caf\xE9\"}", "invalid UTF-8 in string")]
+#[case::after_a_backslash(b"{\"path\":\"\\\xE9\"}", "invalid escape")]
+#[case::among_hex_digits(b"{\"path\":\"\\u00\xE9\"}", "invalid hex digit in unicode escape")]
+#[case::between_tokens(b"{\"path\"\xE9", "expected ':'")]
+#[case::after_another_error(b"{\"v\":01,\"path\":\"\xE9\"}", "invalid leading zero in `v`")]
+#[case::after_the_object(
+    b"{\"method\":\"GET\",\"path\":\"/\"}\xE9",
+    "trailing characters after wire header object"
+)]
+fn a_byte_that_is_not_utf8_is_named_by_what_it_breaks(
+    #[case] input: &[u8],
+    #[case] expected: &str,
+) {
+    let error = parse_wire_header(input).expect_err("not UTF-8");
+    assert_eq!(error, format!("wire header JSON parse error: {expected}"));
+}
+
 #[test]
 fn hand_parser_decodes_every_short_escape_and_whitespace_before_app() {
     let input = br#"{"v":1,"method":"GET","path":"/p","query":"\/\b\f\r","app" : null}"#;
@@ -103,18 +132,6 @@ fn hand_parser_skips_empty_object_and_false_unknown_values() {
     let header = parse_wire_header(input).expect("unknown values are validated then ignored");
     assert_eq!(header.method, "GET");
     assert_eq!(header.path, "/p");
-}
-
-#[test]
-fn non_422_hoisting_builder_is_exactly_the_regular_header_builder() {
-    let headers = http::HeaderMap::new();
-    let metadata = ResponseMetadata::current();
-    let body = bytes::Bytes::from_static(br#"{"errors":[{"path":"x"}]}"#);
-
-    assert_eq!(
-        build_wire_header_bytes_hoisting(400, &headers, &metadata, &body),
-        build_wire_header_bytes(400, &headers, &metadata)
-    );
 }
 
 #[test]
@@ -173,54 +190,25 @@ fn parse_wire_header_borrows_plain_strings() {
 
     let header_value = |name: &str| {
         header
-            .headers
-            .iter()
-            .find(|(k, _)| k == name)
+            .iter_str_pairs()
+            .find(|&(k, _)| k == name)
             .map(|(_, v)| v)
+            .expect("the header is there")
     };
 
     assert!(matches!(header.method, Cow::Borrowed("POST")));
     assert!(matches!(header.path, Cow::Borrowed("/users")));
     assert!(matches!(header.query, Cow::Borrowed("a=1")));
     assert!(matches!(header.app.as_ref(), Some(Cow::Borrowed("admin"))));
-    assert!(matches!(header_value("x-a"), Some(Cow::Borrowed("plain"))));
+    assert_eq!(header_value("x-a"), "plain");
+    let input = header_json.as_ptr_range();
+    assert!(input.contains(&header_value("x-a").as_ptr()), "borrowed");
     // Escaped value falls back to owned — correctness over borrow.
-    assert_eq!(
-        header_value("x-b").map(std::convert::AsRef::as_ref),
-        Some("esc\"aped")
-    );
+    assert_eq!(header_value("x-b"), "esc\"aped");
+    assert!(!input.contains(&header_value("x-b").as_ptr()), "owned");
 }
 
 // ── hand-rolled vs serde_json round-trip (value / byte identity) ──
-
-/// Owned, comparable projection of a parsed header — the borrow vs
-/// owned `Cow` distinction does not affect VALUE equality.
-type OwnedHeader = (
-    u8,
-    String,
-    String,
-    String,
-    Option<String>,
-    Vec<(String, String)>,
-    Option<String>,
-    Option<String>,
-);
-
-fn owned(h: &WireRequestHeader<'_>) -> OwnedHeader {
-    (
-        h.v,
-        h.method.to_string(),
-        h.path.to_string(),
-        h.query.to_string(),
-        h.app.as_ref().map(ToString::to_string),
-        h.headers
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-        h.remote_addr.as_ref().map(ToString::to_string),
-        h.scheme.as_ref().map(ToString::to_string),
-    )
-}
 
 /// The hand-rolled request parser must produce the SAME values as
 /// `serde_json` across arbitrary key order, ignored unknown keys,
@@ -263,8 +251,8 @@ fn hand_parse_matches_serde_parse() {
     for case in cases {
         match (parse_wire_header(case), parse_wire_header_serde(case)) {
             (Ok(hand), Ok(serde)) => assert_eq!(
-                owned(&hand),
-                owned(&serde),
+                DecodedHeader::from(&hand),
+                DecodedHeader::from(&serde),
                 "value drift on {}",
                 String::from_utf8_lossy(case)
             ),
@@ -336,7 +324,7 @@ fn hand_parse_rejects_what_serde_rejects() {
 /// target compares them on well-formed over-cap documents too).
 #[test]
 fn request_header_cap_is_shared_by_both_parsers() {
-    type Parse = for<'a> fn(&'a [u8]) -> Result<WireRequestHeader<'a>, String>;
+    type Parse = fn(&[u8]) -> Result<(), String>;
     let header = |n: usize| {
         let pairs: Vec<_> = (0..n).map(|i| format!(r#""x-{i}":"v""#)).collect();
         format!(
@@ -344,7 +332,9 @@ fn request_header_cap_is_shared_by_both_parsers() {
             pairs.join(",")
         )
     };
-    for parse in [parse_wire_header as Parse, parse_wire_header_serde] {
+    let hand: Parse = |json| parse_wire_header(json).map(drop);
+    let serde: Parse = |json| parse_wire_header_serde(json).map(drop);
+    for parse in [hand, serde] {
         assert!(parse(header(super::MAX_REQUEST_HEADERS).as_bytes()).is_ok());
         let error = parse(header(super::MAX_REQUEST_HEADERS + 1).as_bytes()).unwrap_err();
         assert!(error.contains(super::TOO_MANY_HEADERS_MSG), "{error}");
@@ -450,8 +440,8 @@ fn hand_parse_matches_serde_on_mixed_deep_nesting_across_overflow_tier() {
     let hand = parse_wire_header(&ok).expect("hand accepts deep mixed object/array nesting");
     let serde = parse_wire_header_serde(&ok).expect("serde accepts the same input");
     assert_eq!(
-        owned(&hand),
-        owned(&serde),
+        DecodedHeader::from(&hand),
+        DecodedHeader::from(&serde),
         "value drift on deep mixed object/array nesting"
     );
     assert_eq!(hand.method.as_ref(), "GET");
@@ -477,16 +467,15 @@ fn hand_parse_matches_serde_on_mixed_deep_nesting_across_overflow_tier() {
 /// A shallow unknown-field value (well within the depth cap) carrying
 /// escaped strings, a `\uXXXX` BMP escape, a UTF-16 surrogate pair, and a
 /// nested array must still PARSE via the non-allocating skip path, with
-/// the known fields intact and value-identical to serde — locking the
-/// `skip_string` / `validate_*` twins against the decoding `read_string`.
+/// the known fields intact and value-identical to serde.
 #[test]
 fn hand_parse_accepts_shallow_unknown_with_escapes() {
     let json = br#"{"v":1,"method":"GET","path":"/p","x-meta":{"trace":"a\"b\nc\td","u":"\u00e9\uD83D\uDE00"},"flags":[true,null,42,-3.14e2]}"#;
     let hand = parse_wire_header(json).expect("hand accepts forward-compat unknown fields");
     let serde = parse_wire_header_serde(json).expect("serde accepts the same input");
     assert_eq!(
-        owned(&hand),
-        owned(&serde),
+        DecodedHeader::from(&hand),
+        DecodedHeader::from(&serde),
         "value drift on unknown-skip path"
     );
     assert_eq!(hand.method.as_ref(), "GET");
@@ -519,10 +508,10 @@ fn validation_items() -> Vec<ValidationErrorItem<'static>> {
 ///
 /// Both `metadata` arms of `write_response_header` (`header_write.rs`)
 /// are covered: the content-compared fast path that emits the pre-baked
-/// `METADATA_SEGMENT_CURRENT` const when the version equals the engine
+/// `TAIL_CURRENT` const when the version equals the engine
 /// version (whether borrowed from `current()` or an owned equal copy —
 /// the branch must not depend on where the string lives), and the
-/// general arm that must run `write_json_string` over any other
+/// general arm that must run `write_text` over any other
 /// version.  The escaped twin deliberately carries quote /
 /// backslash / newline bytes, because a plain SemVer version never
 /// trips the escape table and so would leave the escaper unexercised.
@@ -551,7 +540,7 @@ fn hand_serialize_matches_serde_serialize() {
     headers.append(cookie, HeaderValue::from_bytes(b"c=\"q\"").unwrap());
 
     let metadata_cases = [
-        // Fast path -> pre-baked `METADATA_SEGMENT_CURRENT`.
+        // Fast path -> pre-baked `TAIL_CURRENT`.
         ("current", ResponseMetadata::current()),
         // Same version held in its own heap allocation: still the fast
         // path, because the branch compares content, not addresses.
@@ -561,7 +550,7 @@ fn hand_serialize_matches_serde_serialize() {
                 version: Cow::Owned(env!("CARGO_PKG_VERSION").to_owned()),
             },
         ),
-        // General arm -> `write_json_string` over a version whose bytes
+        // General arm -> `write_text` over a version whose bytes
         // force the escaper (quote, backslash, newline).
         (
             "owned_escaped",
@@ -573,19 +562,14 @@ fn hand_serialize_matches_serde_serialize() {
 
     for (meta, metadata) in &metadata_cases {
         for status in [200u16, 404, 422] {
-            for with_ve in [false, true] {
-                let hand_items = with_ve.then(validation_items);
-                let mut hand = Vec::new();
-                assert!(
-                    write_wire_header_into(
-                        &mut hand,
-                        status,
-                        &headers,
-                        metadata,
-                        hand_items.as_deref(),
-                    ),
-                    "header fits u32 (meta={meta}, status={status}, with_ve={with_ve})"
-                );
+            for with_errors in [false, true] {
+                let items = with_errors.then(validation_items);
+                let body = serde_json::to_vec(&serde_json::json!({ "errors": items })).unwrap();
+                let hand = with_wire_header(status, &headers, metadata, &body, |header| {
+                    header.expect("header fits u32").to_vec()
+                });
+                // Only a `422` has validation errors.
+                let with_ve = with_errors && status == 422;
 
                 let serde_view = WireResponseHeader {
                     v: WIRE_VERSION,
@@ -641,14 +625,7 @@ fn non_ascii_header_values_render_as_latin1_chars() {
     );
     headers.append("x-raw", http::HeaderValue::from_bytes(b"\xe9\x80").unwrap());
     headers.append("x-raw", http::HeaderValue::from_static("ascii"));
-    let mut out = Vec::new();
-    assert!(write_wire_header_into(
-        &mut out,
-        200,
-        &headers,
-        &ResponseMetadata::current(),
-        None,
-    ));
+    let out = build_wire_header_bytes(200, &headers, &ResponseMetadata::current());
     let parsed: serde_json::Value = serde_json::from_slice(&out[4..]).unwrap();
     let disposition = parsed["headers"]["content-disposition"].as_str().unwrap();
     assert_eq!(
@@ -670,113 +647,9 @@ fn non_ascii_header_values_render_as_latin1_chars() {
     assert_eq!(&slice[4..n], &out[4..]);
 }
 
-/// INP-01 regression: the 422 validation-error hoist is genuinely
-/// best-effort — a single error object with a wrong-typed field
-/// (`"code": 123`, `"message": {...}`, `"code": [..]`) must NOT abort the
-/// hoist of the other valid errors.  Locks the lenient-field behaviour
-/// restored after the typed-deserialize rewrite (matches the prior
-/// `serde_json::Value` extract path which used `Value::as_str`).
-#[test]
-fn hoist_422_is_best_effort_for_wrong_typed_fields() {
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    // `b`/`c` carry numeric / object / array `code` & `message` — all wrong
-    // types; every entry still has a usable string `path`, so the whole array
-    // must hoist (wrong-typed scalars degrade to `None`, never error).
-    let body = bytes::Bytes::from_static(
-        br#"{"errors":[
-            {"path":"a","code":"too_short","message":"min 3"},
-            {"path":"b","code":123,"message":{"nested":true}},
-            {"path":"c","code":[1,2],"message":null}
-        ]}"#,
-    );
-    let items = super::hoist::try_hoist_validation_errors(&headers, &body)
-        .expect("a wrong-typed field must not abort the best-effort hoist");
-    assert_eq!(items.len(), 3, "every error with a path must be hoisted");
-    assert_eq!(items[0].path, "a");
-    assert_eq!(items[0].code.as_deref(), Some("too_short"));
-    assert_eq!(items[0].message.as_deref(), Some("min 3"));
-    assert_eq!(items[1].path, "b");
-    assert_eq!(items[1].code, None);
-    assert_eq!(items[1].message, None);
-    assert_eq!(items[2].path, "c");
-    assert_eq!(items[2].code, None);
-    assert_eq!(items[2].message, None);
-}
-
-/// Plain (escape-free) strings are borrowed from the body; a string holding an
-/// escape cannot be, so the strict borrow parse fails and the lenient walk
-/// hoists the same errors with owned, unescaped values.
-#[test]
-fn hoist_422_borrows_plain_strings_and_unescapes_escaped_ones() {
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    let plain =
-        bytes::Bytes::from_static(br#"{"errors":[{"path":"name","code":"c","message":"m"}]}"#);
-    let items = super::hoist::try_hoist_validation_errors(&headers, &plain).expect("plain hoists");
-    assert!(matches!(items[0].path, std::borrow::Cow::Borrowed("name")));
-    assert!(matches!(
-        items[0].code,
-        Some(std::borrow::Cow::Borrowed("c"))
-    ));
-    assert!(matches!(
-        items[0].message,
-        Some(std::borrow::Cow::Borrowed("m"))
-    ));
-
-    let escaped = bytes::Bytes::from_static(
-        br#"{"errors":[{"path":"user\"name","code":"plain","message":"line\nbreak"}]}"#,
-    );
-    let items = super::hoist::try_hoist_validation_errors(&headers, &escaped)
-        .expect("escaped strings must hoist");
-    assert_eq!(items[0].path, "user\"name");
-    assert_eq!(items[0].code.as_deref(), Some("plain"));
-    assert_eq!(items[0].message.as_deref(), Some("line\nbreak"));
-}
-
-/// Regression: a NON-OBJECT array element (`null`, a bare string, a number)
-/// must be SKIPPED, not abort the whole hoist.  Before the lenient fallback
-/// switched to a `Value` walk, the typed `Vec<Struct>` retry failed to
-/// deserialize the non-object element and dropped EVERY valid error with it.
-#[test]
-fn hoist_422_skips_non_object_array_elements() {
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
-    // A valid object, then a `null`, a bare string, and a number — the three
-    // non-object elements must be skipped while the valid one still hoists.
-    let body = bytes::Bytes::from_static(
-        br#"{"errors":[
-            {"path":"email","message":"not a valid email"},
-            null,
-            "oops",
-            42
-        ]}"#,
-    );
-    let items = super::hoist::try_hoist_validation_errors(&headers, &body)
-        .expect("a non-object element must not discard the valid errors");
-    assert_eq!(
-        items.len(),
-        1,
-        "only the one well-formed error object should hoist"
-    );
-    assert_eq!(items[0].path, "email");
-    assert_eq!(items[0].message.as_deref(), Some("not a valid email"));
-}
-
-/// Byte-identity for the TINY-header response fast paths in `write_headers`
-/// (0 headers → `{}`; exactly 1 distinct name; the all-single-valued
-/// multi-header path that captures each value from `headers.iter()` instead of
-/// hashing it back out of the map; header NAME written without the
-/// escape-table scan).  The multi-header
+/// Byte-identity for the TINY-header responses in `write_headers`
+/// (0 headers → `{}`; exactly 1 distinct name; several single-valued ones;
+/// header NAME written without the escape scan).  The multi-header
 /// `hand_serialize_matches_serde_serialize` test only exercises a MIXED map
 /// (it always contains a repeated `set-cookie`), so this locks 0 /
 /// 1-single-value / 1-repeated-value / 3-all-single maps against `serde_json`
@@ -795,12 +668,10 @@ fn hand_serialize_matches_serde_for_tiny_header_maps() {
     one_repeated.append(cookie.clone(), HeaderValue::from_static("a=1"));
     one_repeated.append(cookie, HeaderValue::from_static("b=2; Path=/"));
 
-    // Three distinct names, every one single-valued: `len() == keys_len()`, so
-    // `write_headers` takes the zero-lookup `headers.iter()` path.  Inserted
+    // Three distinct names, every one single-valued.  Inserted
     // out of byte order (`x-…` before `content-…`) so the sort is observable,
     // and one value carries an escape + one is non-UTF-8 (Latin-1, one char
-    // per byte) to prove the borrowed-value arm escapes exactly like the
-    // `get_all` arm.
+    // per byte).
     let mut three_single = HeaderMap::new();
     three_single.insert("x-quote", HeaderValue::from_bytes(b"a\"b").unwrap());
     three_single.insert("content-type", HeaderValue::from_static("application/json"));
@@ -815,11 +686,7 @@ fn hand_serialize_matches_serde_for_tiny_header_maps() {
         ("3-header-all-single", &three_single),
     ] {
         for status in [200u16, 204, 404] {
-            let mut hand = Vec::new();
-            assert!(
-                write_wire_header_into(&mut hand, status, headers, &metadata, None),
-                "header fits ({label}, status={status})"
-            );
+            let hand = build_wire_header_bytes(status, headers, &metadata);
             let serde_view = WireResponseHeader {
                 v: WIRE_VERSION,
                 status,
@@ -852,23 +719,17 @@ fn hand_serialize_matches_serde_for_tiny_header_maps() {
     }
 }
 
-/// Byte-identity for the **heap-fallback** arms of `write_headers`
-/// (`header_write.rs`: `key_count > STACK_CAP`, both the all-single
-/// `headers.iter()` arm and the mixed `headers.keys()` arm).  Every other
-/// fixture in this crate stays well under `STACK_CAP` (32), so without these
-/// two cases the `Vec`-backed entry collection and its sort were never
-/// executed by any test.  Names are zero-padded and inserted in DESCENDING
+/// Byte-identity for the **heap fallback** of `write_headers`
+/// (`header_write.rs`: more than `STACK_CAP` values).  Names are zero-padded and inserted in DESCENDING
 /// order, so insertion order is the exact reverse of the sorted output the
 /// wire requires — a dropped or reversed sort cannot pass.
 #[test]
 fn hand_serialize_matches_serde_for_heap_fallback_header_maps() {
     use http::{HeaderMap, HeaderName, HeaderValue};
 
-    // 40 distinct names > STACK_CAP (32), each single-valued, so
-    // `len() == keys_len()` and the heap + all-single arm is taken.  Two
+    // 40 distinct names > STACK_CAP (32), each single-valued.  Two
     // values are deliberately non-trivial (an escape and a non-UTF-8 payload
-    // rendered Latin-1, one char per byte) to prove the borrowed-value arm escapes identically once
-    // it reads through the heap `Vec`.
+    // rendered Latin-1, one char per byte).
     let mut heap_all_single = HeaderMap::new();
     for i in (0..40u32).rev() {
         let name = HeaderName::from_bytes(format!("x-h{i:02}").as_bytes()).expect("valid name");
@@ -880,9 +741,7 @@ fn hand_serialize_matches_serde_for_heap_fallback_header_maps() {
         heap_all_single.insert(name, value);
     }
 
-    // Same map plus a twice-appended `set-cookie`: 41 names / 42 values, so
-    // `len() != keys_len()` and the heap + mixed arm (names only, values
-    // re-read via `get_all`) is taken.
+    // Same map plus a twice-appended `set-cookie`: 41 names / 42 values.
     let mut heap_mixed = heap_all_single.clone();
     let cookie = HeaderName::from_static("set-cookie");
     heap_mixed.append(cookie.clone(), HeaderValue::from_static("a=1"));
@@ -899,11 +758,7 @@ fn hand_serialize_matches_serde_for_heap_fallback_header_maps() {
             "{label} must exceed STACK_CAP to reach the heap fallback"
         );
         for status in [200u16, 404] {
-            let mut hand = Vec::new();
-            assert!(
-                write_wire_header_into(&mut hand, status, headers, &metadata, None),
-                "header fits ({label}, status={status})"
-            );
+            let hand = build_wire_header_bytes(status, headers, &metadata);
             let serde_view = WireResponseHeader {
                 v: WIRE_VERSION,
                 status,
@@ -972,4 +827,90 @@ fn error_wire_answers_500_for_a_non_http_status(#[case] status: u16, #[case] exp
     let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
     let header: serde_json::Value = serde_json::from_slice(&wire[4..4 + len]).expect("valid JSON");
     assert_eq!(header["status"], expected);
+}
+
+/// The error wires are one constant header around their status: exactly what
+/// the general writer produces for the same parts, plus the metadata flag, in
+/// one allocation of that size.
+#[rstest::rstest]
+#[case::plain(crate::wire::error_wire(404, "é"), 404, "")]
+#[case::untraced(crate::wire::error_wire_untraced(503, "é"), 503, "")]
+#[case::panicked(crate::wire::panic_error_wire("é"), 500, r#","panicked":"true""#)]
+#[case::handler_ran(
+    crate::wire::handler_ran_error_wire(507, "é"),
+    507,
+    r#","handler_ran":"true""#
+)]
+fn error_wires_equal_the_general_writer(
+    #[case] wire: Vec<u8>,
+    #[case] status: u16,
+    #[case] flag: &str,
+) {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    let general = build_wire_header_bytes(status, &headers, &ResponseMetadata::current());
+    let mut json = String::from_utf8(general[4..].to_vec()).expect("UTF-8");
+    json.insert_str(json.len() - 2, flag);
+    let mut expected = u32::try_from(json.len()).unwrap().to_be_bytes().to_vec();
+    expected.extend_from_slice(json.as_bytes());
+    expected.extend_from_slice("é".as_bytes());
+    assert_eq!(wire, expected);
+    assert_eq!(wire.capacity(), wire.len(), "allocated to the byte");
+}
+
+/// More header JSON than the length prefix can say is answered, not a panic.
+#[test]
+fn a_header_longer_than_its_prefix_can_say_is_a_500() {
+    let most = usize::try_from(u32::MAX).expect("64 bits");
+    let answer = crate::wire::error_wire(500, crate::internal::HEADER_TOO_LARGE_MSG);
+    assert_eq!(length_prefix(most), Ok([0xFF; 4]));
+    assert_eq!(length_prefix(most + 1), Err(answer));
+}
+
+/// A header is written in memory of the thread.  One that is lent stays intact
+/// while another is written (a host callback that dispatches again), and a long
+/// one does not leave its memory with the thread.
+#[test]
+fn a_lent_header_is_kept_from_the_next_one() {
+    let metadata = ResponseMetadata::current();
+    let kept = || {
+        let header = HEADER.take();
+        let capacity = header.capacity();
+        HEADER.set(header);
+        capacity
+    };
+    let mut headers = http::HeaderMap::new();
+    for (len, stays) in [(0, true), (2000, true), (KEPT_HEADER_BYTES, false)] {
+        headers.insert("x-filler", "a".repeat(len).parse().unwrap());
+        let expected = build_wire_header_bytes(200, &headers, &metadata);
+        assert!(expected.len() > len);
+        let nested = with_wire_header(200, &headers, &metadata, &[], |header| {
+            let nested = build_wire_header_bytes(404, &http::HeaderMap::new(), &metadata);
+            assert_eq!(header, Ok(&expected[..]));
+            nested
+        });
+        assert!(nested.len() < 100);
+        assert_eq!(kept() >= expected.len(), stays, "{len}");
+        assert!(kept() <= KEPT_HEADER_BYTES);
+    }
+}
+
+/// A validation response is written into one allocation of its final size.
+#[test]
+fn a_hoisted_422_is_allocated_to_the_byte() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("content-type", "application/json".parse().unwrap());
+    let body = bytes::Bytes::from_static(
+        br#"{"errors":[{"path":"age","message":"greater than 120"},{"path":"name","message":"empty"}]}"#,
+    );
+    let wire = to_wire_bytes((422, headers, body.clone(), ResponseMetadata::current()));
+    assert!(wire.ends_with(&body));
+    assert_eq!(wire.capacity(), wire.len());
+    let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&wire[4..4 + len]).expect("valid JSON");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+    assert_eq!(header["validation_errors"], body["errors"]);
 }

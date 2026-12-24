@@ -10,13 +10,9 @@
 //! `VESPERA_ERR_TOO_LATE` when the knob was already fixed (nothing changes),
 //! or `VESPERA_ERR_PANIC`.
 
-use std::{
-    ffi::c_int,
-    panic::{AssertUnwindSafe, catch_unwind},
-    time::Duration,
-};
+use std::{ffi::c_int, time::Duration};
 
-use super::{VESPERA_ERR_PANIC, VESPERA_ERR_TOO_LATE, VESPERA_OK};
+use super::{VESPERA_ERR_PANIC, VESPERA_ERR_TOO_LATE, VESPERA_OK, guarded};
 use crate::runtime::{
     set_async_max_in_flight, set_runtime_max_blocking_threads, set_runtime_worker_threads,
 };
@@ -24,10 +20,10 @@ use crate::runtime::{
 /// Run a first-wins setter under a panic guard and map its outcome to a
 /// return code.
 fn configure(apply: impl FnOnce() -> bool) -> c_int {
-    match catch_unwind(AssertUnwindSafe(apply)) {
-        Ok(true) => VESPERA_OK,
-        Ok(false) => VESPERA_ERR_TOO_LATE,
-        Err(_) => VESPERA_ERR_PANIC,
+    match guarded(apply) {
+        Some(true) => VESPERA_OK,
+        Some(false) => VESPERA_ERR_TOO_LATE,
+        None => VESPERA_ERR_PANIC,
     }
 }
 
