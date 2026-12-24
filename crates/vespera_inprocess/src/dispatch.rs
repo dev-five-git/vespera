@@ -7,29 +7,25 @@ use std::pin::pin;
 use axum::body::Body;
 use axum::extract::Request;
 use bytes::Bytes;
-use http_body::Body as HttpBody;
-use http_body_util::BodyExt;
 
 use crate::Router;
 use crate::bounded::{
-    Deadline, Prefetched422, append_capped, prefetch_422_body, response_alloc_failed_wire,
-    response_too_large_wire, timeout_wire,
+    Deadline, request_alloc_failed_msg, response_alloc_failed_msg, timeout_wire, try_copy,
 };
-use crate::config::max_buffered_response_bytes;
+use crate::buffered::{WireResponse, finish_buffered_wire};
 use crate::direct::{
-    DirectWriteResult, ResumableDirectWrite, finish_direct_write, finish_resumable,
-    resumable_from_wire, write_wire_into,
+    DirectWriteResult, ResumableDirectWrite, resumable_from_wire, write_response, write_wire_into,
 };
 use crate::envelope::{RequestEnvelope, ResponseEnvelope, ResponseMetadata};
 use crate::internal::{
-    BODY_STREAM_ERROR_MSG, ConnectionInfo, HEADER_TOO_LARGE_MSG, SplitResponse, body_from_bytes,
-    build_split_request, dispatch_parts, oneshot_and_split, to_response_envelope_text,
+    ConnectionInfo, Routed, Split, SplitResponse, TextResponse, body_from_bytes,
+    build_request_from_bytes, build_split_request, collect_text_response, oneshot_and_split,
+    response_envelope, route,
 };
 use crate::registry::{AppRouter, resolve_app};
 use crate::wire::{
-    MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, error_wire,
-    header_capacity_with_floor, parse_wire_header_into, split_wire_borrowed, split_wire_request,
-    to_wire_bytes, write_wire_header_into_vec,
+    MAX_REQUEST_HEADERS, TOO_MANY_HEADERS_MSG, WIRE_VERSION, WireRequestHeader, envelope_text,
+    error_wire, parse_wire_header_into, split_wire_borrowed, split_wire_request,
 };
 
 // ── Shared wire prelude (used by every wire entry point) ─────────────
@@ -67,13 +63,10 @@ pub fn check_ingress_cap(len: usize) -> Option<Vec<u8>> {
 /// header-JSON and body regions, mapping a split failure to the `400`
 /// wire bytes.
 ///
-/// The three owned-wire callers — [`dispatch_owned_to_parts`],
-/// [`super::streaming::dispatch_streaming_async`] and
-/// [`super::streaming::dispatch_streaming_with_header_async`] — each
-/// repeated this identical pair, a drift hazard for the two things it
-/// carries (the cap applies before any parsing work, and a split error
-/// is a `400`, not a `413`).  Callers keep their own `Err` delivery
-/// shape: return the bytes, or hand them to a header callback.
+/// Carries two things for every owned entry point: the cap applies before
+/// any parsing work, and a split error is a `400`, not a `413`.  Callers keep
+/// their own `Err` delivery shape: return the bytes, or hand them to a header
+/// callback.
 ///
 /// NOT used by bidirectional streaming
 /// ([`super::streaming::dispatch_bidirectional_streaming`] and friends):
@@ -107,24 +100,29 @@ pub fn cap_and_split(input: Vec<u8>) -> Result<(Bytes, Bytes), Vec<u8>> {
 pub const SHARE_HEADER_MAX_BODY: usize = 16 * 1024;
 
 /// `header_bytes`, or a copy of it in its own allocation when `body_bytes`
-/// is too large to stay pinned by values sliced from the header.
+/// is too large to stay pinned by values sliced from the header (and there is
+/// memory for one).
 #[inline]
 fn detach_header(header_bytes: Bytes, body_bytes: &Bytes) -> Bytes {
-    if body_bytes.len() > SHARE_HEADER_MAX_BODY {
-        Bytes::copy_from_slice(&header_bytes)
-    } else {
-        header_bytes
+    if body_bytes.len() > SHARE_HEADER_MAX_BODY
+        && let Some(copy) = try_copy(&header_bytes)
+    {
+        return Bytes::from(copy);
     }
+    header_bytes
 }
 
-/// The owned-wire request prelude ending in the BUILT request: ingress cap
+/// The owned-wire request prelude ending in the ROUTED request: ingress cap
 /// → split → parse/validate/resolve → [`build_split_request`] with the
 /// zero-copy URI and header values of [`path_bytes_for_owned`] /
-/// `slice_from_owner`.  Synchronous, and the parsed header and its bytes are
-/// dropped when it returns, so the dispatch future that awaits the router
-/// afterwards never carries them (`internal_tests.rs`,
+/// `slice_from_owner` → [`oneshot_and_split`].  Synchronous, and the parsed
+/// header and its bytes are dropped when it returns, so the dispatch future
+/// that awaits the response never carries them (`internal_tests.rs`,
 /// `dispatch_futures_do_not_carry_the_parsed_header`).
-pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>), Vec<u8>> {
+///
+/// The response future is 272 bytes: poll it where it is returned, inside the
+/// `Result` (taking it out copies it twice).
+pub fn route_owned_request(input: Vec<u8>) -> Result<Split, Vec<u8>> {
     // Ingress cap (defense-in-depth, 413) then wire split (400).  Malformed
     // input must report parse errors regardless of whether an app is
     // registered, so the split happens first and the shared
@@ -134,44 +132,44 @@ pub fn prepare_owned_request(input: Vec<u8>) -> Result<(AppRouter, Request<Body>
     let router = parse_validate_resolve_app_into(&header_bytes, &mut header)?;
     // Content-Type defaulting (non-empty body with no explicit
     // content-type → application/json) is applied by build_split_request,
-    // which detects the header during its build pass; we only signal that a
+    // which looks for the header; we only signal that a
     // non-empty body should default.  Computed before `body_bytes` is moved.
     let default_json_when_absent = !body_bytes.is_empty();
     let connection = header.take_connection_info();
-    let request = build_owned_request_with(
+    let mut request = Request::new(body_from_bytes(body_bytes));
+    build_owned_request_with(
+        &mut request,
         &header_bytes,
         &header,
-        body_from_bytes(body_bytes),
         default_json_when_absent,
         connection,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
-    Ok((router, request))
+    Ok(oneshot_and_split(router, request))
 }
 
-/// Build the request of an owned wire dispatch from its parsed `header`,
+/// Build the request of an owned wire dispatch from its parsed `header`, in
+/// `request` (see [`build_split_request`]),
 /// with the request's connection facts given — a caller owning the parsed
 /// header moves its principal in
 /// ([`WireRequestHeader::take_connection_info`]) instead of cloning it.
 #[inline]
 pub fn build_owned_request_with(
+    request: &mut Request<Body>,
     header_bytes: &Bytes,
     header: &WireRequestHeader<'_>,
-    body: Body,
     default_json_when_absent: bool,
     connection: ConnectionInfo,
-) -> Result<Request<Body>, (u16, String)> {
+) -> Result<(), (u16, String)> {
     build_split_request(
+        request,
         &header.method,
         &header.path,
         &header.query,
         path_bytes_for_owned(header_bytes, header),
         header.iter_str_pairs(),
         Some(header_bytes),
-        body,
-        // A present `Content-Type` needs no default slot: see
-        // `WireRequestHeader::has_content_type`.
-        default_json_when_absent && !header.has_content_type(),
+        default_json_when_absent,
         connection,
     )
 }
@@ -234,15 +232,13 @@ fn parse_validate_with<'a, T>(
     Ok(app)
 }
 
-/// `431` envelope for a [`dispatch_owned`] call with more than
-/// [`MAX_REQUEST_HEADERS`] headers.
+/// The envelope of a request the text API answers itself.
 #[cold]
-#[inline(never)]
-fn too_many_headers_envelope() -> ResponseEnvelope {
+fn refusal_envelope((status, body): (u16, String)) -> ResponseEnvelope {
     ResponseEnvelope {
-        status: 431,
+        status,
         headers: BTreeMap::new(),
-        body: TOO_MANY_HEADERS_MSG.to_owned(),
+        body,
         metadata: ResponseMetadata::current(),
     }
 }
@@ -250,20 +246,10 @@ fn too_many_headers_envelope() -> ResponseEnvelope {
 /// The smallest header name (lower-cased) that the envelope's map carries
 /// under two spellings differing only in ASCII case, e.g. `Content-Type` and
 /// `content-type`, or `None`. The map iterates in a random order per process,
-/// so the request builder would otherwise pick a different `content-type` on
+/// so the handler would otherwise see a different first `content-type` on
 /// each run; the smallest name keeps the answer independent of that order.
+#[cold]
 fn case_variant_header_name(headers: &HashMap<String, String>) -> Option<String> {
-    // Exact fast path: two distinct keys that agree after
-    // `to_ascii_lowercase` differ at some byte that lowercasing changed, and
-    // it only changes `A`-`Z`, so one of them holds an ASCII uppercase byte.
-    // All-lowercase maps (every `VesperaRequest` / typical caller) skip the
-    // set entirely.
-    if !headers
-        .keys()
-        .any(|k| k.bytes().any(|b| b.is_ascii_uppercase()))
-    {
-        return None;
-    }
     let mut seen = HashSet::with_capacity(headers.len());
     let mut repeated = BTreeSet::new();
     for name in headers.keys() {
@@ -276,21 +262,56 @@ fn case_variant_header_name(headers: &HashMap<String, String>) -> Option<String>
     repeated.pop_first()
 }
 
-/// `400` envelope for a [`dispatch_owned`] call whose header names repeat
-/// case-insensitively. The text API answers a malformed header with `400`
-/// too; the binary wire API keeps repeats and is not affected.
-#[cold]
-#[inline(never)]
-fn case_variant_headers_envelope(name: &str) -> ResponseEnvelope {
-    ResponseEnvelope {
-        status: 400,
-        headers: BTreeMap::new(),
-        body: format!(
-            "duplicate header `{}`: names differing only in case",
-            crate::bounded::echo_prefix(name)
-        ),
-        metadata: ResponseMetadata::current(),
+/// Copy a request body the caller only lends, for the request that owns it.
+fn copy_body(body: &[u8]) -> Result<Bytes, (u16, String)> {
+    try_copy(body)
+        .map(Bytes::from)
+        .ok_or_else(|| (413, request_alloc_failed_msg(body.len())))
+}
+
+/// Build the request of a text-envelope dispatch and route it, or answer the
+/// status and message refusing it.
+///
+/// Synchronous, like the wire preludes: the envelope's strings are only read
+/// here, so an owned envelope is freed before the handler runs.
+fn route_envelope(
+    router: Router,
+    envelope: &RequestEnvelope,
+    body: Bytes,
+    principal: Option<crate::Principal>,
+) -> Result<Routed, (u16, String)> {
+    let headers = &envelope.headers;
+    // `http::HeaderMap` panics past 32 768 entries; the wire parser caps
+    // the count at `MAX_REQUEST_HEADERS`, this envelope entry does it here.
+    if headers.len() > MAX_REQUEST_HEADERS {
+        return Err((431, TOO_MANY_HEADERS_MSG.to_owned()));
     }
+    let has_body = !body.is_empty();
+    let mut request = Request::new(body_from_bytes(body));
+    let built = build_request_from_bytes(
+        &mut request,
+        &envelope.method,
+        &envelope.path,
+        &envelope.query,
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        has_body,
+    );
+    // Names differing only in case are one `HeaderMap` name with several
+    // values.  They are refused ahead of whatever else is wrong with the
+    // request; the binary wire API keeps repeats and is not affected.
+    let repeats = request.headers().len() != request.headers().keys_len();
+    if (built.is_err() || repeats)
+        && let Some(name) = case_variant_header_name(headers)
+    {
+        let name = crate::bounded::echo_prefix(&name);
+        let msg = format!("duplicate header `{name}`: names differing only in case");
+        return Err((400, msg));
+    }
+    built?;
+    if let Some(principal) = principal {
+        request.extensions_mut().insert(principal);
+    }
+    Ok(route(AppRouter::Owned(router), request))
 }
 
 /// Status for a wire-header parse failure: `431` when the header carried
@@ -334,151 +355,122 @@ pub fn slice_from_owner(owner: &Bytes, s: &str) -> Option<Bytes> {
 /// `build_split_request` can build the [`http::Uri`] via
 /// `Uri::from_maybe_shared` instead of paying the `Uri::try_from(&str)` copy.
 /// Any non-empty query or any escaped/owned path returns `None` and the
-/// caller falls back to the copying `build_uri` path.
+/// caller falls back to the copying `build_uri` path; so does the bare `/`,
+/// whose `Uri` holds no bytes of its own.
 ///
-/// Called by [`dispatch_owned_to_parts`] (the shared prelude of the two
-/// owned-wire entry points [`dispatch_from_bytes_async`] and
-/// [`dispatch_into_async`]) and by the three streaming entry points, which
-/// own their header `Bytes` too — so every owned path keeps one URI policy.
+/// Called for every entry point that owns its header `Bytes`, through
+/// [`build_owned_request_with`] — so every owned path keeps one URI policy.
 /// The borrowed entry point ([`dispatch_into_async_borrowed`]) is
 /// deliberately *not* a caller: it has no owning `Bytes` to share, and
 /// promoting its input to one measured SLOWER (one copy + a refcount per
 /// value outweigh mimalloc's small per-value copies).
 #[inline]
 pub fn path_bytes_for_owned(header_bytes: &Bytes, header: &WireRequestHeader<'_>) -> Option<Bytes> {
-    if header.query.is_empty() {
+    if header.query.is_empty() && header.path != "/" {
         slice_from_owner(header_bytes, &header.path)
     } else {
         None
     }
 }
 
-/// Shared prelude of the owned-wire dispatchers
-/// ([`dispatch_from_bytes_async`] and [`dispatch_into_async`]):
-/// [`prepare_owned_request`] (ingress cap → wire split →
-/// parse/validate/resolve → zero-copy request build), then the router.
-/// Returns the dispatched response parts on success, or ready-to-deliver
-/// wire error bytes (`error_wire` shape) on any pre-dispatch failure.
+/// The response parts of a request [`route_owned_request`] or
+/// [`route_borrowed_request`] routed, or the ready-to-deliver wire error
+/// bytes (`error_wire` shape) of a pre-dispatch failure.  Lent, so that the
+/// response future is polled where the prelude wrote it.
 ///
-/// The borrowed sibling [`dispatch_into_async_borrowed`] is intentionally
-/// NOT a third caller — it uses `split_wire_borrowed`, has no owning
-/// `Bytes` to feed `path_bytes_for_owned`, and copies only the body region.
+/// Called in the `match` that takes the result apart: a variable for either
+/// would stay in the caller's future until its end (80 bytes for the result,
+/// which is moved out of only in parts).
 ///
 /// Caller tail-delivery shape (buffered `Vec` vs direct-write
 /// `&mut [u8]`) stays at the call site: each caller routes `Ok` to its
 /// finisher and `Err` to its appropriate sink (return directly /
 /// `write_wire_into`).
-async fn dispatch_owned_to_parts(input: Vec<u8>) -> Result<SplitResponse, Vec<u8>> {
-    let (router, request) = prepare_owned_request(input)?;
-    Ok(oneshot_and_split(router, request).await)
+async fn response_parts(routed: &mut Result<Split, Vec<u8>>) -> Result<SplitResponse, Vec<u8>> {
+    match routed {
+        Ok(response) => Ok(response.await),
+        Err(wire) => Err(std::mem::take(wire)),
+    }
 }
 
 // ── Dispatch (direct API — backward compatible) ──────────────────────
 
-/// Hand-rendered `500` [`ResponseEnvelope`] JSON used by [`dispatch`] when
-/// `serde_json::to_string` fails (unreachable in practice — see the call
-/// site).
-///
-/// COUPLING: these bytes mirror `ResponseEnvelope`'s serde shape
-/// field-for-field (`status`, `headers`, `body`, `metadata.version`), and
-/// the nested object mirrors [`ResponseMetadata`].  Adding or renaming a
-/// serialized field on either type (`envelope.rs`) without updating this
-/// literal breaks the byte-identity guard
-/// `tests::fallback_matches_serde_serialization` below — that test is the
-/// drift tripwire, so keep the two in lockstep.  Mirrors the same discipline
-/// `crate::wire::header_write::write_response_header` documents against
-/// `hand_serialize_matches_serde_serialize`.
-const ENVELOPE_SERIALIZATION_FALLBACK: &str = concat!(
-    r#"{"status":500,"headers":{},"body":"envelope serialization failed","#,
-    r#""metadata":{"version":""#,
-    env!("CARGO_PKG_VERSION"),
-    r#""}}"#,
-);
-
-/// Preserves the derived `ResponseEnvelope` JSON shape if serialization fails.
-fn envelope_serialization_fallback() -> String {
-    String::from(ENVELOPE_SERIALIZATION_FALLBACK)
-}
-
 /// Dispatch a [`RequestEnvelope`] through an axum [`Router`] and
 /// return the serialised [`ResponseEnvelope`] JSON.
 ///
-/// This borrows the envelope and clones its owned fields before
-/// passing them to the hot path.  Callers that already own a
-/// [`RequestEnvelope`] should prefer [`dispatch_owned`] to skip the
-/// clone.
+/// This borrows the envelope and copies its body, the one field the
+/// request keeps (no memory for that copy → `413`; none for the text of the
+/// response → `500`).  Callers that already own a [`RequestEnvelope`] should
+/// prefer [`dispatch_owned`] to skip the copy.
 pub async fn dispatch(router: Router, envelope: &RequestEnvelope) -> String {
-    let result = dispatch_owned(router, envelope.clone()).await;
-    // The fallback is unreachable in practice: `ResponseEnvelope` derives
-    // `Serialize` over only primitives, `String`, `BTreeMap`, and
-    // `Cow<'static, str>` — none of which can `Err` in `serde_json`.  Keeping
-    // it (instead of unwrapping) leaves this public direct-API entry free of
-    // unwind sites, matching the no-panic discipline documented in
-    // [`crate::internal::router_oneshot`], [`crate::wire::header_write`], and
-    // [`crate::wire::header_read::expect_literal`].
-    serde_json::to_string(&result).unwrap_or_else(|_| envelope_serialization_fallback())
+    let (status, message) = match text_response(router, envelope).await {
+        Ok((status, headers, body)) => match envelope_text(status, &headers, &body) {
+            Some(text) => return text,
+            None => (500, response_alloc_failed_msg(body.len())),
+        },
+        Err(refusal) => refusal,
+    };
+    envelope_text(status, &http::HeaderMap::new(), message.as_bytes()).unwrap_or_default()
 }
 
 /// Typed dispatch — returns a [`ResponseEnvelope`] directly.
 ///
-/// See [`dispatch`] for the clone trade-off; prefer [`dispatch_owned`]
+/// See [`dispatch`] for the body copy; prefer [`dispatch_owned`]
 /// when the envelope is already owned.
 pub async fn dispatch_typed(router: Router, envelope: &RequestEnvelope) -> ResponseEnvelope {
-    dispatch_owned(router, envelope.clone()).await
+    let response = text_response(router, envelope).await;
+    response
+        .and_then(response_envelope)
+        .unwrap_or_else(refusal_envelope)
 }
 
-/// Dispatch an owned [`RequestEnvelope`] — moves the envelope into
-/// the HTTP request so the body, path, and headers are never cloned.
+/// Dispatch an owned [`RequestEnvelope`] — moves its body into the HTTP
+/// request, and frees the rest of the envelope before the handler runs.
 ///
 /// This is the hot path used by callers (e.g. custom FFI transports)
 /// that already own a freshly built envelope.
 pub async fn dispatch_owned(router: Router, envelope: RequestEnvelope) -> ResponseEnvelope {
-    let RequestEnvelope {
-        method,
-        path,
-        query,
-        headers,
-        body,
-        principal,
-    } = envelope;
-    // `http::HeaderMap` panics past 32 768 entries; the wire parser caps
-    // the count at `MAX_REQUEST_HEADERS`, this envelope entry does it here
-    // (kept out of the shared request builder so the buffered fast path's
-    // codegen is unchanged).
-    if headers.len() > MAX_REQUEST_HEADERS {
-        return too_many_headers_envelope();
-    }
-    if let Some(name) = case_variant_header_name(&headers) {
-        return case_variant_headers_envelope(&name);
-    }
-    let parts = match dispatch_parts(
-        router,
-        &method,
-        &path,
-        &query,
-        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-        Bytes::from(body),
-        // Envelope dispatch: `headers` are owned `String`s with no wire
-        // owner, so the zero-copy fast path does not apply — pass `None`
-        // and let `header_value_from_owner` copy each value (`from_str` for
-        // ASCII; non-ASCII takes the Latin-1 mapping, as on the owned path).
-        // Same bytes, same errors, no behaviour change.
-        None,
-        principal,
-    )
-    .await
-    {
-        Ok(parts) => parts,
-        Err((status, msg)) => {
-            return ResponseEnvelope {
-                status,
-                headers: BTreeMap::new(),
-                body: msg,
-                metadata: ResponseMetadata::current(),
-            };
-        }
+    // Awaited in place, as in `response_parts`.
+    let response = match &mut route_owned_envelope(router, envelope) {
+        Ok(response) => response.await,
+        Err(refusal) => return refusal_envelope(std::mem::take(refusal)),
     };
-    to_response_envelope_text(parts)
+    let response = collect_text_response(response).await;
+    response
+        .and_then(response_envelope)
+        .unwrap_or_else(refusal_envelope)
+}
+
+/// The collected response to an envelope the caller only lends, or the status
+/// and message that refuse it.
+#[expect(
+    clippy::manual_async_fn,
+    reason = "an async fn stores an argument used after an await twice (rust-lang/rust#62958)"
+)]
+fn text_response(
+    router: Router,
+    envelope: &RequestEnvelope,
+) -> impl Future<Output = Result<TextResponse, (u16, String)>> {
+    async move {
+        let body = copy_body(envelope.body.as_bytes())?;
+        let principal = envelope.principal.clone();
+        // Awaited in place, as in `response_parts`.
+        let response = match &mut route_envelope(router, envelope, body, principal) {
+            Ok(response) => response.await,
+            Err(refusal) => return Err(std::mem::take(refusal)),
+        };
+        collect_text_response(response).await
+    }
+}
+
+/// [`route_envelope`] of an envelope that ends here.
+fn route_owned_envelope(
+    router: Router,
+    mut envelope: RequestEnvelope,
+) -> Result<Routed, (u16, String)> {
+    let body = Bytes::from(std::mem::take(&mut envelope.body));
+    let principal = envelope.principal.take();
+    route_envelope(router, &envelope, body, principal)
 }
 
 // ── Binary Wire API ──────────────────────────────────────────────────
@@ -517,7 +509,8 @@ pub async fn dispatch_owned(router: Router, envelope: RequestEnvelope) -> Respon
 /// * malformed path / query or header name / value → 400
 /// * no app registered under the requested name → 404
 /// * unknown HTTP method → 405
-/// * request above [`crate::max_request_bytes`] → 413
+/// * request above [`crate::max_request_bytes`], or a borrowed body that
+///   cannot be copied for lack of memory → 413
 /// * more than [`crate::MAX_REQUEST_HEADERS`] request headers → 431
 /// * response body error, or response above
 ///   [`crate::max_buffered_response_bytes`] → 500
@@ -562,124 +555,32 @@ pub fn dispatch_from_bytes(input: Vec<u8>, runtime: &tokio::runtime::Runtime) ->
 pub async fn dispatch_from_bytes_async(input: Vec<u8>) -> Vec<u8> {
     traced!(crate::obs::buffered_mode(), {
         Deadline::start()
-            .run(pin!(dispatch_from_bytes_inner(input)))
+            .run(pin!(dispatch_buffered(input, usize::MAX)))
             .await
-            .unwrap_or_else(timeout_wire)
+            .map_or_else(timeout_wire, WireResponse::into_vec)
     })
 }
 
-async fn dispatch_from_bytes_inner(input: Vec<u8>) -> Vec<u8> {
-    // Shared owned-wire prelude: ingress cap → split → parse/validate/resolve
-    // → zero-copy URI fast-path → request build + router.  Centralised in
-    // [`dispatch_owned_to_parts`] so the two owned-wire dispatchers cannot
-    // drift; this caller's tail just routes Ok to `finish_buffered_wire` and
-    // Err to the buffered shape (the wire bytes go straight back to the
-    // caller).
-    match dispatch_owned_to_parts(input).await {
-        Ok((status, headers, metadata, body)) => {
-            finish_buffered_wire(status, headers, metadata, body).await
-        }
-        Err(wire) => wire,
-    }
+/// [`dispatch_from_bytes_async`] for a host that copies the response into
+/// memory of its own (`vespera_jni`): a single-frame body of `apart_from` bytes
+/// or more is handed over as it is, apart from the header.
+#[doc(hidden)]
+pub async fn dispatch_apart(input: Vec<u8>, apart_from: usize) -> WireResponse {
+    traced!(crate::obs::buffered_mode(), {
+        Deadline::start()
+            .run(pin!(dispatch_buffered(input, apart_from)))
+            .await
+            .unwrap_or_else(|| timeout_wire().into())
+    })
 }
 
-/// Buffered sibling of [`finish_direct_write`]: assemble the full wire
-/// response `Vec` by streaming the response body **frames straight into
-/// the final buffer**, instead of collecting the body into an intermediate
-/// `Bytes` (via `http_body_util::Collected::to_bytes`) and copying it again
-/// in [`to_wire_bytes`].
-///
-/// * Single-frame body (the common `Json`/`Bytes`/`String` response): the
-///   emitted bytes and the single body copy are identical to the previous
-///   `collect()` + `to_wire_bytes` path, minus the `Collected` / `to_bytes`
-///   layer.
-/// * Multi-frame body: also removes the `to_bytes` concatenation copy and
-///   keeps peak memory at ~one body (the growing `Vec`) instead of
-///   body-plus-collected.
-///
-/// `status == 422` first prefetches whole frames until the total exceeds
-/// `MAX_HOIST_BODY_BYTES` (overshooting by at most one frame,
-/// [`prefetch_422_body`]): a small body is materialised via [`to_wire_bytes`]
-/// so `validation_errors` hoisting is preserved byte-for-byte, while an
-/// oversized 422 continues through the ordinary (non-hoisting) drain below —
-/// a huge 422 body is never collected just to be skipped by the hoist.  A
-/// body-stream error discards the partial buffer and returns
-/// `error_wire(500, ...)` (never a truncated success), and a body larger than
-/// [`max_buffered_response_bytes`] returns a `500` naming the limit.
-async fn finish_buffered_wire(
-    status: u16,
-    headers: http::HeaderMap,
-    metadata: ResponseMetadata,
-    mut body: Body,
-) -> Vec<u8> {
-    let max = max_buffered_response_bytes();
-    if status == 422 {
-        match prefetch_422_body(body).await {
-            Prefetched422::Small(bytes) => {
-                if max != 0 && bytes.len() > max {
-                    return response_too_large_wire(max);
-                }
-                return to_wire_bytes((status, headers, bytes, metadata));
-            }
-            Prefetched422::Large(rest) => body = rest,
-            Prefetched422::Failed => return error_wire(500, BODY_STREAM_ERROR_MSG),
-        }
-    }
-
-    // Size the final buffer up front: 4-byte length prefix + adaptive header
-    // estimate (floored at WIRE_HEADER_RESERVE so small-header responses
-    // never reserve less than before) + the body's exact size when the body
-    // reports one (Full bodies do), so a single-frame response serializes
-    // with zero reallocations.
-    let header_cap = header_capacity_with_floor(&headers, &metadata);
-    let body_cap = usize::try_from(body.size_hint().exact().unwrap_or(0)).unwrap_or(usize::MAX);
-    // A body that announces (exact size hint) more than the cap is rejected
-    // before a single frame is drained.
-    if max != 0 && body_cap > max {
-        return response_too_large_wire(max);
-    }
-    // Saturating so a pathological exact body hint cannot wrap the capacity
-    // arithmetic; the reservation is FALLIBLE so an unallocatable response
-    // degrades to a `500` wire response instead of aborting the host process.
-    let want = 4usize.saturating_add(header_cap).saturating_add(body_cap);
-    let mut out = Vec::new();
-    if out.try_reserve_exact(want).is_err() {
-        return response_alloc_failed_wire(want);
-    }
-    // The `false` arm is unreachable for a real `HeaderMap` (4 GiB+ of header
-    // JSON); it emits a 500 wire response rather than panicking on the
-    // response path.
-    if write_wire_header_into_vec(&mut out, status, &headers, &metadata) {
-        drain_buffered_body(out, body, max).await
-    } else {
-        error_wire(500, HEADER_TOO_LARGE_MSG)
-    }
-}
-
-/// Appends complete body frames — capped at `max` body bytes (`0` =
-/// unlimited) and grown fallibly — while replacing any failed stream with a
-/// 500 wire response.
-async fn drain_buffered_body(mut out: Vec<u8>, mut body: Body, max: usize) -> Vec<u8> {
-    let mut body_len = 0usize;
-    loop {
-        match body.frame().await {
-            Some(Ok(frame)) => {
-                if let Some(data) = frame.data_ref()
-                    && !data.is_empty()
-                    && let Err(wire) = append_capped(&mut out, data, &mut body_len, max)
-                {
-                    return wire;
-                }
-            }
-            // Body aborted mid-stream: nothing has been handed to the caller
-            // yet (we return only at the end), so discard the partial buffer
-            // and emit a 500 rather than a truncated body — mirrors the
-            // collect_response_parts 500-on-body-error contract.
-            Some(Err(_)) => return error_wire(500, BODY_STREAM_ERROR_MSG),
-            None => break,
-        }
-    }
-    out
+async fn dispatch_buffered(input: Vec<u8>, apart_from: usize) -> WireResponse {
+    let (status, headers, metadata, body) =
+        match response_parts(&mut route_owned_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return wire.into(),
+        };
+    finish_buffered_wire(status, headers, metadata, body, apart_from).await
 }
 
 /// Sync wrapper around [`dispatch_into_async`] for FFI callers that
@@ -742,7 +643,8 @@ pub fn dispatch_into(
 /// A `text/event-stream` response is never drained (it may never end): the
 /// call answers a `500` wire response naming the streaming mode instead, and
 /// the body is not polled.  Use [`dispatch_into_async_borrowed_resumable`]
-/// (or a streaming dispatch) to deliver one.
+/// (or a streaming dispatch) to deliver one.  One whose body has already
+/// ended, such as the answer to a `HEAD`, is written like any other response.
 ///
 /// A configured [`crate::dispatch_timeout`] that expires writes a `504`
 /// wire response into `out` instead.
@@ -756,18 +658,13 @@ pub async fn dispatch_into_async(input: Vec<u8>, out: &mut [u8]) -> DirectWriteR
 }
 
 async fn dispatch_into_inner(input: Vec<u8>, out: &mut [u8]) -> DirectWriteResult {
-    // Shared owned-wire prelude lives in [`dispatch_owned_to_parts`] — same
-    // ingress cap / split / parse-validate-resolve / zero-copy URI fast-path
-    // as `dispatch_from_bytes_async`.  This caller's tail diverges only in
-    // shape: Ok streams straight into `out` via `finish_direct_write`; Err is
-    // the same wire bytes, written into `out` via `write_wire_into` instead
-    // of returned directly.
-    match dispatch_owned_to_parts(input).await {
-        Ok((status, headers, metadata, body)) => {
-            finish_direct_write(out, status, headers, metadata, body).await
-        }
-        Err(wire) => write_wire_into(out, &wire),
-    }
+    let (status, headers, metadata, body) =
+        match response_parts(&mut route_owned_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return write_wire_into(out, &wire),
+        };
+    let written = write_response(&mut *out, status, headers, metadata, body, false).await;
+    written.direct(out).await
 }
 
 /// Dispatch a wire request from a **borrowed** input slice, writing the
@@ -801,12 +698,13 @@ pub async fn dispatch_into_async_borrowed(input: &[u8], out: &mut [u8]) -> Direc
 }
 
 async fn dispatch_into_borrowed_inner(input: &[u8], out: &mut [u8]) -> DirectWriteResult {
-    match dispatch_borrowed_to_parts(input).await {
-        Ok((status, headers, metadata, body)) => {
-            finish_direct_write(out, status, headers, metadata, body).await
-        }
-        Err(wire) => write_wire_into(out, &wire),
-    }
+    let (status, headers, metadata, body) =
+        match response_parts(&mut route_borrowed_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return write_wire_into(out, &wire),
+        };
+    let written = write_response(&mut *out, status, headers, metadata, body, false).await;
+    written.direct(out).await
 }
 
 /// **Resumable** sibling of [`dispatch_into_async_borrowed`]: identical
@@ -825,7 +723,9 @@ async fn dispatch_into_borrowed_inner(input: &[u8], out: &mut [u8]) -> DirectWri
 /// blocks or buffers more than that frame here.  The one exception is a
 /// non-event-stream `422`, which first reads up to the hoist bound
 /// (`validation_errors` hoisting; 64 KiB, overshot by at most one frame, see
-/// `bounded::prefetch_422_body`) before `out` is checked.  A `text/event-stream` response is returned pending immediately
+/// `bounded::prefetch_422_body`) before `out` is checked.  A
+/// `text/event-stream` response whose body has not ended is returned pending
+/// immediately
 /// ([`PendingDirectResponse::prefers_streaming`](crate::PendingDirectResponse::prefers_streaming))
 /// because it may never end, and skips that prefetch.  A configured [`crate::dispatch_timeout`]
 /// bounds the call (expiry → `504` wire, written into `out`).  The body
@@ -851,26 +751,19 @@ async fn dispatch_into_borrowed_resumable_inner(
     input: &[u8],
     out: &mut [u8],
 ) -> ResumableDirectWrite {
-    match dispatch_borrowed_to_parts(input).await {
-        Ok((status, headers, metadata, body)) => {
-            finish_resumable(out, status, headers, metadata, body, true).await
-        }
-        Err(wire) => resumable_from_wire(out, wire),
-    }
+    let (status, headers, metadata, body) =
+        match response_parts(&mut route_borrowed_request(input)).await {
+            Ok(response) => response,
+            Err(wire) => return resumable_from_wire(out, wire),
+        };
+    let written = write_response(&mut *out, status, headers, metadata, body, true).await;
+    written.resumable(out)
 }
 
-/// Shared prelude of the borrowed direct-write dispatchers: the request
-/// built by [`prepare_borrowed_request`], then the router.  `Err` carries
-/// the ready-to-deliver wire error.
-async fn dispatch_borrowed_to_parts(input: &[u8]) -> Result<SplitResponse, Vec<u8>> {
-    let (router, request) = prepare_borrowed_request(input)?;
-    Ok(oneshot_and_split(router, request).await)
-}
-
-/// Ingress cap → borrowed split → parse/validate/resolve → request build,
-/// synchronously, so the parsed header is gone before the router is
-/// awaited.
-fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), Vec<u8>> {
+/// [`route_owned_request`] for a request that is only lent: it uses
+/// `split_wire_borrowed`, has no owning `Bytes` to feed
+/// `path_bytes_for_owned`, and copies only the body region.
+fn route_borrowed_request(input: &[u8]) -> Result<Split, Vec<u8>> {
     // Ingress cap (defense-in-depth) — same policy as `dispatch_into_async`.
     if let Some(err) = check_ingress_cap(input.len()) {
         return Err(err);
@@ -880,8 +773,8 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
     let mut header = WireRequestHeader::default();
     let router = parse_validate_resolve_app_into(header_bytes, &mut header)?;
 
-    // build_split_request detects Content-Type during its build pass; we
-    // only signal that a non-empty body should default to JSON.
+    // build_split_request looks for a Content-Type; we only signal that a
+    // non-empty body should default to JSON.
     let default_json_when_absent = !body_bytes.is_empty();
 
     // Borrowed path: the header is parsed in place (borrowing `input`);
@@ -890,7 +783,8 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
     let body = if body_bytes.is_empty() {
         Body::empty()
     } else {
-        Body::from(Bytes::copy_from_slice(body_bytes))
+        let copy = copy_body(body_bytes).map_err(|(status, msg)| error_wire(status, &msg))?;
+        Body::from(copy)
     };
 
     // Borrowed path: `input` is not owned, so there is no request-lifetime
@@ -900,21 +794,20 @@ fn prepare_borrowed_request(input: &[u8]) -> Result<(AppRouter, Request<Body>), 
     // `header_value_from_owner` copies each value (ASCII via `from_str`,
     // non-ASCII through the Latin-1 mapping) exactly as before.
     let connection = header.take_connection_info();
-    let request = build_split_request(
+    let mut request = Request::new(body);
+    build_split_request(
+        &mut request,
         &header.method,
         &header.path,
         &header.query,
         None,
         header.iter_str_pairs(),
         None,
-        body,
-        // A present `Content-Type` needs no default slot: see
-        // `WireRequestHeader::has_content_type`.
-        default_json_when_absent && !header.has_content_type(),
+        default_json_when_absent,
         connection,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
-    Ok((router, request))
+    Ok(oneshot_and_split(router, request))
 }
 
 #[cfg(test)]

@@ -32,7 +32,10 @@ fn parse_bool_config(var_name: &str, raw: Option<&str>, default: bool) -> bool {
     } else if is(&FALSE_WORDS) {
         false
     } else {
-        eprintln!("{}", invalid_bool_message(var_name, s, default));
+        super::warn(format_args!(
+            "{}",
+            invalid_bool_message(var_name, s, default)
+        ));
         default
     }
 }

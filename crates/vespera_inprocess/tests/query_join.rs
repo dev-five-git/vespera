@@ -47,6 +47,12 @@ fn body_json(resp: &[u8]) -> (u64, Value) {
 #[case::both_joined_with_ampersand("/items?page=2", "limit=10", "page=2&limit=10")]
 #[case::path_ends_with_question_mark("/items?", "page=2&limit=10", "page=2&limit=10")]
 #[case::path_ends_with_ampersand("/items?page=2&", "limit=10", "page=2&limit=10")]
+// A fragment is no part of a request target, and nothing after `#` reaches the
+// URI: joining the query behind it dropped the query without a word.
+#[case::fragment_in_the_path("/items#top", "page=2&limit=10", "page=2&limit=10")]
+#[case::fragment_after_a_path_query("/items?page=2#top", "limit=10", "page=2&limit=10")]
+#[case::question_mark_inside_the_fragment("/items#a?b", "page=2&limit=10", "page=2&limit=10")]
+#[case::fragment_in_the_query("/items", "page=2&limit=10#top", "page=2&limit=10")]
 fn path_query_and_query_field_compose(#[case] path: &str, #[case] query: &str, #[case] raw: &str) {
     install();
     let rt = Builder::new_current_thread().enable_all().build().unwrap();

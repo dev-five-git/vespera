@@ -141,6 +141,15 @@ async fn broken() -> axum::body::Body {
     ]))
 }
 
+/// Two body chunks, the second one large, then a body error.
+async fn broken_later() -> axum::body::Body {
+    axum::body::Body::from_stream(futures_util::stream::iter([
+        Ok(bytes::Bytes::from_static(b"partial")),
+        Ok(bytes::Bytes::from_static(&[b'x'; 4096])),
+        Err(std::io::Error::other("body boom")),
+    ]))
+}
+
 /// An endless-looking `text/event-stream` body (one event is enough here).
 async fn events() -> axum::response::Response {
     axum::response::Response::builder()
@@ -153,6 +162,7 @@ fn app() -> Router {
     Router::new()
         .route("/ok", get(|| async { "ok" }).post(|| async { "posted" }))
         .route("/broken", get(broken))
+        .route("/broken-later", get(broken_later))
         .route("/events", get(events))
         .route("/panic", get(panics))
         .route("/users/{id}/tokens/{token}", get(|| async { "user" }))
@@ -314,6 +324,33 @@ fn spawned_buffered_dispatch_is_async_mode() {
     });
     assert_eq!(status_of(&resp), 200);
     assert_eq!(field(&capture.dispatch_span(), "mode"), "async");
+}
+
+/// A dispatch made while its thread already unwinds from a panic of its own
+/// (a guard that dispatches from its `Drop`) is not the one that panicked.
+#[test]
+fn a_dispatch_made_while_unwinding_is_not_recorded_as_panicked() {
+    struct DispatchOnDrop;
+    impl Drop for DispatchOnDrop {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking());
+            let resp = dispatch_from_bytes(get_wire("/ok"), &runtime());
+            assert_eq!(status_of(&resp), 200);
+        }
+    }
+    let _guard = setup();
+    let capture = Capture::default();
+    let caught = capture.run(|| {
+        std::panic::catch_unwind(|| {
+            let _dispatching = DispatchOnDrop;
+            panic!("unrelated");
+        })
+    });
+    assert!(caught.is_err());
+    let span = capture.dispatch_span();
+    assert_eq!(field(&span, "panicked"), "false");
+    assert_eq!(field(&span, "status"), "200");
+    assert!(capture.events().is_empty(), "{:?}", capture.events());
 }
 
 #[test]
@@ -714,6 +751,40 @@ fn resumable_overflow_stream_stop_is_reported_inside_the_direct_span() {
         [(
             Level::DEBUG,
             "vespera dispatch: response sink stopped (client disconnected)".to_owned(),
+            Some("vespera.dispatch")
+        )]
+    );
+}
+
+/// The same for a response that did not fit a second, larger buffer either:
+/// streaming its rest is still part of the dispatch that produced it.
+#[test]
+fn a_twice_overflowed_response_streams_inside_its_dispatch_span() {
+    let _guard = setup();
+    let capture = Capture::default();
+    let outcome = capture.run(|| {
+        let rt = runtime();
+        let mut out = [0u8; 1024];
+        let first = rt.block_on(dispatch_into_async_borrowed_resumable(
+            &get_wire("/broken-later"),
+            &mut out[..8],
+        ));
+        let ResumableDirectWrite::Overflow(pending) = first else {
+            panic!("the response does not fit an 8-byte buffer");
+        };
+        let ResumableDirectWrite::Overflow(pending) = rt.block_on(pending.write_into(&mut out))
+        else {
+            panic!("the second chunk does not fit 1 KiB");
+        };
+        rt.block_on(pending.stream(|_| {}, |_| ControlFlow::Continue(())))
+    });
+    assert_eq!(outcome, StreamOutcome::BodyError);
+    assert_eq!(field(&capture.dispatch_span(), "status"), "500");
+    assert_eq!(
+        capture.events(),
+        [(
+            Level::ERROR,
+            "vespera dispatch: internal error".to_owned(),
             Some("vespera.dispatch")
         )]
     );

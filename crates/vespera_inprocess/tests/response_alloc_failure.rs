@@ -1,6 +1,6 @@
 //! A buffered response whose body announces a pathological exact size
 //! (`u64::MAX`) with the buffered-response cap disabled must degrade to a
-//! `500` wire response — the up-front `try_reserve_exact` fails instead of
+//! `500` wire response — the reservation of that size fails instead of
 //! aborting the host process on allocation failure.
 //!
 //! Own test binary: the cap is a first-wins process-global `OnceLock`, and
@@ -17,7 +17,7 @@ use http_body::{Frame, SizeHint};
 use tokio::runtime::Builder;
 use vespera_inprocess::{dispatch_from_bytes, register_app, set_max_buffered_response_bytes};
 
-/// Claims an exact length of `u64::MAX` bytes but never yields a frame.
+/// Claims an exact length of `u64::MAX` bytes and begins with one of them.
 struct ImpossiblyLargeBody;
 
 impl http_body::Body for ImpossiblyLargeBody {
@@ -28,7 +28,7 @@ impl http_body::Body for ImpossiblyLargeBody {
         self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Poll::Ready(None)
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
     }
 
     fn size_hint(&self) -> SizeHint {

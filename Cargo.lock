@@ -3586,6 +3586,7 @@ dependencies = [
  "http-body-util",
  "loom",
  "mimalloc",
+ "pin-project-lite",
  "rstest",
  "serde",
  "serde_json",

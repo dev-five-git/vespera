@@ -369,6 +369,12 @@ fn wire_status(wire: &[u8]) -> String {
     String::from_utf8_lossy(&wire[4..4 + len]).into_owned()
 }
 
+/// Its `()` is the handler's output type: Rust 1.88 infers none from a bare
+/// `panic!`.
+fn fail_handler() {
+    panic!("handler panic under test");
+}
+
 /// Round 13.  Runs in a CHILD process: it builds the process-global
 /// shared runtime (which fixes the runtime config other tests set) and
 /// uses the global stash.
@@ -406,7 +412,7 @@ fn resumable_dispatch_never_reruns_a_handler() {
                 "/panic",
                 axum::routing::get(|| async {
                     CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    panic!("handler panic under test");
+                    fail_handler();
                 }),
             )
             .route(
@@ -549,17 +555,43 @@ fn an_unread_exact_length_body_counts_at_its_full_size() {
 /// A streamed (chunked, unknown-length) response that overflows a 1 KiB
 /// `out`.
 fn pending_of_unknown_length() -> PendingDirectResponse {
+    pending_stream("/stream")
+}
+
+/// The body of `/bomb`: dropping it panics.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        panic!("body drop panic under test");
+    }
+}
+
+fn pending_stream(path: &str) -> PendingDirectResponse {
     const APP: &str = "stash_accounting_stream_test";
     vespera_inprocess::register_app_named(APP, || {
-        vespera_inprocess::Router::new().route(
-            "/stream",
-            axum::routing::get(|| async {
-                let chunks = (0..4).map(|_| Ok::<_, std::io::Error>(vec![b'y'; 1024]));
-                axum::body::Body::from_stream(futures_util::stream::iter(chunks))
-            }),
-        )
+        let chunk = || Ok::<_, std::io::Error>(vec![b'y'; 1024]);
+        vespera_inprocess::Router::new()
+            .route(
+                "/stream",
+                axum::routing::get(move || async move {
+                    let chunks = (0..4).map(move |_| chunk());
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }),
+            )
+            .route(
+                "/bomb",
+                axum::routing::get(move || async move {
+                    let bomb = Bomb;
+                    let chunks = (0..4).map(move |_| {
+                        let _ = &bomb;
+                        chunk()
+                    });
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }),
+            )
     });
-    let header = format!(r#"{{"v":1,"method":"GET","path":"/stream","app":"{APP}"}}"#);
+    let header = format!(r#"{{"v":1,"method":"GET","path":"{path}","app":"{APP}"}}"#);
     let mut request = u32::try_from(header.len()).unwrap().to_be_bytes().to_vec();
     request.extend_from_slice(header.as_bytes());
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -691,6 +723,82 @@ fn sweeper_releases_an_abandoned_entry_without_another_access() {
     reset_stash();
 }
 
+/// Whichever call sweeps the stash drops the expired responses, so one whose
+/// body panics in its `Drop` must fail neither that call nor the sweeper.
+/// Runs in a child process: the stash is process-global.
+#[test]
+fn a_body_that_panics_when_dropped_fails_nobody_else() {
+    const CHILD_ENV: &str = "VESPERA_JNI_STASH_DROP_PANIC_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("current unit-test executable"),
+        )
+        .args([
+            "--exact",
+            "jni_impl::direct::stash::tests::a_body_that_panics_when_dropped_fails_nobody_else",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .expect("run the isolated drop-panic child test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated drop-panic test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let expired = Instant::now()
+        .checked_sub(STASH_TTL * 2)
+        .expect("monotonic clock far enough from its origin");
+    // Two at once: a panic during the unwind of another one aborts.
+    let plant = || {
+        for token in [(); 2].map(|()| put(None, pending_stream("/bomb"))) {
+            lock_stash().backdate(token, expired);
+        }
+    };
+
+    // Swept by another request's overflow ...
+    plant();
+    let token = put(None, pending());
+    assert_eq!(stashed_count(), 1);
+    // ... and by its fetch, whose checkout is given back.
+    plant();
+    let mut out = vec![0; 1024];
+    assert!(fetch_into(jlong::try_from(token).unwrap(), &mut out) > 0);
+    assert_eq!((stashed_count(), lock_stash().checked_out), (0, 0));
+
+    // Swept by the sweeper, which goes on and stops as usual.
+    let bombs = [(); 2].map(|()| pending_stream("/bomb"));
+    let short = Limits {
+        ttl: Duration::from_millis(20),
+        ..limits(usize::MAX, usize::MAX)
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        for bomb in bombs {
+            stash_put_within(None, bomb, short).expect("room");
+        }
+        assert!(lock_stash().sweeper, "the put armed the sweeper");
+        let started = Instant::now();
+        while lock_stash().sweeper {
+            assert!(started.elapsed() < Duration::from_secs(20), "never stopped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert_eq!((stashed_count(), stashed_bytes()), (0, 0));
+
+    // The shutdown's cleanup.
+    plant();
+    clear_stash();
+    assert_eq!(stashed_count(), 0);
+}
+
 /// Records, when dropped, whether a Tokio context was entered.
 struct ContextProbe(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
@@ -741,14 +849,14 @@ fn a_stashed_response_is_dropped_inside_the_runtime_context() {
     let probe = || ContextProbe(Arc::clone(&seen));
 
     // Never built: dropped bare, and the drop does not build the runtime.
-    drop_in_runtime(probe());
+    drop_in_runtime([probe()]);
     assert!(!seen.load(Ordering::SeqCst));
     assert!(!vespera_inprocess::runtime::runtime_built());
 
     // Built (a dispatch ran): a bare thread drops inside its context ...
     drop(crate::jni_impl::runtime().expect("the shared runtime builds"));
     assert!(tokio::runtime::Handle::try_current().is_err());
-    drop_in_runtime(probe());
+    drop_in_runtime([probe()]);
     assert!(seen.load(Ordering::SeqCst));
     // ... and leaves the thread outside it again.
     assert!(tokio::runtime::Handle::try_current().is_err());
@@ -764,11 +872,11 @@ fn a_stashed_response_is_dropped_inside_the_runtime_context() {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("runtime")
-        .block_on(async { drop_in_runtime(probe()) });
+        .block_on(async { drop_in_runtime([probe()]) });
     assert!(seen.load(Ordering::SeqCst));
 
     // Shut down: no context is left, the value is still dropped.
     assert!(crate::jni_impl::shutdown_runtime(Duration::from_secs(5)));
-    drop_in_runtime(probe());
+    drop_in_runtime([probe()]);
     assert!(!seen.load(Ordering::SeqCst));
 }

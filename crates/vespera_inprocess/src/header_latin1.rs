@@ -29,7 +29,14 @@ use std::borrow::Cow;
 #[must_use]
 pub fn header_value_latin1(value: &http::HeaderValue) -> Cow<'_, str> {
     value.to_str().map_or_else(
-        |_| Cow::Owned(value.as_bytes().iter().copied().map(char::from).collect()),
+        |_| {
+            // A `char` from U+0080 on takes two bytes.
+            let bytes = value.as_bytes();
+            let wide = bytes.iter().filter(|byte| !byte.is_ascii()).count();
+            let mut text = String::with_capacity(bytes.len() + wide);
+            text.extend(bytes.iter().copied().map(char::from));
+            Cow::Owned(text)
+        },
         Cow::Borrowed,
     )
 }
@@ -39,14 +46,15 @@ pub fn header_value_latin1(value: &http::HeaderValue) -> Cow<'_, str> {
 /// `char` → one byte; a string with a wider `char` keeps its UTF-8 bytes.
 #[must_use]
 pub fn header_value_wire_bytes(value: &str) -> Cow<'_, [u8]> {
-    if value.is_ascii() {
+    // UTF-8 encodes `U+0080..=U+00FF` with the lead bytes 0xC2 and 0xC3, and
+    // every wider `char` with a higher one.
+    if value.is_ascii() || value.bytes().any(|byte| byte > 0xC3) {
         return Cow::Borrowed(value.as_bytes());
     }
-    value
-        .chars()
-        .map(u8::try_from)
-        .collect::<Result<Vec<u8>, _>>()
-        .map_or(Cow::Borrowed(value.as_bytes()), Cow::Owned)
+    // One allocation of the exact size, which a `HeaderValue` takes over.
+    let mut bytes = Vec::with_capacity(value.chars().count());
+    bytes.extend(value.chars().filter_map(|c| u8::try_from(c).ok()));
+    Cow::Owned(bytes)
 }
 
 #[cfg(test)]

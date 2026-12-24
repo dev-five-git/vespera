@@ -7,6 +7,8 @@
 //! cap.  Semantics are unchanged.
 
 use std::cell::Cell;
+use std::pin::Pin;
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use jni::EnvUnowned;
@@ -14,11 +16,13 @@ use jni::objects::{JByteArray, JClass, JObject};
 use jni::sys::{jboolean, jlong};
 
 use super::{
-    RUNTIME_SHUT_DOWN_MSG, async_overloaded_wire, guard_env_void_symbol, panic_wire,
-    read_request_byte_array, runtime, runtime_unavailable_wire, try_acquire_async_permit,
+    RUNTIME_SHUT_DOWN_MSG, WireResponse, async_overloaded_wire, caught_panic_wire,
+    dispatch_for_array, guard_void_symbol, panic_wire, read_request_byte_array, runtime,
+    runtime_unavailable_wire, try_acquire_async_permit,
 };
-use crate::daemon_env::with_cached_daemon_raw_env;
-use crate::streaming_closures::{CompleteAttempt, complete_future, complete_future_local};
+use crate::daemon_env::{GlobalRef, with_cached_daemon_raw_env};
+use crate::raw_jni::LocalEnv;
+use crate::streaming_closures::{CompleteAttempt, complete_future};
 
 thread_local! {
     /// Whether this thread is inside a `Handle::spawn` call (see [`SpawnScope`]).
@@ -65,29 +69,44 @@ fn unscheduled_wire(outcome: &std::thread::Result<bool>) -> Vec<u8> {
     }
 }
 
-/// Body of the tiny `500` wire an on-thread completion falls back to when the
-/// payload it meant to deliver could not be allocated.
+/// Body of the tiny `500` wire a completion falls back to when the payload it
+/// meant to deliver could not be allocated.
 const ASYNC_COMPLETION_FAILED_MSG: &str = "async completion failed";
 
-/// The retry policy of every on-thread completion, mirroring
-/// [`complete_async_future`]: `complete` runs once with `wire`, and only when
-/// it never reached Java (`ArrayAllocFailed`) once more with the tiny `500`
-/// wire. An invoked `complete()` is never repeated (it would complete the same
-/// future twice).
-fn complete_with_fallback(mut complete: impl FnMut(&[u8]) -> CompleteAttempt, wire: &[u8]) {
-    if matches!(complete(wire), CompleteAttempt::ArrayAllocFailed) {
-        let _ = complete(&vespera_inprocess::error_wire(
-            500,
-            ASYNC_COMPLETION_FAILED_MSG,
-        ));
+fn completion_failed_wire() -> Vec<u8> {
+    vespera_inprocess::error_wire(500, ASYNC_COMPLETION_FAILED_MSG)
+}
+
+/// The retry policy of every on-thread completion: `complete` runs once with
+/// `wire`, and only when it never reached Java (`NotReached`) once more with
+/// the tiny `500` wire. An invoked `complete()` is never repeated (it would
+/// complete the same future twice).
+fn complete_with_fallback(
+    mut complete: impl FnMut(&[u8]) -> CompleteAttempt,
+    wire: &[u8],
+) -> CompleteAttempt {
+    match complete(wire) {
+        CompleteAttempt::Invoked => CompleteAttempt::Invoked,
+        CompleteAttempt::NotReached => complete(&completion_failed_wire()),
     }
 }
 
 /// Completes `future` from the JNI entry thread (the local ref is still valid)
 /// through [`complete_with_fallback`], so no on-thread path can leave the Java
-/// future pending because its first payload failed to allocate.
-fn complete_on_thread(env: &mut jni::Env<'_>, future: &JObject<'_>, wire: &[u8]) {
-    complete_with_fallback(|bytes| complete_future_local(env, future, bytes), wire);
+/// future pending because its first payload failed to allocate.  With no heap
+/// left for the fallback either, the native method throws: its caller must not
+/// wait for a future nobody completes.
+fn complete_on_thread(env: LocalEnv<'_>, future: &JObject<'_>, wire: &[u8]) {
+    env.clear_exception();
+    // SAFETY: this native method's own env, clean (scrubbed above, and by each
+    // attempt); `future` is the caller's non-null local ref.
+    let complete = |bytes: &[u8]| unsafe { complete_future(env, future.as_raw(), [bytes, &[]]) };
+    if complete_with_fallback(complete, wire) == CompleteAttempt::NotReached {
+        env.throw_new(
+            jni::jni_str!("java/lang/OutOfMemoryError"),
+            jni::jni_str!("no memory to complete the dispatchAsync future"),
+        );
+    }
 }
 
 /// `com.devfive.vespera.bridge.AsyncDispatch.dispatch0(CompletableFuture<byte[]>, byte[]) -> long`
@@ -156,11 +175,12 @@ fn complete_on_thread(env: &mut jni::Env<'_>, future: &JObject<'_>, wire: &[u8])
 /// `cancel0` finds nothing.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'local>(
-    mut unowned_env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     future_obj: JObject<'local>,
     request_bytes: JByteArray<'local>,
 ) -> jlong {
+    let env = LocalEnv::of(&unowned_env);
     // Cancellation token of the spawned task; stays 0 on every on-thread path.
     let mut token: u64 = 0;
     // Whether the body completed the future (or threw instead of completing
@@ -168,14 +188,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
     // plain local like `token`: it never leaves this thread, and the
     // closure's `&mut` borrow ends when the guard returns.
     let mut future_notified = false;
-    // The only unrecoverable path is failing to promote the future to a
-    // GlobalRef (below): without that ref there is nothing to complete,
-    // and a failure there means the JVM is already in trouble.  Every
-    // path AFTER the ref exists completes the future, so the
-    // always-complete contract holds even on VM-promotion / scheduling
-    // failures.
-    //
-    // JNI-03: the entire body runs under `guard_env_void_symbol` so a panic
+    // JNI-03: the entire body runs under `guard_void_symbol` so a panic
     // in the setup that precedes the inner dispatch guard cannot unwind
     // across this `extern "system"` boundary — and is REPORTED, so the
     // fallback below completes the future.
@@ -184,20 +197,20 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
     // `complete` runs the future's non-async continuations inline, and one
     // that dispatches again must not find its own slot still taken (the same
     // order as the spawned path and the C ABI's `vespera_dispatch_async`).
-    let panicked = guard_env_void_symbol(&mut unowned_env, |env| {
+    let panicked = guard_void_symbol(|| {
         if future_obj.is_null() {
-            let _ = env.throw_new(
+            env.throw_new(
                 jni::jni_str!("java/lang/IllegalArgumentException"),
                 jni::jni_str!("future must not be null"),
             );
             future_notified = true;
-            return Ok(());
+            return;
         }
         super::streaming_buffer::drain_graveyard();
-        // On-thread cold paths (oversized, JNI conversion failure, VM
+        // On-thread cold paths (oversized, JNI conversion failure, ref
         // promotion / scheduling failure) complete the future via the
         // still-valid LOCAL `future_obj` ref, so only the spawned task
-        // needs a `Global` ref (created just before the spawn below) —
+        // needs a global ref (created just before the spawn below) —
         // instead of a second one held solely for these paths.
         // Admission control BEFORE reading the request: a saturated
         // in-flight cap answers a retryable 503 immediately instead of
@@ -205,7 +218,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
         let Some(permit) = try_acquire_async_permit() else {
             complete_on_thread(env, &future_obj, &async_overloaded_wire());
             future_notified = true;
-            return Ok(());
+            return;
         };
         let input = match read_request_byte_array(env, &request_bytes) {
             Ok(buf) => buf,
@@ -213,42 +226,26 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
                 drop(permit);
                 complete_on_thread(env, &future_obj, &err);
                 future_notified = true;
-                return Ok(());
-            }
-        };
-
-        // Promote the VM; on the (near-impossible) failure complete the
-        // future we already hold so it never dangles.
-        let jvm = match env.get_java_vm() {
-            Ok(jvm) => jvm,
-            Err(e) => {
-                drop(permit);
-                complete_on_thread(
-                    env,
-                    &future_obj,
-                    &vespera_inprocess::error_wire(500, "JNI VM promotion failed"),
-                );
-                future_notified = true;
-                return Err(e);
+                return;
             }
         };
 
         // The single owning global ref, created only now and moved into
         // the spawned task (which completes the future from a worker
         // thread).  Every on-thread path uses the local `future_obj`
-        // instead, so this is the only `Global` ref allocated per call.
-        let future_for_task = match env.new_global_ref(&future_obj) {
-            Ok(g) => g,
-            Err(e) => {
-                drop(permit);
-                complete_on_thread(
-                    env,
-                    &future_obj,
-                    &vespera_inprocess::error_wire(500, "JNI global ref failed"),
-                );
-                future_notified = true;
-                return Err(e);
-            }
+        // instead, so this is the only global ref created per call.
+        // SAFETY: this native method's own env, left clean by every step
+        // above; `future_obj` is non-null (checked first).
+        let promoted = unsafe { GlobalRef::new(env, future_obj.as_raw()) };
+        let Some(future_for_task) = promoted else {
+            drop(permit);
+            complete_on_thread(
+                env,
+                &future_obj,
+                &vespera_inprocess::error_wire(500, "JNI global ref failed"),
+            );
+            future_notified = true;
+            return;
         };
 
         // A panic in the dispatch future is caught **in place** with
@@ -278,34 +275,22 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             // from here to the spawn (including `cancellable`) leaves the
             // completion to the caller's panic wire instead of a `503`.
             let _spawning = SpawnScope::enter();
-            let completion = AsyncCompletion {
-                jvm,
-                future: Some(future_for_task),
-            };
+            let completion = AsyncCompletion(Some(future_for_task));
             // Registered BEFORE the spawn, so a cancel can never miss it.
             let (cancel_token, dispatch) = vespera_inprocess::cancellable(
-                std::panic::AssertUnwindSafe(vespera_inprocess::dispatch_from_bytes_async(input))
-                    .catch_unwind(),
+                std::panic::AssertUnwindSafe(dispatch_for_array(input)).catch_unwind(),
             );
-            runtime.handle().spawn(async move {
-                // The in-flight permit is released with the task on every
-                // path (including runtime shutdown and cancellation) and,
-                // on the normal path, just BEFORE the future is
-                // completed — so a caller that observes the completion
-                // also observes its slot as free.  The lease is held until
-                // the completion so `shutdown_runtime`'s drain waits for it.
-                let _lease = runtime;
-                let response = match dispatch.await {
-                    Some(Ok(response)) => response,
-                    Some(Err(_)) => panic_wire(),
+            let wire = |dispatched: Option<std::thread::Result<WireResponse>>| {
+                dispatched.map_or_else(
                     // Cancelled: the handler was dropped; the Java future
                     // is already done, so this completion is a no-op that
                     // only keeps the always-complete contract.
-                    None => vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG),
-                };
-                drop(permit);
-                completion.complete(&response);
-            });
+                    || vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG).into(),
+                    |response| response.unwrap_or_else(|panic| caught_panic_wire(panic).into()),
+                )
+            };
+            let handle = runtime.handle();
+            handle.spawn(deliver(dispatch, wire, permit, runtime, completion));
             token = cancel_token;
             true
         }));
@@ -314,14 +299,9 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             complete_on_thread(env, &future_obj, &wire);
         }
         future_notified = true;
-
-        Ok(())
     });
     if panicked && !future_notified && !future_obj.is_null() {
-        let _ = unowned_env.with_env(|env| -> jni::errors::Result<()> {
-            complete_on_thread(env, &future_obj, &panic_wire());
-            Ok(())
-        });
+        guard_void_symbol(|| complete_on_thread(env, &future_obj, &panic_wire()));
     }
     // Tokens are sequential from 1, far below `i64::MAX`.
     jlong::try_from(token).unwrap_or(0)
@@ -352,21 +332,107 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_cancel0<'lo
         })
 }
 
+/// The task of one dispatch: once `dispatch` is done, complete the Java
+/// future with its `wire`.
+///
+/// The in-flight `permit` is released with the task on every path (including
+/// runtime shutdown and cancellation) and, on the normal path, just BEFORE the
+/// future is completed — so a caller that observes the completion also observes
+/// its slot as free.  The `lease` is held until the completion so
+/// `shutdown_runtime`'s drain waits for it.
+///
+/// Not an `async` block: that has room for `dispatch` twice, as the variable
+/// it captured and as the future it awaits.
+pub(super) fn deliver<D: Future>(
+    dispatch: D,
+    wire: impl FnOnce(D::Output) -> WireResponse,
+    permit: impl Sized,
+    lease: impl Sized,
+    completion: AsyncCompletion,
+) -> impl Future<Output = ()> {
+    dispatch.then(move |dispatched| {
+        let response = wire(dispatched);
+        drop(permit);
+        let retry = completion.complete(response);
+        async move {
+            if let Some(retry) = retry {
+                retry.await;
+            }
+            drop(lease);
+        }
+    })
+}
+
 /// Completes a `dispatchAsync` `CompletableFuture` exactly once — with the
 /// response via [`AsyncCompletion::complete`], or with a `503` wire
 /// ([`RUNTIME_SHUT_DOWN_MSG`]) when the task is dropped before that (the
 /// runtime shut down with the dispatch still pending), so a Java caller never
 /// waits forever.
-pub(super) struct AsyncCompletion {
-    pub(super) jvm: jni::JavaVM,
-    pub(super) future: Option<jni::refs::Global<JObject<'static>>>,
-}
+pub(super) struct AsyncCompletion(pub(super) Option<GlobalRef>);
 
 impl AsyncCompletion {
-    pub(super) fn complete(mut self, response: &[u8]) {
-        if let Some(future) = self.future.take() {
-            complete_async_future(&self.jvm, future, response);
+    /// Hands `response` to Java.  When Java could not take it, the task goes on
+    /// with the returned [`Self::retry`]: boxed, or every dispatch would carry
+    /// its timer.
+    #[must_use]
+    pub(super) fn complete(
+        mut self,
+        response: WireResponse,
+    ) -> Option<Pin<Box<impl Future<Output = ()>>>> {
+        let pieces = response.pieces();
+        // A response no Java `byte[]` can hold is answered with its `500` wire
+        // (the handler ran) instead of the generic completion-failure fallback.
+        let oversized = super::oversized_response_wire(pieces[0].len() + pieces[1].len());
+        if self.attempt(oversized.as_deref().map_or(pieces, |wire| [wire, &[]])) {
+            return None;
         }
+        // Freed before the wait for Java's heap.
+        drop(response);
+        Some(Box::pin(self.retry()))
+    }
+
+    /// While Java cannot take even the tiny fallback `500` (its heap is
+    /// exhausted, or the JVM refused to attach this thread) that one is offered
+    /// again and again: nobody else would ever complete the future.
+    async fn retry(mut self) {
+        let fallback = completion_failed_wire();
+        let mut pause = Duration::from_millis(1);
+        while !self.attempt([&fallback, &[]]) {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    /// One `complete(wire)` on the (daemon-attached) current thread, the wire
+    /// being the two `pieces`; `true` once `complete()` was invoked, by this
+    /// attempt or an earlier one.
+    ///
+    /// `CompletableFuture.complete()` is invoked **at most once**: an attempt
+    /// that never reached it (allocating the `byte[]` or attaching the thread
+    /// failed) leaves the future for the next one, but an invocation —
+    /// including one that THREW — must never be retried: the retry re-enters
+    /// the same broken Java method and would complete the same future twice.
+    /// An invoked future is released right there, on the env that completed
+    /// it (one raw `DeleteGlobalRef`).
+    fn attempt(&mut self, pieces: [&[u8]; 2]) -> bool {
+        let Some(vm) = self.0.as_ref().map(|future| future.vm().clone()) else {
+            return true;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_cached_daemon_raw_env(&vm, |env: LocalEnv<'_>| {
+                let Some(future) = self.0.take() else {
+                    return;
+                };
+                // SAFETY: `env` is this worker's env from the daemon wrapper,
+                // clean on entry (`CLEAN`); `future` owns its non-null global
+                // ref.
+                match unsafe { complete_future(env, future.as_raw(), pieces) } {
+                    CompleteAttempt::Invoked => future.delete(env),
+                    CompleteAttempt::NotReached => self.0 = Some(future),
+                }
+            })
+        }));
+        self.0.is_none()
     }
 }
 
@@ -378,81 +444,10 @@ impl Drop for AsyncCompletion {
         if leaves_completion_to_caller(IN_SPAWN.get(), std::thread::panicking()) {
             return;
         }
-        if let Some(future) = self.future.take() {
+        if self.0.is_some() {
             let wire = vespera_inprocess::error_wire(503, RUNTIME_SHUT_DOWN_MSG);
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                complete_async_future(&self.jvm, future, &wire);
-            }));
+            let _ = self.attempt([&wire, &[]]) || self.attempt([&wire, &[]]);
         }
-    }
-}
-
-/// ALWAYS-COMPLETE CONTRACT: the Java `CompletableFuture` must resolve or
-/// `dispatchAsync` callers hang forever, unless the VM refuses this thread's
-/// attachment (VM shutdown), which no retry can fix.  The cached-daemon
-/// completion can fail BEFORE it reaches Java (an OOM allocating the response
-/// `byte[]`, or a daemon attach that the VM still allows); only then is a
-/// second, tiny-payload attempt worth making — it is far less likely to OOM,
-/// so the future still resolves with an error rather than never.  A
-/// `complete()` that WAS invoked (whether it resolved the future or threw)
-/// must never be retried: the retry re-enters the same broken Java method and
-/// would complete the same future twice.
-///
-/// Takes the global ref of the future and releases it: on the normal path
-/// with one raw `DeleteGlobalRef` on the env the completion already resolved
-/// (no second `GetEnv` + attach-guard bookkeeping, which `Global::drop` would
-/// spend per dispatch), otherwise through `Global::drop`.
-fn complete_async_future(
-    jvm: &jni::JavaVM,
-    future: jni::refs::Global<JObject<'static>>,
-    response: &[u8],
-) {
-    // A response no Java `byte[]` can hold is answered with its `500` wire
-    // (the handler ran) instead of the generic completion-failure fallback.
-    let oversized = super::oversized_response_wire(response.len());
-    let response = oversized.as_deref().unwrap_or(response);
-    let future_raw = future.as_ref().as_raw();
-    // Recorded right after `complete_future` returns, so a panic raised
-    // later in the attach wrapper (after `complete()` ran) is not retried.
-    let invoked = std::cell::Cell::new(false);
-    // Set once the global ref was deleted in the callback below.
-    let released = std::cell::Cell::new(false);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_cached_daemon_raw_env(jvm, |env| {
-            // SAFETY: `env` is this worker's env from the daemon wrapper,
-            // clean on entry (`CLEAN`); `future_raw` is the non-null global
-            // ref `future` owns for the whole call.
-            invoked.set(
-                unsafe { complete_future(env, future_raw, response) } == CompleteAttempt::Invoked,
-            );
-            if invoked.get() {
-                // SAFETY: `env` as above; `future_raw` is the global ref
-                // `future` owns, not used after this point: `released`
-                // makes the code below forget the wrapper instead of
-                // dropping it (no second delete), and nothing between this
-                // call and that `set` can unwind.
-                unsafe { crate::raw_jni::delete_global_ref(env, future_raw) };
-                released.set(true);
-            }
-        })
-    }));
-    if released.get() {
-        // Already deleted above: give the raw reference up without running
-        // `Global::drop` on it.
-        let _ = future.into_raw();
-        return;
-    }
-    if !invoked.get() {
-        let _ = with_cached_daemon_raw_env(jvm, |env| {
-            // SAFETY: as above.
-            let _ = unsafe {
-                complete_future(
-                    env,
-                    future_raw,
-                    &vespera_inprocess::error_wire(500, ASYNC_COMPLETION_FAILED_MSG),
-                )
-            };
-        });
     }
 }
 
@@ -463,27 +458,25 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        ASYNC_COMPLETION_FAILED_MSG, IN_SPAWN, SpawnScope, complete_with_fallback,
-        leaves_completion_to_caller, panic_wire, unscheduled_wire,
+        AsyncCompletion, IN_SPAWN, SpawnScope, complete_with_fallback, completion_failed_wire,
+        deliver, leaves_completion_to_caller, panic_wire, unscheduled_wire,
     };
     use crate::streaming_closures::CompleteAttempt;
 
     /// Runs `complete_with_fallback` against scripted `complete()` outcomes
-    /// and returns every payload `complete` was called with.
-    fn run_fallback(outcomes: &[CompleteAttempt], wire: &[u8]) -> Vec<Vec<u8>> {
+    /// and returns every payload `complete` was called with, and the outcome
+    /// reported.
+    fn run_fallback(outcomes: &[CompleteAttempt], wire: &[u8]) -> (Vec<Vec<u8>>, CompleteAttempt) {
         let calls = RefCell::new(Vec::new());
         let outcomes = RefCell::new(outcomes.iter());
-        complete_with_fallback(
+        let reported = complete_with_fallback(
             |bytes| {
                 calls.borrow_mut().push(bytes.to_vec());
-                match outcomes.borrow_mut().next() {
-                    Some(CompleteAttempt::ArrayAllocFailed) => CompleteAttempt::ArrayAllocFailed,
-                    _ => CompleteAttempt::Invoked,
-                }
+                *outcomes.borrow_mut().next().expect("one more outcome")
             },
             wire,
         );
-        calls.into_inner()
+        (calls.into_inner(), reported)
     }
 
     /// An invoked `complete()` (resolved, already resolved, or threw) is never
@@ -491,8 +484,9 @@ mod tests {
     #[test]
     fn an_invoked_completion_is_not_retried() {
         let wire = unscheduled_wire(&Ok(false));
-        let calls = run_fallback(&[CompleteAttempt::Invoked], &wire);
+        let (calls, reported) = run_fallback(&[CompleteAttempt::Invoked], &wire);
         assert_eq!(calls, vec![wire]);
+        assert_eq!(reported, CompleteAttempt::Invoked);
     }
 
     /// A payload that could not be allocated never reached Java, so the same
@@ -500,27 +494,27 @@ mod tests {
     #[test]
     fn an_unallocated_payload_falls_back_to_the_500_wire() {
         let wire = panic_wire();
-        let calls = run_fallback(&[CompleteAttempt::ArrayAllocFailed], &wire);
-        assert_eq!(calls.len(), 2, "one retry, no more");
-        assert_eq!(calls[0], wire);
-        assert_eq!(
-            calls[1],
-            vespera_inprocess::error_wire(500, ASYNC_COMPLETION_FAILED_MSG)
+        let (calls, reported) = run_fallback(
+            &[CompleteAttempt::NotReached, CompleteAttempt::Invoked],
+            &wire,
         );
+        assert_eq!(calls.len(), 2, "one retry, no more");
+        assert_eq!(reported, CompleteAttempt::Invoked);
+        assert_eq!(calls[0], wire);
+        assert_eq!(calls[1], completion_failed_wire());
     }
 
-    /// The fallback itself is not retried when it cannot be allocated either.
+    /// The fallback itself is not retried when it cannot be allocated either;
+    /// the caller is told.
     #[test]
     fn a_failing_fallback_is_attempted_once() {
         let wire = panic_wire();
-        let calls = run_fallback(
-            &[
-                CompleteAttempt::ArrayAllocFailed,
-                CompleteAttempt::ArrayAllocFailed,
-            ],
+        let (calls, reported) = run_fallback(
+            &[CompleteAttempt::NotReached, CompleteAttempt::NotReached],
             &wire,
         );
         assert_eq!(calls.len(), 2);
+        assert_eq!(reported, CompleteAttempt::NotReached);
     }
 
     /// A panic while scheduling answers the panic wire (`"panicked":"true"`),
@@ -574,6 +568,16 @@ mod tests {
         let header = std::str::from_utf8(&wire[4..4 + len]).unwrap();
         assert!(header.contains(r#""status":500"#), "{header}");
         assert!(!header.contains(r#""panicked""#), "{header}");
+    }
+
+    /// Every spawned dispatch is one allocation of its task's size.
+    #[test]
+    fn a_task_stores_the_dispatch_future_once() {
+        let dispatch = std::future::ready([0_u8; 4096]);
+        let wire = |_| Vec::new().into();
+        let task = deliver(dispatch, wire, (), (), AsyncCompletion(None));
+        let size = size_of_val(&task);
+        assert!(size < 4096 + 128, "{size} bytes");
     }
 
     /// Only a panic unwinding out of `Handle::spawn` leaves the completion to

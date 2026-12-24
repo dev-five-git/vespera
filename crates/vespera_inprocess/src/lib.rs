@@ -26,7 +26,7 @@
 //!    straight from the `http::HeaderMap`, and carries the body as raw
 //!    bytes (no UTF-8 round-trip).  Within the direct API itself,
 //!    prefer [`dispatch_owned`] over [`dispatch()`] / [`dispatch_typed`]
-//!    to avoid cloning the request envelope.
+//!    to avoid copying the request body.
 //!
 //!    Header values on this path are plain Rust strings, but they follow
 //!    the binary wire header's Latin-1 mapping, not a UTF-8 pass-through.
@@ -97,10 +97,10 @@
 //! # Router caching semantics
 //!
 //! [`register_app`] invokes the supplied factory **once** at
-//! registration time and stores the resulting [`Router`].  Subsequent
-//! [`dispatch_from_bytes`] calls reuse the cached router via
-//! [`Router::clone`], which is cheap because axum's router is
-//! internally `Arc`-shared.
+//! registration time and stores the resulting [`Router`] for the life of
+//! the process.  Each thread that dispatches to it keeps one
+//! [`Router::clone`] of its own, so a dispatch neither rebuilds nor clones
+//! the router.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 /// Run `$body` (an `async` block body) inside a `vespera.dispatch` span with
@@ -110,7 +110,7 @@
 #[cfg(feature = "tracing")]
 macro_rules! traced {
     ($mode:expr, $body:block) => {
-        $crate::obs::instrument($mode, async move $body).await
+        $crate::obs::instrument($mode, move || async move $body).await
     };
 }
 #[cfg(not(feature = "tracing"))]
@@ -122,6 +122,7 @@ macro_rules! traced {
 
 mod app_names;
 mod bounded;
+mod buffered;
 mod cancel;
 mod config;
 mod direct;
@@ -135,8 +136,8 @@ mod envelope;
 #[allow(unsafe_code)]
 pub mod ffi;
 mod header_latin1;
-mod header_names;
 mod internal;
+mod known_headers;
 #[cfg(feature = "tracing")]
 mod obs;
 // A thread's private wake-up flag (host `block_on` driver, request producer).
@@ -157,7 +158,16 @@ pub use app_names::{__app_names_unique, __app_names_valid};
 /// Re-export `axum::Router` so consumers don't need a direct axum dependency.
 pub use axum::Router;
 pub use bounded::DISPATCH_TIMEOUT_MSG;
+/// For `vespera_jni`.
+#[doc(hidden)]
+pub use bounded::request_alloc_failed_msg as __request_alloc_failed_msg;
+/// For `vespera_jni`.
+#[doc(hidden)]
+pub use buffered::WireResponse as __WireResponse;
 pub use cancel::{cancel, cancellable, cancellable_in_flight};
+/// For `ffi_apps!` and `vespera_jni`.
+#[doc(hidden)]
+pub use config::warn as __warn;
 pub use config::{
     DEFAULT_DEFAULT_JSON_CONTENT_TYPE, DEFAULT_MAX_BUFFERED_RESPONSE_BYTES,
     DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_STREAMING_REQUEST_PRODUCERS,
@@ -182,6 +192,9 @@ pub use direct::{
     DirectWriteResult, MIN_DIRECT_OUT_BYTES, PendingDirectResponse, ResumableDirectWrite,
     resumable_from_wire,
 };
+/// For `vespera_jni`.
+#[doc(hidden)]
+pub use dispatch::dispatch_apart as __dispatch_apart;
 pub use dispatch::{
     check_ingress_cap, dispatch, dispatch_from_bytes, dispatch_from_bytes_async, dispatch_into,
     dispatch_into_async, dispatch_into_async_borrowed, dispatch_into_async_borrowed_resumable,

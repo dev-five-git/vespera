@@ -255,7 +255,7 @@ fn unknown_length_stream_overflow_reports_exact_retry_size() {
 
 #[test]
 fn body_without_content_type_matches_byte_path() {
-    // Regression for the Content-Type defaulting drift: dispatch_parts
+    // Regression for the Content-Type defaulting drift: the buffered path
     // injects `content-type: application/json` for non-empty bodies
     // without one (the default of `set_default_json_content_type`; the off
     // state is `tests/default_json_content_type_off.rs`); the owned and
@@ -309,7 +309,7 @@ fn borrowed_matches_byte_path_bodyless_with_body_and_422() {
     // The borrowed direct-write path (the JNI dispatchDirect0 entry) must be
     // byte-identical to the owned byte path across: a bodyless GET (zero input
     // copy), a POST with a body (body-only copy), and a 422 (validation_errors
-    // hoisting through the shared finish_direct_write tail).
+    // hoisting through the shared write_response tail).
     install();
     let rt = runtime();
     for (method, path, body) in [

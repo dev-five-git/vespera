@@ -3,13 +3,16 @@
 //! that used to render `bench_serde::WireResponseHeader`.
 //!
 //! Output is **byte-identical** to `serde_json`'s compact serialization
-//! (locked by `tests/wire_contract.rs` and the in-crate round-trip
-//! property test in `wire.rs`):
+//! (locked by `tests/wire_contract.rs`, the round-trip tests in
+//! `wire/tests.rs` and the seeded differential test `wire/tests_oracle.rs`):
 //!
 //! ```text
 //! {"v":1,"status":<u16>,"headers":<sorted map>,
 //!  "metadata":{"version":"<v>"}[,"validation_errors":[...]]}
 //! ```
+//!
+//! (`validation_errors` is spliced in before the last brace by
+//! [`super::hoist`].)
 //!
 //! The string escaper reproduces exactly the set `serde_json` (and the
 //! Java `VesperaWireCodec.writeJsonString`) emit: only `"`, `\`, and the
@@ -22,12 +25,12 @@
 
 use crate::envelope::ResponseMetadata;
 
-use super::{STACK_CAP, ValidationErrorItem, WIRE_VERSION};
+use super::scan::{after_run, is_stop};
+use super::{STACK_CAP, WIRE_VERSION};
 
 /// Byte sink abstraction so one serializer serves both the growable
-/// `Vec<u8>` path ([`super::write_wire_header_into`]) and the fixed
-/// `&mut [u8]` direct-write path ([`super::write_wire_header_into_slice`],
-/// which copies the prefix that fits and counts the overflow).
+/// `Vec<u8>` path ([`super::with_wire_header`]) and the fixed
+/// `&mut [u8]` direct-write path ([`super::write_wire_header_into_slice`]).
 pub(super) trait JsonSink {
     fn put(&mut self, data: &[u8]);
 }
@@ -39,18 +42,18 @@ impl JsonSink for Vec<u8> {
     }
 }
 
-/// Fixed-slice sink: copies the prefix that fits into `buf` and *counts*
+/// Fixed-slice sink: writes the pieces that fit into `buf` and *counts*
 /// the rest, so the caller can report the exact size needed on overflow
 /// without allocating or panicking.  `pos` is the running total of bytes
-/// the serializer asked to write (it may exceed `buf.len()`) — the
-/// direct-write `Overflow` contract.
+/// the serializer asked to write (it may exceed `buf.len()`, which makes the
+/// contents of `buf` unspecified) — the direct-write `Overflow` contract.
 pub(super) struct SliceSink<'a> {
     buf: &'a mut [u8],
     pub(super) pos: usize,
 }
 
 impl<'a> SliceSink<'a> {
-    pub(super) fn new(buf: &'a mut [u8]) -> Self {
+    pub(super) const fn new(buf: &'a mut [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 }
@@ -58,11 +61,11 @@ impl<'a> SliceSink<'a> {
 impl JsonSink for SliceSink<'_> {
     #[inline]
     fn put(&mut self, data: &[u8]) {
-        if self.pos < self.buf.len() {
-            let n = data.len().min(self.buf.len() - self.pos);
-            self.buf[self.pos..self.pos + n].copy_from_slice(&data[..n]);
+        let end = self.pos + data.len();
+        if let Some(dst) = self.buf.get_mut(self.pos..end) {
+            dst.copy_from_slice(data);
         }
-        self.pos += data.len();
+        self.pos = end;
     }
 }
 
@@ -86,63 +89,8 @@ impl std::io::Write for SliceSink<'_> {
     }
 }
 
-// ── serde_json-exact string escaping ─────────────────────────────────
-//
-// Reproduces `serde_json`'s `ESCAPE` lookup table + `write_char_escape`
-// byte-for-byte: index by source byte, `0` means "copy verbatim",
-// anything else selects an escape.  Identical to the table the Java
-// `writeJsonString` encodes by hand.
-
-const BB: u8 = b'b'; // \x08 -> \b
-const TT: u8 = b't'; // \x09 -> \t
-const NN: u8 = b'n'; // \x0A -> \n
-const FF: u8 = b'f'; // \x0C -> \f
-const RR: u8 = b'r'; // \x0D -> \r
-const QU: u8 = b'"'; // \x22 -> \"
-const BS: u8 = b'\\'; // \x5C -> \\
-const UU: u8 = b'u'; // other C0 control -> \u00XX
-const XX: u8 = 0; // verbatim (no escape)
-
-#[rustfmt::skip]
-static ESCAPE: [u8; 256] = [
-    //  0    1    2    3    4    5    6    7    8    9    A    B    C    D    E    F
-    UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  BB,  TT,  NN,  UU,  FF,  RR,  UU,  UU, // 0
-    UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU,  UU, // 1
-    XX,  XX,  QU,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // 2
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // 3
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // 4
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  BS,  XX,  XX,  XX, // 5
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // 6
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // 7
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // 8
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // 9
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // A
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // B
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // C
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // D
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // E
-    XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX,  XX, // F
-];
-
+/// Lowercase hex digits of a `\u00XX` escape.
 const HEX: &[u8; 16] = b"0123456789abcdef";
-
-// ── pre-baked metadata segment for the production fast path ──────────
-//
-// `ResponseMetadata::current()` ([`crate::envelope`]) — the version constructor
-// every production response producer reaches for — stores
-// `Cow::Borrowed(env!("CARGO_PKG_VERSION"))`.  That `'static` string is also
-// the only value the byte-identity guard `hand_serialize_matches_serde_serialize`
-// in `wire/tests.rs` exercises through the current() path.
-//
-// SemVer (`[0-9a-zA-Z.+-]`) never trips the `ESCAPE` table, so
-// `write_json_string` over `metadata.version` here would emit exactly the
-// bytes already baked into the const below.  Skipping the per-byte escape
-// scan + the two surrounding `sink.put` calls saves ~5-10 ESCAPE lookups
-// + 3 indirect sink puts on EVERY wire response (buffered / direct-write /
-// streaming) when the metadata is `current()`.  Manually-constructed
-// `ResponseMetadata` (tests, custom callers) or any `Cow::Owned` version
-// falls through to the general path, so the slow-path output is byte-for-byte
-// unchanged for non-`current()` inputs.
 
 /// Engine version — the string `ResponseMetadata::current()` stores in its
 /// `version` field.  Compared **by content** (a length check plus a
@@ -152,394 +100,239 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 /// and silently flips with unrelated edits or a toolchain change.
 const VESPERA_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Pre-baked `,"metadata":{"version":"X.Y.Z"}` segment for the production
-/// fast path — byte-identical to what the general `write_json_string` path
-/// produces for `ResponseMetadata::current()`'s SemVer version (SemVer is
-/// drawn from `[0-9a-zA-Z.+-]`, none of which trip the `ESCAPE` table).
-/// Emitted in one bulk `sink.put` instead of three calls + a per-byte scan
-/// over the same string.
-const METADATA_SEGMENT_CURRENT: &[u8] = concat!(
-    ",\"metadata\":{\"version\":\"",
+/// Everything after the headers of a response whose metadata is
+/// `ResponseMetadata::current()` (every production response): the end of
+/// the `headers` object, the metadata and the closing brace.  Byte-identical
+/// to what the general path in [`write_response_header`] produces, as SemVer
+/// (`[0-9a-zA-Z.+-]`) never needs an escape.
+const TAIL_CURRENT: &[u8] = concat!(
+    "},\"metadata\":{\"version\":\"",
     env!("CARGO_PKG_VERSION"),
-    "\"}"
+    "\"}}"
 )
 .as_bytes();
 
-/// Metadata segment of a caught-panic error response: the current version
-/// plus `"panicked":"true"`.  The flag is a JSON **string** (not a boolean)
-/// so it stays inside the documented `metadata` `string -> string` shape that
-/// every existing decoder (e.g. the Java `WireHeaderDecoder.readStringMap`)
-/// already accepts — an older decoder simply sees one more metadata entry.
-const METADATA_SEGMENT_PANICKED: &[u8] = concat!(
-    ",\"metadata\":{\"version\":\"",
-    env!("CARGO_PKG_VERSION"),
-    "\",\"panicked\":\"true\"}"
-)
-.as_bytes();
-
-/// Metadata segment of an error response synthesized **after the handler
-/// ran** (its response was produced but could not be delivered, e.g. the
-/// DIRECT overflow stash refused it): the current version plus
-/// `"handler_ran":"true"`, a JSON string for the same reason as
-/// [`METADATA_SEGMENT_PANICKED`].  A host must not blindly retry such a
-/// request: the handler's side effects already happened.
-const METADATA_SEGMENT_HANDLER_RAN: &[u8] = concat!(
-    ",\"metadata\":{\"version\":\"",
-    env!("CARGO_PKG_VERSION"),
-    "\",\"handler_ran\":\"true\"}"
-)
-.as_bytes();
-
-/// Which flag a synthesized error header carries in its metadata.
-#[derive(Clone, Copy)]
-pub(super) enum ErrorFlag {
-    /// `"panicked":"true"`: a caught panic.
-    Panicked,
-    /// `"handler_ran":"true"`: the handler ran, its response was lost.
-    HandlerRan,
-}
-
-/// Serialize a flagged error response header (no length prefix): identical
-/// to [`write_response_header`] for `ResponseMetadata::current()` except
-/// that the metadata object also carries the [`ErrorFlag`] entry.
-pub(super) fn write_flagged_response_header<S: JsonSink>(
-    sink: &mut S,
-    status: u16,
-    headers: &http::HeaderMap,
-    flag: ErrorFlag,
-) {
-    const _: () = assert!(WIRE_VERSION == 1);
-    sink.put(b"{\"v\":1,\"status\":");
-    write_status_code(sink, status);
-    sink.put(b",\"headers\":");
-    write_headers(sink, headers);
-    sink.put(match flag {
-        ErrorFlag::Panicked => METADATA_SEGMENT_PANICKED,
-        ErrorFlag::HandlerRan => METADATA_SEGMENT_HANDLER_RAN,
-    });
-    sink.put(b"}");
-}
-
-/// Append `s` as a quoted, escaped JSON string straight into `sink` —
-/// the byte-for-byte analogue of `serde_json`'s `format_escaped_str`.
-/// Runs of non-escaped bytes are copied in bulk; only the escape set
-/// above is rewritten.
-#[inline]
-fn write_json_string<S: JsonSink>(sink: &mut S, s: &str) {
-    write_json_bytes::<S, false>(sink, s.as_bytes());
-}
-
-/// Append a header **value** as a quoted JSON string under the wire's
-/// Latin-1 contract (see [`crate::header_latin1`]): every value byte
+/// Append a header **value** as the text of a JSON string (no quotes) under
+/// the wire's Latin-1 contract (see [`crate::header_latin1`]): every value byte
 /// becomes the `char` with the same code point, so a byte `>= 0x80` is
-/// emitted as its two-byte UTF-8 encoding (`U+0080..=U+00FF`) instead of
-/// the whole value being dropped.  Visible-ASCII values — the only ones
-/// `to_str()` accepted before — produce byte-identical output.
+/// emitted as its two-byte UTF-8 encoding (`U+0080..=U+00FF`).  Visible-ASCII
+/// values are copied as they are.
 #[inline]
-fn write_header_value_string<S: JsonSink>(sink: &mut S, value: &http::HeaderValue) {
-    write_json_bytes::<S, true>(sink, value.as_bytes());
+fn write_header_value<S: JsonSink>(sink: &mut S, value: &http::HeaderValue) {
+    write_text::<S, true>(sink, value.as_bytes());
 }
 
-/// Shared escaper behind [`write_json_string`] (`LATIN1 = false`: input is
-/// UTF-8, bytes `>= 0x80` pass through verbatim) and
-/// [`write_header_value_string`] (`LATIN1 = true`: each byte `>= 0x80` is
-/// one Latin-1 `char`, re-encoded as two UTF-8 bytes).
-fn write_json_bytes<S: JsonSink, const LATIN1: bool>(sink: &mut S, bytes: &[u8]) {
-    sink.put(b"\"");
-    let mut start = 0;
-    for (i, &byte) in bytes.iter().enumerate() {
-        let escape = ESCAPE[byte as usize];
-        if escape == XX {
-            if LATIN1 && byte >= 0x80 {
-                if start < i {
-                    sink.put(&bytes[start..i]);
-                }
-                sink.put(&[0xC0 | (byte >> 6), 0x80 | (byte & 0x3F)]);
-                start = i + 1;
-            }
-            continue;
+/// Append the text of a JSON string (no quotes): plain runs in bulk, every
+/// other byte rewritten.  `LATIN1 = false`: `bytes` is UTF-8 and a byte
+/// `>= 0x80` is plain; `LATIN1 = true`: it is one Latin-1 `char`, re-encoded
+/// as two UTF-8 bytes.
+pub(super) fn write_text<S: JsonSink, const LATIN1: bool>(sink: &mut S, bytes: &[u8]) {
+    let mut rest = bytes;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if is_stop::<LATIN1>(byte) {
+            write_special(sink, byte);
+            rest = tail;
+        } else {
+            let stop = after_run::<LATIN1>(rest);
+            let run = rest.len() - stop.len();
+            sink.put(rest.get(..run).unwrap_or_default());
+            rest = stop;
         }
-        if start < i {
-            sink.put(&bytes[start..i]);
-        }
-        // For every short-form escape the `ESCAPE` table's value IS the literal
-        // escape character the JSON spec specifies — `ESCAPE[0x08] = b'b'`,
-        // `ESCAPE[0x22] = b'"'`, `ESCAPE[0x5C] = b'\\'`, etc. — so `[b'\\', escape]`
-        // is byte-identical to the per-arm literal (`b"\\b"`, `b"\\\""`, ...) it
-        // replaces.  Collapsing the seven copy-pasted arms removes the drift hazard
-        // of one of them diverging during refactoring.  Byte-identity is locked by
-        // `hand_serialize_matches_serde_serialize` + `hand_serialize_matches_serde_for_tiny_header_maps`
-        // in `wire/tests.rs` and the end-to-end `tests/wire_contract.rs`.
-        match escape {
-            BB | TT | NN | FF | RR | QU | BS => sink.put(&[b'\\', escape]),
-            // `UU`: a C0 control with no short form -> `\u00XX` (lowercase hex).
-            _ => sink.put(&[
-                b'\\',
-                b'u',
-                b'0',
-                b'0',
-                HEX[(byte >> 4) as usize],
-                HEX[(byte & 0xF) as usize],
-            ]),
-        }
-        start = i + 1;
     }
-    if start < bytes.len() {
-        sink.put(&bytes[start..]);
-    }
-    sink.put(b"\"");
 }
 
-/// Append a 3-digit HTTP status code (100-999) as ASCII — the
-/// byte-identical replacement for the prior generic
-/// `write_u64(sink, u64::from(status))` call.  `http::StatusCode`
-/// enforces the 100..=999 range (`axum::response::Response::status()`
-/// returns it), so the loop, the 20-byte stack buffer, and the
-/// `u16 → u64` widening the generic writer carried are all redundant
-/// for the sole caller.  Mirrors the Rust-side fast path in
-/// `write_headers` (0-key) and the Java-side inlined-digit pattern
-/// in `VesperaWireCodec.java::fillHeaderJson` (`'0' + WIRE_VERSION`).
-/// Byte-identical output — locked by `hand_serialize_matches_serde_serialize`
-/// in `wire/tests.rs` and the end-to-end `tests/wire_contract.rs`.
-fn write_status_code<S: JsonSink>(sink: &mut S, status: u16) {
+/// What follows the backslash in the escape of `byte`, one of the set
+/// `serde_json` escapes: a short form, or `u` before the number of a control
+/// character that has none.
+pub(super) const fn escape_letter(byte: u8) -> u8 {
+    match byte {
+        b'"' | b'\\' => byte,
+        0x08 => b'b',
+        b'\t' => b't',
+        b'\n' => b'n',
+        0x0C => b'f',
+        b'\r' => b'r',
+        _ => b'u',
+    }
+}
+
+/// Append the JSON rendering of a byte that does not stand for itself: a
+/// Latin-1 `char` past ASCII, or an escape ([`escape_letter`]).
+fn write_special<S: JsonSink>(sink: &mut S, byte: u8) {
+    if byte >= 0x80 {
+        return sink.put(&[0xC0 | (byte >> 6), 0x80 | (byte & 0x3F)]);
+    }
+    match escape_letter(byte) {
+        b'u' => {
+            let [hi, lo] = [byte >> 4, byte & 0xF].map(|nibble| HEX[usize::from(nibble & 0xF)]);
+            sink.put(&[b'\\', b'u', b'0', b'0', hi, lo]);
+        }
+        short => sink.put(&[b'\\', short]),
+    }
+}
+
+/// Where the status digits stand in every response header.
+pub(super) const STATUS_AT: usize = "{\"v\":1,\"status\":".len();
+
+/// The three ASCII digits of an HTTP status.  `http::StatusCode` enforces the
+/// `100..=999` range (`axum::response::Response::status()` returns it) and
+/// [`super::error_wire`] maps every other status to `500`.
+pub(super) fn status_digits(status: u16) -> [u8; 3] {
     debug_assert!(
         (100..=999).contains(&status),
         "HTTP status must be 100..=999"
     );
-    // Each digit is bounded to 0..=9 (1..=9 for `hundreds`) so the `u8`
-    // conversion never truncates in practice; `u8::try_from` is the
-    // pedantic-clippy-clean form (matches the original `write_u64`'s
-    // `u8::try_from(v % 10).unwrap_or(0)` and compiles to the same
-    // no-op truncation in release builds).
-    let hundreds = u8::try_from(status / 100).unwrap_or(0);
-    let tens = u8::try_from((status / 10) % 10).unwrap_or(0);
-    let ones = u8::try_from(status % 10).unwrap_or(0);
-    sink.put(&[b'0' + hundreds, b'0' + tens, b'0' + ones]);
+    // Each digit is bounded to 0..=9, so the `u8` conversion never truncates;
+    // `u8::try_from` is the pedantic-clippy-clean form of the cast.
+    [status / 100, (status / 10) % 10, status % 10]
+        .map(|digit| b'0' + u8::try_from(digit).unwrap_or(0))
 }
 
-/// Serialize an [`http::HeaderMap`] as the wire's sorted name -> value
-/// JSON map — byte-compatible with `bench_serde::WireHeaders`:
-/// - names sort in byte order (`HeaderName`s are lowercase ASCII, so
-///   `sort_unstable` equals the prior `BTreeMap` ordering);
+/// One response header: its name and one of its values.  A repeated name has
+/// an entry per value.
+#[derive(Clone, Copy)]
+struct HeaderEntry<'a> {
+    /// The first eight bytes of the name, zero-padded and big-endian: it orders
+    /// like the name, and most names differ in it.
+    prefix: u64,
+    name: &'a str,
+    value: Option<&'a http::HeaderValue>,
+}
+
+impl<'a> HeaderEntry<'a> {
+    const EMPTY: Self = Self {
+        prefix: 0,
+        name: "",
+        value: None,
+    };
+
+    #[inline]
+    fn new((name, value): (&'a http::HeaderName, &'a http::HeaderValue)) -> Self {
+        let name = name.as_str();
+        let prefix = name.as_bytes().first_chunk().copied().unwrap_or_else(|| {
+            let mut padded = [0; 8];
+            for (slot, byte) in padded.iter_mut().zip(name.bytes()) {
+                *slot = byte;
+            }
+            padded
+        });
+        Self {
+            prefix: u64::from_be_bytes(prefix),
+            name,
+            value: Some(value),
+        }
+    }
+}
+
+/// Entries that sort in a small buffer: most responses have two or three
+/// headers, and preparing [`STACK_CAP`] entries takes longer than writing them.
+const SMALL_CAP: usize = 4;
+
+/// Serialize an [`http::HeaderMap`] as the members of the wire's sorted
+/// name -> value JSON map (without its braces) — byte-compatible with
+/// `bench_serde::WireHeaders`:
+/// - names sort in byte order (`HeaderName`s are lowercase ASCII);
 /// - single-valued headers render as a JSON string, repeated names as a
 ///   JSON array in insertion order;
-/// - values render through the Latin-1 contract
-///   ([`write_header_value_string`]): visible ASCII verbatim, each
-///   `obs-text` byte `>= 0x80` as the `char` with the same code point.
-fn write_headers<S: JsonSink>(sink: &mut S, headers: &http::HeaderMap) {
-    // `STACK_CAP` is `use`d from the parent `wire` module so the bench
-    // A/B twin and this production path stay locked to the same cap.
-    let key_count = headers.keys_len();
-    // Fast path for the overwhelmingly common bodyless response: skip
-    // initialising the 32-slot stack entry array AND the (no-op) sort that the
-    // general path below always pays — a bodyless `GET` returning a bare string
-    // has ZERO response headers.  Output is byte-identical.
-    if key_count == 0 {
-        sink.put(b"{}");
-        return;
-    }
-
-    // `HeaderMap::len()` counts VALUES while `keys_len()` counts distinct
-    // NAMES, so `len() == keys_len()` is an exact, documented-API test for
-    // "no name is repeated".  In that case `headers.iter()` already yields
-    // every `(&HeaderName, &HeaderValue)` pair exactly once, so each value is
-    // captured during the same pass that collects the names — and the
-    // per-name `get_all(name)` string hash + table probe that used to be paid
-    // for EVERY distinct response header (on every wire response: buffered,
-    // direct-write, and streaming) disappears entirely.  Repeated names (the
-    // `set-cookie` case) keep the unchanged `get_all` array rendering.
-    // Sort names in a stack buffer for the common small-header response;
-    // larger sets fall back to a heap `Vec`.  Output is byte-identical either
-    // way (same sorted order over the same names), and a 1-entry slice is
-    // trivially sorted — which is why the former `key_count == 1` special case
-    // is fully subsumed here.
-    let mut stack_entries: [HeaderEntry<'_>; STACK_CAP] = [("", None); STACK_CAP];
-    let mut heap_entries: Vec<HeaderEntry<'_>> = Vec::new();
-    let entries = collect_sorted_header_entries(headers, &mut stack_entries, &mut heap_entries);
-
-    sink.put(b"{");
-    // Peel the first iteration so the per-iteration `if idx > 0` branch is
-    // paid ZERO times instead of once per key.  Byte-identical to the prior
-    // `enumerate()`-with-branch shape (locked by
-    // `hand_serialize_matches_serde_serialize` and
-    // `hand_serialize_matches_serde_for_tiny_header_maps` in `wire/tests.rs`,
-    // and end-to-end by `tests/wire_contract.rs`).
-    let mut it = entries.iter();
-    if let Some(&(first, first_value)) = it.next() {
-        write_header_entry(sink, headers, first, first_value);
-        for &(name, value) in it {
-            sink.put(b",");
-            write_header_entry(sink, headers, name, value);
+/// - values render through the Latin-1 contract ([`write_header_value`]).
+pub(super) fn write_headers<S: JsonSink>(sink: &mut S, headers: &http::HeaderMap) {
+    // Up to `STACK_CAP` entries sort in a stack buffer, larger sets in a `Vec`.
+    match headers.len() {
+        0 => {}
+        1..=SMALL_CAP => write_sorted(sink, headers, &mut [HeaderEntry::EMPTY; SMALL_CAP]),
+        len if len <= STACK_CAP => {
+            write_sorted(sink, headers, &mut [HeaderEntry::EMPTY; STACK_CAP]);
         }
+        len => write_sorted(sink, headers, &mut vec![HeaderEntry::EMPTY; len]),
     }
-    sink.put(b"}");
 }
 
-/// One entry of the sorted response-header array: the header name plus, when
-/// the map has no repeated names, the single borrowed value that
-/// [`write_headers`] captured in the same pass (`None` means "repeated-name
-/// map — go look the values up").
-type HeaderEntry<'a> = (&'a str, Option<&'a http::HeaderValue>);
-
-/// Collects and sorts header names into `stack` when they fit and into `heap`
-/// otherwise, returning the sorted slice.
+/// The headers sorted by name, in `buffer`, which holds an entry per header at
+/// least.
 ///
-/// Both buffers are parameters so the caller receives ONE slice instead of two
-/// shapes it has to join: `heap` stays an unallocated empty `Vec` on the stack
-/// path, keeping the common response allocation-free (locked by
-/// `tests/alloc_budget.rs`).
-#[inline]
-fn collect_sorted_header_entries<'a, 'h>(
+/// `HeaderMap` iterates every `(name, value)` once and keeps the values of a
+/// repeated name next to each other, in insertion order.  Collecting them all
+/// in that one pass and sorting stably by name needs no lookup by name (a hash
+/// and a table probe per header).  Not generic over the sink: the sort is more
+/// code than all the rest of the writer, and is compiled once this way.
+fn sort_entries<'a, 'h>(
     headers: &'h http::HeaderMap,
-    stack: &'a mut [HeaderEntry<'h>; STACK_CAP],
-    heap: &'a mut Vec<HeaderEntry<'h>>,
-) -> &'a mut [HeaderEntry<'h>] {
-    let key_count = headers.keys_len();
-    let all_single = headers.len() == key_count;
-    let entries: &'a mut [HeaderEntry<'h>] = if key_count <= STACK_CAP {
-        if all_single {
-            for (slot, (name, value)) in stack.iter_mut().zip(headers.iter()) {
-                *slot = (name.as_str(), Some(value));
-            }
-        } else {
-            for (slot, name) in stack.iter_mut().zip(headers.keys()) {
-                *slot = (name.as_str(), None);
-            }
-        }
-        &mut stack[..key_count]
-    } else {
-        heap.reserve_exact(key_count);
-        if all_single {
-            heap.extend(
-                headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), Some(value))),
-            );
-        } else {
-            heap.extend(headers.keys().map(|name| (name.as_str(), None)));
-        }
-        heap.as_mut_slice()
-    };
-    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    buffer: &'a mut [HeaderEntry<'h>],
+) -> &'a [HeaderEntry<'h>] {
+    let mut len = 0;
+    for (slot, header) in buffer.iter_mut().zip(headers) {
+        *slot = HeaderEntry::new(header);
+        len += 1;
+    }
+    let entries = buffer.get_mut(..len).unwrap_or_default();
+    entries.sort_by_key(|entry| (entry.prefix, entry.name));
     entries
 }
 
-/// Emit one `"name":<value>` pair.  `Some(v)` writes the scalar string
-/// straight from the borrowed value (zero hash lookups); `None` falls through
-/// to the unchanged [`write_header_value`] `get_all` array rendering used for
-/// repeated names.  Byte-identical in both arms.
-fn write_header_entry<S: JsonSink>(
+/// [`write_headers`] with the buffer of [`sort_entries`].
+fn write_sorted<'h, S: JsonSink>(
     sink: &mut S,
-    headers: &http::HeaderMap,
-    name: &str,
-    value: Option<&http::HeaderValue>,
+    headers: &'h http::HeaderMap,
+    buffer: &mut [HeaderEntry<'h>],
 ) {
-    write_header_name_json_string(sink, name);
-    sink.put(b":");
-    match value {
-        Some(v) => write_header_value_string(sink, v),
-        None => write_header_value(sink, headers, name),
-    }
-}
-
-/// Append an HTTP header **name** as a quoted JSON string WITHOUT the
-/// escape-table scan.  An `http::HeaderName` is a validated HTTP field-name
-/// token (RFC 9110 §5.6.2 — only `!#$%&'*+-.^_`|~`, digits, and ASCII letters,
-/// lowercase here), so it can contain NONE of the `"`, `\`, or C0-control bytes
-/// `write_json_string` rewrites.  Byte-identical to `write_json_string(sink,
-/// name)` for any valid header name, but skips the per-byte escape lookup.
-fn write_header_name_json_string<S: JsonSink>(sink: &mut S, name: &str) {
+    let repeats_names = headers.len() != headers.keys_len();
+    let mut rest = sort_entries(headers, buffer);
+    // The quote before the first name; the pieces between two headers bring
+    // the quote of the next one.
     sink.put(b"\"");
-    sink.put(name.as_bytes());
-    sink.put(b"\"");
-}
-
-/// Write the JSON value for header `name`: a scalar string for a single value,
-/// or a JSON array (insertion order) for a repeated name (e.g. `set-cookie`).
-/// Reuses the already-advanced `get_all` iterator for the multi-value case
-/// (first, second, then the rest) — byte-identical, no second hash lookup.
-fn write_header_value<S: JsonSink>(sink: &mut S, headers: &http::HeaderMap, name: &str) {
-    let mut values = headers.get_all(name).iter();
-    // `write_header_value` is only invoked for names taken from `headers.keys()`,
-    // so `get_all(name)` is always non-empty.  On the impossible `None` we emit an
-    // empty-string value rather than panicking: this runs on the response hot path
-    // of an FFI bridge, where an assert would take the host process down over a
-    // header that is merely missing.
-    let Some(first) = values.next() else {
-        write_json_string(sink, "");
-        return;
-    };
-    match values.next() {
-        // Single value: emit the scalar string.
-        None => write_header_value_string(sink, first),
-        // Multiple values: emit a JSON array.
-        Some(second) => write_header_value_array(sink, first, second, values),
+    // Whether the value belongs to an array that is already open.
+    let mut in_array = false;
+    while let Some((entry, others)) = rest.split_first() {
+        let next = others.first();
+        let repeats = repeats_names && next.is_some_and(|next| next.name == entry.name);
+        if !in_array {
+            // A `HeaderName` is a validated field-name token (RFC 9110 §5.6.2),
+            // so it can hold none of the bytes a JSON string has to escape.
+            sink.put(entry.name.as_bytes());
+            if repeats {
+                sink.put(b"\":[\"");
+            } else {
+                sink.put(b"\":\"");
+            }
+        }
+        // Every collected entry has a value.  Written in one place only, so
+        // that writing it is no call.
+        if let Some(value) = entry.value {
+            write_header_value(sink, value);
+        }
+        if in_array && !repeats {
+            if next.is_some() {
+                sink.put(b"\"],\"");
+            } else {
+                sink.put(b"\"]");
+            }
+        } else if next.is_some() {
+            sink.put(b"\",\"");
+        } else {
+            sink.put(b"\"");
+        }
+        in_array = repeats;
+        rest = others;
     }
 }
 
-/// The repeated-name case of [`write_header_value`]: `[first,second,rest...]`.
-fn write_header_value_array<'a, S: JsonSink>(
-    sink: &mut S,
-    first: &http::HeaderValue,
-    second: &http::HeaderValue,
-    rest: impl Iterator<Item = &'a http::HeaderValue>,
-) {
-    sink.put(b"[");
-    write_header_value_string(sink, first);
-    sink.put(b",");
-    write_header_value_string(sink, second);
-    for value in rest {
-        sink.put(b",");
-        write_header_value_string(sink, value);
-    }
-    sink.put(b"]");
-}
-
-/// Serialize one `validation_errors` entry — fields in struct order
-/// (`path`, then `code`/`message` when present), matching the
-/// `#[serde(skip_serializing_if = "Option::is_none")]` derive.
-fn write_validation_item<S: JsonSink>(sink: &mut S, item: &ValidationErrorItem<'_>) {
-    sink.put(b"{\"path\":");
-    write_json_string(sink, &item.path);
-    if let Some(code) = &item.code {
-        sink.put(b",\"code\":");
-        write_json_string(sink, code);
-    }
-    if let Some(message) = &item.message {
-        sink.put(b",\"message\":");
-        write_json_string(sink, message);
-    }
-    sink.put(b"}");
-}
-
-/// Serialize the full response wire header into `sink` (no length
-/// prefix) — the byte-for-byte replacement for
-/// `serde_json::to_writer(WireResponseHeader { .. })`.  Field order is
-/// locked: `v`, `status`, `headers`, `metadata`, optional
-/// `validation_errors`.
+/// Serialize the response wire header into `sink` (no length prefix) — the
+/// byte-for-byte replacement for `serde_json::to_writer(WireResponseHeader
+/// { .. })`.  Field order is locked: `v`, `status`, `headers`, `metadata`;
+/// the optional `validation_errors` are spliced in afterwards by
+/// [`super::with_wire_header`].
 pub(super) fn write_response_header<S: JsonSink>(
     sink: &mut S,
     status: u16,
     headers: &http::HeaderMap,
     metadata: &ResponseMetadata,
-    validation_errors: Option<&[ValidationErrorItem<'_>]>,
 ) {
-    // `WIRE_VERSION` is a single-digit constant; write its ASCII digit
-    // directly in the scaffolding literal to avoid the per-response
-    // `write_u64` digit-extraction loop and one `JsonSink::put` indirection
-    // every wire response (buffered / direct-write / streaming) used to pay.
-    // Byte-identical output — locked by `hand_serialize_matches_serde_serialize`
-    // in `wire/tests.rs` and the end-to-end `tests/wire_contract.rs`.
-    // Mirrors the Java request-side encoder in `VesperaWireCodec.java::fillHeaderJson`
-    // which already inlines `'0' + WIRE_VERSION` at the encode hot path.
-    // The const assertion is the safety pin: bumping `WIRE_VERSION` past 1
-    // fails to compile here with a clear pointer to the inlined literal that
-    // needs updating in lockstep — same compile-time discipline the
-    // wire-contract test uses to lock the envelope shape.
+    // `WIRE_VERSION` is a single-digit constant inlined in the literal; the
+    // assertion fails to compile when it is bumped without it.
     const _: () = assert!(WIRE_VERSION == 1);
-    sink.put(b"{\"v\":1,\"status\":");
-    write_status_code(sink, status);
-    sink.put(b",\"headers\":");
+    let mut head = *b"{\"v\":1,\"status\":000,\"headers\":{";
+    head[STATUS_AT..STATUS_AT + 3].copy_from_slice(&status_digits(status));
+    sink.put(&head);
     write_headers(sink, headers);
     // COUPLING: this hand-written `metadata` object mirrors
     // `ResponseMetadata`'s serde shape field-for-field.  Adding a
@@ -550,47 +343,15 @@ pub(super) fn write_response_header<S: JsonSink>(
     //
     // Fast path: every production response producer constructs
     // `ResponseMetadata::current()`, whose `version` equals
-    // `VESPERA_VERSION`.  Detect it by content and emit the pre-baked
-    // segment in one `sink.put`; any other version (manually-constructed
-    // metadata in tests / custom callers) takes the general path.  Either
-    // way the bytes are identical (SemVer never trips the `ESCAPE` table),
-    // so the branch is purely an optimisation: it cannot change the wire
-    // format.  Byte-identity for the fast path is locked by
-    // `hand_serialize_matches_serde_serialize` in `wire/tests.rs` (which
-    // writes `ResponseMetadata::current()` through both hand and serde and
-    // asserts byte equality).
+    // `VESPERA_VERSION`; any other version (manually-constructed metadata in
+    // tests / custom callers) takes the general path to the same bytes.
     if metadata.version == VESPERA_VERSION {
-        write_current_metadata(sink);
+        sink.put(TAIL_CURRENT);
     } else {
-        sink.put(b",\"metadata\":{\"version\":");
-        write_json_string(sink, &metadata.version);
-        sink.put(b"}");
+        sink.put(b"},\"metadata\":{\"version\":\"");
+        write_text::<S, false>(sink, metadata.version.as_bytes());
+        sink.put(b"\"}}");
     }
-    if let Some(items) = validation_errors {
-        sink.put(b",\"validation_errors\":[");
-        // Same first-iteration peel as `write_headers` above — the per-item
-        // `if idx > 0` branch is elided on the (cold 422) items array, keeping
-        // the shape identical across both list emitters in this module.
-        // Byte-identical output — locked by `hand_serialize_matches_serde_serialize`
-        // in `wire/tests.rs` (which exercises the `validation_errors` hoist)
-        // and end-to-end by `tests/wire_contract.rs`.
-        let mut it = items.iter();
-        if let Some(first) = it.next() {
-            write_validation_item(sink, first);
-            for item in it {
-                sink.put(b",");
-                write_validation_item(sink, item);
-            }
-        }
-        sink.put(b"]");
-    }
-    sink.put(b"}");
-}
-
-/// Emits the pre-baked current-version metadata segment byte-for-byte.
-#[inline]
-fn write_current_metadata<S: JsonSink>(sink: &mut S) {
-    sink.put(METADATA_SEGMENT_CURRENT);
 }
 
 #[cfg(test)]
@@ -603,15 +364,34 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "HTTP status must be 100..=999")]
-    fn status_writer_debug_asserts_invalid_status() {
-        write_status_code(&mut Vec::new(), 99);
+    fn status_digits_debug_asserts_invalid_status() {
+        _ = status_digits(99);
     }
 
     #[test]
-    fn absent_header_name_emits_an_empty_string_instead_of_panicking() {
-        let mut bytes = Vec::new();
-        write_header_value(&mut bytes, &http::HeaderMap::new(), "x-absent");
-        assert_eq!(bytes, br#""""#);
+    fn status_digits_cover_every_http_status() {
+        for status in 100..=999 {
+            assert_eq!(status_digits(status), status.to_string().as_bytes());
+        }
+    }
+
+    /// Every byte a `HeaderValue` can hold, and every control character a
+    /// UTF-8 string can, against `serde_json`.
+    #[test]
+    fn text_escapes_match_serde_for_every_byte() {
+        for byte in 0..=u8::MAX {
+            let latin1 = String::from(char::from(byte));
+            let expected = serde_json::to_string(&latin1).unwrap();
+            let mut text = vec![b'"'];
+            write_text::<_, true>(&mut text, &[byte]);
+            text.push(b'"');
+            assert_eq!(text, expected.as_bytes(), "latin-1 byte {byte:#x}");
+        }
+        let all: String = ('\0'..='\u{ff}').chain("한글 \u{1F600}".chars()).collect();
+        let mut text = vec![b'"'];
+        write_text::<_, false>(&mut text, all.as_bytes());
+        text.push(b'"');
+        assert_eq!(text, serde_json::to_string(&all).unwrap().as_bytes());
     }
 
     #[test]
@@ -624,16 +404,15 @@ mod tests {
                 http::HeaderValue::from_str(&i.to_string()).expect("valid header value"),
             );
         }
-        // A repeated name forces the `all_single == false` heap branch, whose
-        // values are re-read through `get_all` rather than captured in the pass
-        // that collects the names.
+        // A repeated name: its values stay next to each other and in order.
         headers.append(
             http::HeaderName::from_static("x-h000"),
             http::HeaderValue::from_static("dup"),
         );
 
-        let mut bytes = Vec::new();
+        let mut bytes = b"{".to_vec();
         write_headers(&mut bytes, &headers);
+        bytes.push(b'}');
         let text = std::str::from_utf8(&bytes).expect("header JSON is UTF-8");
         let parsed: serde_json::Value = serde_json::from_str(text).expect("valid JSON object");
 
@@ -651,7 +430,7 @@ mod tests {
             version: Cow::Borrowed(VESPERA_VERSION),
         };
         let mut bytes = Vec::new();
-        write_response_header(&mut bytes, 200, &http::HeaderMap::new(), &metadata, None);
+        write_response_header(&mut bytes, 200, &http::HeaderMap::new(), &metadata);
         let text = std::str::from_utf8(&bytes).expect("response header is UTF-8 JSON");
         assert_eq!(
             text,
@@ -661,22 +440,16 @@ mod tests {
         );
     }
 
+    /// A slice too small for the header writes nothing past its end and still
+    /// counts every byte.
     #[test]
-    fn present_empty_validation_errors_serializes_as_an_empty_array() {
-        let mut bytes = Vec::new();
-        write_response_header(
-            &mut bytes,
-            422,
-            &http::HeaderMap::new(),
-            &ResponseMetadata::current(),
-            Some(&[]),
-        );
-
-        assert_eq!(
-            std::str::from_utf8(&bytes).unwrap(),
-            format!(
-                r#"{{"v":1,"status":422,"headers":{{}},"metadata":{{"version":"{VESPERA_VERSION}"}},"validation_errors":[]}}"#
-            )
-        );
+    fn slice_sink_counts_what_does_not_fit() {
+        let mut buf = [0u8; 4];
+        let mut sink = SliceSink::new(&mut buf);
+        sink.put(b"abc");
+        sink.put(b"de");
+        sink.put(b"f");
+        assert_eq!(sink.pos, 6);
+        assert_eq!(&buf[..3], b"abc");
     }
 }

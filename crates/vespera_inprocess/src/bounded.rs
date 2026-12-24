@@ -109,6 +109,22 @@ pub async fn collect_capped(mut body: Body, max: usize) -> Result<Bytes, (u16, S
     Ok(first.unwrap_or_else(|| Bytes::from(joined)))
 }
 
+/// A copy of `bytes`, or `None` without the memory for it: a copy as large as
+/// a client or a handler makes it has to end in an answer (`413` / `500`), not
+/// in the abort of the host process an infallible one ends in.  Copying nothing
+/// allocates nothing.
+pub fn try_copy(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).ok()?;
+    copy.extend_from_slice(bytes);
+    Some(copy)
+}
+
+/// Message of the `413` for a request there is no memory to copy.
+pub fn request_alloc_failed_msg(len: usize) -> String {
+    format!("request body of {len} bytes could not be allocated")
+}
+
 /// Message of the `500` produced when a buffered response's buffer could
 /// not be allocated.
 pub fn response_alloc_failed_msg(len: usize) -> String {
@@ -216,29 +232,16 @@ impl Deadline {
     }
 }
 
-/// Append `data` to the buffered response `out`, enforcing the body cap
-/// (`max == 0` → unlimited) and growing the buffer **fallibly**.
-///
-/// `body_len` is the running body byte count (header bytes excluded).  On
-/// failure the ready-to-return `500` wire response is in `Err`.
-pub fn append_capped(
-    out: &mut Vec<u8>,
-    data: &[u8],
-    body_len: &mut usize,
-    max: usize,
-) -> Result<(), Vec<u8>> {
-    let next = body_len.saturating_add(data.len());
-    if max != 0 && next > max {
-        return Err(response_too_large_wire(max));
-    }
-    // `data` is a real, already-allocated frame, so this cannot fail short of
-    // genuine memory exhaustion — kept fallible (one expression) so that case
-    // degrades to a 500 instead of aborting the host.
-    out.try_reserve(data.len())
-        .map_err(|_| response_alloc_failed_wire(out.len().saturating_add(data.len())))?;
-    out.extend_from_slice(data);
-    *body_len = next;
-    Ok(())
+/// Whether `body_len` body bytes already produced plus a `frame_len` frame
+/// pass the [`crate::max_buffered_response_bytes`] cap `max` (`0` = unlimited).
+pub const fn exceeds_cap(max: usize, body_len: usize, frame_len: usize) -> bool {
+    max != 0 && body_len.saturating_add(frame_len) > max
+}
+
+/// The length of a body that knows it.
+pub fn exact_len(body: &Body) -> Option<usize> {
+    let exact = body.size_hint().exact()?;
+    Some(usize::try_from(exact).unwrap_or(usize::MAX))
 }
 
 /// Outcome of [`prefetch_422_body`].
@@ -262,50 +265,56 @@ pub enum Prefetched422 {
 ///
 /// The common single-frame body (axum `Json` / `String`) is returned
 /// zero-copy; only a multi-frame small body is concatenated.
-pub async fn prefetch_422_body(mut body: Body) -> Prefetched422 {
-    let mut frames: VecDeque<Bytes> = VecDeque::new();
-    let mut first: Option<Bytes> = None;
-    let mut total = 0usize;
-    loop {
-        match body.frame().await {
-            Some(Ok(frame)) => {
-                let Ok(data) = frame.into_data() else {
-                    continue; // trailers: not carried by the wire format
-                };
-                if data.is_empty() {
-                    continue;
-                }
-                total = total.saturating_add(data.len());
-                if first.is_none() && frames.is_empty() {
-                    first = Some(data);
-                } else {
-                    if let Some(prev) = first.take() {
-                        frames.push_back(prev);
+#[expect(
+    clippy::manual_async_fn,
+    reason = "an async fn stores an argument used after an await twice (rust-lang/rust#62958)"
+)]
+pub fn prefetch_422_body(mut body: Body) -> impl Future<Output = Prefetched422> {
+    async move {
+        let mut frames: VecDeque<Bytes> = VecDeque::new();
+        let mut first: Option<Bytes> = None;
+        let mut total = 0usize;
+        loop {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    let Ok(data) = frame.into_data() else {
+                        continue; // trailers: not carried by the wire format
+                    };
+                    if data.is_empty() {
+                        continue;
                     }
-                    frames.push_back(data);
-                }
-                if total > MAX_HOIST_BODY_BYTES {
-                    if let Some(only) = first.take() {
-                        frames.push_back(only);
+                    total = total.saturating_add(data.len());
+                    if first.is_none() && frames.is_empty() {
+                        first = Some(data);
+                    } else {
+                        if let Some(prev) = first.take() {
+                            frames.push_back(prev);
+                        }
+                        frames.push_back(data);
                     }
-                    return Prefetched422::Large(Body::new(PrefixedBody {
-                        prefix: frames,
-                        rest: body,
-                    }));
+                    if total > MAX_HOIST_BODY_BYTES {
+                        if let Some(only) = first.take() {
+                            frames.push_back(only);
+                        }
+                        return Prefetched422::Large(Body::new(PrefixedBody {
+                            prefix: frames,
+                            rest: body,
+                        }));
+                    }
                 }
+                Some(Err(_)) => return Prefetched422::Failed,
+                None => break,
             }
-            Some(Err(_)) => return Prefetched422::Failed,
-            None => break,
         }
+        if let Some(only) = first {
+            return Prefetched422::Small(only);
+        }
+        let mut joined = BytesMut::with_capacity(total);
+        for frame in frames {
+            joined.extend_from_slice(&frame);
+        }
+        Prefetched422::Small(joined.freeze())
     }
-    if let Some(only) = first {
-        return Prefetched422::Small(only);
-    }
-    let mut joined = BytesMut::with_capacity(total);
-    for frame in frames {
-        joined.extend_from_slice(&frame);
-    }
-    Prefetched422::Small(joined.freeze())
 }
 
 /// A [`Body`] that yields an already-read `prefix` before the unread
@@ -368,41 +377,6 @@ mod tests {
         let len = u32::from_be_bytes(wire[..4].try_into().unwrap()) as usize;
         let header: serde_json::Value = serde_json::from_slice(&wire[4..4 + len]).unwrap();
         header["status"].as_u64().unwrap()
-    }
-
-    #[rstest]
-    #[case::unlimited(0, &[b"abc".as_slice(), b"defg"], Ok(7))]
-    #[case::exactly_at_cap(7, &[b"abc".as_slice(), b"defg"], Ok(7))]
-    #[case::one_over_cap(6, &[b"abc".as_slice(), b"defg"], Err(500))]
-    fn append_capped_enforces_body_cap(
-        #[case] max: usize,
-        #[case] chunks: &[&[u8]],
-        #[case] expected: Result<usize, u64>,
-    ) {
-        let mut out = b"HDR".to_vec();
-        let mut body_len = 0;
-        let mut result = Ok(());
-        for chunk in chunks {
-            result = append_capped(&mut out, chunk, &mut body_len, max);
-            if result.is_err() {
-                break;
-            }
-        }
-        match (result, expected) {
-            (Ok(()), Ok(len)) => {
-                assert_eq!(body_len, len);
-                assert_eq!(out.len(), 3 + len, "header bytes are not counted");
-            }
-            (Err(wire), Err(status)) => {
-                assert_eq!(status_of(&wire), status);
-                let text = String::from_utf8_lossy(&wire);
-                assert!(
-                    text.contains("VESPERA_MAX_BUFFERED_RESPONSE_BYTES"),
-                    "{text}"
-                );
-            }
-            (got, want) => panic!("got {got:?}, want {want:?}"),
-        }
     }
 
     fn multi_frame_body(frames: Vec<Vec<u8>>) -> Body {

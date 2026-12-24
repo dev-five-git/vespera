@@ -26,7 +26,7 @@
 //!   going.  With the `tracing` feature these diagnostics (panic, overlap
 //!   skip, unschedulable job, an expression with no occurrence left) are
 //!   `tracing` events on target
-//!   `vespera::cron` (ERROR / WARN) instead of `eprintln!`.
+//!   `vespera::cron` (ERROR / WARN) instead of lines on stderr.
 //! - **Shutdown.** [`shutdown`] stops scheduling new runs for good;
 //!   [`shutdown_and_wait`] additionally waits (bounded) for in-flight runs.
 //!   [`Serve::serve_with_graceful_shutdown`](crate::Serve::serve_with_graceful_shutdown)
@@ -76,7 +76,7 @@ use self::timer::{Timer, Wake};
 
 /// Scheduler diagnostic: a `tracing` event at `$level` on target
 /// `vespera::cron` with the `tracing` feature, else a `vespera: `-prefixed
-/// `eprintln!` (the pre-feature behaviour). In unit-test builds every message
+/// line on stderr (the pre-feature behaviour). In unit-test builds every message
 /// also goes to `capture::record`, so the tests can assert what was reported.
 #[cfg(feature = "tracing")]
 macro_rules! cron_diag {
@@ -93,7 +93,7 @@ macro_rules! cron_diag {
         let message = ::std::format!($($arg)+);
         #[cfg(test)]
         crate::cron::capture::record(&message);
-        ::std::eprintln!("vespera: {message}");
+        crate::warn(&message);
     }};
 }
 
