@@ -20,7 +20,7 @@ const LINKED: &str = "rustc\n--extern\nother=libother.rlib\n--extern\naxum=libax
                       --extern\nvespera=libvespera.rlib";
 
 /// The documented `a::Item`, `Thing` of `src/odd/place.rs` (the module
-/// `team::thing`, by a `#[path]`) and `extra`.
+/// `team::thing`, by a `#[path]`) and `extra`, in a crate that calls itself `api`.
 fn documented(krate: &Crate, extra: Vec<StructMetadata>) -> Vec<StructMetadata> {
     for (file, text) in [
         ("src/none.rs", "pub use other::Item;\n"),
@@ -35,6 +35,9 @@ fn documented(krate: &Crate, extra: Vec<StructMetadata>) -> Vec<StructMetadata> 
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, text).unwrap();
     }
+    let root = krate.temp.path().join("src/lib.rs");
+    let modules = fs::read_to_string(&root).unwrap();
+    fs::write(root, format!("extern crate self as api;\n{modules}")).unwrap();
     let mut structs = vec![
         krate.schema(
             "src/a.rs",
@@ -153,6 +156,11 @@ fn parameters_of_such_a_type_are_unknown() {
 #[case::alias("type Item = crate::a::Item;", "Item", "Item")]
 #[case::another_modules_alias("use crate::team::Same as Item;", "Item", "Item")]
 #[case::path_module("use crate::team::thing::Thing;", "Thing", "Thing")]
+#[case::by_the_crates_own_name("", ":: api :: a :: Item", "Item")]
+#[case::imported_by_the_crates_own_name("use ::api::a::Item;", "Item", "Item")]
+#[case::renamed_from_the_crates_own_name("use ::api::a::Item as Own;", "Own", "Item")]
+#[case::a_module_of_the_crates_own_name("use ::api::a as m;", "m :: Item", "Item")]
+#[case::alias_by_the_crates_own_name("type Item = ::api::a::Item;", "Item", "Item")]
 #[case::nothing_tells("crate::imports!();", "Item", "Item")]
 fn the_documented_type_stays_documented(
     #[case] scope: &str,

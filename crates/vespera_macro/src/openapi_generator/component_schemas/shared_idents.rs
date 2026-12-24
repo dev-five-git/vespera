@@ -42,8 +42,8 @@ use crate::parser::schema::rewrite_attribute_types;
 use crate::parser::{ident_text, is_known_crate, is_known_type_name};
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::module_scope::{
-    Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, file_module, resolve_name,
-    segment_ident, type_alias,
+    Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, file_module, module_scope,
+    resolve_name, segment_ident, type_alias,
 };
 
 mod aliases;
@@ -100,9 +100,23 @@ enum Meaning {
 /// name the scope does not know has none.
 fn in_scope(segments: &[String], module: &[String]) -> Option<Vec<String>> {
     match resolve_name(segments, module) {
-        Resolved::Path(path) => Some(path),
+        Resolved::Path(mut path) => {
+            if path.len() > 1 && path[0].is_empty() && is_own_name(&path[1]) {
+                path.splice(..2, ["crate".to_owned()]);
+            }
+            Some(path)
+        }
         Resolved::Unknown => (segments.len() > 1).then(|| segments.to_vec()),
     }
+}
+
+/// Whether the crate calls itself `name` (`extern crate self as api;`): `::api::Page` is
+/// a type of its own then.
+fn is_own_name(name: &str) -> bool {
+    let root = ["crate".to_owned()];
+    let scope = module_scope(&root);
+    let imports = scope.as_ref().and_then(|scope| scope.imports.get(name));
+    imports.is_some_and(|imports| imports.iter().any(|path| *path == root))
 }
 
 /// The Rust ident a struct was declared with: its recorded one (a renamed
@@ -844,9 +858,17 @@ impl VisitMut for Qualify<'_> {
         // The generic arguments first: `Page<Item>` may name two shared idents.
         syn::visit_mut::visit_type_path_mut(self, node);
         let segments = &mut node.path.segments;
+        if node.path.leading_colon.is_some()
+            && let Some(first) = segments.first_mut()
+            && is_own_name(&ident_text(&first.ident))
+        {
+            first.ident = segment_ident("crate");
+            node.path.leading_colon = None;
+            self.changed = true;
+        }
         // Only a plain path whose last segment is a shared ident names a
         // declaration: `m::Page<T>`, never `<T as Trait>::Page`,
-        // `::krate::Page` or `Wrapper<T>::Page`.
+        // `::krate::Page` of another crate or `Wrapper<T>::Page`.
         let resolved = |segment: &syn::PathSegment| {
             let name = ident_text(&segment.ident);
             self.shared.names(&name) || self.around.contains(&name)

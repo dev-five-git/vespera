@@ -109,6 +109,32 @@ pub fn read<'a>(text: &'a str, visit: &mut dyn FnMut(Token<'a>)) -> Option<()> {
     Some(())
 }
 
+/// `text`, the tokens of an item or a type as they print, so that it parses again: the
+/// `$crate` a `macro_rules!` of the crate writes is one token to the compiler, and none
+/// a text can spell. It is `crate` there.
+pub fn without_dollar_crate(text: String) -> String {
+    if !text.contains("$crate") {
+        return text;
+    }
+    let mut plain = String::with_capacity(text.len());
+    let mut at = 0;
+    let _ = read(&text, &mut |token| {
+        if let Token::Ident {
+            name: word @ "crate",
+            ..
+        } = token
+        {
+            // The word is a part of `text`.
+            let start = word.as_ptr().addr() - text.as_ptr().addr();
+            if let Some(before) = text[at..start].strip_suffix('$') {
+                plain.push_str(before);
+                at = start;
+            }
+        }
+    });
+    plain + &text[at..]
+}
+
 /// Where the code of `text` starts: past a byte order mark and a shebang line
 /// (`#!` not followed by `[`, which opens an inner attribute). `None` for a
 /// shebang rustc decides by more than the next character (a comment follows),
@@ -274,6 +300,21 @@ mod tests {
             });
         })?;
         Some(out.join(" "))
+    }
+
+    /// The `$crate`s of a printed item are `crate`; one in a literal is its text.
+    #[rstest]
+    #[case::none("struct A { a : crate :: B }", "struct A { a : crate :: B }")]
+    #[case::paths(
+        "fn a (q : $crate :: Q < $crate::F >) -> $crate::J",
+        "fn a (q : crate :: Q < crate::F >) -> crate::J"
+    )]
+    #[case::literal(
+        "# [doc = \"a \\\" $crate\"] struct A ($crate :: B) ;",
+        "# [doc = \"a \\\" $crate\"] struct A (crate :: B) ;"
+    )]
+    fn dollar_crate_is_crate(#[case] printed: &str, #[case] expected: &str) {
+        assert_eq!(without_dollar_crate(printed.to_owned()), expected);
     }
 
     #[rstest]

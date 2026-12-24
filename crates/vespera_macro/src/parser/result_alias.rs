@@ -59,7 +59,7 @@ use crate::{
     collector::test_scope::attrs_test_only,
     file_utils::normalize_path_key,
     parser::{ident_is, ident_text},
-    schema_macro::file_cache,
+    schema_macro::{file_cache, module_scope::generated_name},
 };
 
 /// How many alias-of-alias levels are followed before giving up.
@@ -655,7 +655,8 @@ fn collect_aliases<'a>(
     }));
 }
 
-/// Whether `items` declare a non-test struct / enum / union `name`.
+/// Whether `items` declare a non-test struct / enum / union `name`, the DTO of
+/// a `schema_type!` item included.
 fn declares_nominal(items: &[syn::Item], name: &str) -> bool {
     if let Some(names) = item_index::names(items) {
         return names.nominal.contains(name);
@@ -664,6 +665,9 @@ fn declares_nominal(items: &[syn::Item], name: &str) -> bool {
         syn::Item::Struct(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
         syn::Item::Enum(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
         syn::Item::Union(item) => ident_is(&item.ident, name) && !attrs_test_only(&item.attrs),
+        syn::Item::Macro(written) => {
+            generated_name(item).is_some_and(|dto| dto == name) && !attrs_test_only(&written.attrs)
+        }
         _ => false,
     })
 }
