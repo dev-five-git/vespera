@@ -523,12 +523,11 @@ fn moved<const N: usize>(files: [(&str, &str); N]) -> Crate {
     let krate = krate();
     let source = krate.temp.path().join("src");
     fs::create_dir_all(source.join("odd/place")).unwrap();
-    let mut team = String::new();
-    for (name, text) in files {
+    let team = files.map(|(name, text)| {
         fs::write(source.join(format!("odd/place/{name}.rs")), text).unwrap();
-        team += &format!("#[path = \"odd/place/{name}.rs\"]\npub mod {name};\n");
-    }
-    fs::write(source.join("team.rs"), team).unwrap();
+        format!("#[path = \"odd/place/{name}.rs\"]\npub mod {name};\n")
+    });
+    fs::write(source.join("team.rs"), team.concat()).unwrap();
     bump_epoch();
     krate
 }

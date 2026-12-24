@@ -73,12 +73,10 @@ impl Handler {
         let position = (at.line, at.column);
         let scope = file.as_deref().and_then(FileScope::of);
         let scope = scope.as_ref();
-        let declared = scope.and_then(|scope| scope.fn_module(name, position));
+        let own = scope.and_then(|scope| scope.fn_module(name, position));
+        let declared = own.is_some();
         let test_only = scope.is_some_and(|scope| scope.fn_test_only(name, position));
-        let (declared, inline_module) = match declared {
-            Some(module) => (true, Some(module)),
-            None => (false, inline_module_of(file.as_deref(), name, at)),
-        };
+        let inline_module = own.or_else(|| inline_module_of(file.as_deref(), name, at));
         let unknown = scope.filter(|_| inline_module.is_none());
         let call = unknown.and_then(|scope| scope.call_module(position));
         let module = call
@@ -140,10 +138,9 @@ pub(super) fn keep_apart(handler: StoredRouteInfo) {
 /// the file of the macro that writes them is none of the `scanned` route files, and
 /// which because they stand in an inline module of one.
 pub fn warn_unplaced(routes: &[StoredRouteInfo], scanned: &[(PathBuf, u64)]) {
-    for warning in [unplaced(routes, scanned), in_a_module(scanned)] {
-        if let Some(warning) = warning {
-            eprintln!("{warning}");
-        }
+    let warnings = [unplaced(routes, scanned), in_a_module(scanned)];
+    for warning in warnings.into_iter().flatten() {
+        eprintln!("{warning}");
     }
 }
 
