@@ -22,11 +22,11 @@ use std::rc::Rc;
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
-use syn::visit::Visit;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
 use super::super::file_cache::{Tracked, TrackedMemo};
 use super::{Rule, Rules, meta_rules, parse_context};
+use crate::tree_walk::{Node, Reader, walk};
 
 mod captures;
 mod derived;
@@ -491,7 +491,7 @@ fn parsed(
 
 /// Whether `args` is, token for token, a closure of two parameters in which
 /// no identifier is a name garde binds (nor `Context`, see
-/// [`Captures::visit_path`]) and no macro could read one out of a literal:
+/// `captures::Captures`) and no macro could read one out of a literal:
 /// what [`signature`] answers from the field's type without parsing the rule
 /// (the parse of a closure's body is most of what the derive spends on a
 /// rule, and nearly every rule is such a closure). `false` sends the rule to
@@ -600,19 +600,20 @@ impl Quiet<'_> {
 /// can take it as written (`_` and `impl Trait` are a closure's alone).
 fn annotation(param: &syn::Pat) -> Option<TokenStream> {
     struct Inferred(bool);
-    impl Visit<'_> for Inferred {
-        fn visit_type_infer(&mut self, _: &syn::TypeInfer) {
-            self.0 = true;
-        }
-        fn visit_type_impl_trait(&mut self, _: &syn::TypeImplTrait) {
-            self.0 = true;
+    impl Reader<'_> for Inferred {
+        fn read(&mut self, node: Node<'_>) {
+            self.0 |= matches!(
+                node,
+                Node::Type(syn::Type::Infer(_) | syn::Type::ImplTrait(_))
+            );
+            walk(self, node);
         }
     }
     let syn::Pat::Type(typed) = param else {
         return None;
     };
     let mut inferred = Inferred(false);
-    inferred.visit_type(&typed.ty);
+    inferred.read(Node::Type(&typed.ty));
     (!inferred.0).then(|| typed.ty.to_token_stream())
 }
 

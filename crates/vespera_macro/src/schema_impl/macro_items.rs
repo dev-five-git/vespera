@@ -9,6 +9,8 @@
 
 use proc_macro2::{Ident, TokenStream, TokenTree};
 
+use crate::tree_walk::{Node, Reader, walk};
+
 /// Whether a macro (`mac`) may declare an item named `ident`: its tokens (at any
 /// group depth) contain a `struct` / `enum` / `type` / `union` keyword directly
 /// followed by `ident`, or it invokes one of the `generators` with `ident`.
@@ -29,21 +31,22 @@ pub(super) fn macro_counts(mac: &syn::Macro, ident: &str, generators: &[String])
 pub(super) fn generator_names(items: &[syn::Item]) -> Vec<String> {
     use crate::schema_macro::cfg_eval::compiled_out;
     struct Generators(Vec<String>);
-    impl<'ast> syn::visit::Visit<'ast> for Generators {
-        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-            if let Some(name) = &item.ident
+    impl Reader<'_> for Generators {
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Item(syn::Item::Macro(item)) = node
+                && let Some(name) = &item.ident
                 && item.mac.path.is_ident("macro_rules")
                 && produces_item(item.mac.tokens.clone())
                 && !compiled_out(&item.attrs)
             {
                 self.0.push(name.to_string());
             }
-            syn::visit::visit_item_macro(self, item);
+            walk(self, node);
         }
     }
     let mut found = Generators(Vec::new());
     for item in items {
-        syn::visit::Visit::visit_item(&mut found, item);
+        found.read(Node::Item(item));
     }
     found.0
 }

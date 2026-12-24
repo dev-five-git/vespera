@@ -6,11 +6,11 @@
 use std::collections::HashMap;
 
 use quote::ToTokens;
-use syn::visit_mut::VisitMut;
 
 use super::ident_name;
 use crate::parser::schema::substitute_type;
 use crate::schema_macro::cfg_eval::undecided_cfg;
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// How many aliases one after the other a name is followed through.
 pub const MAX_ALIAS_DEPTH: usize = 8;
@@ -167,12 +167,15 @@ pub fn type_arguments(arguments: &syn::PathArguments) -> Vec<syn::Type> {
 /// lifetime of its item is left alone there.
 struct Lifetimes<'a>(&'a syn::Generics);
 
-impl VisitMut for Lifetimes<'_> {
-    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
-        let mut taken = self.0.lifetimes().map(|taken| &taken.lifetime);
-        if taken.any(|taken| taken.ident == lifetime.ident) {
-            lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+impl Rewriter for Lifetimes<'_> {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        if let NodeMut::Lifetime(lifetime) = &mut node {
+            let mut taken = self.0.lifetimes().map(|taken| &taken.lifetime);
+            if taken.any(|taken| taken.ident == lifetime.ident) {
+                lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+            }
         }
+        walk_mut(self, node);
     }
 }
 
@@ -193,7 +196,7 @@ impl Alias {
         }
         let text = |ty: &syn::Type| {
             let mut ty = ty.clone();
-            Lifetimes(generics).visit_type_mut(&mut ty);
+            Lifetimes(generics).rewrite(NodeMut::Type(&mut ty));
             ty.to_token_stream().to_string()
         };
         let parameters = generics.type_params().map(|parameter| {

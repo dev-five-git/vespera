@@ -17,8 +17,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use syn::visit_mut::VisitMut as _;
-
 use super::homonyms::{Scope, Written, next_path};
 use super::{Qualify, in_scope, source_file};
 use crate::collector::{AliasNames, alias_names};
@@ -29,6 +27,7 @@ use crate::schema_macro::crate_layout::crate_layout;
 use crate::schema_macro::module_scope::{
     Alias, MAX_ALIAS_DEPTH, TypeAlias, alias, file_module, type_arguments,
 };
+use crate::tree_walk::{NodeMut, Rewriter as _};
 
 /// The aliases the texts of the document name.
 #[derive(Default)]
@@ -334,7 +333,9 @@ impl Qualify<'_> {
             depth: self.depth + 1,
             expansions: self.expansions - 1,
         };
-        let ty = alias.given(type_arguments(arguments), |ty| inner.visit_type_mut(ty))?;
+        let ty = alias.given(type_arguments(arguments), |ty| {
+            inner.rewrite(NodeMut::Type(ty))
+        })?;
         self.expansions = inner.expansions;
         (!inner.open && inner.unresolved.is_none()).then_some(ty)
     }

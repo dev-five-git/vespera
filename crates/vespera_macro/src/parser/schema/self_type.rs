@@ -11,10 +11,8 @@
 
 use std::borrow::Cow;
 
-use syn::visit::Visit;
-use syn::visit_mut::VisitMut;
-
 use super::type_schema::{attribute_types, rewrite_attribute_types};
+use crate::tree_walk::{Node, NodeMut, Reader, Rewriter, walk, walk_mut};
 
 /// `item` with every `Self` path in its field types and in the types its
 /// attributes name (`value_type`, serde `into` / `from` / `try_from`, on the
@@ -72,7 +70,7 @@ pub(super) fn enum_with_self_named(item: &syn::ItemEnum) -> Cow<'_, syn::ItemEnu
 fn self_namer(own: &syn::PathSegment) -> impl Fn(&syn::Type) -> syn::Type + '_ {
     move |ty| {
         let mut ty = ty.clone();
-        SelfNamer(own).visit_type_mut(&mut ty);
+        SelfNamer(own).rewrite(NodeMut::Type(&mut ty));
         ty
     }
 }
@@ -88,7 +86,7 @@ fn own_path(ident: &syn::Ident, generics: &syn::Generics) -> syn::PathSegment {
 /// `Box<Self>`: every position is visited).
 fn type_names_self(ty: &syn::Type) -> bool {
     let mut finder = SelfFinder(false);
-    finder.visit_type(ty);
+    finder.read(Node::Type(ty));
     finder.0
 }
 
@@ -129,10 +127,10 @@ fn may_spell_self(tokens: &proc_macro2::TokenStream) -> bool {
 /// Records whether any visited type path is a `Self` path.
 struct SelfFinder(bool);
 
-impl Visit<'_> for SelfFinder {
-    fn visit_type_path(&mut self, ty: &syn::TypePath) {
-        self.0 |= is_self_path(ty);
-        syn::visit::visit_type_path(self, ty);
+impl Reader<'_> for SelfFinder {
+    fn read(&mut self, node: Node<'_>) {
+        self.0 |= matches!(node, Node::Type(syn::Type::Path(ty)) if is_self_path(ty));
+        walk(self, node);
     }
 }
 
@@ -150,14 +148,15 @@ fn is_self_path(ty: &syn::TypePath) -> bool {
 /// Replaces the first segment of every `Self` path with the item's own path.
 struct SelfNamer<'a>(&'a syn::PathSegment);
 
-impl VisitMut for SelfNamer<'_> {
-    fn visit_type_path_mut(&mut self, ty: &mut syn::TypePath) {
-        if is_self_path(ty)
+impl Rewriter for SelfNamer<'_> {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        if let NodeMut::Type(syn::Type::Path(ty)) = &mut node
+            && is_self_path(ty)
             && let Some(first) = ty.path.segments.first_mut()
         {
             *first = self.0.clone();
         }
-        syn::visit_mut::visit_type_path_mut(self, ty);
+        walk_mut(self, node);
     }
 }
 

@@ -36,6 +36,8 @@ vespera_macro/
 │   ├── schema_macro/             # schema!/schema_type! macros, SeaORM, file_cache
 │   ├── security.rs + security/   # Route security requirements vs declared schemes / OAuth2 scopes
 │   ├── source_tokens.rs          # Source text read as tokens in one pass, without a parse
+│   ├── tree_walk.rs              # The ONE `syn` walk: `Reader` / `Rewriter` behind a `dyn` (never `impl Visit` elsewhere)
+│   ├── trust.rs                  # When file metadata may stand in for content; the hash of everything persisted
 │   └── vespera_impl.rs + vespera_impl/ # vespera!/export_app! orchestration
 └── tests/                        # trybuild UI diagnostics (tests/ui/*.rs + .stderr)
 ```

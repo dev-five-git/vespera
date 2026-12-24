@@ -5,7 +5,9 @@
 //! Only these two are peeled. `Box` / `Arc` / `Rc` are real wrappers that
 //! the callers classify on their own terms.
 
-use syn::{ReturnType, Type, visit_mut::VisitMut};
+use syn::{ReturnType, Type};
+
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// `ty` with every [`Type::Group`] / [`Type::Paren`] wrapper removed.
 pub fn strip_type_groups(mut ty: &Type) -> &Type {
@@ -33,21 +35,23 @@ pub(super) fn strip_expr_groups(mut expr: &syn::Expr) -> &syn::Expr {
 /// parser classifies by, whatever macro_rules fragment or parentheses wrote it.
 struct Ungroup;
 
-impl VisitMut for Ungroup {
-    fn visit_type_mut(&mut self, ty: &mut Type) {
-        while let Type::Group(syn::TypeGroup { elem, .. })
-        | Type::Paren(syn::TypeParen { elem, .. }) = ty
-        {
-            *ty = elem.as_ref().clone();
+impl Rewriter for Ungroup {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        if let NodeMut::Type(ty) = &mut node {
+            while let Type::Group(syn::TypeGroup { elem, .. })
+            | Type::Paren(syn::TypeParen { elem, .. }) = &**ty
+            {
+                **ty = elem.as_ref().clone();
+            }
         }
-        syn::visit_mut::visit_type_mut(self, ty);
+        walk_mut(self, node);
     }
 }
 
 /// The return type with [`Ungroup`] applied (a copy; the input is untouched).
 pub(super) fn ungroup_return(return_type: &ReturnType) -> ReturnType {
     let mut out = return_type.clone();
-    Ungroup.visit_return_type_mut(&mut out);
+    Ungroup.rewrite(NodeMut::ReturnType(&mut out));
     out
 }
 

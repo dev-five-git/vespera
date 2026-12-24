@@ -7,6 +7,7 @@ use proc_macro2::{TokenStream, TokenTree};
 use syn::{Type, ext::IdentExt};
 
 use super::super::super::generics::substitute_checked;
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// Parse a known schema's definition (a struct or an enum) into a `syn::Item`.
 ///
@@ -196,37 +197,45 @@ struct ConstArgs<'a> {
     consts: &'a [(String, syn::Expr)],
 }
 
-impl syn::visit_mut::VisitMut for ConstArgs<'_> {
-    fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
-        if let syn::Expr::Path(path) = expr
-            && path.qself.is_none()
-            && let Some((_, value)) = self.consts.iter().find(|(name, _)| {
-                path.path
-                    .get_ident()
-                    .is_some_and(|ident| ident.unraw() == name.as_str())
-            })
-        {
-            *expr = value.clone();
-        } else {
-            syn::visit_mut::visit_expr_mut(self, expr);
-        }
+impl ConstArgs<'_> {
+    /// The expression given to the const parameter that `path` alone names.
+    fn given(&self, path: &syn::Path) -> Option<syn::Expr> {
+        let ident = path.get_ident()?.unraw();
+        let given = self.consts.iter().find(|(name, _)| ident == name.as_str());
+        given.map(|(_, value)| value.clone())
     }
+}
 
-    /// A const parameter written as a generic argument (`Buf<T, N>`, parsed as
-    /// a type) becomes the const argument it stands for.
-    fn visit_generic_argument_mut(&mut self, arg: &mut syn::GenericArgument) {
-        if let syn::GenericArgument::Type(syn::Type::Path(syn::TypePath {
-            qself: None, path, ..
-        })) = arg
-            && let Some((_, value)) = self.consts.iter().find(|(name, _)| {
-                path.get_ident()
-                    .is_some_and(|ident| ident.unraw() == name.as_str())
-            })
-        {
-            *arg = syn::GenericArgument::Const(value.clone());
-        } else {
-            syn::visit_mut::visit_generic_argument_mut(self, arg);
+impl Rewriter for ConstArgs<'_> {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        match &mut node {
+            NodeMut::Expr(expr) => {
+                if let syn::Expr::Path(syn::ExprPath {
+                    qself: None, path, ..
+                }) = &**expr
+                    && let Some(value) = self.given(path)
+                {
+                    **expr = value;
+                    return;
+                }
+            }
+            // A const parameter written as a generic argument (`Buf<T, N>`, parsed as
+            // a type) becomes the const argument it stands for.
+            NodeMut::GenericArgument(arg) => {
+                if let syn::GenericArgument::Type(syn::Type::Path(syn::TypePath {
+                    qself: None,
+                    path,
+                    ..
+                })) = &**arg
+                    && let Some(value) = self.given(path)
+                {
+                    **arg = syn::GenericArgument::Const(value);
+                    return;
+                }
+            }
+            _ => {}
         }
+        walk_mut(self, node);
     }
 }
 
@@ -340,7 +349,7 @@ impl SchemaDef {
 /// expressions (see [`SchemaDef::substitute_consts`]).
 pub(in crate::parser) fn substitute_const_type(ty: &Type, consts: &[(String, syn::Expr)]) -> Type {
     let mut ty = ty.clone();
-    syn::visit_mut::VisitMut::visit_type_mut(&mut ConstArgs { consts }, &mut ty);
+    ConstArgs { consts }.rewrite(NodeMut::Type(&mut ty));
     ty
 }
 

@@ -5,6 +5,7 @@ use syn::{ext::IdentExt as _, spanned::Spanned as _};
 
 use super::*;
 use crate::collector::test_scope::GatedItems;
+use crate::tree_walk::{Node, Reader, walk};
 
 /// A token of a `macro_rules!` tells nothing of where the macro is called; the
 /// arguments of a call and whatever else stands in the file do.
@@ -166,13 +167,16 @@ struct Spots {
     depth: usize,
 }
 
-impl<'ast> syn::visit::Visit<'ast> for Spots {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
+impl Reader<'_> for Spots {
+    fn read(&mut self, node: Node<'_>) {
+        let Node::Item(item) = node else {
+            return walk(self, node);
+        };
         let start = |span: proc_macro2::Span| (span.start().line, span.start().column);
         match item {
             syn::Item::Mod(module) if self.depth == 0 => {
                 self.chain.push(module.ident.unraw().to_string());
-                syn::visit::visit_item(self, item);
+                walk(self, node);
                 self.chain.pop();
                 return;
             }
@@ -204,7 +208,7 @@ impl<'ast> syn::visit::Visit<'ast> for Spots {
             _ => {}
         }
         self.depth += 1;
-        syn::visit::visit_item(self, item);
+        walk(self, node);
         self.depth -= 1;
     }
 }
@@ -253,7 +257,7 @@ pub(in crate::collector::item_scan) fn assert_placed_like_the_parse(source: &str
     let places = places(source);
     let gated = GatedItems::of(&ast);
     let mut spots = Spots::default();
-    syn::visit::Visit::visit_file(&mut spots, &ast);
+    spots.read(Node::File(&ast));
     assert_eq!(functions(&places), spots.functions, "{source}");
     for (name, position, exact) in &spots.types {
         let by_line = chain_of_line(&ast.items, position.0);

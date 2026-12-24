@@ -7,11 +7,11 @@ use std::rc::Rc;
 
 use proc_macro2::LineColumn;
 use syn::Type;
-use syn::visit::Visit;
 
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 use crate::schema_macro::is_crate_local_root;
 use crate::schema_macro::module_scope::Alias;
+use crate::tree_walk::{Node, Reader, walk};
 use use_tree::{crate_rooted, derives_schema, flatten_use_tree};
 
 /// The derived item the call-site file is read for: its name and, when the
@@ -380,8 +380,29 @@ impl UseCollector {
     }
 }
 
-impl<'ast> Visit<'ast> for UseCollector {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
+impl Reader<'_> for UseCollector {
+    fn read(&mut self, node: Node<'_>) {
+        match node {
+            Node::Item(item) => self.item(item),
+            // The items of a block (a fn body, a `const` initializer, a nested `{ .. }`)
+            // belong to that block alone, as rustc scopes them: they go under a `{block N}`
+            // marker segment, so the module-level views do not see them (R103-SCOPE-1).
+            // A derive in the block still sees them, with its module's bindings (see
+            // [`chain`]).
+            Node::Block(_) => {
+                self.blocks += 1;
+                let outer = self.scope.len();
+                self.scope.push(format!("{{block {}}}", self.blocks));
+                walk(self, node);
+                self.scope.truncate(outer);
+            }
+            _ => walk(self, node),
+        }
+    }
+}
+
+impl UseCollector {
+    fn item(&mut self, item: &syn::Item) {
         let (declared, attrs) = match item {
             syn::Item::Struct(item) => (Some(&item.ident), item.attrs.as_slice()),
             syn::Item::Enum(item) => (Some(&item.ident), item.attrs.as_slice()),
@@ -412,24 +433,19 @@ impl<'ast> Visit<'ast> for UseCollector {
                 self.inline_modules.push(self.scope.clone());
             }
         }
-        syn::visit::visit_item(self, item);
+        match item {
+            syn::Item::Use(item) => self.item_use(item),
+            syn::Item::ExternCrate(item) => {
+                if let Some((_, alias)) = &item.rename {
+                    self.rename_crate(&item.ident.to_string(), &alias.to_string());
+                }
+            }
+            _ => walk(self, Node::Item(item)),
+        }
         self.scope.truncate(outer);
     }
 
-    /// The items of a block (a fn body, a `const` initializer, a nested `{ .. }`)
-    /// belong to that block alone, as rustc scopes them: they go under a `{block N}`
-    /// marker segment, so the module-level views do not see them (R103-SCOPE-1).
-    /// A derive in the block still sees them, with its module's bindings (see
-    /// [`chain`]).
-    fn visit_block(&mut self, block: &'ast syn::Block) {
-        self.blocks += 1;
-        let outer = self.scope.len();
-        self.scope.push(format!("{{block {}}}", self.blocks));
-        syn::visit::visit_block(self, block);
-        self.scope.truncate(outer);
-    }
-
-    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+    fn item_use(&mut self, item: &syn::ItemUse) {
         // A statically false `#[cfg]` leaves the `use` out; an undecided one gates its names.
         if compiled_out(&item.attrs) {
             return;
@@ -442,14 +458,6 @@ impl<'ast> Visit<'ast> for UseCollector {
         }
     }
 
-    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
-        if let Some((_, alias)) = &item.rename {
-            self.rename_crate(&item.ident.to_string(), &alias.to_string());
-        }
-    }
-}
-
-impl UseCollector {
     /// Records the name a `use` under an undecided `#[cfg]` binds (see [`GatedName`]).
     fn gate_use(&mut self, path: &[String], binding: &Binding) {
         let external = !crate_rooted(path)

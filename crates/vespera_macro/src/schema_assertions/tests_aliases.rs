@@ -77,15 +77,18 @@ fn leaves_at(
 /// The struct `S` of `text`, wherever it is declared in it.
 fn derive_in(text: &str) -> syn::DeriveInput {
     struct Finder(Option<syn::DeriveInput>);
-    impl<'ast> Visit<'ast> for Finder {
-        fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-            if item.ident == "S" {
+    impl Reader<'_> for Finder {
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Item(syn::Item::Struct(item)) = node
+                && item.ident == "S"
+            {
                 self.0 = Some(syn::parse_quote!(#item));
             }
+            walk(self, node);
         }
     }
     let mut finder = Finder(None);
-    finder.visit_file(&syn::parse_file(text).unwrap());
+    finder.read(Node::File(&syn::parse_file(text).unwrap()));
     finder.0.unwrap()
 }
 

@@ -34,8 +34,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use syn::visit_mut::VisitMut;
-
 use super::rust_scope;
 use crate::metadata::{CollectedMetadata, StructMetadata};
 use crate::parser::schema::rewrite_attribute_types;
@@ -45,6 +43,7 @@ use crate::schema_macro::module_scope::{
     Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, file_module, module_scope,
     resolve_name, segment_ident, type_alias,
 };
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 mod aliases;
 mod homonyms;
@@ -561,7 +560,7 @@ impl SharedIdents {
         }
         let mut qualified = sig.clone();
         let mut rewrite = Qualify::new(self, module, &sig.generics);
-        rewrite.visit_signature_mut(&mut qualified);
+        rewrite.rewrite(NodeMut::Signature(&mut qualified));
         Ok(rewrite.finish()?.then_some(qualified))
     }
 
@@ -576,7 +575,7 @@ impl SharedIdents {
             return Ok(None);
         };
         let mut rewrite = Qualify::new(self, module, &syn::Generics::default());
-        rewrite.visit_type_mut(&mut ty);
+        rewrite.rewrite(NodeMut::Type(&mut ty));
         Ok(rewrite
             .finish()?
             .then(|| quote::ToTokens::to_token_stream(&ty).to_string()))
@@ -617,7 +616,7 @@ impl SharedIdents {
         let mut rewrite = Qualify::new(self, &module, &generics);
         // Its own ident is the type itself, wherever it is declared.
         rewrite.own = Some(declared_ident(meta));
-        rewrite.visit_item_mut(&mut item);
+        rewrite.rewrite(NodeMut::Item(&mut item));
         let changed = rewrite.changed;
         let definition = changed.then(|| quote::ToTokens::to_token_stream(&item).to_string());
         (definition, rewrite.finish().err())
@@ -856,31 +855,40 @@ impl<'a> Qualify<'a> {
     }
 }
 
-impl VisitMut for Qualify<'_> {
-    /// The types the document reads off an attribute (`#[schema(value_type =
-    /// Page)]`, `#[serde(into = "Page")]`); any other text of one (`rename =
-    /// "Page"`) names no type.
-    fn visit_attribute_mut(&mut self, attribute: &mut syn::Attribute) {
-        let rewrite = std::cell::RefCell::new(self);
-        rewrite_attribute_types(std::slice::from_mut(attribute), &|ty| {
-            let mut ty = ty.clone();
-            rewrite.borrow_mut().visit_type_mut(&mut ty);
-            ty
-        });
-    }
-
-    /// The type in the place of an alias may be no path.
-    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
-        syn::visit_mut::visit_type_mut(self, ty);
-        if let Some(target) = self.target.take() {
-            *ty = target;
-            self.changed = true;
+impl Rewriter for Qualify<'_> {
+    fn rewrite(&mut self, node: NodeMut<'_>) {
+        match node {
+            // The types the document reads off an attribute (`#[schema(value_type =
+            // Page)]`, `#[serde(into = "Page")]`); any other text of one (`rename =
+            // "Page"`) names no type.
+            NodeMut::Attribute(attribute) => {
+                let rewrite = std::cell::RefCell::new(self);
+                rewrite_attribute_types(std::slice::from_mut(attribute), &|ty| {
+                    let mut ty = ty.clone();
+                    rewrite.borrow_mut().rewrite(NodeMut::Type(&mut ty));
+                    ty
+                });
+            }
+            NodeMut::Type(ty) => {
+                // The generic arguments first: `Page<Item>` may name two shared idents.
+                walk_mut(self, NodeMut::Type(ty));
+                if let syn::Type::Path(path) = ty {
+                    self.type_path(path);
+                }
+                // The type in the place of an alias may be no path.
+                if let Some(target) = self.target.take() {
+                    *ty = target;
+                    self.changed = true;
+                }
+            }
+            node => walk_mut(self, node),
         }
     }
+}
 
-    fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
-        // The generic arguments first: `Page<Item>` may name two shared idents.
-        syn::visit_mut::visit_type_path_mut(self, node);
+impl Qualify<'_> {
+    /// Rewrites the path `node` itself; the types in its arguments are done.
+    fn type_path(&mut self, node: &mut syn::TypePath) {
         let segments = &mut node.path.segments;
         if node.path.leading_colon.is_some()
             && let Some(first) = segments.first_mut()

@@ -50,7 +50,6 @@ use std::collections::HashSet;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::spanned::Spanned;
-use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
 
 use crate::parser::is_known_type_name;
@@ -61,6 +60,7 @@ use crate::parser::schema::{
 use crate::schema_impl::checked::{Checked, SerdeKeys, documented_type};
 use crate::schema_macro::module_scope::{MAX_ALIAS_DEPTH, MAX_ALIAS_EXPANSIONS, type_arguments};
 use crate::schema_macro::{is_crate_local_root, is_extern_crate};
+use crate::tree_walk::{Node, Reader, walk};
 
 mod map_leaf;
 #[cfg(test)]
@@ -633,26 +633,27 @@ fn type_contains_generic(ty: &Type, generic_idents: &HashSet<String>) -> bool {
         names: &'a HashSet<String>,
         found: bool,
     }
-    impl<'ast> Visit<'ast> for Mentions<'_> {
-        // Only the LEADING segment of a path can name a generic parameter
-        // (`T`, `T::Assoc`, `Self::X`): a later segment is a module or item
-        // (`models::User` is not the generic `User` of `struct Page<User>`).
-        fn visit_path(&mut self, path: &'ast syn::Path) {
-            if let Some(first) = path.segments.first() {
+    impl Reader<'_> for Mentions<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            // Only the LEADING segment of a path can name a generic parameter
+            // (`T`, `T::Assoc`, `Self::X`): a later segment is a module or item
+            // (`models::User` is not the generic `User` of `struct Page<User>`).
+            if let Node::Path(path) = node
+                && let Some(first) = path.segments.first()
+            {
                 let name = first.ident.to_string();
                 self.found |= name == "Self" || self.names.contains(&name);
+            } else if let Node::Lifetime(lifetime) = node {
+                self.found |= self.names.contains(&format!("'{}", lifetime.ident));
             }
-            syn::visit::visit_path(self, path);
-        }
-        fn visit_lifetime(&mut self, lifetime: &'ast syn::Lifetime) {
-            self.found |= self.names.contains(&format!("'{}", lifetime.ident));
+            walk(self, node);
         }
     }
     let mut mentions = Mentions {
         names: generic_idents,
         found: false,
     };
-    mentions.visit_type(ty);
+    mentions.read(Node::Type(ty));
     mentions.found
 }
 

@@ -10,6 +10,7 @@ use quote::ToTokens;
 
 use super::type_utils::resolve_type_with_params;
 use crate::parser::schema::{parameter_bounds, substitute_checked};
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// One type parameter's value.
 enum Arg {
@@ -244,23 +245,24 @@ pub fn name_self_in_types(item: &mut syn::ItemStruct) {
     let named: syn::PathSegment = syn::parse_quote!(#ident #ty_generics);
     let mut visitor = SelfType(named);
     for field in &mut item.fields {
-        syn::visit_mut::VisitMut::visit_type_mut(&mut visitor, &mut field.ty);
+        visitor.rewrite(NodeMut::Type(&mut field.ty));
     }
 }
 
 /// The [`name_self_in_types`] walker: the first segment of a `Self` path.
 struct SelfType(syn::PathSegment);
 
-impl syn::visit_mut::VisitMut for SelfType {
-    fn visit_type_path_mut(&mut self, ty: &mut syn::TypePath) {
-        if ty.qself.is_none()
+impl Rewriter for SelfType {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        if let NodeMut::Type(syn::Type::Path(ty)) = &mut node
+            && ty.qself.is_none()
             && ty.path.leading_colon.is_none()
             && let Some(first) = ty.path.segments.first_mut()
             && first.ident == "Self"
         {
             *first = self.0.clone();
         }
-        syn::visit_mut::visit_type_path_mut(self, ty);
+        walk_mut(self, node);
     }
 }
 

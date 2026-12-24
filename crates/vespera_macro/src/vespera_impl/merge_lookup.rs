@@ -48,6 +48,7 @@ use crate::{
     openapi_generator::path_shape,
     parser::openapi_path_template,
     schema_macro::cfg_eval::{compiled_out, undecided_cfg},
+    tree_walk::{Node, Reader, walk},
 };
 
 /// Top-level key of an exported spec that lists its catch-all paths, as
@@ -238,21 +239,19 @@ fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
         enclosing_gated: bool,
     }
     impl Uses<'_> {
-        /// Visits the subtree of an item carrying `attrs`: a statically false
+        /// Goes on below `node`, an item carrying `attrs`: a statically false
         /// gate on it compiles the whole subtree out, an undecided one marks
         /// every `use` below as gated.
-        fn enclosed(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+        fn enclosed(&mut self, attrs: &[syn::Attribute], node: Node<'_>) {
             if compiled_out(attrs) {
                 return;
             }
             let outer = self.enclosing_gated;
             self.enclosing_gated |= undecided_cfg(attrs);
-            visit(self);
+            walk(self, node);
             self.enclosing_gated = outer;
         }
-    }
-    impl<'ast> syn::visit::Visit<'ast> for Uses<'_> {
-        fn visit_item_use(&mut self, item_use: &'ast syn::ItemUse) {
+        fn item_use(&mut self, item_use: &syn::ItemUse) {
             // A `use` a statically false gate compiles out binds nothing.
             if compiled_out(&item_use.attrs) {
                 return;
@@ -263,29 +262,23 @@ fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
             self.out
                 .extend(bindings.into_iter().map(|(name, path)| (name, path, gated)));
         }
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            self.enclosed(&item.attrs, |this| {
-                syn::visit::visit_item_mod(this, item);
-            });
-        }
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            self.enclosed(&item.attrs, |this| syn::visit::visit_item_fn(this, item));
-        }
-        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-            self.enclosed(&item.attrs, |this| syn::visit::visit_item_impl(this, item));
-        }
-        fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-            self.enclosed(&item.attrs, |this| syn::visit::visit_item_trait(this, item));
-        }
-        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-            self.enclosed(&item.attrs, |this| {
-                syn::visit::visit_impl_item_fn(this, item);
-            });
-        }
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            self.enclosed(&item.attrs, |this| {
-                syn::visit::visit_trait_item_fn(this, item);
-            });
+    }
+    impl Reader<'_> for Uses<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            match node {
+                Node::Item(syn::Item::Use(item)) => self.item_use(item),
+                Node::Item(
+                    syn::Item::Mod(syn::ItemMod { attrs, .. })
+                    | syn::Item::Fn(syn::ItemFn { attrs, .. })
+                    | syn::Item::Impl(syn::ItemImpl { attrs, .. })
+                    | syn::Item::Trait(syn::ItemTrait { attrs, .. }),
+                )
+                | Node::ImplItem(syn::ImplItem::Fn(syn::ImplItemFn { attrs, .. }))
+                | Node::TraitItem(syn::TraitItem::Fn(syn::TraitItemFn { attrs, .. })) => {
+                    self.enclosed(attrs, node);
+                }
+                _ => walk(self, node),
+            }
         }
     }
     let mut bindings = Vec::new();
@@ -294,13 +287,11 @@ fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
     };
     // Every `use` of the file, including one in a function body (the
     // `vespera!` call often sits in `fn create_app()`) or an inline module.
-    syn::visit::visit_file(
-        &mut Uses {
-            out: &mut bindings,
-            enclosing_gated: false,
-        },
-        &ast,
-    );
+    let mut uses = Uses {
+        out: &mut bindings,
+        enclosing_gated: false,
+    };
+    uses.read(Node::File(&ast));
     bindings
 }
 

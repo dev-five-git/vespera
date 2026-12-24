@@ -6,10 +6,10 @@ use std::borrow::Cow;
 
 use quote::ToTokens;
 use syn::Type;
-use syn::visit_mut::{self, VisitMut};
 
 use super::{is_std_item_path, resolve_root};
 use crate::parser::schema::rewrite_attribute_types;
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// Replaces the aliased root of every type path, and every bare name of `targets` (a single
 /// segment) by its full path, keeping its generic arguments. The caller leaves out the names
@@ -37,7 +37,7 @@ impl PathRewriter<'_> {
                 return text;
             }
         }
-        self.visit_derive_input_mut(input);
+        self.rewrite(NodeMut::DeriveInput(input));
         input.to_token_stream().to_string()
     }
 
@@ -60,45 +60,47 @@ impl PathRewriter<'_> {
     }
 }
 
-impl VisitMut for PathRewriter<'_> {
-    fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
-        if let Some(resolved) = resolve_root(&type_path.path, self.aliases) {
-            // `<T as sj::Tr>::X`: `position` counts the trait path's segments, so
-            // a root that grew into more segments moves it along (never shrinks:
-            // a target has at least one segment).
-            let grown = resolved.segments.len() - type_path.path.segments.len();
-            if let Some(qself) = type_path.qself.as_mut() {
-                qself.position += grown;
+impl Rewriter for PathRewriter<'_> {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        match &mut node {
+            NodeMut::Type(Type::Path(type_path)) => {
+                if let Some(resolved) = resolve_root(&type_path.path, self.aliases) {
+                    // `<T as sj::Tr>::X`: `position` counts the trait path's segments, so
+                    // a root that grew into more segments moves it along (never shrinks:
+                    // a target has at least one segment).
+                    let grown = resolved.segments.len() - type_path.path.segments.len();
+                    if let Some(qself) = type_path.qself.as_mut() {
+                        qself.position += grown;
+                    }
+                    type_path.path = resolved;
+                } else if let Some(target) = self.bare_target(type_path) {
+                    type_path.path = target;
+                }
             }
-            type_path.path = resolved;
-        } else if let Some(target) = self.bare_target(type_path) {
-            type_path.path = target;
+            // A trait bound's path (`T: sj::Trait`, `dyn sj::Trait`, `impl sj::Trait`)
+            // is not a `TypePath`, so it is resolved here; its generic arguments stand
+            // below it, and each type there is rewritten once.
+            NodeMut::TraitBound(bound) => {
+                if let Some(resolved) = resolve_root(&bound.path, self.aliases) {
+                    bound.path = resolved;
+                }
+            }
+            // The types a `#[schema(..)]` / `#[serde(..)]` list carries
+            // (`value_type = sj::Value`, `into = "sj::Dto"`) are stored as tokens the
+            // `vespera!` expansion re-parses, so they are rewritten like the type tree.
+            NodeMut::Attribute(attr) => {
+                let rewriter = *self;
+                rewrite_attribute_types(std::slice::from_mut(attr), &|ty: &Type| {
+                    let mut ty = ty.clone();
+                    let mut rewriter = rewriter;
+                    rewriter.rewrite(NodeMut::Type(&mut ty));
+                    ty
+                });
+                return;
+            }
+            _ => {}
         }
-        visit_mut::visit_type_path_mut(self, type_path);
-    }
-
-    /// A trait bound's path (`T: sj::Trait`, `dyn sj::Trait`, `impl sj::Trait`)
-    /// is not a `TypePath`, so it is resolved here; its generic arguments are
-    /// visited by the default walk, and each type there goes through
-    /// `visit_type_path_mut` once.
-    fn visit_trait_bound_mut(&mut self, bound: &mut syn::TraitBound) {
-        if let Some(resolved) = resolve_root(&bound.path, self.aliases) {
-            bound.path = resolved;
-        }
-        visit_mut::visit_trait_bound_mut(self, bound);
-    }
-
-    /// The types a `#[schema(..)]` / `#[serde(..)]` list carries
-    /// (`value_type = sj::Value`, `into = "sj::Dto"`) are stored as tokens the
-    /// `vespera!` expansion re-parses, so they are rewritten like the type tree.
-    fn visit_attribute_mut(&mut self, attr: &mut syn::Attribute) {
-        let rewriter = *self;
-        rewrite_attribute_types(std::slice::from_mut(attr), &|ty: &Type| {
-            let mut ty = ty.clone();
-            let mut rewriter = rewriter;
-            rewriter.visit_type_mut(&mut ty);
-            ty
-        });
+        walk_mut(self, node);
     }
 }
 
@@ -133,7 +135,7 @@ pub(in crate::schema_assertions) fn named_by_the_file<'t>(
         aliases: std_items,
         targets,
     }
-    .visit_type_mut(&mut named);
+    .rewrite(NodeMut::Type(&mut named));
     Cow::Owned(named)
 }
 
@@ -259,7 +261,7 @@ mod tests {
         let text = none.text(&mut written.clone());
         let mut walked = written.clone();
         let mut walk = none;
-        walk.visit_derive_input_mut(&mut walked);
+        walk.rewrite(NodeMut::DeriveInput(&mut walked));
         assert_eq!(text, walked.to_token_stream().to_string());
         assert_ne!(text, written.to_token_stream().to_string());
     }

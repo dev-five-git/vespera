@@ -72,6 +72,7 @@ mod schema_impl;
 mod schema_macro;
 mod security;
 mod source_tokens;
+mod tree_walk;
 mod trust;
 mod vespera_impl;
 

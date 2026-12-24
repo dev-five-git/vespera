@@ -2,7 +2,6 @@
 //! (the lookup rules are in the parent module's docs).
 
 use proc_macro2::Span;
-use syn::visit_mut::VisitMut;
 
 use super::imports::local_glob_supplies_result;
 use super::inline_modules::module_items;
@@ -18,6 +17,7 @@ use crate::{
     },
     parser::{ident_is, ident_text},
     schema_macro::type_utils::last_path_segment,
+    tree_walk::{NodeMut, Rewriter, walk_mut},
 };
 
 /// The prefix of the placeholder idents an alias body's parameters stand for
@@ -275,14 +275,14 @@ fn rename_idents(ty: &mut Type, from: &[syn::Ident], to: &[syn::Ident]) {
         from: &'a [syn::Ident],
         to: &'a [syn::Ident],
     }
-    impl VisitMut for Rename<'_> {
-        fn visit_type_path_mut(&mut self, type_path: &mut syn::TypePath) {
-            let path = &mut type_path.path;
-            if !self.from.is_empty()
+    impl Rewriter for Rename<'_> {
+        fn rewrite(&mut self, mut node: NodeMut<'_>) {
+            if let NodeMut::Type(Type::Path(type_path)) = &mut node
+                && !self.from.is_empty()
                 && type_path.qself.is_none()
-                && path.leading_colon.is_none()
-                && path.segments.len() == 1
-                && let Some(segment) = path.segments.first_mut()
+                && type_path.path.leading_colon.is_none()
+                && type_path.path.segments.len() == 1
+                && let Some(segment) = type_path.path.segments.first_mut()
                 && segment.arguments.is_empty()
                 && let Some(index) = {
                     let name = ident_text(&segment.ident);
@@ -291,10 +291,10 @@ fn rename_idents(ty: &mut Type, from: &[syn::Ident], to: &[syn::Ident]) {
             {
                 segment.ident = self.to[index].clone();
             }
-            syn::visit_mut::visit_type_path_mut(self, type_path);
+            walk_mut(self, node);
         }
     }
-    Rename { from, to }.visit_type_mut(ty);
+    Rename { from, to }.rewrite(NodeMut::Type(ty));
 }
 
 /// Expands `ty`, written in `scope` (`None`: no file known): through the

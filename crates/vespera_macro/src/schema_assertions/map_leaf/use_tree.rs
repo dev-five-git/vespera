@@ -34,7 +34,7 @@ pub(super) fn crate_rooted(path: &[String]) -> bool {
 /// The scopes a derive in `scope` sees, outermost first: its innermost named module,
 /// then each block nested in it up to the derive's own (`[["db"], ["db", "{block 3}"]]`
 /// for a derive in a fn body of `mod db`). A block's items are visible only inside
-/// that block (see `UseCollector::visit_block`), and the module's own are visible in
+/// that block (see `UseCollector`'s walk), and the module's own are visible in
 /// it too. A named `mod` is a boundary: the scopes it sits in are not in its chain.
 /// A module-level derive sees its module alone.
 pub(super) fn chain(scope: &[String]) -> Vec<Vec<String>> {

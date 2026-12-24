@@ -12,6 +12,7 @@ use crate::schema_macro::module_scope::{
 };
 use crate::schema_macro::transformation::serde_path_namespace;
 use crate::schema_macro::type_utils::is_std_resolved;
+use crate::tree_walk::{Node, Reader, walk};
 
 use super::adapter_ref::cfg_attr_items;
 
@@ -86,45 +87,45 @@ impl Types<'_> {
     }
 }
 
-impl<'ast> syn::visit::Visit<'ast> for Types<'_> {
-    /// A qualified-self path `<T as keys::Trait>::Out` names its trait path
-    /// (the first `position` segments) the call site must resolve too; the
-    /// self type `T` is visited by the default walk.
-    fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
-        let len = ty
-            .qself
-            .as_ref()
-            .map_or(ty.path.segments.len(), |qself| qself.position);
-        if ty.qself.is_none() && len == 1 {
-            self.judge_single(&ty.path);
-        } else {
-            self.judge(&ty.path, len, Namespace::Type);
+impl Reader<'_> for Types<'_> {
+    fn read(&mut self, node: Node<'_>) {
+        match node {
+            // A qualified-self path `<T as keys::Trait>::Out` names its trait path
+            // (the first `position` segments) the call site must resolve too; the
+            // self type `T` stands below it.
+            Node::Type(syn::Type::Path(ty)) => {
+                let len = ty
+                    .qself
+                    .as_ref()
+                    .map_or(ty.path.segments.len(), |qself| qself.position);
+                if ty.qself.is_none() && len == 1 {
+                    self.judge_single(&ty.path);
+                } else {
+                    self.judge(&ty.path, len, Namespace::Type);
+                }
+            }
+            // A const expression (an array length `[u8; HASH_LEN]`, a const generic
+            // argument `Digest<{ HASH_LEN }>`) names a value the call site must resolve
+            // too, judged by its root like a type path (R34-SM4-L1, value namespace
+            // R82-SM4-M1).
+            // A qualified-self expression path (`<Hash as keys::Sized>::LEN`) names its
+            // trait path the same way a qualified type path does (R71-SM4-L2).
+            Node::ExprPath(expr) => {
+                let (len, ns) = expr.qself.as_ref().map_or_else(
+                    || (expr.path.segments.len(), Namespace::Value),
+                    |qself| (qself.position, Namespace::Type),
+                );
+                self.judge(&expr.path, len, ns);
+            }
+            // A trait named in a bound (`dyn Lookup`, `Iterator<Item: Lookup>`,
+            // `impl Lookup`) is a path the call site must resolve too, and no type
+            // (R58-SM4-L1).
+            Node::TraitBound(bound) => {
+                self.judge(&bound.path, bound.path.segments.len(), Namespace::Type);
+            }
+            _ => {}
         }
-        syn::visit::visit_type_path(self, ty);
-    }
-
-    /// A const expression (an array length `[u8; HASH_LEN]`, a const generic
-    /// argument `Digest<{ HASH_LEN }>`) names a value the call site must resolve
-    /// too, judged by its root like a type path (R34-SM4-L1, value namespace
-    /// R82-SM4-M1).
-    /// A qualified-self expression path (`<Hash as keys::Sized>::LEN`) names its
-    /// trait path the same way a qualified type path does (R71-SM4-L2).
-    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
-        let (len, ns) = expr.qself.as_ref().map_or_else(
-            || (expr.path.segments.len(), Namespace::Value),
-            |qself| (qself.position, Namespace::Type),
-        );
-        self.judge(&expr.path, len, ns);
-        syn::visit::visit_expr_path(self, expr);
-    }
-
-    /// A trait named in a bound (`dyn Lookup`, `Iterator<Item: Lookup>`,
-    /// `impl Lookup`) is a path the call site must resolve too. The default
-    /// walk reaches it only through `visit_path`, so it was never judged
-    /// (R58-SM4-L1).
-    fn visit_trait_bound(&mut self, bound: &'ast syn::TraitBound) {
-        self.judge(&bound.path, bound.path.segments.len(), Namespace::Type);
-        syn::visit::visit_trait_bound(self, bound);
+        walk(self, node);
     }
 }
 
@@ -247,7 +248,7 @@ fn type_is_unresolved(text: &str, unresolved: Judge) -> Option<String> {
         unresolved,
         found: None,
     };
-    syn::visit::Visit::visit_type(&mut types, &ty);
+    types.read(Node::Type(&ty));
     types.found
 }
 
@@ -312,7 +313,7 @@ pub(super) fn unresolved_at_call_site(
     };
     let live_fields = || dto.fields.iter().filter(|field| !compiled_out(field));
     for field in live_fields() {
-        syn::visit::Visit::visit_type(&mut types, &field.ty);
+        types.read(Node::Type(&field.ty));
     }
     let serde_check = |items: Vec<syn::Meta>| {
         string_items(&items)

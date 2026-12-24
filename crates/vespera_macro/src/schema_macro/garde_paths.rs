@@ -19,11 +19,11 @@ use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
-use syn::visit_mut::VisitMut;
 
 use super::cfg_eval::{cfg_attr_metas, statically_false};
 use super::file_cache::{Tracked, TrackedMemo};
 use super::module_scope::{Namespace, path_readable_from};
+use crate::tree_walk::{NodeMut, Rewriter as _};
 
 mod format;
 mod locals;
@@ -271,7 +271,7 @@ pub fn unreadable_garde_path(
 /// at `module_path`: a `value_type = Vec<Wire>` of the source module names
 /// `Wire` where the call site cannot see it (SM35-3-M1).
 pub fn reroot_type(ty: &mut syn::Type, module_path: &[String]) {
-    Walker::of_type(&mut Resolver::new(module_path, &[])).visit_type_mut(ty);
+    Walker::of_type(&mut Resolver::new(module_path, &[])).rewrite(NodeMut::Type(ty));
 }
 
 /// A rule list re-rooted (`None` when it is not one).
@@ -349,10 +349,10 @@ fn parse_context(
 /// written; a `Self::..` was already spelled with the source's name
 /// ([`super::transformation::name_self_in_paths`]).
 fn reroot_expr(expr: &mut syn::Expr, names: &mut Resolver) {
-    Walker::new(names).visit_expr_mut(expr);
+    Walker::new(names).rewrite(NodeMut::Expr(expr));
     if let Some(imports) = names.take_imports() {
         if !imports.bound.is_empty() {
-            Walker::reborrowing(names).visit_expr_mut(expr);
+            Walker::reborrowing(names).rewrite(NodeMut::Expr(expr));
         }
         import_around(expr, &imports);
     }

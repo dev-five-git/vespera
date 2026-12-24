@@ -5,6 +5,7 @@ use std::path::Path;
 
 use super::{file_cache, ident_name};
 use crate::collector::{Outlined, OutlinedItem, placed};
+use crate::tree_walk::{Node, Reader, walk};
 
 /// The inline `mod` chain of the struct / enum `name` in `items`: the one
 /// whose ident starts at `line`, or the only one of that name when
@@ -269,7 +270,7 @@ fn walk_body(
     visit: &mut dyn FnMut(&syn::Ident, &[String]),
 ) {
     let mut body = BodyItems(Vec::new());
-    syn::visit::Visit::visit_block(&mut body, block);
+    body.read(Node::Block(block));
     walk_chains(&body.0, chain, visit);
 }
 
@@ -278,8 +279,12 @@ fn walk_body(
 /// items.
 struct BodyItems(Vec<syn::Item>);
 
-impl<'ast> syn::visit::Visit<'ast> for BodyItems {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        self.0.push(item.clone());
+impl Reader<'_> for BodyItems {
+    fn read(&mut self, node: Node<'_>) {
+        if let Node::Item(item) = node {
+            self.0.push(item.clone());
+        } else {
+            walk(self, node);
+        }
     }
 }

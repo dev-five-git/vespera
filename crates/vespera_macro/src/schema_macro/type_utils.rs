@@ -11,6 +11,7 @@ use super::module_scope::{
     ModuleScope, Namespace, Resolved, module_scope, path_tokens, resolve_name, resolve_value_name,
     segment_ident,
 };
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 use alias_names::{ALIAS_CRATES, CHRONO_ONLY_NAMES, SEA_ORM_PATH_ALIASES, SEA_ORM_PRELUDE_NAMES};
 use refusal::{private_segments, readable_path, unreadable};
 use value_fallback::PathOrigin;
@@ -389,7 +390,7 @@ impl TypeResolver<'_> {
     /// parameter, a literal or an unknown name stays as written.
     fn array_len(&self, len: &syn::Expr) -> TokenStream {
         let mut len = len.clone();
-        syn::visit_mut::VisitMut::visit_expr_mut(&mut LenPaths(self), &mut len);
+        LenPaths(self).rewrite(NodeMut::Expr(&mut len));
         quote! { #len }
     }
 
@@ -791,21 +792,20 @@ impl TypeResolver<'_> {
 /// and every type a path inside it names (`size_of::<Hash>()`, R53-SM4-L2).
 struct LenPaths<'r, 'a>(&'r TypeResolver<'a>);
 
-impl syn::visit_mut::VisitMut for LenPaths<'_, '_> {
-    fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
-        if let syn::Expr::Path(path) = expr
+impl Rewriter for LenPaths<'_, '_> {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        if let NodeMut::Expr(expr) = &mut node
+            && let syn::Expr::Path(path) = &**expr
             && let Some(rerooted) = self.0.len_path(path)
         {
-            *expr = syn::Expr::Verbatim(rerooted);
-            return;
+            **expr = syn::Expr::Verbatim(rerooted);
+        } else if let NodeMut::Type(ty) = node {
+            // A type in the length (a generic argument of a call or path) is re-rooted
+            // whole by [`TypeResolver::ty`], which walks its own nested paths.
+            *ty = syn::Type::Verbatim(self.0.ty(ty));
+        } else {
+            walk_mut(self, node);
         }
-        syn::visit_mut::visit_expr_mut(self, expr);
-    }
-
-    /// A type in the length (a generic argument of a call or path) is re-rooted
-    /// whole by [`TypeResolver::ty`], which walks its own nested paths.
-    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
-        *ty = syn::Type::Verbatim(self.0.ty(ty));
     }
 }
 

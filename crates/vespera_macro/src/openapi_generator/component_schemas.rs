@@ -24,6 +24,7 @@ use crate::{
             registry_keys, request_view,
         },
     },
+    tree_walk::{Node, Reader, walk},
 };
 
 /// The `{Name}Input` request-view names for the documented types a request can
@@ -510,25 +511,28 @@ fn names_itself(item: &syn::Item, ident: &str) -> bool {
         ident: &'a str,
         found: bool,
     }
-    impl syn::visit::Visit<'_> for Finder<'_> {
-        fn visit_attribute(&mut self, attribute: &syn::Attribute) {
-            for ty in attribute_types(std::slice::from_ref(attribute)) {
-                syn::visit::Visit::visit_type(self, &ty);
+    impl Reader<'_> for Finder<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Attribute(attribute) = node {
+                for ty in attribute_types(std::slice::from_ref(attribute)) {
+                    self.read(Node::Type(&ty));
+                }
+                return;
             }
-        }
-        fn visit_path(&mut self, path: &syn::Path) {
-            self.found |= path.segments.len() == 1 && {
-                let name = ident_text(&path.segments[0].ident);
-                name == "Self" || name == self.ident
-            };
-            syn::visit::visit_path(self, path);
+            if let Node::Path(path) = node {
+                self.found |= path.segments.len() == 1 && {
+                    let name = ident_text(&path.segments[0].ident);
+                    name == "Self" || name == self.ident
+                };
+            }
+            walk(self, node);
         }
     }
     let mut finder = Finder {
         ident,
         found: false,
     };
-    syn::visit::Visit::visit_item(&mut finder, item);
+    finder.read(Node::Item(item));
     finder.found
 }
 

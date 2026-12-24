@@ -8,7 +8,6 @@ use std::collections::HashSet;
 
 use syn::Type;
 use syn::ext::IdentExt;
-use syn::visit::Visit;
 
 use super::scoped::{
     exempt_target, explicit_names, is_json_value_import, is_serde_map, json_external,
@@ -16,6 +15,7 @@ use super::scoped::{
 };
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
 use super::{Binding, Declared, GLOB_NAME, GatedName, UseCollector};
+use crate::tree_walk::{Node, Reader, walk};
 
 /// One binding or item of a name a `#[cfg]` pair is read from (see
 /// [`UseCollector::undecided_pair`]).
@@ -656,7 +656,7 @@ pub(in crate::schema_assertions) fn inherited_errors(
         inherited,
         errors: Vec::new(),
     };
-    roots.visit_type(ty);
+    roots.read(Node::Type(ty));
     roots.errors
 }
 
@@ -667,9 +667,10 @@ struct InheritedRoots<'a> {
     errors: Vec<syn::Error>,
 }
 
-impl<'ast> Visit<'ast> for InheritedRoots<'_> {
-    fn visit_type_path(&mut self, type_path: &'ast syn::TypePath) {
-        if type_path.qself.is_none()
+impl Reader<'_> for InheritedRoots<'_> {
+    fn read(&mut self, node: Node<'_>) {
+        if let Node::Type(Type::Path(type_path)) = node
+            && type_path.qself.is_none()
             && type_path.path.leading_colon.is_none()
             && let Some(root) = type_path.path.segments.first()
         {
@@ -707,6 +708,6 @@ impl<'ast> Visit<'ast> for InheritedRoots<'_> {
                     .push(syn::Error::new(root.ident.span(), message));
             }
         }
-        syn::visit::visit_type_path(self, type_path);
+        walk(self, node);
     }
 }

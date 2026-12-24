@@ -11,7 +11,6 @@ use std::sync::Arc;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::ext::IdentExt;
-use syn::visit_mut::VisitMut;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
 use super::super::file_cache::{Tracked, TrackedMemo};
@@ -24,6 +23,7 @@ use super::super::transformation::glob_supplied;
 use super::super::type_utils::{is_prelude_name, is_std_resolved};
 use super::walker::Walker;
 use crate::parser::strip_raw_prefix_owned;
+use crate::tree_walk::{NodeMut, Rewriter as _};
 
 /// A re-rooted path the DTO's module must be able to read: `written` is the
 /// source's spelling, `item` the crate-wide path of the item named in `ns` (the
@@ -327,7 +327,7 @@ impl Resolver {
     /// imports that cannot be read) stays as written.
     pub fn reroot_annotation(&mut self, ty: &mut syn::Type) -> bool {
         self.unplaced = false;
-        Walker::of_type(self).visit_type_mut(ty);
+        Walker::of_type(self).rewrite(NodeMut::Type(ty));
         !self.unplaced
     }
 

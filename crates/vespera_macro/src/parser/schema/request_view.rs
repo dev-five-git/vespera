@@ -88,6 +88,7 @@ use super::{
 };
 use crate::parser::type_groups::strip_type_groups;
 use crate::schema_macro::type_utils::{is_option_type, option_inner};
+use crate::tree_walk::{Node, Reader, walk};
 
 use super::type_schema::{is_external_crate_path, is_external_crate_root, is_external_json_value};
 
@@ -765,24 +766,26 @@ pub fn type_view_differs(ty: &syn::Type, local: &dyn Fn(&syn::Path) -> bool) -> 
         differs: bool,
         local: &'a dyn Fn(&syn::Path) -> bool,
     }
-    impl<'ast> syn::visit::Visit<'ast> for Visitor<'_> {
-        fn visit_path(&mut self, path: &'ast syn::Path) {
-            let std_name = path.segments.last().is_some_and(|segment| {
-                matches!(
-                    ident_text(&segment.ident).as_str(),
-                    "HashSet" | "BTreeSet" | "Decimal"
-                )
-            });
-            self.differs |=
-                (std_name && !(self.local)(path)) || super::type_schema::is_std_duration_path(path);
-            syn::visit::visit_path(self, path);
+    impl Reader<'_> for Visitor<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Path(path) = node {
+                let std_name = path.segments.last().is_some_and(|segment| {
+                    matches!(
+                        ident_text(&segment.ident).as_str(),
+                        "HashSet" | "BTreeSet" | "Decimal"
+                    )
+                });
+                self.differs |= (std_name && !(self.local)(path))
+                    || super::type_schema::is_std_duration_path(path);
+            }
+            walk(self, node);
         }
     }
     let mut visitor = Visitor {
         differs: false,
         local,
     };
-    syn::visit::Visit::visit_type(&mut visitor, ty);
+    visitor.read(Node::Type(ty));
     visitor.differs
 }
 
