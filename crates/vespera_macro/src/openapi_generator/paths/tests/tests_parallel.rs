@@ -1,9 +1,68 @@
 //! Parallel worker plumbing of the path jobs.
 
+use std::collections::{HashMap, HashSet};
+
+use vespera_core::route::HttpMethod;
+
 use crate::openapi_generator::paths::{
     OperationBuilder, PARALLEL_THRESHOLD, RouteJob, parallel_filter_map_on,
     run_route_jobs_parallel_on,
 };
+use crate::parser::{
+    OperationRouteConfig, build_operation_from_function, schema::generic_instances,
+};
+
+/// Whether a route inlines or references a recursive generic instance is its
+/// own business. `File<u8>` was inlined after a route of the same worker that
+/// returned the `Folder<u8>` it names, and a component elsewhere: the document
+/// depended on the number of cores.
+#[test]
+fn generic_instances_do_not_depend_on_the_worker() {
+    let definitions = HashMap::from([
+        ("Folder", "struct Folder<T> { files: Vec<File<T>>, tag: T }"),
+        (
+            "File",
+            "struct File<T> { parent: Option<Box<Folder<T>>>, tag: T }",
+        ),
+    ]);
+    let known: HashSet<&str> = definitions.keys().copied().collect();
+    let route: crate::metadata::RouteMetadata = serde_json::from_value(serde_json::json!({
+        "method": "get", "path": "/h", "function_name": "h",
+        "module_path": "routes", "file_path": "src/routes/mod.rs",
+    }))
+    .expect("route metadata");
+    let jobs: Vec<RouteJob<'_>> = (0..PARALLEL_THRESHOLD * 4)
+        .map(|idx| match idx % 3 {
+            0 => (idx, &route, "async fn h() -> Json<Folder<u8>>"),
+            _ => (idx, &route, "async fn h() -> Json<File<u8>>"),
+        })
+        .collect();
+    let build: &OperationBuilder<'_> = &|route, sig| {
+        let config = OperationRouteConfig::default();
+        let operation =
+            build_operation_from_function(sig, &route.path, &known, &definitions, config);
+        Ok(Some((HttpMethod::Get, operation)))
+    };
+    let documented = |cores: usize| {
+        let results = run_route_jobs_parallel_on(&jobs, build, cores).expect("operations");
+        let operations: Vec<_> = results
+            .into_iter()
+            .map(|(_, _, operation)| operation)
+            .collect();
+        let instances = generic_instances::take_materialized();
+        serde_json::to_value((operations, instances)).expect("JSON")
+    };
+    let sequential = documented(1);
+    assert_eq!(
+        sequential[1]
+            .as_object()
+            .map(|instances| instances.keys().collect::<Vec<_>>()),
+        Some(vec![&"File_u8".to_string(), &"Folder_u8".to_string()])
+    );
+    for cores in 2..=4 {
+        assert_eq!(documented(cores), sequential, "{cores} threads");
+    }
+}
 
 /// R32-MR3-01: a parallel worker reads the call-site module its caller read
 /// (a worker's own span has no file), so the parallel and the sequential path

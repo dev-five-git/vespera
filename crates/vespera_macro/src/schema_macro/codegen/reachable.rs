@@ -151,8 +151,9 @@ impl<'a> Reach<'a> {
     }
 
     /// Takes every type `ident`, written after the path segment `module`
-    /// (empty: none), can name: the schema of that name, the first type of that
-    /// Rust name, and each one a module named `module` declares.
+    /// (empty: none), can name: the schema of that name, the type of that Rust
+    /// name (a second one when it has one: two are named by neither), and each one
+    /// a module named `module` declares.
     fn ask(&mut self, module: &str, ident: &str) {
         let first = self
             .renamed
@@ -161,7 +162,7 @@ impl<'a> Reach<'a> {
             .iter()
             .take_while(|renamed| renamed.ident == ident)
             .enumerate()
-            .filter(|(index, renamed)| *index == 0 || renamed.is_declared_in(module))
+            .filter(|(index, renamed)| *index < 2 || renamed.is_declared_in(module))
             .map(|(_, renamed)| renamed.entry);
         for entry in self.storage.get(ident).into_iter().chain(of_that_name) {
             let new = self.found.insert(&entry.name, entry).is_none();
@@ -185,9 +186,12 @@ impl<'a> Reach<'a> {
 }
 
 impl Renamed<'_> {
+    /// Whether a module named `module` may declare the type. The crate root
+    /// (`crate::Foo`) has no name in a path of its own: every type may be there.
     fn is_declared_in(&self, module: &str) -> bool {
         let declared_in = || declaring_module(self.entry);
-        !module.is_empty() && self.module.get_or_init(declared_in).as_deref() == Some(module)
+        module == "crate"
+            || !module.is_empty() && self.module.get_or_init(declared_in).as_deref() == Some(module)
     }
 }
 

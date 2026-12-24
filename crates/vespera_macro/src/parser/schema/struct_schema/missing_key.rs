@@ -11,7 +11,7 @@ use super::super::{
     ident_text::ident_text,
     item_memo::parse_item,
     serde_attrs::{SerdeKeys, SerdeSide, extract_field_codec},
-    type_schema::{documented_ident, may_assign},
+    type_schema::{documented_path, may_assign},
 };
 use super::{flatten::local_definition, single_emitted_field};
 use crate::parser::type_groups::strip_type_groups;
@@ -76,7 +76,7 @@ pub(in crate::parser::schema) fn absent_is_none(
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> bool {
-    let documented = |path: &syn::Path| documented_ident(path, known_schemas);
+    let documented = |path: &syn::Path| documented_path(path, known_schemas);
     reads_missing_as_none(ty, &documented, &|path| {
         if !documented(path) {
             return None;

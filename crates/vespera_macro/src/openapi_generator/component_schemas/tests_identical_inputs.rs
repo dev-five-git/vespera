@@ -80,7 +80,7 @@ fn input_names_register_scoped_keys() {
         },
     ];
     let known = HashSet::from(["A"]);
-    let names = input_names(&metadata, &known, &scoped);
+    let names = input_names(&metadata, &known, &scoped, &[true]);
     assert_eq!(names.get("A").map(String::as_str), Some("AInput"));
     assert_eq!(
         names.get("crate::models::A").map(String::as_str),

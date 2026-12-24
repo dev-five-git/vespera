@@ -10,7 +10,7 @@ fn refs_of(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
     collect_component_refs(value, &mut out);
     out.sort();
-    out
+    out.into_iter().map(Cow::into_owned).collect()
 }
 
 #[test]
@@ -84,8 +84,9 @@ fn path_item_refs_split_request_and_response_sides() {
     assert_eq!(refs.request, ["Body", "Query"]);
     assert_eq!(refs.other, ["Error", "Ok"]);
     // The typed walk of the same item agrees.
-    let typed_item: vespera_core::route::PathItem = serde_json::from_value(item).unwrap();
-    let mut typed = path_refs(&BTreeMap::from([("/".to_owned(), typed_item)]));
+    let typed_item: vespera_core::route::PathItem = serde_json::from_value(item.clone()).unwrap();
+    let paths = BTreeMap::from([("/".to_owned(), typed_item)]);
+    let mut typed = path_refs(&paths);
     typed.request.sort();
     typed.other.sort();
     assert_eq!((typed.request, typed.other), (refs.request, refs.other));

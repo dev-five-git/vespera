@@ -34,7 +34,6 @@ mod module_items;
 mod reroot;
 mod struct_index;
 mod tokens;
-pub use crate::collector::renamed_imports;
 pub use aliases::{AliasTarget, SegmentArgs};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
@@ -49,7 +48,7 @@ pub use file_lines::{
     FileLines, file_index, inline_chain_at, item_lines_in_chain, item_module_chain_cached,
 };
 pub use functions::Found;
-pub use inline_chain::inline_chain_in;
+pub use inline_chain::{InlineChains, inline_chain_in};
 use module_items::ModuleNames;
 #[cfg(test)]
 pub use struct_index::struct_in_items;
@@ -295,6 +294,12 @@ impl ModuleScope {
                 .chain([name.to_string()])
                 .collect()
         })
+    }
+
+    /// The crate-wide path of the type `name` when this module imports it by
+    /// name or defines it ([`Self::lookup`]).
+    pub fn type_path(&self, name: &str) -> Option<Vec<String>> {
+        self.lookup(name, &self.path, Namespace::Type)
     }
 
     /// What the value `name` the module defines is (`None`: it defines no

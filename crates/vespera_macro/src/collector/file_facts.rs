@@ -10,8 +10,8 @@
 //!
 //! The parse sees little of the file ([`item_scan::scan`]): its inner
 //! attributes, the attributes and idents of its `mod`s and fns (in the inline
-//! `mod { .. }` blocks as well) and the `use`s that may rename something. Where
-//! its types sit is read off the walk itself. No reader takes anything of a fn
+//! `mod { .. }` blocks as well). Where its types sit and what its `use`s bind is
+//! read off the walk itself. No reader takes anything of a fn
 //! body (a `mod` / `#[route]` fn written inside one was never one of them
 //! either). The one observable difference is a file whose only syntax error sits
 //! in what is left out: it yields its facts instead of none (rustc rejects such a
@@ -22,7 +22,7 @@ use std::{path::Path, rc::Rc};
 use syn::{Item, punctuated::Punctuated};
 
 use super::{item_scan, module_scope, module_tree, test_scope};
-use crate::{metadata::RouteMetadata, parser::ident_text, schema_macro::file_cache};
+use crate::{metadata::RouteMetadata, schema_macro::file_cache};
 
 /// The plain data the collector reads off one file (see the module docs).
 /// Everything is empty (and `routes` `None`) for a file that does not parse.
@@ -45,10 +45,8 @@ pub(super) struct FileFacts {
     pub(super) fns: Vec<FnDefinition>,
     /// Its top-level `#[route]` fns that are no test harness.
     pub(super) route_fns: Vec<RouteFn>,
-    /// Every `<ident> as <name>` of its `use` items, inline modules included.
-    pub(super) renamed: Vec<(String, String)>,
-    /// Whether one of its own `use` items (none of an inline module) is a glob.
-    pub(super) globs: bool,
+    /// The names it binds.
+    pub(super) names: item_scan::Names,
     /// Where its types sit; `None` when only the parser could read the file.
     pub(super) places: Option<item_scan::Places>,
 }
@@ -56,15 +54,22 @@ pub(super) struct FileFacts {
 /// The [`FileFacts`] of `file`; `None` when it cannot be read.
 pub(super) fn of(file: &Path) -> Option<Rc<FileFacts>> {
     file_cache::derived(file, |content| {
-        item_scan::scan(content).map_or_else(FileFacts::default, |scan| FileFacts {
-            places: scan.places,
-            ..facts_of(&scan.items)
-        })
+        item_scan::scan(content).map_or_else(FileFacts::default, FileFacts::of_scan)
     })
 }
 
+impl FileFacts {
+    pub(super) fn of_scan(scan: item_scan::Scan) -> Self {
+        Self {
+            names: scan.names,
+            places: scan.places,
+            ..facts_of(&scan.items)
+        }
+    }
+}
+
 /// The facts of a file's `ast` ([`item_scan::Scan::items`]).
-pub(super) fn facts_of(ast: &syn::File) -> FileFacts {
+fn facts_of(ast: &syn::File) -> FileFacts {
     let inner_cfgs = module_scope::cfg_predicates(&ast.attrs);
     let inner_test_only = test_scope::attrs_test_only(&ast.attrs);
     let mut declared = module_tree::declared_items(&ast.items);
@@ -74,8 +79,6 @@ pub(super) fn facts_of(ast: &syn::File) -> FileFacts {
     let mut gated = test_scope::GatedMods::default();
     gated.inner_test_only = inner_test_only;
     test_scope::gated_mod_paths(&ast.items, "", inner_test_only, &mut gated);
-    let mut renamed = Vec::new();
-    renamed_of(&ast.items, &mut renamed);
     FileFacts {
         inner_cfgs,
         inner_test_only,
@@ -92,58 +95,37 @@ pub(super) fn facts_of(ast: &syn::File) -> FileFacts {
                 _ => None,
             })
             .collect(),
-        renamed,
-        globs: ast
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Use(import) if is_glob(&import.tree))),
-        places: None,
+        ..FileFacts::default()
     }
 }
 
-fn is_glob(tree: &syn::UseTree) -> bool {
-    match tree {
-        syn::UseTree::Path(path) => is_glob(&path.tree),
-        syn::UseTree::Group(group) => group.items.iter().any(is_glob),
-        syn::UseTree::Glob(_) => true,
-        syn::UseTree::Name(_) | syn::UseTree::Rename(_) => false,
-    }
-}
+/// What the names written in one file may refer to: the names it binds, and the
+/// inline modules around its lines.
+pub struct FileScope(Rc<FileFacts>);
 
-/// Collects every `<ident> as <name>` of the `use` items of `items`, inline
-/// modules included, as `(ident, name)` (raw idents without their `r#`).
-fn renamed_of(items: &[Item], found: &mut Vec<(String, String)>) {
-    fn of_tree(tree: &syn::UseTree, found: &mut Vec<(String, String)>) {
-        match tree {
-            syn::UseTree::Path(path) => of_tree(&path.tree, found),
-            syn::UseTree::Group(group) => {
-                for tree in &group.items {
-                    of_tree(tree, found);
-                }
-            }
-            syn::UseTree::Rename(rename) => {
-                found.push((ident_text(&rename.ident), ident_text(&rename.rename)));
-            }
-            syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
-        }
+impl FileScope {
+    /// `None` when `file` cannot be read; nothing is bound in one that does not
+    /// parse.
+    pub fn of(file: &Path) -> Option<Self> {
+        of(file).map(Self)
     }
-    for item in items {
-        match item {
-            Item::Use(import) => of_tree(&import.tree, found),
-            Item::Mod(syn::ItemMod {
-                content: Some((_, inner)),
-                ..
-            }) => renamed_of(inner, found),
-            _ => {}
-        }
-    }
-}
 
-/// The imports `file` renames: `("User", "UserModel")` for `use
-/// crate::models::User as UserModel;`, in any `use` of the file or of its
-/// inline modules; none for a file that cannot be read or parsed.
-pub fn renamed_imports(file: &Path) -> Vec<(String, String)> {
-    of(file).map_or_else(Vec::new, |facts| facts.renamed.clone())
+    /// What the `use` items and `type` aliases of the file bind, those of its
+    /// inline modules included.
+    pub fn imports(&self) -> &[item_scan::Import] {
+        &self.0.names.imports
+    }
+
+    /// The structs and enums at the top of the file.
+    pub fn types(&self) -> &[String] {
+        &self.0.names.types
+    }
+
+    /// The inline modules whose braces hold `line`, outermost first; `None` when
+    /// only a parse of the file could tell.
+    pub fn modules_at(&self, line: usize) -> Option<Vec<String>> {
+        Some(self.0.places.as_ref()?.modules_at(line))
+    }
 }
 
 /// Whether `ident` can mean a type in the module `file` itself is: the text has
@@ -152,19 +134,13 @@ pub fn renamed_imports(file: &Path) -> Vec<(String, String)> {
 pub fn may_name(file: &Path, ident: &str) -> bool {
     !ident.is_ascii()
         || file_cache::get_file_content(file).is_some_and(|content| content.contains(ident))
-        || of(file).is_some_and(|facts| facts.globs)
+        || of(file).is_some_and(|facts| facts.names.globs)
 }
 
 /// The route file `file` as the readers of its handlers see it
 /// ([`item_scan::route_file`]); `None` when it cannot be read or parsed.
 pub fn route_file(file: &Path) -> Option<syn::File> {
     item_scan::route_file(&file_cache::get_file_content(file)?)
-}
-
-/// The inline modules of `file` whose braces hold `line`, outermost first;
-/// `None` when only a parse of the file could tell.
-pub fn inline_modules_at(file: &Path, line: usize) -> Option<Vec<String>> {
-    Some(of(file)?.places.as_ref()?.modules_at(line))
 }
 
 /// A top-level fn of a route file, with what tells the `#[route]` storage
@@ -405,30 +381,6 @@ mod tests {
         (dir, file)
     }
 
-    /// The renamed imports of a file are its `use .. as ..`s, in groups and in
-    /// inline modules; a plain import, a glob and a cast rename nothing, and a
-    /// file that cannot be read has none.
-    #[test]
-    fn renamed_imports_are_read_off_the_use_items() {
-        let (dir, file) = file_with(
-            "use m::{User as UserModel, r#Z as r#W, self as me, Plain, glob::*};\n\
-             mod inner { use super::User as U; }\n\
-             fn f(len: usize) -> u64 { len as u64 }\n",
-        );
-        let pair = |source: &str, name: &str| (source.to_owned(), name.to_owned());
-        assert_eq!(
-            renamed_imports(&file),
-            [
-                pair("User", "UserModel"),
-                pair("Z", "W"),
-                pair("self", "me"),
-                pair("User", "U")
-            ]
-        );
-        let missing = renamed_imports(&dir.path().join("missing.rs"));
-        assert_eq!(missing, Vec::<(String, String)>::new());
-    }
-
     /// An ident a file neither spells nor may import by a glob means nothing in
     /// it. The globs of its inline modules are theirs.
     #[rstest::rstest]
@@ -443,21 +395,28 @@ mod tests {
         assert!(!may_name(&dir.path().join("missing.rs"), "Page"));
     }
 
-    /// The modules around a line are read off the walk; a file only the parser
-    /// can read, or none, leaves the question open.
+    /// What a file binds, and the modules around a line, are read off the walk; a
+    /// file only the parser can read, or none, leaves the second open.
     #[test]
-    fn the_inline_modules_of_a_line() {
-        let (dir, file) =
-            file_with("struct A;\nmod a {\n    mod r#type {\n        struct B;\n    }\n}\n");
-        let modules = |line| inline_modules_at(&file, line).unwrap();
+    fn the_scope_of_a_file() {
+        let (dir, file) = file_with(
+            "use m::A as B;\nmod a {\n    use super::B;\n    mod r#type {\n        struct C;\n    }\n}\nstruct D;\n",
+        );
+        let scope = FileScope::of(&file).unwrap();
+        let bound = scope.imports().iter().map(|import| import.name.as_str());
+        assert_eq!(bound.collect::<Vec<_>>(), ["B", "B"]);
+        assert_eq!(scope.types(), ["D"]);
+        let modules = |line| scope.modules_at(line).unwrap();
         assert_eq!(modules(1), Vec::<String>::new());
         assert_eq!(modules(2), ["a"]);
-        assert_eq!(modules(4), ["a", "type"]);
-        assert_eq!(modules(6), ["a"]);
-        assert_eq!(modules(7), Vec::<String>::new());
-        assert_eq!(inline_modules_at(&dir.path().join("missing.rs"), 1), None);
-        let (_dir, file) = file_with("auto trait A {}\nmod a { struct B; }\n");
-        assert_eq!(inline_modules_at(&file, 2), None);
+        assert_eq!(modules(5), ["a", "type"]);
+        assert_eq!(modules(7), ["a"]);
+        assert_eq!(modules(8), Vec::<String>::new());
+        assert!(FileScope::of(&dir.path().join("missing.rs")).is_none());
+        let (_dir, file) = file_with("auto trait A {}\nuse b::C;\nmod a { struct B; }\n");
+        let scope = FileScope::of(&file).unwrap();
+        assert_eq!(scope.imports().len(), 1);
+        assert_eq!(scope.modules_at(3), None);
     }
 
     /// A file whose only syntax error is in what no reader asks for has its
@@ -466,7 +425,7 @@ mod tests {
     fn a_broken_file_has_the_facts_that_can_be_read() {
         let (_dir, file) = file_with("struct A { a: }\nuse m::B as C;\nfn f() { let = ; }\n");
         let facts = of(&file).unwrap();
-        assert_eq!(facts.renamed.len(), 1);
+        assert_eq!(facts.names.imports.len(), 1);
         assert_eq!(facts.fns.len(), 1);
         assert!(facts.routes.is_some());
         let (_dir, file) = file_with("use m::B as C;\nfn f() { \"\n");

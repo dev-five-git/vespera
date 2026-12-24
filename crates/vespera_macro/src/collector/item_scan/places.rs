@@ -5,6 +5,8 @@ use std::ops::Range;
 
 use syn::parse::Parser as _;
 
+use super::lexer::{Lexer, Token};
+use super::names::{Names, unraw};
 use crate::collector::test_scope::{
     Position, attrs_test_harness, attrs_test_only, schema_derive_test_only,
 };
@@ -104,7 +106,8 @@ impl Places {
     }
 }
 
-/// Builds [`Places`] in one pass over a text, every offset past the last one.
+/// Builds [`Places`] and [`Names`] in one pass over a text, every offset past the
+/// last one.
 pub(super) struct Collect<'a> {
     bytes: &'a [u8],
     /// How far lines are counted.
@@ -114,6 +117,7 @@ pub(super) struct Collect<'a> {
     /// The module being read.
     module: usize,
     places: Places,
+    names: Names,
 }
 
 impl<'a> Collect<'a> {
@@ -134,6 +138,7 @@ impl<'a> Collect<'a> {
                 }],
                 spots: Vec::new(),
             },
+            names: Names::default(),
         }
     }
 
@@ -191,8 +196,32 @@ impl<'a> Collect<'a> {
         });
     }
 
-    pub(super) fn finish(self) -> Places {
-        self.places
+    /// Notes that the module being read declares the type `name`.
+    pub(super) fn declares(&mut self, name: &str) {
+        if self.module == 0 {
+            self.names.types.push(unraw(name));
+        }
+    }
+
+    /// Notes what the `use` item binds that imports what `text` holds in `range`.
+    pub(super) fn import(&mut self, text: &str, range: Range<usize>) {
+        let (chain, _) = self.places.around(self.module);
+        self.names.add_use(text, range, &chain);
+    }
+
+    /// Notes the `type` alias whose keyword `keyword` is, if it is that one.
+    pub(super) fn alias(&mut self, text: &str, keyword: &Token) {
+        if text.get(keyword.start..keyword.end) == Some("type")
+            && let Some(Some(name)) = Lexer::new(text, keyword.end..text.len()).tree()
+            && let Some(name) = text.get(name.start..name.end)
+        {
+            let (chain, _) = self.places.around(self.module);
+            self.names.add_alias(unraw(name), &chain);
+        }
+    }
+
+    pub(super) fn finish(self) -> (Places, Names) {
+        (self.places, self.names)
     }
 }
 

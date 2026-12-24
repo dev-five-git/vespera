@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use syn::ext::IdentExt;
 
 use syn::Type;
@@ -25,42 +25,6 @@ pub(super) fn convert_to_inline_schema(field_schema: SchemaRef, is_optional: boo
         return nullable_schema_ref(field_schema);
     }
     field_schema
-}
-
-pub(super) fn is_known_type(
-    ty: &Type,
-    known_schemas: &HashSet<&str>,
-    struct_definitions: &HashMap<&str, &str>,
-) -> bool {
-    if is_primitive_type(ty) {
-        return true;
-    }
-
-    if let Type::Path(type_path) = ty {
-        // A segment-less path names no known type: report `false` rather than panic.
-        let Some(segment) = type_path.path.segments.last() else {
-            return false;
-        };
-        let ident_str = segment.ident.unraw().to_string();
-        if struct_definitions.contains_key(ident_str.as_str())
-            || known_schemas.contains(ident_str.as_str())
-        {
-            return true;
-        }
-
-        if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-            match ident_str.as_str() {
-                "Vec" | "HashSet" | "BTreeSet" | "Option" => {
-                    if let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first() {
-                        return is_known_type(inner_ty, known_schemas, struct_definitions);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    false
 }
 
 /// The struct named by `ty`'s last path segment, when `struct_definitions`
@@ -399,7 +363,7 @@ pub(super) fn serde_field_name(field: &syn::Field, rename_all: Option<&str>) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     use rstest::rstest;
     use syn::Type;
@@ -429,64 +393,10 @@ mod tests {
         assert_eq!(utils_is_map_type(&ty), expected);
     }
 
-    #[rstest]
-    #[case("i32", HashSet::new(), HashMap::new(), true)]
-    #[case("User", HashSet::new(), {
-        let mut map = HashMap::new();
-        map.insert("User", "pub struct User { id: i32 }");
-        map
-    }, true)]
-    #[case("Product", {
-        let mut set = HashSet::new();
-        set.insert("Product");
-        set
-    }, HashMap::new(), true)]
-    #[case("Vec<i32>", HashSet::new(), HashMap::new(), true)]
-    #[case("Option<String>", HashSet::new(), HashMap::new(), true)]
-    #[case("UnknownType", HashSet::new(), HashMap::new(), false)]
-    fn known_type(
-        #[case] type_str: &str,
-        #[case] known_schemas: HashSet<&str>,
-        #[case] struct_definitions: HashMap<&str, &str>,
-        #[case] expected: bool,
-    ) {
-        let ty: Type = syn::parse_str(type_str).unwrap();
-        assert_eq!(
-            is_known_type(&ty, &known_schemas, &struct_definitions),
-            expected
-        );
-    }
-
     #[test]
-    fn known_type_empty_segments() {
-        use syn::punctuated::Punctuated;
-
-        let ty = Type::Path(syn::TypePath {
-            attrs: Vec::new(),
-            qself: None,
-            path: syn::Path {
-                leading_colon: None,
-                segments: Punctuated::new(),
-            },
-        });
-        assert!(!is_known_type(&ty, &HashSet::new(), &HashMap::new()));
-    }
-
-    #[test]
-    fn known_type_non_path_type_is_false() {
+    fn a_tuple_is_no_defined_struct() {
         let ty: Type = syn::parse_str("(i32, String)").unwrap();
-        assert!(!is_known_type(&ty, &HashSet::new(), &HashMap::new()));
         assert!(!is_defined_struct(&ty, &HashMap::new()));
-    }
-
-    #[test]
-    fn known_type_non_vec_option_generic() {
-        let known_schemas = HashSet::new();
-        let struct_definitions = HashMap::new();
-        let ty: Type = syn::parse_str("Box<i32>").unwrap();
-        assert!(!is_known_type(&ty, &known_schemas, &struct_definitions));
-        let ty: Type = syn::parse_str("Result<i32, String>").unwrap();
-        assert!(!is_known_type(&ty, &known_schemas, &struct_definitions));
     }
 
     #[test]

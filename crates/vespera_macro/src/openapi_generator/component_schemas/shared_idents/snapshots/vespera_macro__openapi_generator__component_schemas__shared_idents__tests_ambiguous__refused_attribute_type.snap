@@ -1,0 +1,5 @@
+---
+source: crates/vespera_macro/src/openapi_generator/component_schemas/shared_idents/tests_ambiguous.rs
+expression: error
+---
+ambiguous type `Item`: `#[schema(name = ...)]` registers it as `ItemA` and `ItemB` — the OpenAPI generator cannot tell which one a use of `Item` means; write its module path, import it with a `use`, or rename one of the Rust types (in the definition of `Holder`)

@@ -12,6 +12,7 @@ use std::{
 
 use crate::schema_macro::cfg_eval::compiled_out;
 use crate::schema_macro::file_cache::is_file;
+use crate::schema_macro::module_scope::InlineChains;
 
 /// The crate-relative module path and Rust ident of the type a derive source
 /// identity (`file::Ident@line:column`) names.
@@ -24,17 +25,39 @@ use crate::schema_macro::file_cache::is_file;
 /// `mod` chain cannot be read (unreadable or unparseable): the type is then not
 /// placed under its file's module path either, a deliberate trade-off (a type
 /// placed under a module it may not be in is worse than an unqualified ident).
-pub(super) fn crate_path(source_identity: &str) -> Option<(Vec<String>, String)> {
-    let (base, position) = source_identity.rsplit_once('@')?;
-    let (file, ident) = base.rsplit_once("::")?;
-    let line = position.split_once(':')?.0.parse().ok()?;
-    let file = Path::new(file);
-    let mut modules = file_modules(file)?;
-    // An unreadable or unparseable file has no inline-module chain to name, so
-    // the type is not placed under a module it may not be in: it falls back to
-    // the bare ident (`None`), like any identity this function cannot place.
-    modules.extend(get_inline_modules(file, line)?);
-    Some((modules, ident.trim_start_matches("r#").to_owned()))
+pub(super) fn crate_path(source_identity: &str) -> Option<(Vec<String>, &str)> {
+    CratePaths::default().of(source_identity)
+}
+
+/// [`crate_path`] of many types: what their file decides is looked up once for
+/// the types one file declares in a row (every type of the crate is asked for,
+/// in the order they were stored).
+#[derive(Default)]
+pub(super) struct CratePaths<'a> {
+    file: &'a str,
+    of_file: Option<(Vec<String>, InlineChains)>,
+}
+
+impl<'a> CratePaths<'a> {
+    /// The [`crate_path`] of `source_identity`.
+    pub(super) fn of(&mut self, source_identity: &'a str) -> Option<(Vec<String>, &'a str)> {
+        let (base, position) = source_identity.rsplit_once('@')?;
+        let (file, ident) = base.rsplit_once("::")?;
+        let line = position.split_once(':')?.0.parse().ok()?;
+        if file != self.file {
+            self.file = file;
+            let file = Path::new(file);
+            // An unreadable or unparseable file has no inline-module chain to
+            // name, so its types are not placed under a module they may not be
+            // in: they fall back to the bare ident (`None`), like any identity
+            // this cannot place.
+            self.of_file =
+                file_modules(file).and_then(|modules| Some((modules, InlineChains::of(file)?)));
+        }
+        let (modules, inline) = self.of_file.as_ref()?;
+        let modules = modules.iter().cloned().chain(inline.at(line));
+        Some((modules.collect(), ident.trim_start_matches("r#")))
+    }
 }
 
 /// Whether `dir` can be a crate root: the `src` directory of a cargo package
@@ -457,20 +480,17 @@ fn broken( {
         assert_eq!(crate_path(&identity(&broken, 2)), None);
         assert_eq!(
             crate_path(&identity(&models, 2)),
-            Some((vec!["models".to_owned(), "b".to_owned()], "Foo".to_owned()))
+            Some((vec!["models".to_owned(), "b".to_owned()], "Foo"))
         );
         assert_eq!(
             crate_path(&identity(&models, 4)),
-            Some((vec!["models".to_owned()], "Foo".to_owned()))
+            Some((vec!["models".to_owned()], "Foo"))
         );
         assert_eq!(
             crate_path(&format!("{}::r#Foo@4:11", models.display())),
-            Some((vec!["models".to_owned()], "Foo".to_owned()))
+            Some((vec!["models".to_owned()], "Foo"))
         );
-        assert_eq!(
-            crate_path(&identity(&lib, 1)),
-            Some((Vec::new(), "Foo".to_owned()))
-        );
+        assert_eq!(crate_path(&identity(&lib, 1)), Some((Vec::new(), "Foo")));
         for malformed in ["no-position", "Foo@1:2", "f.rs::Foo@x", "f.rs::Foo@x:1"] {
             assert_eq!(crate_path(malformed), None, "{malformed}");
         }

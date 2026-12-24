@@ -81,7 +81,7 @@ impl Shadows<'_> {
     /// struct definition). A module-qualified path is this crate's type under
     /// its registered module-scoped key (`models::Bytes`). Otherwise it counts
     /// by its last segment, unless its root is an external crate (`axum::
-    /// response::Redirect`, `bytes::Bytes` stay external). So an unregistered
+    /// response::Redirect`, `bytes::Bytes`, any `::krate::Name`). So an unregistered
     /// path through a crate module (`api::Response`, a module re-exporting
     /// `dto::Response`) is the crate's type.
     pub(super) fn names_user_type(self, ty: &Type) -> bool {
@@ -95,10 +95,11 @@ impl Shadows<'_> {
             return true;
         }
         let segments = &type_path.path.segments;
-        let external_root = segments.len() > 1
-            && segments
-                .first()
-                .is_some_and(|first| is_external_crate_root(&first.ident.unraw().to_string()));
+        let external_root = type_path.path.leading_colon.is_some()
+            || segments.len() > 1
+                && segments
+                    .first()
+                    .is_some_and(|first| is_external_crate_root(&first.ident.unraw().to_string()));
         !external_root
             && segments
                 .last()
@@ -432,6 +433,12 @@ const RESPONSE_IDENTS: [&str; 14] = [
     "Value",
 ];
 
+/// Whether `ident` names a response, or a part of one, that
+/// [`parse_return_type`] understands.
+pub(super) fn is_response_name(ident: &str) -> bool {
+    RESPONSE_IDENTS.contains(&ident) || RESPONSE_PART_IDENTS.contains(&ident)
+}
+
 /// True for a named body type whose shape vespera cannot resolve: not a
 /// builtin, not a response wrapper, and not a known `Schema` type (an
 /// unexpanded alias, a custom `IntoResponse` without `#[derive(Schema)]`).
@@ -439,20 +446,13 @@ const RESPONSE_IDENTS: [&str; 14] = [
 /// only instead of claiming a generic JSON object. `Json<Unknown>` is not
 /// one: `Json` is the wrapper, so it keeps `application/json` with the
 /// unresolved payload's schema (`{}`, any value).
-fn is_unresolved_named_type(
-    ty: &Type,
-    known_schemas: &HashSet<&str>,
-    struct_definitions: &HashMap<&str, &str>,
-) -> bool {
+fn is_unresolved_named_type(ty: &Type, shadows: Shadows<'_>) -> bool {
     crate::schema_macro::type_utils::last_path_segment(ty).is_some_and(|segment| {
         let ident = segment.ident.unraw().to_string();
         // A bare `Form` is not axum's wrapper (see `is_form_wrapper`).
         let response_wrapper =
             RESPONSE_IDENTS.contains(&ident.as_str()) && (ident != "Form" || is_form_wrapper(ty));
-        !(is_builtin_openapi_type(&ident)
-            || response_wrapper
-            || known_schemas.contains(ident.as_str())
-            || struct_definitions.contains_key(ident.as_str()))
+        !(is_builtin_openapi_type(&ident) || response_wrapper || shadows.names_user_type(ty))
     })
 }
 
@@ -498,7 +498,7 @@ fn response_content(
         struct_definitions,
     };
     let body = body_element(ty, shadows)?;
-    if is_unresolved_named_type(body, known_schemas, struct_definitions) {
+    if is_unresolved_named_type(body, shadows) {
         return None;
     }
     content_for_type(

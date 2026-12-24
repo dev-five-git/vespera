@@ -49,9 +49,11 @@ pub(super) fn collect_idents(ty: &syn::Type, idents: &mut BTreeSet<String>) {
         /// Every path's type ident: a module-qualified type (`b::Foo`) as its
         /// registry key instead of the bare ident, so it resolves to the
         /// declaration its path names. Its module segments (`b`, `crate`) name
-        /// no type and are not inserted.
+        /// no type and are not inserted, nor is another crate's type (`::b::Foo`).
         fn visit_path(&mut self, path: &'ast syn::Path) {
-            if let Some(last) = path.segments.last() {
+            if path.leading_colon.is_none()
+                && let Some(last) = path.segments.last()
+            {
                 self.0
                     .insert(lookup_key(path).unwrap_or_else(|| ident_text(&last.ident)));
             }

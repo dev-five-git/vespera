@@ -11,19 +11,10 @@ use super::*;
 #[test]
 fn ambiguous_alias_ignores_a_cfg_twin_before_the_stored_route() {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     metadata.routes.push(route_meta("/list", "list", "list.rs"));
-    let file_cache = HashMap::from([(
-        "list.rs".to_string(),
-        syn::parse_file(
-            "#[cfg(test)] pub async fn list(Json(b): Json<Foo>) {}\n\
-             #[cfg(not(test))] pub async fn list(Json(b): Json<Bar>) {}",
-        )
-        .unwrap(),
-    )]);
+    let file = "#[cfg(test)] pub async fn list(Json(b): Json<Foo>) {}\n\
+                #[cfg(not(test))] pub async fn list(Json(b): Json<Bar>) {}";
     let storage = [crate::route_impl::StoredRouteInfo {
         own_test_only: false,
         fn_sig_str: "async fn list(Json(b): Json<Bar>)".to_string(),
@@ -31,7 +22,8 @@ fn ambiguous_alias_ignores_a_cfg_twin_before_the_stored_route() {
         method: Some("get".to_string()),
         ..Default::default()
     }];
-    assert!(check_ambiguous_aliases(&metadata, &file_cache, &storage).is_ok());
+    let result = document(&metadata, &[("list.rs", file)], &storage);
+    assert!(result.is_ok(), "{result:?}");
 }
 
 /// A `cfg(test)` twin of a parsed route fn, written before the production fn,
@@ -40,20 +32,12 @@ fn ambiguous_alias_ignores_a_cfg_twin_before_the_stored_route() {
 #[test]
 fn ambiguous_alias_skips_a_cfg_test_twin_of_a_parsed_route() {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     metadata.routes.push(route_meta("/list", "list", "list.rs"));
-    let file_cache = HashMap::from([(
-        "list.rs".to_string(),
-        syn::parse_file(
-            "#[cfg(test)] pub async fn list(Json(b): Json<Foo>) {}\n\
-             pub async fn list(Json(b): Json<Bar>) {}",
-        )
-        .unwrap(),
-    )]);
-    assert!(check_ambiguous_aliases(&metadata, &file_cache, &[]).is_ok());
+    let file = "#[cfg(test)] pub async fn list(Json(b): Json<Foo>) {}\n\
+                pub async fn list(Json(b): Json<Bar>) {}";
+    let result = document(&metadata, &[("list.rs", file)], &[]);
+    assert!(result.is_ok(), "{result:?}");
 }
 
 /// A statically inactive twin (`#[cfg(any())]`) of a parsed route fn is not
@@ -61,26 +45,17 @@ fn ambiguous_alias_skips_a_cfg_test_twin_of_a_parsed_route() {
 #[test]
 fn ambiguous_alias_skips_a_statically_inactive_twin_of_a_parsed_route() {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     metadata.routes.push(route_meta("/list", "list", "list.rs"));
-    let file_cache = HashMap::from([(
-        "list.rs".to_string(),
-        syn::parse_file(
-            "#[cfg(any())] pub async fn list(Json(b): Json<Foo>) {}\n\
-             pub async fn list(Json(b): Json<Bar>) {}",
-        )
-        .unwrap(),
-    )]);
-    assert!(check_ambiguous_aliases(&metadata, &file_cache, &[]).is_ok());
+    let file = "#[cfg(any())] pub async fn list(Json(b): Json<Foo>) {}\n\
+                pub async fn list(Json(b): Json<Bar>) {}";
+    let result = document(&metadata, &[("list.rs", file)], &[]);
+    assert!(result.is_ok(), "{result:?}");
 }
 
 /// Two cfg-undecided twins of a parsed route fn, `cfg(not(test))` (`Foo`) and
-/// `cfg(test)` (`Bar`): the compiler keeps the production one, so the `Foo`
-/// signature must still be read in either order (R58-MR2-1). Dropping both
-/// twins made the check pass and bare `Foo` silently resolved to one rename.
+/// `cfg(test)` (`Bar`): the document describes the production one, so its `Foo`
+/// is refused in either order (R58-MR2-1).
 #[rstest]
 #[case::production_twin_first(
     "#[cfg(not(test))] pub async fn list(Json(b): Json<Foo>) {}\n\
@@ -90,16 +65,12 @@ fn ambiguous_alias_skips_a_statically_inactive_twin_of_a_parsed_route() {
     "#[cfg(test)] pub async fn list(Json(b): Json<Bar>) {}\n\
      #[cfg(not(test))] pub async fn list(Json(b): Json<Foo>) {}"
 )]
-fn ambiguous_alias_keeps_undecided_cfg_twins_in_either_order(#[case] source: &str) {
+fn ambiguous_alias_keeps_the_production_twin_in_either_order(#[case] source: &str) {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     metadata.routes.push(route_meta("/list", "list", "list.rs"));
-    let file_cache = HashMap::from([("list.rs".to_string(), syn::parse_file(source).unwrap())]);
-    let err = check_ambiguous_aliases(&metadata, &file_cache, &[]).unwrap_err();
-    assert!(err.to_string().contains("ambiguous type `Foo`"), "{err}");
+    let error = document(&metadata, &[("list.rs", source)], &[]).unwrap_err();
+    assert!(error.contains("ambiguous type `Foo`"), "{error}");
 }
 
 /// An ungated fn wins over an undecided `cfg(test)` stub that names `Foo`,
@@ -108,18 +79,10 @@ fn ambiguous_alias_keeps_undecided_cfg_twins_in_either_order(#[case] source: &st
 #[test]
 fn ambiguous_alias_prefers_an_ungated_fn_over_an_undecided_stub() {
     let mut metadata = CollectedMetadata::new();
-    metadata.structs = vec![
-        renamed("A", "Foo", "struct Foo { a: i32 }"),
-        renamed("B", "Foo", "struct Foo { b: i32 }"),
-    ];
+    metadata.structs = renamed_twins();
     metadata.routes.push(route_meta("/list", "list", "list.rs"));
-    let file_cache = HashMap::from([(
-        "list.rs".to_string(),
-        syn::parse_file(
-            "pub async fn list(Json(b): Json<Bar>) {}\n\
-             #[cfg(test)] pub async fn list(Json(b): Json<Foo>) {}",
-        )
-        .unwrap(),
-    )]);
-    assert!(check_ambiguous_aliases(&metadata, &file_cache, &[]).is_ok());
+    let file = "pub async fn list(Json(b): Json<Bar>) {}\n\
+                #[cfg(test)] pub async fn list(Json(b): Json<Foo>) {}";
+    let result = document(&metadata, &[("list.rs", file)], &[]);
+    assert!(result.is_ok(), "{result:?}");
 }

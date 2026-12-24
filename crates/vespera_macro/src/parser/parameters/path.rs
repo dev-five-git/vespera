@@ -13,10 +13,13 @@ use super::shared::{
 };
 use crate::parser::type_groups::{strip_type_groups, unwrap_option};
 use crate::{
-    parser::schema::{
-        SerdeSide, apply_field_rules, definition_key, extract_aliases, extract_doc_comment,
-        extract_flatten, extract_serde_skip_flags, parse_type_to_schema_ref,
-        schema_attrs::extract_schema_constraints, wire_override::field_schema_ref,
+    parser::{
+        response::Shadows,
+        schema::{
+            SerdeSide, apply_field_rules, definition_key, extract_aliases, extract_doc_comment,
+            extract_flatten, extract_serde_skip_flags, parse_type_to_schema_ref,
+            schema_attrs::extract_schema_constraints, wire_override::field_schema_ref,
+        },
     },
     schema_macro::type_utils::{is_map_type as utils_is_map_type, last_path_segment},
 };
@@ -110,9 +113,15 @@ fn path_parameters_from(
     // object or array. `Path<[T; N]>` is the same: serde reads it as a tuple
     // whose elements all share the type `T`. This arm also runs after a
     // newtype / `serde(from | try_from | transparent)` hop, so
-    // `struct Segs([u32; 2]);` documents each segment as `T`.
+    // `struct Segs([u32; 2]);` documents each segment as `T`. The crate's own
+    // `HashSet<T>` is none.
+    let shadows = Shadows {
+        known_schemas,
+        struct_definitions,
+    };
     let collection_element = match inner_ty {
         Type::Array(array) => Some(array.elem.as_ref()),
+        _ if shadows.names_user_type(inner_ty) => None,
         _ => path_collection_element(inner_ty),
     };
     if let Some(element) = collection_element {

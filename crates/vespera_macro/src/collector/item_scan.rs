@@ -22,9 +22,12 @@ use std::ops::Range;
 use crate::schema_macro::file_cache;
 
 mod lexer;
+mod names;
 mod places;
 
 use lexer::{Kind, Lexer, Token};
+pub use names::Import;
+pub(super) use names::Names;
 pub(super) use places::{Place, Places};
 
 /// What an item is, as far as its readers tell items apart.
@@ -307,8 +310,10 @@ pub(super) struct Scan {
     /// The file with the items its facts are read off alone: its own inner
     /// attributes, its `mod`s (what an inline one holds reduced the same way),
     /// its fns as `fn name() {}` with their attributes, the inner ones of the
-    /// body included, and its `use`s that may rename something or are a glob.
+    /// body included.
     pub(super) items: syn::File,
+    /// The names it binds.
+    pub(super) names: Names,
     /// Where its types sit; `None` for a file only the parser could read.
     pub(super) places: Option<Places>,
 }
@@ -322,19 +327,22 @@ pub(super) fn scan(content: &str) -> Option<Scan> {
     let scanned = reduce(content, whole(content), &mut reduced, &mut places)
         .and_then(|()| syn::parse_file(&reduced).ok());
     if let Some(items) = scanned {
+        let (places, names) = places.finish();
         return Some(Scan {
             items,
-            places: Some(places.finish()),
+            names,
+            places: Some(places),
         });
     }
     file_cache::parse_content_shallow(content).map(|items| Scan {
+        names: Names::of(&items.items),
         items,
         places: None,
     })
 }
 
 /// Writes the [`Scan::items`] of what `text` holds in `range` to `out`, and
-/// notes its types in `places`.
+/// notes its types and the names it binds in `places`.
 fn reduce(
     text: &str,
     range: Range<usize>,
@@ -372,16 +380,14 @@ fn reduce(
             }
             // A `fn` without a body: whether that parses is up to `syn`.
             (Item::Fn { .. }, None) => return None,
-            (Item::Use, _) => {
-                let import = text.get(item.head..item.end)?;
-                if import.contains("as") || import.contains('*') {
-                    out.push('\n');
-                    out.push_str(import);
-                }
+            (Item::Use, _) => places.import(text, item.name.end..item.end - 1),
+            (Item::Type, _) => {
+                places.declares(text.get(item.name.start..item.name.end)?);
+                places.item(attributes, item.name.start..item.name.start, true);
             }
-            (Item::Type, _) => places.item(attributes, item.name.start..item.name.start, true),
             (Item::Macro, _) => places.item(attributes, item.head..item.end, false),
-            (Item::Block | Item::Other, _) => {}
+            (Item::Other, _) => places.alias(text, &item.name),
+            (Item::Block, _) => {}
         }
     }
     Some(())

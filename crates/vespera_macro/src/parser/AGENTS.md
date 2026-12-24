@@ -25,6 +25,7 @@ parser/
 ├── extractor_validation.rs + extractor_validation/ # Compile-time Schema-backed extractor check
 │                                   #   (extractor_validation/{declaration,qualified,tests,tests_scope}.rs)
 ├── tests_raw_sweep.rs              # Raw-identifier spellings of extractor and keyword names (tests only)
+├── known_names.rs                  # Every name the parser gives a meaning (extractors, wrappers, response and builtin types): what a renamed import of one is resolved to
 ├── is_keyword_type.rs              # Response keyword types (HeaderMap / StatusCode / CookieJar / Result; used by response.rs)
 ├── type_groups.rs                  # Looks through Type::Group / Type::Paren (strip_type_groups, unwrap_option, ungroup_return)
 └── snapshots/                      # insta test snapshots
@@ -72,7 +73,7 @@ parser/schema/
 | Add schema type support | `schema/type_schema/conversion.rs` | `parse_type_to_schema_ref()` |
 | Add struct/enum schema shape | `schema/struct_schema.rs`, `schema/enum_schema.rs` | Re-exported via `schema/mod.rs` |
 | Change serde attribute handling | `schema/serde_attrs/` | `extract.rs`, `enum_repr.rs`, `rename_case.rs` |
-| Handle new extractor | `parameters.rs` | `parse_function_parameter()`, dispatching into `parameters/` |
+| Handle new extractor | `parameters.rs` | `parse_function_parameter()`, dispatching into `parameters/`; add its name to `known_names.rs` when no list there holds it, or `use .. as ..` of it is not documented |
 | Unwrap `Validated<T>` / `ValidatedWith<C, T>` (last generic argument) / `Result<T, Rejection>` / `WithRejection<T, R>` / `Cached<T>` | `extractors.rs` | `request_extractor()` |
 | Reject non-`Schema` extractor types | `extractor_validation.rs` | Compile-time diagnostic |
 | Modify operation generation | `operation.rs` | `build_operation_from_function()` |
@@ -132,5 +133,6 @@ not from their defining submodule.
 ## ANTI-PATTERNS
 
 - **NEVER** hardcode schema names - use `known_schemas` lookup
+- **NEVER** look a path with a leading `::` up by its last segment: it is a type nothing documents (`definition_key` / `lookup_key` answer `None` for it)
 - **NEVER** panic on unknown types - return sensible default
 - Serde attributes **MUST** be respected (rename, rename_all, default)

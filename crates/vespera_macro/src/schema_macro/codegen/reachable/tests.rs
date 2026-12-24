@@ -175,9 +175,25 @@ fn without(types: &CollectedMetadata, name: &str) -> CollectedMetadata {
     "Asked",
     &[
         ("lib.rs", "struct Asked { by: User } #[schema(name = \"UserDto\")] struct User { no: u8 }"),
-        ("m.rs", "#[schema(name = \"UserRow\")] struct User { no: u8 }"),
     ],
     "Asked UserDto"
+)]
+#[case::two_renamed_to_one_name(
+    "Asked",
+    &[
+        ("lib.rs", "struct Asked { by: User } #[schema(name = \"UserDto\")] struct User { no: u8 }"),
+        ("m.rs", "#[schema(name = \"UserRow\")] struct User { no: u8 }"),
+    ],
+    "Asked UserDto UserRow"
+)]
+#[case::of_the_crate_root(
+    "Asked",
+    &[
+        ("lib.rs", "struct Asked { by: crate::User } #[schema(name = \"UserZ\")] struct User { no: u8 }"),
+        ("a.rs", "#[schema(name = \"UserA\")] struct User { no: u8 }"),
+        ("b.rs", "#[schema(name = \"UserB\")] struct User { no: u8 }"),
+    ],
+    "Asked UserA? UserB? UserZ"
 )]
 #[case::of_a_module(
     "Asked",
@@ -199,7 +215,7 @@ fn without(types: &CollectedMetadata, name: &str) -> CollectedMetadata {
         ("x/m.rs", "#[schema(name = \"FooX\")] struct Foo { no: u8 }"),
         ("y/m.rs", "#[schema(name = \"FooY\")] struct Foo { no: u8 }"),
     ],
-    "Asked FooA FooX FooY"
+    "Asked FooA? FooX FooY"
 )]
 #[case::cfg_twins(
     "Asked",
@@ -473,15 +489,27 @@ fn definition(choices: &mut Choices, planned: &[Planned], index: usize) -> Strin
 /// does not: the comparison sees a missing rule.
 #[test]
 fn reachable_types_answer_as_the_whole_storage() {
-    // With the stack rustc gives a macro (8 MB): the types nest deeper than the
-    // 2 MB of a test thread hold in a build without optimisations.
-    let as_in_rustc = std::thread::Builder::new().stack_size(8 << 20);
-    let compared = as_in_rustc.spawn(|| compare(1..=24)).unwrap().join();
-    let [schemas, in_storage, taken, needed] = compared.unwrap();
+    let [schemas, in_storage, taken, needed] = compare_as_in_rustc(1..=24);
     assert!(
         schemas > 200 && taken * 3 < in_storage * 2 && needed * 5 > taken,
         "{schemas} schemas, {in_storage} types in storage, {taken} taken, {needed} needed"
     );
+}
+
+/// The same for a thousand sets from `FIRST_SEED` on.
+#[test]
+#[ignore = "about a minute"]
+fn reachable_types_answer_as_the_whole_storage_for_many_sets() {
+    let first = std::env::var("FIRST_SEED").map_or(1, |seed| seed.parse().unwrap());
+    let compared = compare_as_in_rustc(first..=first + 999);
+    println!("schemas, types in storage, taken, needed: {compared:?}");
+}
+
+/// [`compare`] with the stack rustc gives a macro (8 MB): the types nest deeper
+/// than the 2 MB of a test thread hold in a build without optimisations.
+fn compare_as_in_rustc(seeds: std::ops::RangeInclusive<u64>) -> [usize; 4] {
+    let thread = std::thread::Builder::new().stack_size(8 << 20);
+    thread.spawn(|| compare(seeds)).unwrap().join().unwrap()
 }
 
 /// Compares the schemas of every struct of the type sets `seeds` give; returns

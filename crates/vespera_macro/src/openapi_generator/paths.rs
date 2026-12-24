@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use vespera_core::route::{HttpMethod, PathItem};
 
-use super::route_claims::spelling;
+use super::{component_schemas::shared_idents::SharedIdents, route_claims::spelling};
 use crate::{
     file_utils::normalize_path_key,
     metadata::CollectedMetadata,
@@ -92,18 +92,23 @@ fn route_fn_index<'a>(
         .collect()
 }
 
+/// The path items of a document and every tag its operations carry.
+pub(super) type BuiltPaths = (BTreeMap<String, PathItem>, BTreeSet<String>);
+
 /// Build path items and collect tags from route metadata.
 ///
 /// Uses `route_storage` (from `#[route]` macro) as the primary source for function
 /// signatures. Falls back to pre-built `file_cache` when ROUTE_STORAGE doesn't
 /// have an entry (e.g., during tests or for routes added without the attribute).
+/// `shared` holds the type names a handler's module has to resolve.
 pub(super) fn build_path_items(
     metadata: &CollectedMetadata,
     known_schema_names: &HashSet<&str>,
     struct_definitions: &HashMap<&str, &str>,
     file_cache: &HashMap<String, syn::File>,
     route_storage: &[StoredRouteInfo],
-) -> syn::Result<(BTreeMap<String, PathItem>, BTreeSet<String>)> {
+    shared: &SharedIdents,
+) -> syn::Result<BuiltPaths> {
     let mut paths = BTreeMap::new();
     let mut all_tags = BTreeSet::new();
 
@@ -187,7 +192,6 @@ pub(super) fn build_path_items(
         }
     }
 
-    let shared = super::component_schemas::shared_idents::SharedIdents::of_metadata(metadata);
     let build_one = |route_meta: &crate::metadata::RouteMetadata,
                      fn_sig: &syn::Signature|
      -> syn::Result<Option<(HttpMethod, vespera_core::route::Operation)>> {
@@ -197,7 +201,7 @@ pub(super) fn build_path_items(
                 crate::method::unsupported_method_message(&route_meta.path, &route_meta.method),
             ));
         };
-        let (fn_sig, typed_responses) = &shared_names(&shared, route_meta, fn_sig);
+        let (fn_sig, typed_responses) = &shared_names(shared, route_meta, fn_sig)?;
         check_route_status(route_meta, fn_sig, known_schema_names, struct_definitions)?;
         let mut operation = build_operation_from_function(
             fn_sig,
@@ -240,7 +244,10 @@ pub(super) fn build_path_items(
         for (idx, route_meta, fn_sig, file_ast) in ast_jobs {
             let fn_sig =
                 expanded_signature(fn_sig, &route_meta.file_path, file_ast, src_dir.as_deref());
-            if let Some((method, operation)) = build_one(route_meta, &fn_sig)? {
+            let built = with_own_instances(|| build_one(route_meta, &fn_sig));
+            if let Some((method, operation)) =
+                built.map_err(|error| handler_error(&error, route_meta))?
+            {
                 results.push((idx, method, operation));
             }
         }
@@ -275,33 +282,34 @@ type NamedRoute<'a> = (
 
 /// The signature and the `responses = [..]` types of `route_meta` with every
 /// type name several documented types declare resolved through the imports of
-/// the handler's module (`shared_idents`). Borrowed as they are in the usual
-/// crate, where no name is shared.
+/// the handler's module (`shared_idents`), or the error for one that could be
+/// any of them. Borrowed as they are in the usual crate, where no name is
+/// shared.
 fn shared_names<'a>(
-    shared: &super::component_schemas::shared_idents::SharedIdents,
+    shared: &SharedIdents,
     route_meta: &'a crate::metadata::RouteMetadata,
     fn_sig: &'a syn::Signature,
-) -> NamedRoute<'a> {
+) -> syn::Result<NamedRoute<'a>> {
     use std::borrow::Cow;
     let declared = route_meta.typed_responses.as_deref().map(Cow::Borrowed);
     if shared.is_empty() {
-        return (Cow::Borrowed(fn_sig), declared);
+        return Ok((Cow::Borrowed(fn_sig), declared));
     }
     let module: Vec<String> = std::iter::once("crate")
         .chain(route_meta.module_path.split("::"))
         .filter(|segment| !segment.is_empty())
         .map(str::to_string)
         .collect();
-    let responses = declared.map(|responses| {
-        let mut named = Vec::with_capacity(responses.len());
-        for (status, ty) in responses.iter() {
-            let resolved = shared.qualify_type(ty, &module);
-            named.push((*status, resolved.unwrap_or_else(|| ty.clone())));
+    let mut responses = declared;
+    for (index, (_, ty)) in route_meta.typed_responses.iter().flatten().enumerate() {
+        if let Some(resolved) = shared.qualify_type(ty, &module)?
+            && let Some(responses) = &mut responses
+        {
+            responses.to_mut()[index].1 = resolved;
         }
-        Cow::Owned(named)
-    });
-    let sig = shared.qualify_signature(fn_sig, &module);
-    (sig.map_or(Cow::Borrowed(fn_sig), Cow::Owned), responses)
+    }
+    let sig = shared.qualify_signature(fn_sig, &module)?;
+    Ok((sig.map_or(Cow::Borrowed(fn_sig), Cow::Owned), responses))
 }
 
 /// Apply built operations to their `PathItem`s in route order, rejecting a
@@ -695,20 +703,39 @@ fn run_route_jobs_parallel_on(
                     ),
                 )
             })?;
-            let built = build_one(route_meta, &fn_sig).map_err(|error| {
-                // A worker's error loses its span when `parallel_filter_map`
-                // rebuilds it, so the message names the handler it came from.
-                syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    format!(
-                        "{error} (in handler `{}` of `{}`)",
-                        route_meta.function_name, route_meta.file_path
-                    ),
-                )
-            })?;
+            let built = with_own_instances(|| build_one(route_meta, &fn_sig))
+                .map_err(|error| handler_error(&error, route_meta))?;
             Ok(built.map(|(m, op)| (idx, m, op)))
         },
         cores,
+    )
+}
+
+/// Runs `build` (one operation, one view of a type) with no recursive generic
+/// instance of an earlier one in sight. An instance another job materialised
+/// is referenced where this one would inline or name another, so a document
+/// depended on which jobs shared a thread: on the number of cores.
+pub(super) fn with_own_instances<R>(build: impl FnOnce() -> R) -> R {
+    let earlier = generic_instances::take_materialized();
+    let result = build();
+    let own = generic_instances::take_materialized();
+    // The first instance of a name is kept, whichever thread built it: the
+    // threads' sets are merged in job order.
+    generic_instances::merge_materialized(earlier);
+    generic_instances::merge_materialized(own);
+    result
+}
+
+/// The `error` of building the operation of `route_meta`, naming its handler:
+/// it has no span of its own (a worker's loses it when `parallel_filter_map`
+/// rebuilds the error).
+fn handler_error(error: &syn::Error, route_meta: &crate::metadata::RouteMetadata) -> syn::Error {
+    syn::Error::new(
+        proc_macro2::Span::call_site(),
+        format!(
+            "{error} (in handler `{}` of `{}`)",
+            route_meta.function_name, route_meta.file_path
+        ),
     )
 }
 

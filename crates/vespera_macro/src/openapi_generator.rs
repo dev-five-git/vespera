@@ -29,9 +29,7 @@ mod tests_state;
 #[cfg(test)]
 mod tests_test_build_twins;
 
-use component_schemas::{
-    build_file_cache, build_schema_lookups, build_struct_file_index, parse_component_schemas,
-};
+use component_schemas::{build_file_cache, build_schema_lookups};
 pub use defaults::extract_default_value_from_function;
 pub use defaults::{
     install_stored_defaults, instance_defaults, process_default_functions_for,
@@ -126,19 +124,20 @@ pub fn generate_openapi_doc_with_metadata(
 /// name as the module of each route file resolves it (a handler signature is
 /// resolved there) and as each stored signature of `routes` names it, read
 /// through the file cache, so a tracked computation
-/// records the files that decide; the imports that rename a documented type
-/// (`SharedIdents::with_renames`) are resolved the same way. Empty for a crate
-/// in which no two documented types share a Rust name and no import renames
-/// one.
+/// records the files that decide; the imports that rename a documented type and
+/// the names an undocumented type goes by too (`SharedIdents::of_crate`) are
+/// resolved the same way. Empty for a crate in which every use of a type name
+/// means the one type documented under it.
 pub fn shared_ident_key(
     structs: &[&crate::metadata::StructMetadata],
     route_files: Option<(&[&std::path::Path], &[crate::route_impl::StoredRouteInfo])>,
 ) -> Vec<String> {
     use component_schemas::shared_idents::{SharedIdents, resolutions_in, stored_resolutions};
-    let mut shared = SharedIdents::of(structs.iter().copied());
-    if let Some((files, _)) = route_files {
-        shared = shared.with_renames(structs.iter().copied(), files.iter().copied());
-    }
+    let all = structs.iter().copied();
+    let shared = match route_files {
+        Some((files, routes)) => SharedIdents::of_crate(all, files.iter().copied(), routes),
+        None => SharedIdents::of(all),
+    };
     // The usual crate: nothing is shared or renamed, and nothing else is
     // asked (without the files this runs on every expansion, a cache hit
     // included).
@@ -192,38 +191,29 @@ pub fn try_generate_openapi_doc_with_metadata(
     // `#[serde(default = "fn")]` values (installed for this generation only).
     install_stored_defaults(defaults::stored_defaults_of(metadata));
     let file_cache = file_cache.unwrap_or_else(|| build_file_cache(metadata));
-    component_schemas::check_ambiguous_aliases(metadata, &file_cache, route_storage)?;
-    // A type name several documented types declare is named through the
+    // A type name that is not one documented type's alone is named through the
     // imports of the struct that writes it (`shared_idents`); every later
     // step reads the definitions as resolved. Borrowed in the usual crate.
-    let resolved = component_schemas::shared_idents::resolved(metadata);
+    let shared =
+        component_schemas::shared_idents::SharedIdents::of_metadata(metadata, route_storage);
+    let resolved = shared.qualified(metadata)?;
     let metadata = &*resolved;
     let scoped_rust_idents = component_schemas::scoped_rust_idents(metadata);
     let (known_schema_names, struct_definitions) =
         build_schema_lookups(metadata, &scoped_rust_idents);
-    let struct_file_index = build_struct_file_index(&file_cache);
-    stage("lookups + file index");
-    // `{Name}Input` request views (installed for this generation only). A
-    // candidate whose built request view turns out identical to its response
-    // view is dropped and the components rebuilt, until every remaining input
-    // really differs (dropping one can make a referencing type identical).
-    let mut input_names =
-        component_schemas::input_names(metadata, &known_schema_names, &scoped_rust_idents);
-    let mut schemas = loop {
-        crate::parser::schema::generic_instances::take_materialized();
-        crate::parser::schema::request_view::install(std::sync::Arc::clone(&input_names));
-        let schemas = parse_component_schemas(
-            metadata,
-            &known_schema_names,
-            &struct_definitions,
-            &file_cache,
-            &struct_file_index,
-        )?;
-        match component_schemas::without_identical_inputs(&input_names, &schemas) {
-            Some(reduced) => input_names = reduced,
-            None => break schemas,
-        }
-    };
+    // Only a type a request can reach has a `{Name}Input` request view.
+    let parameters = component_schemas::handler_parameters(metadata, &file_cache, route_storage);
+    let requested = component_schemas::request_types(metadata, &parameters, &shared);
+    stage("lookups");
+    // The request views are installed for this generation only.
+    let mut schemas = component_schemas::build_component_schemas(
+        metadata,
+        &known_schema_names,
+        &struct_definitions,
+        &scoped_rust_idents,
+        &requested,
+        &file_cache,
+    )?;
     stage("component schemas");
     let (mut paths, all_tags) = build_path_items(
         metadata,
@@ -231,6 +221,7 @@ pub fn try_generate_openapi_doc_with_metadata(
         &struct_definitions,
         &file_cache,
         route_storage,
+        &shared,
     )?;
     stage("path items");
     // `.Input` is the suffix of the generated request-view instances. A user
@@ -255,7 +246,7 @@ pub fn try_generate_openapi_doc_with_metadata(
         &mut paths,
         &input_names,
         &generated,
-    )?;
+    );
     component_schemas::reject_internally_tagged_in_document(&schemas, &paths)?;
     let security_config = security_config.unwrap_or_default();
     let tags = build_tags(all_tags, security_config.tag_descriptions.as_ref());

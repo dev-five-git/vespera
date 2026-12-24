@@ -94,7 +94,9 @@ pub(super) fn is_json_value_path(
         return false;
     }
     let qualified = through_serde_json(path) || (alias && through_sea_orm(path));
-    qualified || ((alias || path.segments.len() == 1) && !known_schemas.contains(last_ident))
+    qualified
+        || ((alias || path.segments.len() == 1)
+            && !super::documented_ident(path, known_schemas.contains(last_ident), known_schemas))
 }
 
 /// Whether `path` names `serde_json::Value` (or SeaORM's `Json` / `JsonValue`)

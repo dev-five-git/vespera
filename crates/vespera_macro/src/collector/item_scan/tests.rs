@@ -75,10 +75,21 @@ fn assert_cut_like_the_parser(source: &str) {
 /// The facts read off the scan are the facts read off the parse, but for the
 /// places of the types, which only the scan has.
 fn assert_same_facts(source: &str) {
-    let facts = |items: &syn::File| crate::collector::file_facts::facts_of(items);
+    use crate::collector::file_facts::FileFacts;
+    let parsed = |items: syn::File| Scan {
+        names: Names::of(&items.items),
+        items,
+        places: None,
+    };
+    let unplaced = |scan: Scan| {
+        FileFacts::of_scan(Scan {
+            places: None,
+            ..scan
+        })
+    };
     assert_eq!(
-        scan(source).map(|scan| facts(&scan.items)),
-        file_cache::parse_content_shallow(source).map(|items| facts(&items)),
+        scan(source).map(unplaced),
+        file_cache::parse_content_shallow(source).map(|items| unplaced(parsed(items))),
         "{source}"
     );
 }

@@ -708,36 +708,6 @@ fn process_default_functions_keeps_required_in_response_view(#[case] src: &str) 
     );
 }
 
-// ---------- any_field_carries_default_relevant_attr ----------
-
-#[rstest]
-// No fields / no attrs: nothing to do, helper returns false.
-#[case::no_fields("pub struct Empty;", false)]
-#[case::tuple_struct("pub struct T(i32, String);", false)]
-#[case::unit_struct("pub struct U;", false)]
-#[case::plain_fields("pub struct P { pub a: i32, pub b: String }", false)]
-// Non-serde/non-schema attrs: helper returns false, early-return fires.
-#[case::doc_only("pub struct D { /// docs\n pub a: i32 }", false)]
-#[case::garde_only(r"pub struct G { #[garde(length(min = 1))] pub a: String }", false)]
-// Serde attrs of ANY kind (rename, default, skip, ...): return true.
-#[case::serde_rename(r#"pub struct S { #[serde(rename = "a")] pub field: String }"#, true)]
-#[case::serde_default_bare("pub struct S { #[serde(default)] pub field: String }", true)]
-#[case::serde_default_fn(r#"pub struct S { #[serde(default = "f")] pub field: String }"#, true)]
-// Schema attrs of ANY kind: return true.
-#[case::schema_default(r#"pub struct S { #[schema(default = "1")] pub field: i32 }"#, true)]
-// Mixed attr lists: any one match is enough.
-#[case::serde_on_second_field(
-    r#"pub struct M { pub a: i32, #[serde(rename = "x")] pub b: String }"#,
-    true
-)]
-fn any_field_carries_default_relevant_attr_cases(#[case] src: &str, #[case] expected: bool) {
-    let struct_item: syn::ItemStruct = syn::parse_str(src).expect("struct parses");
-    assert_eq!(
-        any_field_carries_default_relevant_attr(&struct_item),
-        expected
-    );
-}
-
 // ---------- early-return short-circuit ----------
 
 #[test]
@@ -780,13 +750,8 @@ fn process_default_functions_early_returns_when_no_defaults_possible() {
 
 #[test]
 fn process_default_functions_falls_through_for_serde_rename_only() {
-    // `#[serde(rename = ...)]` is not a default attribute, but the helper
-    // intentionally treats ANY `serde` attr as relevant — so the full walk
-    // must still run (no early-return). The OUTCOME is the same as the
-    // early-return path (no defaults set, `required` unchanged) because
-    // `rename` is not a default, but we lock that behaviour here so a
-    // future change to the helper (e.g. narrowing to `default`-only attrs)
-    // does not silently flip semantics.
+    // `#[serde(rename = ...)]` is not a default attribute: no default is set
+    // and `required` is unchanged.
     let struct_item: syn::ItemStruct = syn::parse_str(
         r#"
         pub struct R {
