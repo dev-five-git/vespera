@@ -259,7 +259,17 @@ impl ModuleScope {
     /// Whether this module defines `name` in the namespace `ns` (R71-SM3-L1): a
     /// fn does not stand in for a type of the same name, or the reverse.
     pub(in crate::schema_macro) fn defines(&self, name: &str, ns: Namespace) -> bool {
-        self.names().items(ns).contains_key(name)
+        self.names().items(ns).contains_key(name) || ns == Namespace::Type && self.generates(name)
+    }
+
+    /// Whether a `schema_type!` of this module writes the type `name` beside its
+    /// DTO: an inline relation type, or a `relation_adapters` wrapper.
+    fn generates(&self, name: &str) -> bool {
+        let generated = &self.names().generated;
+        name.contains('_')
+            && generated
+                .iter()
+                .any(|prefix| name.starts_with(prefix) || name.starts_with("__Vespera"))
     }
 
     /// The crate-wide path of `name`, named in `ns`, when this module (at
@@ -600,6 +610,8 @@ pub use tokens::{path_tokens, segment_ident};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod tests_generated;
 #[cfg(test)]
 mod tests_globs;
 #[cfg(test)]

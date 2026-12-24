@@ -2,7 +2,6 @@
 //! single-value relation schemas without changing handler construction code
 //! (see README "Same-File Relation Adapters").
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use proc_macro2::TokenStream;
@@ -34,42 +33,51 @@ pub(super) struct __VesperaAdapterFixture {
     name: String,
 }
 
-/// The struct a `relation_adapters` entry names. The call-site file's
-/// definition wins only when it derives `Schema` (the route-local DTO the user
-/// listed, see [`choose_same_file`]); otherwise the crate-wide storage entry
-/// is used, and the file's plain struct only when nothing is stored (R21-SM3-01
-/// corrects the earlier "file first" wording). The storage is keyed by schema
-/// name, so a same-named `Schema` in another module must not replace the
-/// listed DTO (its `#[schema(name = ..)]` / serde renames would be lost).
-pub(super) fn find_same_file_struct_metadata<'a>(
-    struct_name: &str,
-    schema_storage: &'a HashMap<String, StructMetadata>,
-) -> Option<Cow<'a, StructMetadata>> {
-    choose_same_file(
-        struct_name,
-        same_file_definition(struct_name),
-        super::storage_entry(schema_storage, struct_name),
-    )
+/// Why a `relation_adapters` entry names no usable struct.
+#[derive(Debug)]
+enum NoAdapter {
+    /// Neither the call-site file nor the storage has the name.
+    Missing,
+    /// The call-site file's struct does not derive `Schema`.
+    Underived,
+    /// The stored definition does not parse.
+    Unparsed(syn::Error),
 }
 
-/// The file item wins over the stored entry only when it is a `Schema`
-/// (the listed route-local DTO derives it). A plain struct of that name in
-/// the file (not a DTO, e.g. a same-named helper) must not replace the
-/// `Schema` the imports name in another module: the stored entry is used
-/// then, and the file item only when nothing is stored (R20-SM3-01, round 20).
+/// The struct a `relation_adapters` entry names, with the storage entry it was
+/// taken from (`None`: the call-site file's own). The definition is parsed
+/// here, once for every question about it.
+///
+/// The call-site file's definition wins only when it derives `Schema` (the
+/// route-local DTO the user listed); otherwise the crate-wide storage entry is
+/// used (R21-SM3-01 corrects the earlier "file first" wording). The storage is
+/// keyed by schema name, so a same-named `Schema` in another module must not
+/// replace the listed DTO (its `#[schema(name = ..)]` / serde renames would be
+/// lost).
+///
+/// A plain struct of that name in the file is no DTO (R20-SM3-01), and the
+/// wrapper names it (`#dto_ident { .. }`): with the fields of the stored
+/// `Schema` the expansion would not compile (E0560), so it is refused unless
+/// both are one text (R21-SM3-02). It is refused with nothing stored too: it has
+/// no component to `$ref`, the wrapper would dangle (R34-SM3-M1).
 fn choose_same_file<'a>(
-    struct_name: &str,
-    file_definition: Option<String>,
+    file_definition: Option<&str>,
     stored: Option<&'a StructMetadata>,
-) -> Option<Cow<'a, StructMetadata>> {
-    match file_definition {
-        Some(definition) if stored.is_none() || derives::derives_schema(&definition) => Some(
-            Cow::Owned(StructMetadata::new(struct_name.to_string(), definition)),
-        ),
-        // Cache hit: hand back a borrow so the (potentially large) struct
-        // definition string is not cloned per lookup.
-        _ => stored.map(Cow::Borrowed),
+) -> Result<(syn::ItemStruct, Option<&'a StructMetadata>), NoAdapter> {
+    if let Some(definition) = file_definition {
+        if let Ok(item) = file_cache::parse_struct_cached(definition)
+            && derives::derives_schema(&item.attrs)
+        {
+            return Ok((item, None));
+        }
+        if stored.is_none_or(|stored| stored.definition != definition) {
+            return Err(NoAdapter::Underived);
+        }
     }
+    let stored = stored.ok_or(NoAdapter::Missing)?;
+    file_cache::parse_struct_cached(&stored.definition)
+        .map(|item| (item, Some(stored)))
+        .map_err(NoAdapter::Unparsed)
 }
 
 /// The definition of `struct_name` in the macro call-site file.
@@ -297,60 +305,40 @@ fn explicit_adapter_struct(
     schema_storage: &HashMap<String, StructMetadata>,
 ) -> syn::Result<(String, String, syn::ItemStruct)> {
     let dto_name = adapter_name.to_string();
-    let Some(dto_meta) = find_same_file_struct_metadata(&dto_name, schema_storage) else {
-        return Err(syn::Error::new_spanned(
-            adapter_name,
-            format!(
+    let in_file = same_file_definition(&dto_name);
+    let stored = super::storage_entry(schema_storage, &dto_name);
+    let (dto_struct, stored) = choose_same_file(in_file.as_deref(), stored).map_err(|refused| {
+        let message = match refused {
+            NoAdapter::Missing => format!(
                 "schema_type!: relation field `{field_name}` explicitly requested adapter `{dto_name}`, but no same-file struct named `{dto_name}` was found"
             ),
-        ));
-    };
-    // The wrapper names the call-site struct (`#dto_ident { .. }`). When the
-    // stored `Schema` supplies the fields instead of a plain call-site struct
-    // of that name, the expansion does not compile (E0560): say what to fix
-    // (R21-SM3-02, round 21).
-    // An underived call-site struct (chosen because the storage is empty) has no
-    // component to `$ref`: the wrapper would dangle (R34-SM3-M1).
-    let underived =
-        matches!(dto_meta, Cow::Owned(_)) && !derives::derives_schema(&dto_meta.definition);
-    if underived || same_file_definition(&dto_name).is_some_and(|file| file != dto_meta.definition)
-    {
-        return Err(syn::Error::new_spanned(
-            adapter_name,
-            format!(
+            NoAdapter::Underived => format!(
                 "schema_type!: relation field `{field_name}` explicitly requested adapter `{dto_name}`, but the call-site struct `{dto_name}` does not derive `Schema`, so its fields would come from another `{dto_name}`; derive `Schema` on the call-site struct or rename the adapter"
             ),
-        ));
-    }
-
-    let dto_struct = file_cache::parse_struct_cached(&dto_meta.definition).map_err(|e| {
-        syn::Error::new_spanned(
-            adapter_name,
-            format!(
+            NoAdapter::Unparsed(e) => format!(
                 "schema_type!: relation field `{field_name}` adapter `{dto_name}`: its stored definition does not parse: {e}"
             ),
-        )
+        };
+        syn::Error::new_spanned(adapter_name, message)
     })?;
     adapter_ref::reject_generic_adapter(field_name, adapter_name, &dto_struct)?;
     adapter_ref::reject_undecided_cfg_attr(field_name, adapter_name, &dto_struct)?;
-    let schema_ref_name = adapter_ref::schema_ref_name(
-        matches!(dto_meta, Cow::Borrowed(_)).then_some(&*dto_meta),
-        &dto_struct,
-        &dto_name,
-    );
+    let schema_ref_name = adapter_ref::schema_ref_name(stored, &dto_struct, &dto_name);
     // A storage-fallback DTO (declared in another module) has its field types
     // and serde function paths copied verbatim into this call-site proxy: a
     // name only the DTO's own module resolves would not compile here
     // (R23-SM3-02).
     // Its fields must also be readable here: the wrapper builds the DTO with a
     // struct literal (R29-SM3-L2, checked with the names in `unresolved`).
-    if same_file_definition(&dto_name).is_none() {
+    if in_file.is_none() {
         unresolved::check_storage_fallback(
             field_name,
             adapter_name,
             &dto_name,
             &dto_struct,
-            super::file_lookup::storage_module_path(&dto_meta).as_deref(),
+            stored
+                .and_then(super::file_lookup::storage_module_path)
+                .as_deref(),
         )?;
     }
     Ok((dto_name, schema_ref_name, dto_struct))
@@ -585,7 +573,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
     });
     let model_ty = explicit_adapter_model_type(field_name, adapter_name, &dto_name, rel_info)?;
     check_model_fields(field_name, adapter_name, &dto_name, &model_ty, &fields)?;
-    let from_model_assignments = field_assignments(&fields, &quote! { source }, true);
+    let from_model_assignments = field_assignments(&fields, &quote! { source }, false);
     let (deserialize_body, proxy_items) =
         deserialize_items(dto_ident, &proxy_ident, &fields, &dto_serde(&dto_struct));
 
@@ -600,7 +588,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
         #[derive(serde::Serialize, vespera::Schema)]
         #[serde(transparent)]
         #[schema(ref = #schema_ref_name, nullable)]
-        struct #wrapper_ident(pub Option<#dto_ident>);
+        pub(crate) struct #wrapper_ident(pub Option<#dto_ident>);
 
         #clone_impl
 

@@ -1,14 +1,15 @@
 use proc_macro2::TokenStream;
 use syn::Type;
 
-use crate::schema_macro::type_utils::resolve_type_to_absolute_path;
+use crate::schema_macro::type_utils::ModuleTypes;
 
 /// Convert a source field type for the generated struct: SeaORM date-time
 /// aliases become chrono types and every name is re-rooted so it resolves
 /// at the macro call site, at any nesting depth (`Option<Vec<T>>`,
-/// `HashMap<K, V>`, ...). See [`resolve_type_to_absolute_path`].
-pub fn convert_type_with_chrono(ty: &Type, source_module_path: &[String]) -> TokenStream {
-    resolve_type_to_absolute_path(ty, source_module_path)
+/// `HashMap<K, V>`, ...). See [`ModuleTypes::resolve`] (`source_types`: the
+/// module the field is written in).
+pub fn convert_type_with_chrono(ty: &Type, source_types: &ModuleTypes<'_>) -> TokenStream {
+    source_types.resolve(ty, &[])
 }
 
 #[cfg(test)]
@@ -27,7 +28,7 @@ mod tests {
         let ty: syn::Type = syn::parse_str(input).unwrap();
         insta::assert_snapshot!(
             snapshot_name,
-            convert_type_with_chrono(&ty, &[]).to_string()
+            convert_type_with_chrono(&ty, &ModuleTypes::of(&[], None)).to_string()
         );
     }
 
@@ -39,7 +40,7 @@ mod tests {
         let ty: syn::Type = syn::parse_str(input).unwrap();
         insta::assert_snapshot!(
             snapshot_name,
-            convert_type_with_chrono(&ty, &[]).to_string()
+            convert_type_with_chrono(&ty, &ModuleTypes::of(&[], None)).to_string()
         );
     }
 
@@ -53,7 +54,7 @@ mod tests {
                 segments: syn::punctuated::Punctuated::new(),
             },
         });
-        let tokens = convert_type_with_chrono(&ty, &[]);
+        let tokens = convert_type_with_chrono(&ty, &ModuleTypes::of(&[], None));
         assert_eq!(tokens.to_string().trim(), "");
     }
 
@@ -71,7 +72,10 @@ mod tests {
     fn convert_type_with_chrono_cases(#[case] input: &str, #[case] expected: &str) {
         let ty: syn::Type = syn::parse_str(input).unwrap();
         let module = ["crate".to_string(), "models".to_string(), "x".to_string()];
-        assert_eq!(convert_type_with_chrono(&ty, &module).to_string(), expected);
+        assert_eq!(
+            convert_type_with_chrono(&ty, &ModuleTypes::of(&module, None)).to_string(),
+            expected
+        );
     }
 
     // M2: nested wrappers used to be converted one level deep only — the
@@ -92,7 +96,7 @@ mod tests {
         ];
         insta::assert_snapshot!(
             snapshot_name,
-            convert_type_with_chrono(&ty, &module).to_string()
+            convert_type_with_chrono(&ty, &ModuleTypes::of(&module, None)).to_string()
         );
     }
 }

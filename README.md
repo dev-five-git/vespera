@@ -1162,7 +1162,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 
 When `multipart` is enabled:
 - Derives `Multipart` instead of `Serialize`/`Deserialize`
-- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` and the container's `default`; `#[serde(rename_all = "...")]` is emitted with the macro's `rename_all` or the source's (with neither the fields keep their raw names, not `camelCase`)
+- Copies only the `#[serde(...)]` keys the `Multipart` derive honours: the field's `default` / `default = "fn"` / `skip` / `skip_deserializing` / `alias` and the container's `default` / `deny_unknown_fields`; `#[serde(rename_all = "...")]` is emitted with the macro's `rename_all` or the source's (with neither the fields keep their raw names, not `camelCase`)
 - Marks bare `Vec<T>` fields `#[form_data(default)]` (no parts = `[]`, so the schema does not require them)
 - Preserves `#[form_data(...)]` attributes from source struct
 - Skips SeaORM relation fields (nested objects can't be represented in multipart forms)
@@ -1190,6 +1190,7 @@ A rule is copied instead, with the paths it names re-rooted at the source module
 | `ignore` | Skip Schema derive (bare keyword, no value) |
 | `multipart` | Derive `Multipart` instead of serde (bare keyword) |
 | `omit_default` | Auto-omit fields with DB defaults: `primary_key`, `default_value`, `default_expr` (bare keyword) |
+| `relation_adapters` | Replace a `HasOne` / `BelongsTo` relation by an adapter DTO: `relation_adapters = [("user", UserInArticle)]` |
 
 ---
 

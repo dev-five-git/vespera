@@ -13,7 +13,13 @@ impl UserSchema {
             .await?;
         Ok(Self {
             id: __vespera_model.id,
-            memos: memos.into_iter().map(|r| Default::default()).collect(),
+            memos: memos
+                .into_iter()
+                .map(|r| UserSchema_Memos {
+                    id: r.id,
+                    title: r.title,
+                })
+                .collect(),
         })
     }
 }

@@ -1,11 +1,10 @@
 ---
 source: crates/vespera_macro/src/schema_macro/generate_type/tests_round13.rs
-assertion_line: 126
 expression: code
 ---
 #[doc(hidden)]
 #[allow(non_snake_case, deprecated, unused_variables)]
-fn __vespera_SettingsDto_default() -> SettingsDto {
+pub(crate) fn __vespera_SettingsDto_default() -> SettingsDto {
     let source: Settings = <Settings as ::core::default::Default>::default();
     SettingsDto {
         a: source.a,

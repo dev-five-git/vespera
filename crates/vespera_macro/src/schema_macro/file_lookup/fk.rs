@@ -31,7 +31,8 @@ pub fn find_fk_column_from_target_entity(
     via_rel: &str,
 ) -> Option<(String, Option<String>)> {
     use crate::schema_macro::seaorm::{
-        extract_belongs_to_from_field, extract_belongs_to_to_raw, extract_relation_enum,
+        SeaOrmAttrs, extract_belongs_to_from_field, extract_belongs_to_to_raw,
+        extract_relation_enum,
     };
 
     if names_other_crate(target_schema_path) {
@@ -57,12 +58,14 @@ pub fn find_fk_column_from_target_entity(
     let syn::Fields::Named(fields_named) = &model.fields else {
         return None;
     };
-    let field = fields_named.named.iter().find(|field| {
-        !crate::schema_macro::cfg_eval::compiled_out(&field.attrs)
-            && extract_relation_enum(&field.attrs).as_deref() == Some(via_rel)
-    })?;
-    let from = extract_belongs_to_from_field(&field.attrs, &model.fields)?;
-    Some((from, extract_belongs_to_to_raw(&field.attrs)))
+    let sea_orm = fields_named
+        .named
+        .iter()
+        .filter(|field| !crate::schema_macro::cfg_eval::compiled_out(&field.attrs))
+        .map(|field| SeaOrmAttrs::read(&field.attrs))
+        .find(|sea_orm| extract_relation_enum(sea_orm).as_deref() == Some(via_rel))?;
+    let from = extract_belongs_to_from_field(&sea_orm, &model.fields)?;
+    Some((from, extract_belongs_to_to_raw(&sea_orm)))
 }
 
 #[cfg(test)]

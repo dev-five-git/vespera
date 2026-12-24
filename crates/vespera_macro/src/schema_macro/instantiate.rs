@@ -29,6 +29,8 @@ pub struct Bindings {
     /// parameter is qualified by the bound declaring it (`T::Target` with
     /// `Clone + Deref` → `<Box<Foo> as Deref>::Target`).
     bounds: Vec<Vec<syn::Path>>,
+    /// The source's field types as written in the uninstantiated struct.
+    fields: Vec<syn::Type>,
 }
 
 impl Bindings {
@@ -52,14 +54,14 @@ impl Bindings {
         values
     }
 
-    /// The source field type `raw` (as written in the uninstantiated struct,
-    /// in `source_module`) for the macro call site: its own names resolve in
-    /// the source module, the call-site arguments are inserted unchanged
-    /// (they are written at the call site, which may import names the source
-    /// module does not), and defaults resolve in the source module.
-    pub fn field_type(&self, raw: &syn::Type, source_module: &[String]) -> TokenStream {
+    /// The type of source field `index` (written in `source_module`) for the
+    /// macro call site: its own names resolve in the source module, the
+    /// call-site arguments are inserted unchanged (they are written at the
+    /// call site, which may import names the source module does not), and
+    /// defaults resolve in the source module.
+    pub fn field_type(&self, index: usize, source_module: &[String]) -> TokenStream {
         let values = self.values(|ty, earlier| resolve(ty, source_module, earlier));
-        let resolved = resolve(raw, source_module, &self.names);
+        let resolved = resolve(&self.fields[index], source_module, &self.names);
         substitute(&resolved, &self.names, &self.bounds, &values).into_token_stream()
     }
 }
@@ -116,7 +118,7 @@ fn substitute(
 /// argument). `macro_name` prefixes the diagnostics, which are spanned at
 /// `ty`.
 pub fn instantiate(
-    item: &syn::ItemStruct,
+    item: syn::ItemStruct,
     ty: &syn::Type,
     macro_name: &str,
 ) -> syn::Result<syn::ItemStruct> {
@@ -125,7 +127,7 @@ pub fn instantiate(
 
 /// [`instantiate`], plus the bindings (`None` for a non-generic source).
 pub fn instantiate_with_bindings(
-    item: &syn::ItemStruct,
+    mut item: syn::ItemStruct,
     ty: &syn::Type,
     macro_name: &str,
 ) -> syn::Result<(syn::ItemStruct, Option<Bindings>)> {
@@ -145,7 +147,7 @@ pub fn instantiate_with_bindings(
         .map_err(|()| error(format!("only type arguments are supported for `{name}`")))?;
     let params: Vec<&syn::TypeParam> = item.generics.type_params().collect();
     if params.is_empty() && given.is_empty() {
-        return Ok((item.clone(), None));
+        return Ok((item, None));
     }
     let expected = || {
         params
@@ -175,10 +177,11 @@ pub fn instantiate_with_bindings(
             }
         });
     }
-    let bindings = Bindings {
+    let mut bindings = Bindings {
         names: params.iter().map(|param| param.ident.to_string()).collect(),
         args,
         bounds: parameter_bounds(&item.generics),
+        fields: Vec::with_capacity(item.fields.len()),
     };
     let concrete = bindings.values(|ty, _| ty.clone());
     // An ambiguous projection (`T::Item` under two bounds declaring `Item`) is
@@ -198,12 +201,12 @@ pub fn instantiate_with_bindings(
     if let Some(ambiguous) = ambiguous {
         return Err(error(ambiguous.to_string()));
     }
-    let mut instance = item.clone();
-    instance.generics = syn::Generics::default();
-    for field in &mut instance.fields {
-        field.ty = substitute(&field.ty, &bindings.names, &bindings.bounds, &concrete);
+    item.generics = syn::Generics::default();
+    for field in &mut item.fields {
+        let ty = substitute(&field.ty, &bindings.names, &bindings.bounds, &concrete);
+        bindings.fields.push(std::mem::replace(&mut field.ty, ty));
     }
-    Ok((instance, Some(bindings)))
+    Ok((item, Some(bindings)))
 }
 
 /// The type arguments of `ty`'s last path segment (`Err` for a lifetime /
@@ -301,7 +304,7 @@ mod tests {
     fn instantiates(#[case] item: &str, #[case] ty: &str, #[case] expected: &str) {
         let item: syn::ItemStruct = syn::parse_str(item).unwrap();
         let ty: syn::Type = syn::parse_str(ty).unwrap();
-        let instance = instantiate(&item, &ty, "schema!").unwrap();
+        let instance = instantiate(item, &ty, "schema!").unwrap();
         assert_eq!(instance.to_token_stream().to_string(), expected);
     }
 
@@ -355,7 +358,7 @@ mod tests {
     fn rejects(#[case] item: &str, #[case] ty: &str, #[case] expected: &str) {
         let item: syn::ItemStruct = syn::parse_str(item).unwrap();
         let ty: syn::Type = syn::parse_str(ty).unwrap();
-        let err = instantiate(&item, &ty, "schema!").unwrap_err();
+        let err = instantiate(item, &ty, "schema!").unwrap_err();
         assert_eq!(err.to_string(), expected);
     }
 }
@@ -394,16 +397,15 @@ mod field_type_tests {
         let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
         crate::schema_macro::file_cache::bump_epoch();
 
-        let item: syn::ItemStruct = syn::parse_str(
-            "pub struct Page<T, M = Vec<(T, Item)>> { pub items: Vec<T>, pub meta: M }",
-        )
+        let item: syn::ItemStruct = syn::parse_str(&format!(
+            "pub struct Page<T, M = Vec<(T, Item)>> {{ pub items: {raw}, pub meta: M }}"
+        ))
         .unwrap();
         let ty: syn::Type = syn::parse_str(source).unwrap();
-        let (_, bindings) = instantiate_with_bindings(&item, &ty, "schema_type!").unwrap();
-        let raw: syn::Type = syn::parse_str(raw).unwrap();
+        let (instance, bindings) = instantiate_with_bindings(item, &ty, "schema_type!").unwrap();
         let module = ["crate", "page"].map(String::from);
         // `Self` names the instance (L5, round 16), the default resolved.
-        let self_path = self_path(&item.ident, bindings.as_ref(), &module);
+        let self_path = self_path(&instance.ident, bindings.as_ref(), &module);
         assert!(
             quote::quote!(#self_path)
                 .to_string()
@@ -414,7 +416,7 @@ mod field_type_tests {
         assert_eq!(
             bindings
                 .unwrap()
-                .field_type(&raw, &module)
+                .field_type(0, &module)
                 .to_token_stream()
                 .to_string(),
             expected
@@ -425,9 +427,9 @@ mod field_type_tests {
     fn non_generic_source_has_no_bindings() {
         let item: syn::ItemStruct = syn::parse_str("pub struct S { pub a: i32 }").unwrap();
         let ty: syn::Type = syn::parse_str("S").unwrap();
-        let (_, bindings) = instantiate_with_bindings(&item, &ty, "schema_type!").unwrap();
+        let (instance, bindings) = instantiate_with_bindings(item, &ty, "schema_type!").unwrap();
         assert!(bindings.is_none());
-        let path = self_path(&item.ident, None, &[]);
+        let path = self_path(&instance.ident, None, &[]);
         assert_eq!(quote::quote!(#path).to_string(), "S");
     }
 }

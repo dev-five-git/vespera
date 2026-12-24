@@ -55,8 +55,9 @@ pub use input::{SchemaInput, SchemaTypeInput};
 
 use std::collections::{HashMap, HashSet};
 
-use codegen::{generate_filtered_schema, validate_filter_names};
+use codegen::{generate_filtered_schema, reachable_types, validate_filter_names};
 use proc_macro2::TokenStream;
+use quote::ToTokens as _;
 use type_utils::extract_type_name;
 
 use crate::metadata::StructMetadata;
@@ -85,6 +86,45 @@ pub fn storage_entry<'a>(
     renamed.next().is_none().then_some(first)
 }
 
+/// The stored type a path names, with its module, where [`storage_entry`]
+/// cannot tell by the Rust name `name` alone: several modules have a type of
+/// that name (every model's own `schema_type!(Schema from Model, name = "..")`),
+/// or the path renames it (`use memo::Schema as MemoSchema;`). No file shows a
+/// `schema_type!` type, so a file lookup finds none of them either.
+/// `requested`: the module a qualified path names (`None`: a bare name of the
+/// module `call_site`).
+pub fn stored_item<'a>(
+    storage: &'a HashMap<String, StructMetadata>,
+    name: &str,
+    requested: Option<Vec<String>>,
+    call_site: Option<&[String]>,
+) -> Option<(&'a StructMetadata, Vec<String>)> {
+    let ident = name.to_string();
+    let (ident, module) = match requested {
+        Some(module) => (ident, module),
+        None => match module_scope::resolve_name(std::slice::from_ref(&ident), call_site?) {
+            module_scope::Resolved::Path(mut path) => (path.pop()?, path),
+            module_scope::Resolved::Unknown => (ident, call_site?.to_vec()),
+        },
+    };
+    let (module, ident) = reexported_item(&module, &ident).unwrap_or((module, ident));
+    let mut named: Vec<&StructMetadata> = storage
+        .values()
+        .filter(|meta| *meta.rust_ident.as_ref().unwrap_or(&meta.name) == ident)
+        .collect();
+    // An entry's module is read off its file: the file named like the module
+    // is asked first.
+    let file = module.last()?;
+    named.sort_by_key(|meta| {
+        let identity = meta.source_identity.as_deref().unwrap_or_default();
+        !identity.contains(file.as_str())
+    });
+    named
+        .into_iter()
+        .find(|meta| storage_module_path(meta).as_ref() == Some(&module))
+        .map(|meta| (meta, module))
+}
+
 /// The stored item a `schema!` type path names among same-named items of
 /// several modules: the variant of its qualified module (through a `pub
 /// use` re-export there: `reexp::Page` read the last-derived variant), else
@@ -105,7 +145,7 @@ fn requested_variant(
     let requested = file_lookup::requested_module_path(ty).map_err(|err| err.to_syn_error(ty))?;
     let qualified = requested.is_some();
     let Some(module) = requested.map_or_else(
-        || bare_name_module(ty),
+        || bare_name_module(ty, file_lookup::call_site_module()?),
         |module| Some(reexported_item(&module, &name).map_or(module, |(defined_in, _)| defined_in)),
     ) else {
         return Ok(None);
@@ -147,8 +187,7 @@ fn requested_variant(
 /// call-site `use` imports it from (through `pub use` re-exports), else the
 /// call site's own (a `use crate::first::Page;` used to be ignored, and the
 /// last-derived `Page` of any module read).
-fn bare_name_module(ty: &syn::Type) -> Option<Vec<String>> {
-    let call_site = file_lookup::call_site_module()?;
+fn bare_name_module(ty: &syn::Type, call_site: Vec<String>) -> Option<Vec<String>> {
     let name = extract_type_name(ty).ok()?;
     let module_scope::Resolved::Path(mut path) =
         module_scope::resolve_name(std::slice::from_ref(&name), &call_site)
@@ -157,6 +196,29 @@ fn bare_name_module(ty: &syn::Type) -> Option<Vec<String>> {
     };
     let defined = path.pop()?;
     Some(reexported_item(&path, &defined).map_or(path, |(defined_in, _)| defined_in))
+}
+
+/// The stored `definition` of the struct `ty` names (`name`), parsed for
+/// `macro_name`.
+///
+/// # Errors
+///
+/// It is no struct; an enum is named as one (`expected \`struct\`` told
+/// nobody what to change).
+fn parse_stored(
+    definition: &str,
+    ty: &syn::Type,
+    name: &str,
+    macro_name: &str,
+) -> syn::Result<syn::ItemStruct> {
+    file_cache::parse_struct_cached(definition).map_err(|error| {
+        let message = if syn::parse_str::<syn::ItemEnum>(definition).is_ok() {
+            format!("{macro_name}: `{name}` is an enum; {macro_name} needs a struct")
+        } else {
+            format!("failed to parse struct definition for `{name}`: {error}")
+        };
+        syn::Error::new_spanned(ty, message)
+    })
 }
 
 /// Whether the call site's module imports `name` with an explicit `use`
@@ -179,22 +241,33 @@ pub fn generate_schema_code(
     let type_name = extract_type_name(&input.ty)?;
 
     // Find struct definition in storage (O(1) HashMap lookup)
-    let struct_def = storage_entry(schema_storage, &type_name).ok_or_else(|| syn::Error::new_spanned(&input.ty, format!("type `{type_name}` not found. Make sure it has #[derive(Schema)] before this macro invocation")))?;
     // Same-named items of several modules: the one of the module the path
     // names (the storage keeps only the last derived).
-    let variant = requested_variant(&input.ty, struct_def)?;
+    let by_ident = storage_entry(schema_storage, &type_name)
+        .map(|stored| requested_variant(&input.ty, stored).map(|variant| (stored, variant)));
+    let (struct_def, variant) = match by_ident {
+        Some(Ok(found)) => found,
+        // Another module's type of that name, or none the name alone tells:
+        // the one of the module the path names.
+        unsettled => {
+            let named_by_path =
+                file_lookup::requested_module_path(&input.ty)
+                    .ok()
+                    .and_then(|requested| {
+                        let call_site = file_lookup::call_site_module();
+                        stored_item(schema_storage, &type_name, requested, call_site.as_deref())
+                    });
+            let Some((stored, _)) = named_by_path else {
+                return Err(unsettled.and_then(Result::err).unwrap_or_else(|| syn::Error::new_spanned(&input.ty, format!("type `{type_name}` not found. Make sure it has #[derive(Schema)] before this macro invocation"))));
+            };
+            (stored, None)
+        }
+    };
     let struct_def = variant.as_ref().unwrap_or(struct_def);
 
     // Parse the struct definition
-    let parsed_struct: syn::ItemStruct = file_cache::parse_struct_cached(&struct_def.definition)
-        .map_err(|e| {
-            syn::Error::new_spanned(
-                &input.ty,
-                format!("failed to parse struct definition for `{type_name}`: {e}"),
-            )
-        })?;
-
-    let parsed_struct = instantiate::instantiate(&parsed_struct, &input.ty, "schema!")?;
+    let parsed_struct = parse_stored(&struct_def.definition, &input.ty, &type_name, "schema!")?;
+    let parsed_struct = instantiate::instantiate(parsed_struct, &input.ty, "schema!")?;
     validate_filter_names(&parsed_struct, input, &type_name)?;
 
     // Build omit set
@@ -206,11 +279,12 @@ pub fn generate_schema_code(
     // Generate schema with filtering; the struct's field types resolve in
     // the module it is declared in.
     let source_module = storage_module_path(struct_def).unwrap_or_default();
+    let named_as = input.ty.to_token_stream().to_string();
     let schema_tokens = generate_filtered_schema(
         &parsed_struct,
         &omit_set,
         &pick_set,
-        schema_storage,
+        &reachable_types(struct_def, &named_as, schema_storage),
         &struct_def.field_defaults,
         &source_module,
     )?;
@@ -355,6 +429,27 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("failed to parse"));
+    }
+
+    /// An enum is named as one, by both macros.
+    #[test]
+    fn an_enum_is_no_struct_to_read() {
+        let storage = to_storage(vec![create_test_struct_metadata(
+            "Kind",
+            "pub enum Kind { A, B }",
+        )]);
+        let error = generate_schema_code(&syn::parse2(quote!(Kind)).unwrap(), &storage)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "schema!: `Kind` is an enum; schema! needs a struct");
+        let input: SchemaTypeInput = syn::parse2(quote!(Dto from Kind, pick = ["a"])).unwrap();
+        let error = generate_schema_type_code(&input, &storage)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "schema_type!: `Kind` is an enum; schema_type! needs a struct"
+        );
     }
 
     /// R27-SM3-L2: `pick` / `omit` naming a serde-skipped field is refused, as

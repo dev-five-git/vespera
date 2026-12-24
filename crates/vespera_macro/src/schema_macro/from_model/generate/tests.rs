@@ -22,21 +22,25 @@ type MappingRow = (&'static str, &'static str, bool, bool);
 fn mappings(rows: &[MappingRow], relations: &[RelationFieldInfo]) -> Vec<FieldMapping> {
     let ident = |name: &str| syn::Ident::new(name, proc_macro2::Span::call_site());
     rows.iter()
-        .map(|(source, target, wrapped, is_relation)| FieldMapping {
-            new_ident: ident(source),
-            source_ident: ident(target),
-            wrapped: *wrapped,
-            // A relation row without a `RelationFieldInfo` points past them.
-            relation: is_relation.then(|| {
-                relations
-                    .iter()
-                    .position(|rel| rel.field_name == target)
-                    .unwrap_or(usize::MAX)
-            }),
-            cfg: TokenStream::new(),
-            cfg_undecided: false,
-            removed: false,
-        })
+        .enumerate()
+        .map(
+            |(index, (source, target, wrapped, is_relation))| FieldMapping {
+                index,
+                new_ident: ident(source),
+                source_ident: ident(target),
+                wrapped: *wrapped,
+                // A relation row without a `RelationFieldInfo` points past them.
+                relation: is_relation.then(|| {
+                    relations
+                        .iter()
+                        .position(|rel| rel.field_name == target)
+                        .unwrap_or(usize::MAX)
+                }),
+                cfg: TokenStream::new(),
+                cfg_undecided: false,
+                removed: false,
+            },
+        )
         .collect()
 }
 
@@ -61,11 +65,8 @@ fn rel(
     }
 }
 
-fn with_inline(mut info: RelationFieldInfo, type_name: &str, fields: &[&str]) -> RelationFieldInfo {
-    info.inline_type_info = Some((
-        syn::Ident::new(type_name, proc_macro2::Span::call_site()),
-        fields.iter().map(ToString::to_string).collect(),
-    ));
+fn with_inline(mut info: RelationFieldInfo, construction: TokenStream) -> RelationFieldInfo {
+    info.inline_type_info = Some(construction);
     info
 }
 
@@ -331,7 +332,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("user", "user", false, true)],
         vec![with_inline(
             rel("user", "HasOne", quote! { user::Schema }, true),
-            "MemoSchema_User", &["id", "name"],
+            quote! { MemoSchema_User { id: r.id, name: r.name } },
         )],
         &["crate", "models", "memo"]
     )]
@@ -340,7 +341,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("memos", "memos", false, true)],
         vec![with_inline(
             rel("memos", "HasMany", quote! { memo::Schema }, false),
-            "UserSchema_Memos", &["id", "title"],
+            quote! { UserSchema_Memos { id: r.id, title: r.title } },
         )],
         &["crate", "models", "user"]
     )]
@@ -355,7 +356,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("weird", "weird", false, true)],
         vec![with_inline(
             rel("weird", "UnknownRelationType", quote! { some::Schema }, true),
-            "TestSchema_Weird", &["id"],
+            quote! { TestSchema_Weird { id: r.id } },
         )],
         &["crate"]
     )]
@@ -408,7 +409,7 @@ fn relation_enum_with_space_is_a_lookup_key() {
         &[("id", "id", false, false), ("user", "user", false, true)],
         vec![with_inline(
             rel("user", "BelongsTo", quote! { crate::models::user::Schema }, false),
-            "MemoSchema_User", &["id", "name"],
+            quote! { MemoSchema_User { id: r.id, name: r.name } },
         )],
         &["crate", "models", "memo"]
     )]
@@ -664,6 +665,7 @@ fn cfg_twin_relations_and_via_rel_to_column() {
         ),
     ];
     let mapping = |name: &str, relation: Option<usize>, cfg: TokenStream| FieldMapping {
+        index: 0,
         new_ident: ident(name),
         source_ident: ident(name),
         wrapped: false,

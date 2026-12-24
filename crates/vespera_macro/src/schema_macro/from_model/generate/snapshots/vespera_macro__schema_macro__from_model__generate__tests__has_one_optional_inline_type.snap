@@ -13,7 +13,11 @@ impl MemoSchema {
             .await?;
         Ok(Self {
             id: __vespera_model.id,
-            user: user.map(|r| Box::new(Default::default())),
+            user: user
+                .map(|r| Box::new(MemoSchema_User {
+                    id: r.id,
+                    name: r.name,
+                })),
         })
     }
 }

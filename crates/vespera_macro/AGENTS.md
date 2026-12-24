@@ -352,6 +352,39 @@ attribute and adds none, so no case of that function runs, without a warning.
   in front of `call_site_module` (`file_lookup/call_site_module.rs`) must replay
   the inputs its memo replays into the enclosing tracked computation: do not
   cache its answer by epoch alone.
+- WHAT A `schema_type!` WRITES IS IN NO FILE, so every lookup by file has to
+  be told: a module's scope knows the DTO, its inline relation types and its
+  adapter wrappers from the invocation (`module_scope/module_items.rs`,
+  `generated_dto`), and `schema_macro/mod.rs` (`stored_item`) tells the
+  same-named DTOs of several modules apart (every model has its own
+  `schema_type!(Schema from Model, name = "..")`). A function written beside a
+  DTO and named by one of its serde attributes (column default, container
+  default, `partial` codec) is `pub(crate)` and re-rooted by
+  `generate_type/helper_key.rs` (`generated_beside`): a DTO of that DTO
+  carries the attribute. A new kind of helper needs both, or the second DTO is
+  E0425 (`crates/vespera/tests/schema_type_dto_of_dto.rs`).
+- A `schema_type!` call parses its source once and hands the parsed struct on
+  by value; what a relation needs of its target model is kept per (source,
+  target) in a `TrackedMemo` (`inline_types.rs`, `Related`;
+  `from_model/target_shape.rs`), never the model's text or `syn` values.
+- ASK A FIELD'S ATTRIBUTES ONCE PER CALL: each `path().is_ident(..)` and each
+  `ident == ".."` makes a `String` in the compiler. Several names are matched
+  on one text (`field_attrs::name_of`), a word the source's text does not have
+  is not asked for at all (`has_garde`, `has_cfg` in `generate_type.rs`,
+  `has_cfg_attr` in `inline_types.rs`), and `#[sea_orm(..)]` is parsed at the
+  first question about its field (`SeaOrmAttrs`): never for one the DTO
+  leaves out.
+- `schema!` IS GIVEN ONLY THE STORED TYPES ITS SCHEMA CAN DEPEND ON
+  (`schema_macro/codegen/reachable.rs`: the names read off the definitions the
+  conversion opens). A type taken too many is only slower, one too few is a
+  wrong schema: a conversion that starts to look into another definition, or to
+  derive a name from another one, needs its rule there.
+  `reachable_types_answer_as_the_whole_storage` holds generated type sets
+  against the whole storage. A call in a crate of 960 stored types copied,
+  sorted and indexed all of them before: 32 720 allocations and 63 Mcycles, now
+  about 1600 and 4. A walk that opens a good part of the types ends and takes
+  all of them (a type that names every other one: 4 % more cycles than before,
+  25 % without that end).
 - Filesystem I/O happens at compile time (can affect IDE)
 - ONE PARSE PER FILE FOR ALL THREADS: the facets of a file (`file_cache/facets.rs`) live in a process-wide table, so the workers of a parallel `vespera!` and rust-analyzer's fresh thread per expansion find what was parsed before them, and a thread that asks while another one parses waits for that parse. A version answers only for the text it was parsed from (compared, never vouched for by a fingerprint). Share the input like this, not the outputs: a `file_cache::Shared` table of `storage_module_path` results measured no gain, because each worker still derived the index before it consulted the table. What is still parsed once per thread or caller lies outside the facets: the shallow parses of the collector and of `route_impl/signatures.rs`.
 

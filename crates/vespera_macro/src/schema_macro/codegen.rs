@@ -12,7 +12,7 @@
 //! (required-by-nullability, doc descriptions, `flatten`/`transparent`
 //! composition, field constraints, and `$ref` references).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -21,7 +21,10 @@ use vespera_core::schema::Schema;
 use super::SchemaInput;
 use super::field_selection::{Refusal, SourceField, resolve_name, select, source_fields};
 use crate::parser::schema::generic_instances::{merge_materialized, take_materialized};
-use crate::{error::err_call_site, metadata::StructMetadata, parser::parse_struct_to_schema};
+use crate::{error::err_call_site, metadata::CollectedMetadata, parser::parse_struct_to_schema};
+
+mod reachable;
+pub use reachable::reachable_types;
 
 /// Generate a `schema!` expression: a runtime [`Schema`] identical to the
 /// OpenAPI component schema for `struct_item`, after applying `pick`/`omit`.
@@ -31,6 +34,9 @@ use crate::{error::err_call_site, metadata::StructMetadata, parser::parse_struct
 /// [`Schema::from_compiled_json`] — so the `schema!` result and the
 /// generated OpenAPI component schema can never diverge.
 ///
+/// `types` are the stored types the conversion can ask about
+/// ([`reachable_types`]).
+///
 /// Refused when the build materialises a recursive generic instance (a field
 /// `Tree<u8>` of a `Tree<T>` that refers back to itself): its component is
 /// only emitted by `vespera!`, and the `$ref` to it would dangle (R63-P4-L2).
@@ -38,7 +44,7 @@ pub fn generate_filtered_schema(
     struct_item: &syn::ItemStruct,
     omit_set: &HashSet<String>,
     pick_set: &HashSet<String>,
-    schema_storage: &HashMap<String, StructMetadata>,
+    types: &CollectedMetadata,
     field_defaults: &BTreeMap<String, serde_json::Value>,
     source_module: &[String],
 ) -> syn::Result<TokenStream> {
@@ -46,7 +52,7 @@ pub fn generate_filtered_schema(
     // document of a `vespera!` run: they are set aside while this schema is
     // built, so only the instances it materialises are checked, then put back.
     let earlier = take_materialized();
-    let mut schema = build_filtered_schema(struct_item, omit_set, pick_set, schema_storage);
+    let mut schema = build_filtered_schema(struct_item, omit_set, pick_set, types);
     let materialized = take_materialized();
     merge_materialized(earlier);
     if let Some(name) = materialized.into_keys().next() {
@@ -84,25 +90,20 @@ fn build_filtered_schema(
     struct_item: &syn::ItemStruct,
     omit_set: &HashSet<String>,
     pick_set: &HashSet<String>,
-    schema_storage: &HashMap<String, StructMetadata>,
+    types: &CollectedMetadata,
 ) -> Schema {
-    // The resolution context the OpenAPI component path builds, from the
-    // same helper: every known schema name (for `$ref` resolution), its
-    // source definition (for generic expansion) AND the aliases of renamed
-    // types (`#[schema(name = "UserDto")] struct User` is named `User` in
-    // Rust). Sorted, so the lookups never depend on storage order.
-    let mut metadata = crate::metadata::CollectedMetadata::new();
-    metadata.structs = schema_storage.values().cloned().collect();
-    metadata.structs.sort_by(|a, b| a.name.cmp(&b.name));
-
     // Single source of truth — identical logic to OpenAPI generation
     // (required-by-nullability, doc descriptions, flatten/transparent,
-    // field constraints, `$ref` references).
+    // field constraints, `$ref` references), in the resolution context the
+    // component path builds, from the same helper: every known schema name
+    // (for `$ref` resolution), its source definition (for generic expansion)
+    // AND the aliases of renamed types (`#[schema(name = "UserDto")] struct
+    // User` is named `User` in Rust).
     // `schema!` filters the fields first (omitted / unpicked ones matched by
     // Rust identifier, or by the serde-renamed JSON name when no identifier
     // matches).
     let filtered = filter_struct_fields(struct_item, omit_set, pick_set);
-    crate::openapi_generator::with_schema_lookups(&metadata, |known_schemas, struct_definitions| {
+    crate::openapi_generator::with_schema_lookups(types, |known_schemas, struct_definitions| {
         parse_struct_to_schema(
             filtered.as_ref().unwrap_or(struct_item),
             known_schemas,
@@ -208,15 +209,27 @@ fn filter_struct_fields(
 mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    use crate::metadata::StructMetadata;
+    use crate::metadata::{CollectedMetadata, StructMetadata};
 
     use super::{
         SchemaInput, build_filtered_schema, filter_struct_fields, generate_filtered_schema,
-        validate_filter_names,
+        reachable_types, validate_filter_names,
     };
 
-    fn empty_storage() -> HashMap<String, StructMetadata> {
-        HashMap::new()
+    const fn empty_storage() -> CollectedMetadata {
+        CollectedMetadata::new()
+    }
+
+    /// What `schema!` of the struct `src` reads of `storage`.
+    fn types_of(
+        src: &str,
+        storage: &HashMap<String, StructMetadata>,
+    ) -> (syn::ItemStruct, CollectedMetadata) {
+        let requested = StructMetadata::new("Requested".to_string(), src.to_string());
+        (
+            parse(src),
+            reachable_types(&requested, "Requested", storage),
+        )
     }
 
     fn parse(src: &str) -> syn::ItemStruct {
@@ -270,8 +283,8 @@ mod tests {
         );
         user.rust_ident = Some("User".to_string());
         let storage = HashMap::from([("UserDto".to_string(), user)]);
-        let item = parse("pub struct Post { pub author: User }");
-        let schema = build_filtered_schema(&item, &HashSet::new(), &HashSet::new(), &storage);
+        let (item, types) = types_of("pub struct Post { pub author: User }", &storage);
+        let schema = build_filtered_schema(&item, &HashSet::new(), &HashSet::new(), &types);
         let json = serde_json::to_value(&schema).unwrap();
         assert_eq!(
             json["properties"]["author"]["$ref"], "#/components/schemas/UserDto",
@@ -420,14 +433,9 @@ mod tests {
             ),
         ]);
         let generate = |src: &str| {
-            generate_filtered_schema(
-                &parse(src),
-                &HashSet::new(),
-                &HashSet::new(),
-                &storage,
-                &BTreeMap::new(),
-                &[],
-            )
+            let (item, types) = types_of(src, &storage);
+            let all = HashSet::new();
+            generate_filtered_schema(&item, &all, &all, &types, &BTreeMap::new(), &[])
         };
         let error = generate("pub struct Holder { pub t: Tree<u8> }").unwrap_err();
         assert!(error.to_string().contains("`Tree_u8`"), "{error}");
@@ -557,14 +565,13 @@ mod tests {
         assert_eq!(keys(&schema), Some(vec!["created".into()]));
     }
 
-    fn flatten_storage() -> HashMap<String, StructMetadata> {
-        HashMap::from([(
+    fn flatten_storage() -> CollectedMetadata {
+        let mut types = CollectedMetadata::new();
+        types.structs.push(StructMetadata::new(
             "Base".to_string(),
-            StructMetadata::new(
-                "Base".to_string(),
-                "pub struct Base { pub created: i64 }".to_string(),
-            ),
-        )])
+            "pub struct Base { pub created: i64 }".to_string(),
+        ));
+        types
     }
 
     const FLATTENED: &str =

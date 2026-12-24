@@ -31,9 +31,11 @@ impl ActiveModelBehavior for ActiveModel {}
 /// implemented twice (`E0119`). The container `default` and the `#[cfg]`
 /// of the (compiled-out) field carry over to the wrapper's conversions and
 /// deserialize proxy.
+// Private, while the generated wrapper is visible in the crate: that is no
+// `private_interfaces` warning here.
 #[derive(serde::Serialize, serde::Deserialize, Default, vespera::Schema)]
 #[serde(default, rename_all = "camelCase")]
-pub struct BakeryInCake {
+struct BakeryInCake {
     pub id: i32,
     pub name: String,
     #[cfg(any())]
@@ -102,6 +104,22 @@ pub mod tests {
             .unwrap();
         let loaded = bakery::Schema::from_model(second, &db).await.unwrap();
         assert_eq!(loaded.flagship.map(|c| c.name).as_deref(), Some("sponge"));
+    }
+
+    /// An adapter takes the loaded row over: its columns are moved, not cloned.
+    #[test]
+    fn the_adapter_takes_the_row_over() {
+        let row = bakery::Model {
+            id: 1,
+            code: "B2".to_string(),
+            name: "first".to_string(),
+        };
+        let name = row.name.as_ptr();
+        let cake = CakeBakeryOnly {
+            id: 10,
+            bakery: Some(row).into(),
+        };
+        assert_eq!(cake.bakery.0.unwrap().name.as_ptr(), name);
     }
 
     /// The same adapter DTO serves two fields and two `schema_type!` calls;

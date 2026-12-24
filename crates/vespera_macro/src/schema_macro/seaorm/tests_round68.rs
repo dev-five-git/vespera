@@ -23,7 +23,7 @@ fn field(src: &str) -> syn::Field {
 )]
 fn belongs_to_from_reads_cfg_attr(#[case] src: &str, #[case] expected: Option<&str>) {
     let field = field(src);
-    let from = extract_belongs_to_from_field(&field.attrs, &syn::Fields::Unit);
+    let from = extract_belongs_to_from_field(&SeaOrmAttrs::read(&field.attrs), &syn::Fields::Unit);
     assert_eq!(from.as_deref(), expected);
 }
 
@@ -38,7 +38,7 @@ fn primary_key_reads_cfg_attr(#[case] src: &str, #[case] expected: bool) {
     let field = field(src);
     assert_eq!(is_sea_orm_primary_key(&field.attrs), expected);
     assert_eq!(
-        has_sea_orm_primary_key(&field.attrs, &field.ty, 1),
+        has_sea_orm_primary_key(&SeaOrmAttrs::read(&field.attrs), &field.ty, &|| 1),
         expected
     );
 }
@@ -49,7 +49,7 @@ fn primary_key_reads_cfg_attr(#[case] src: &str, #[case] expected: bool) {
 fn default_value_reads_cfg_attr(#[case] src: &str, #[case] expected: Option<&str>) {
     let field = field(src);
     assert_eq!(
-        extract_sea_orm_default_value(&field.attrs).as_deref(),
+        extract_sea_orm_default_value(&SeaOrmAttrs::read(&field.attrs)).as_deref(),
         expected
     );
 }
@@ -65,7 +65,8 @@ fn default_value_reads_cfg_attr(#[case] src: &str, #[case] expected: Option<&str
 )]
 fn database_default_reads_cfg_attr(#[case] src: &str, #[case] expected: bool) {
     let field = field(src);
-    assert_eq!(has_sea_orm_database_default(&field.attrs), expected);
+    let sea_orm = SeaOrmAttrs::read(&field.attrs);
+    assert_eq!(has_sea_orm_database_default(&sea_orm), expected);
 }
 
 /// A model whose two key fields are `a` (under `gate`) and `b`.
@@ -73,9 +74,53 @@ fn database_default_reads_cfg_attr(#[case] src: &str, #[case] expected: bool) {
 #[case::gated_key_counts("all()", 2)]
 #[case::gated_off_key_does_not_count("any()", 1)]
 fn primary_key_count_reads_cfg_attr(#[case] gate: &str, #[case] expected: usize) {
-    let source: syn::ItemStruct = syn::parse_str(&format!(
+    let text = format!(
         "pub struct Model {{ #[cfg_attr({gate}, sea_orm(primary_key))] pub a: i32, #[sea_orm(primary_key)] pub b: i32 }}"
-    ))
-    .unwrap();
-    assert_eq!(primary_key_count(&source.fields), expected);
+    );
+    let source: syn::ItemStruct = syn::parse_str(&text).unwrap();
+    let sea_orm = SeaOrmAttrs::of_fields(&source.fields);
+    assert_eq!(primary_key_count(&text, &source.fields, &sea_orm), expected);
+}
+
+/// Named fields of a `struct` item, for the key-count cases.
+fn named_fields(source: &str) -> syn::Fields {
+    let item: syn::ItemStruct = syn::parse_str(source).unwrap();
+    item.fields
+}
+
+// R21-SM3-03 (round 21): a key a statically false `#[cfg]` removes is not
+// counted; a `#[cfg]` twin under one name counts once; a tuple field has no
+// name and counts none.
+#[rstest]
+#[case::one_key("pub struct M { #[sea_orm(primary_key)] pub id: i32 }", 1)]
+#[case::inactive_key_not_counted(
+    "pub struct M { #[sea_orm(primary_key)] pub id: i32, #[cfg(any())] #[sea_orm(primary_key)] pub legacy_key: i32 }",
+    1
+)]
+#[case::active_second_key_counted(
+    "pub struct M { #[sea_orm(primary_key)] pub id: i32, #[cfg(all())] #[sea_orm(primary_key)] pub legacy_key: i32 }",
+    2
+)]
+#[case::cfg_twin_counts_once(
+    "pub struct M { #[cfg(unix)] #[sea_orm(primary_key)] pub id: i32, #[cfg(not(unix))] #[sea_orm(primary_key)] pub id: i32 }",
+    1
+)]
+// R31-SM4-L1: a key removed through `cfg_attr(p, cfg(q))` is not counted.
+#[case::cfg_attr_inactive_key_not_counted(
+    "pub struct M { #[sea_orm(primary_key)] pub id: i32, #[cfg_attr(all(), cfg(any()))] #[sea_orm(primary_key)] pub legacy_id: i32 }",
+    1
+)]
+#[case::cfg_attr_active_key_counted(
+    "pub struct M { #[sea_orm(primary_key)] pub id: i32, #[cfg_attr(all(), cfg(all()))] #[sea_orm(primary_key)] pub legacy_id: i32 }",
+    2
+)]
+#[case::cfg_attr_only_key_removed(
+    "pub struct M { #[cfg_attr(all(), cfg(any()))] #[sea_orm(primary_key)] pub id: i32 }",
+    0
+)]
+#[case::tuple_field_counts_none("pub struct M(#[sea_orm(primary_key)] pub i32);", 0)]
+fn primary_key_count_skips_statically_inactive_keys(#[case] source: &str, #[case] expected: usize) {
+    let fields = named_fields(source);
+    let sea_orm = SeaOrmAttrs::of_fields(&fields);
+    assert_eq!(primary_key_count(source, &fields, &sea_orm), expected);
 }

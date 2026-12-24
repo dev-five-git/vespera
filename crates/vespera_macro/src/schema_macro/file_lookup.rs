@@ -15,7 +15,8 @@ pub use lookup::find_struct_from_path;
 pub use lookup::{
     call_site_definition, collect_rs_files_recursive, find_model_from_schema_path,
     find_struct_from_path_detailed, find_struct_from_schema_path, reexported_item,
-    reexported_module, reexported_value, requested_module_path, storage_module_path,
+    reexported_module, reexported_value, requested_module_path, requested_module_path_in,
+    storage_module_path,
 };
 pub use lookup::{is_crate_local_root, is_extern_crate};
 

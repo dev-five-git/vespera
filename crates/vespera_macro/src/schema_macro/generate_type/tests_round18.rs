@@ -74,7 +74,7 @@ fn multipart_add_vec_field_defaults() {
         ),
     )]);
     let input: SchemaTypeInput = syn::parse_str(
-        r#"UploadForm from Upload, multipart, name = "UploadFormSchema", add = [("tags": Vec<String>), ("note": Option<Vec<String>>), ("count": u8)]"#,
+        r#"UploadForm from Upload, multipart, ignore, name = "UploadFormSchema", add = [("tags": Vec<String>), ("note": Option<Vec<String>>), ("count": u8)]"#,
     )
     .unwrap();
     let (tokens, metadata) = generate_schema_type_code(&input, &storage).unwrap();

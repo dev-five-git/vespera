@@ -516,6 +516,12 @@ fn get_manifest_dir_inner(cache: &mut FileCache) -> Option<String> {
     dir
 }
 
+/// How many struct definitions this thread has parsed ([`parse_struct_cached`]).
+#[cfg(test)]
+pub fn struct_parse_count() -> usize {
+    FILE_CACHE.with(|cache| cache.borrow().struct_parses)
+}
+
 /// How many files this thread has parsed (full and shallow parses).
 #[cfg(test)]
 pub fn ast_parse_count() -> usize {

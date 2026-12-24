@@ -7,17 +7,13 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use proc_macro2::TokenStream;
-use quote::quote;
-
 use super::{
     seaorm::{path_target_module, relation_target_module},
     type_utils::{
-        SeaOrmRelationKind, capitalize_first, first_generic_type_arg, is_seaorm_relation_type,
-        seaorm_relation_inner_type, seaorm_relation_kind,
+        SeaOrmRelationKind, capitalize_first, first_generic_type_arg, seaorm_relation_inner_type,
+        seaorm_relation_kind,
     },
 };
-use crate::parser::extract_skip;
 
 /// Combined result of circular reference analysis.
 ///
@@ -47,14 +43,23 @@ pub fn analyze_circular_refs(
     related_module_path: &[String],
     definition: &str,
 ) -> CircularAnalysis {
+    let fields = super::file_cache::parse_struct_cached(definition)
+        .map_or(syn::Fields::Unit, |parsed| parsed.fields);
+    analyze_related_fields(source_module_path, related_module_path, &fields)
+}
+
+/// [`analyze_circular_refs`] of a related model's parsed `fields` (the caller
+/// needs the parsed model itself too).
+pub fn analyze_related_fields(
+    source_module_path: &[String],
+    related_module_path: &[String],
+    fields: &syn::Fields,
+) -> CircularAnalysis {
     let mut analysis = CircularAnalysis {
         circular_fields: Vec::new(),
         has_fk_relations: false,
     };
-    let Ok(parsed) = super::file_cache::parse_struct_cached(definition) else {
-        return analysis;
-    };
-    let syn::Fields::Named(fields_named) = &parsed.fields else {
+    let syn::Fields::Named(fields_named) = fields else {
         return analysis;
     };
 
@@ -243,82 +248,11 @@ fn plain_field_targets_source(
         && (matches!(last.as_str(), "Schema" | "Entity") || last == capitalized_schema)
 }
 
-/// Generate inline type construction for `from_model`.
-///
-/// When we have an inline type (e.g., `MemoResponseRel_User`), this function generates
-/// the construction code that only includes the fields present in the inline type
-/// (each assignment keeps the field's `#[cfg(..)]`, like the inline type).
-///
-/// ```ignore
-/// MemoResponseRel_User {
-///     id: r.id,
-///     name: r.name,
-///     email: r.email,
-///     // memos field is NOT included - it was excluded from inline type
-/// }
-/// ```
-pub fn generate_inline_type_construction(
-    inline_type_name: &syn::Ident,
-    included_fields: &[String],
-    related_model_def: &str,
-    var_name: &str,
-) -> TokenStream {
-    // Parse the related model definition
-    let Ok(parsed) = super::file_cache::parse_struct_cached(related_model_def) else {
-        // Fallback to Default if parsing fails
-        return quote! { Default::default() };
-    };
-
-    let var_ident = syn::Ident::new(var_name, proc_macro2::Span::call_site());
-
-    // Get the named fields
-    let syn::Fields::Named(fields_named) = &parsed.fields else {
-        return quote! { Default::default() };
-    };
-
-    let field_assignments: Vec<TokenStream> = fields_named
-        .named
-        .iter()
-        .filter_map(|field| {
-            let field_ident = field.ident.as_ref()?;
-            let field_name = field_ident.to_string();
-
-            // Skip fields marked with serde(skip)
-            if extract_skip(&field.attrs) {
-                return None;
-            }
-
-            // Skip relation fields (they are not in the inline type)
-            if is_seaorm_relation_type(&field.ty) {
-                return None;
-            }
-
-            // Only include fields that are in the inline type's field list
-            // (the others were excluded: circular reference or otherwise).
-            included_fields.contains(&field_name).then(|| {
-                // The inline type hoists a `cfg_attr(p, cfg(q))` too.
-                let cfgs = super::field_attrs::field_cfgs(&field.attrs);
-                quote! { #(#cfgs)* #field_ident: #var_ident.#field_ident }
-            })
-        })
-        .collect();
-
-    quote! {
-        #inline_type_name {
-            #(#field_assignments),*
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
 
     use super::*;
-
-    fn ident(name: &str) -> syn::Ident {
-        syn::Ident::new(name, proc_macro2::Span::call_site())
-    }
 
     fn path(segments: &[&str]) -> Vec<String> {
         segments.iter().map(ToString::to_string).collect()
@@ -570,83 +504,6 @@ mod tests {
                 "pub struct Model { pub id: i32, pub next: BelongsTo<super::c::Entity> }"
             ),
             ["next"]
-        );
-    }
-
-    #[test]
-    fn test_generate_inline_type_construction_invalid_struct() {
-        assert!(
-            generate_inline_type_construction(
-                &ident("TestInline"),
-                &["id".to_string()],
-                "not valid rust",
-                "model"
-            )
-            .to_string()
-            .contains("Default :: default ()")
-        );
-    }
-
-    #[test]
-    fn test_generate_inline_type_construction_tuple_struct() {
-        assert!(
-            generate_inline_type_construction(
-                &ident("TestInline"),
-                &["id".to_string()],
-                "pub struct TupleStruct(i32, String);",
-                "model"
-            )
-            .to_string()
-            .contains("Default :: default ()")
-        );
-    }
-
-    // The exact construction is the contract: included fields only, in
-    // declaration order, relation / `serde(skip)` fields never, and a field's
-    // `#[cfg(..)]` kept on its assignment.
-    #[rstest]
-    #[case::with_fields(
-        &["id", "name"],
-        r"pub struct Model { pub id: i32, pub name: String, pub email: String, }",
-        "UserInline { id : r . id , name : r . name }"
-    )]
-    #[case::skips_relations(
-        &["id", "memos"],
-        r"pub struct Model { pub id: i32, pub memos: HasMany<memo::Entity>, }",
-        "UserInline { id : r . id }"
-    )]
-    #[case::skips_serde_skip(
-        &["id", "internal"],
-        r"pub struct Model { pub id: i32, #[serde(skip)] pub internal: String, }",
-        "UserInline { id : r . id }"
-    )]
-    #[case::empty_included(
-        &[],
-        r"pub struct Model { pub id: i32, pub name: String, }",
-        "UserInline { }"
-    )]
-    #[case::keeps_cfg(
-        &["id", "extra"],
-        r#"pub struct Model { pub id: i32, #[cfg(feature = "x")] #[doc = "d"] pub extra: i32, }"#,
-        "UserInline { id : r . id , # [cfg (feature = \"x\")] extra : r . extra }"
-    )]
-    // M2 (round 16): the inline type hoists a `cfg_attr(p, cfg(q))`, so the
-    // assignment is gated alike (it was emitted unconditionally: E0560).
-    #[case::hoists_cfg_attr_cfg(
-        &["id", "note"],
-        r#"pub struct Model { pub id: i32, #[cfg_attr(feature = "a", cfg(feature = "b"), doc = "d")] pub note: String, }"#,
-        "UserInline { id : r . id , # [cfg (any (not (feature = \"a\") , feature = \"b\"))] note : r . note }"
-    )]
-    fn inline_type_construction(
-        #[case] included: &[&str],
-        #[case] definition: &str,
-        #[case] expected: &str,
-    ) {
-        let included: Vec<String> = included.iter().map(ToString::to_string).collect();
-        assert_eq!(
-            generate_inline_type_construction(&ident("UserInline"), &included, definition, "r")
-                .to_string(),
-            expected
         );
     }
 

@@ -700,7 +700,7 @@ pub fn requested_module_path(ty: &Type) -> Result<Option<Vec<String>>, LookupErr
 }
 
 /// [`requested_module_path`] with the call-site module passed explicitly.
-fn requested_module_path_in(
+pub fn requested_module_path_in(
     ty: &Type,
     call_site_module: Option<&[String]>,
 ) -> Result<Option<Vec<String>>, LookupError> {

@@ -3,7 +3,7 @@ use quote::quote;
 use syn::Type;
 
 use super::attrs::{
-    extract_belongs_to_from_field, extract_belongs_to_to_field, extract_relation_enum,
+    SeaOrmAttrs, extract_belongs_to_from_field, extract_belongs_to_to_field, extract_relation_enum,
     extract_via_rel, is_composite_columns,
 };
 use crate::schema_macro::file_lookup::is_extern_crate;
@@ -17,7 +17,9 @@ pub struct RelationFieldInfo {
     pub relation_type: String,
     pub schema_path: TokenStream,
     pub is_optional: bool,
-    pub inline_type_info: Option<(syn::Ident, Vec<String>)>,
+    /// The value of the relation's inline type, built from its loaded row `r`
+    /// (`InlineRelationType::construction`).
+    pub inline_type_info: Option<TokenStream>,
     pub relation_enum: Option<String>,
     pub fk_column: Option<String>,
     /// The `fk_column` field is an `Option` (independent of `is_optional`:
@@ -94,8 +96,9 @@ pub fn convert_relation_type_to_schema_with_info(
             optional_target,
         )),
         "HasMany" => {
-            let relation_enum = extract_relation_enum(field_attrs);
-            let via_rel = extract_via_rel(field_attrs);
+            let sea_orm = SeaOrmAttrs::read(field_attrs);
+            let relation_enum = extract_relation_enum(&sea_orm);
+            let via_rel = extract_via_rel(&sea_orm);
             let converted = quote! { Vec<#schema_path> };
             let info = RelationFieldInfo {
                 field_name,
@@ -288,8 +291,9 @@ fn single_relation(
     schema_path: TokenStream,
     optional_target: bool,
 ) -> (TokenStream, RelationFieldInfo) {
-    let fk_field = extract_belongs_to_from_field(field_attrs, &parsed_struct.fields);
-    let relation_enum = extract_relation_enum(field_attrs);
+    let sea_orm = SeaOrmAttrs::read(field_attrs);
+    let fk_field = extract_belongs_to_from_field(&sea_orm, &parsed_struct.fields);
+    let relation_enum = extract_relation_enum(&sea_orm);
     let fk_optional = fk_field
         .as_ref()
         .is_none_or(|f| fk_is_optional(parsed_struct, f));
@@ -309,9 +313,9 @@ fn single_relation(
         relation_enum,
         fk_column: fk_field,
         fk_optional,
-        fk_to: extract_belongs_to_to_field(field_attrs),
+        fk_to: extract_belongs_to_to_field(&sea_orm),
         // `HasOne` + `via_rel`: the FK is the target's relation of that name.
-        via_rel: extract_via_rel(field_attrs),
+        via_rel: extract_via_rel(&sea_orm),
         adapter: false,
     };
     (converted, info)

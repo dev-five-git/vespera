@@ -10,8 +10,8 @@ use quote::quote;
 use super::cfg_eval::Predicate;
 use super::field_attrs::{CarriedAttrs, schema_items};
 use super::seaorm::{
-    default_literal_text, extract_sea_orm_default_expr_sql, extract_sea_orm_default_value,
-    has_sea_orm_primary_key, is_sql_function_default,
+    SeaOrmAttrs, default_literal_text, extract_sea_orm_default_expr_sql,
+    extract_sea_orm_default_value, has_sea_orm_primary_key, is_sql_function_default,
 };
 use super::type_utils;
 use crate::parser::extract_default;
@@ -58,12 +58,13 @@ pub(super) fn generate_sea_orm_default_attrs(
 ) -> (TokenStream, TokenStream) {
     generate_sea_orm_default_attrs_in(
         original_attrs,
+        &SeaOrmAttrs::read(original_attrs),
         struct_name,
         field_name,
         original_ty,
         field_ty,
         is_optional_or_partial,
-        primary_key_count,
+        &|| primary_key_count,
         &[],
         default_functions,
     )
@@ -75,12 +76,13 @@ pub(super) fn generate_sea_orm_default_attrs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn generate_sea_orm_default_attrs_in(
     original_attrs: &[syn::Attribute],
+    sea_orm: &SeaOrmAttrs<'_>,
     struct_name: &syn::Ident,
     field_name: &str,
     original_ty: &syn::Type,
     field_ty: &dyn quote::ToTokens,
     is_optional_or_partial: bool,
-    primary_key_count: usize,
+    primary_key_count: &dyn Fn() -> usize,
     source_module: &[String],
     default_functions: &mut Vec<TokenStream>,
 ) -> (TokenStream, TokenStream) {
@@ -90,9 +92,9 @@ pub(super) fn generate_sea_orm_default_attrs_in(
     }
 
     // Check for sea_orm(default_value) and sea_orm(primary_key)
-    let default_value = extract_sea_orm_default_value(original_attrs)
-        .or_else(|| extract_sea_orm_default_expr_sql(original_attrs));
-    let has_pk = has_sea_orm_primary_key(original_attrs, original_ty, primary_key_count);
+    let default_value = extract_sea_orm_default_value(sea_orm)
+        .or_else(|| extract_sea_orm_default_expr_sql(sea_orm));
+    let has_pk = has_sea_orm_primary_key(sea_orm, original_ty, primary_key_count);
 
     // No default source found
     if default_value.is_none() && !has_pk {
@@ -159,7 +161,7 @@ pub(super) fn generate_sea_orm_default_attrs_in(
 
             default_functions.push(quote! {
                 #[allow(non_snake_case)]
-                fn #fn_ident() -> #field_ty {
+                pub(crate) fn #fn_ident() -> #field_ty {
                     #fn_body
                 }
             });
@@ -214,7 +216,7 @@ pub(super) fn generate_sea_orm_default_attrs_in(
 
             default_functions.push(quote! {
                 #[allow(non_snake_case)]
-                fn #fn_ident() -> #field_ty {
+                pub(crate) fn #fn_ident() -> #field_ty {
                     #default_expr
                 }
             });
