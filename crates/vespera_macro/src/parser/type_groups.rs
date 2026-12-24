@@ -4,8 +4,53 @@
 //!
 //! Only these two are peeled. `Box` / `Arc` / `Rc` are real wrappers that
 //! the callers classify on their own terms.
+//!
+//! The values of attribute and macro arguments come in such groups too
+//! (`#[schema(minimum = $n)]`): whoever reads one as an expression or a type
+//! takes it from [`parse_value`], [`parse_values`] or [`parse_type`]. (syn
+//! reads a `LitStr`, `LitInt`, `LitBool`, `Ident` or `Path` through a group.)
 
-use syn::{ReturnType, Type, visit_mut::VisitMut};
+use syn::{Expr, ReturnType, Type, parse::ParseStream, visit_mut::VisitMut};
+
+/// Removes the group a `macro_rules!` hands a `$x:expr`, `$x:literal`,
+/// `$x:path` or `$x:ty` on in: around `value`, around the operand of its `-`,
+/// and around the elements of its arrays and tuples. Parentheses stay: whether
+/// a value may stand in some is for its reader to say.
+fn remove_groups(value: &mut Expr) {
+    while let Expr::Group(group) = value {
+        *value = std::mem::replace(&mut *group.expr, Expr::PLACEHOLDER);
+    }
+    match value {
+        Expr::Unary(unary) => remove_groups(&mut unary.expr),
+        Expr::Array(array) => array.elems.iter_mut().for_each(remove_groups),
+        Expr::Tuple(tuple) => tuple.elems.iter_mut().for_each(remove_groups),
+        _ => {}
+    }
+}
+
+/// The value `input` goes on with, as if it were written by hand: without the
+/// invisible groups of a macro's fragments.
+pub fn parse_value(input: ParseStream) -> syn::Result<Expr> {
+    let mut value = input.parse()?;
+    remove_groups(&mut value);
+    Ok(value)
+}
+
+/// The `[..]` `input` goes on with, its elements as [`parse_value`] reads them.
+pub fn parse_values(input: ParseStream) -> syn::Result<syn::ExprArray> {
+    let mut values: syn::ExprArray = input.parse()?;
+    values.elems.iter_mut().for_each(remove_groups);
+    Ok(values)
+}
+
+/// The type `input` goes on with, without the invisible group of a `$t:ty` around it.
+pub fn parse_type(input: ParseStream) -> syn::Result<Type> {
+    let mut ty = input.parse()?;
+    while let Type::Group(group) = ty {
+        ty = *group.elem;
+    }
+    Ok(ty)
+}
 
 /// `ty` with every [`Type::Group`] / [`Type::Paren`] wrapper removed.
 pub fn strip_type_groups(mut ty: &Type) -> &Type {
@@ -60,11 +105,115 @@ pub(super) fn unwrap_option(ty: &Type) -> &Type {
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+
+    /// `tokens` as a `macro_rules!` writes them that is given the literals in
+    /// them as fragments: each in an invisible group. The sign of a negative one
+    /// is in the group too when it is part of the fragment (`signed`).
+    pub fn literals_in_groups(tokens: TokenStream, signed: bool) -> TokenStream {
+        let mut out = Vec::new();
+        let mut tokens = tokens.into_iter().peekable();
+        while let Some(token) = tokens.next() {
+            let mut fragment = vec![token.clone()];
+            let is_literal = match &token {
+                TokenTree::Group(group) => {
+                    let content = literals_in_groups(group.stream(), signed);
+                    fragment = vec![Group::new(group.delimiter(), content).into()];
+                    false
+                }
+                TokenTree::Literal(_) => true,
+                TokenTree::Ident(ident) => ident == "true" || ident == "false",
+                TokenTree::Punct(punct) => {
+                    let sign = signed && punct.as_char() == '-';
+                    fragment.extend(tokens.next_if(|_| sign));
+                    sign
+                }
+            };
+            if is_literal {
+                out.push(in_group(fragment.into_iter().collect()));
+            } else {
+                out.extend(fragment);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The fragment `tokens` of a macro.
+    pub fn in_group(tokens: TokenStream) -> TokenTree {
+        Group::new(Delimiter::None, tokens).into()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use rstest::rstest;
     use syn::Type;
 
-    use super::{strip_expr_groups, strip_type_groups, unwrap_option};
+    use super::{
+        parse_type, parse_value, parse_values, strip_expr_groups, strip_type_groups,
+        test_support::{in_group, literals_in_groups},
+        unwrap_option,
+    };
+
+    /// The kinds of the expressions a value is made of.
+    fn shape(value: &syn::Expr) -> String {
+        match value {
+            syn::Expr::Lit(_) => "lit".to_owned(),
+            syn::Expr::Path(_) => "path".to_owned(),
+            syn::Expr::Unary(inner) => format!("-{}", shape(&inner.expr)),
+            syn::Expr::Array(array) => shapes(&array.elems),
+            syn::Expr::Tuple(tuple) => format!("tuple{}", shapes(&tuple.elems)),
+            _ => "group".to_owned(),
+        }
+    }
+
+    fn shapes<'a>(values: impl IntoIterator<Item = &'a syn::Expr>) -> String {
+        let shapes: Vec<_> = values.into_iter().map(shape).collect();
+        format!("[{}]", shapes.join(" "))
+    }
+
+    /// A value holds none of the groups of a macro's fragments.
+    #[rstest]
+    #[case::literal("5", "lit")]
+    #[case::negative("-5", "-lit")]
+    #[case::array(r#"["a", -1, x]"#, "[lit -lit path]")]
+    #[case::tuple(r#"("a", ["b", ("c", 1)])"#, "tuple[lit [lit tuple[lit lit]]]")]
+    fn a_value_is_read_without_groups(#[case] written: &str, #[case] expected: &str) {
+        use syn::parse::Parser;
+
+        let written: proc_macro2::TokenStream = written.parse().unwrap();
+        let grouped = [false, true].map(|signed| literals_in_groups(written.clone(), signed));
+        let nested = in_group(in_group(written.clone()).into());
+        for tokens in grouped.into_iter().chain([written, nested.into()]) {
+            let value = parse_value.parse2(tokens.clone()).unwrap();
+            assert_eq!(shape(&value), expected, "{tokens:?}");
+            if matches!(value, syn::Expr::Array(_)) {
+                let values = parse_values.parse2(tokens).unwrap();
+                assert_eq!(shapes(&values.elems), expected);
+            }
+        }
+    }
+
+    /// A `$t:ty` is the type in it, and a `$p:path` the start of a longer one.
+    #[test]
+    fn a_type_is_read_without_the_group_around_it() {
+        use syn::parse::Parser;
+
+        let read = |tokens| {
+            let ty = parse_type.parse2(tokens).unwrap();
+            assert!(!matches!(ty, Type::Group(_)));
+            quote::quote!(#ty).to_string()
+        };
+        let list = in_group(quote::quote!(Vec<u8>));
+        assert_eq!(read(list.clone().into()), "Vec < u8 >");
+        assert_eq!(read(in_group(list.into()).into()), "Vec < u8 >");
+        let module = in_group(quote::quote!(crate::models));
+        assert_eq!(
+            read(quote::quote!(#module::User)),
+            "crate :: models :: User"
+        );
+    }
 
     #[rstest]
     #[case::plain("Option<String>", "Option < String >")]

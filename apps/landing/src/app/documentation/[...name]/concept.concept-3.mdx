@@ -269,7 +269,8 @@ Use one approach per type: runtime `#[schema(...)]` constraints and `#[derive(ga
 | `email` / `url` / `ipv4` / `ipv6` / `ip` | `format: email` / `uri` / `ipv4` / `ipv6`, `ip` as an `anyOf` of both |
 | `pattern("...")` / `prefix("x")` / `suffix("x")` / `contains("x")` / `ascii` | `pattern` (literals escaped, extra patterns in `allOf`) |
 | `inner(...)` on `Vec<T>` / `[T; N]` (on `Option<T>`: the value) | the rules on `items` |
+| `required` on `Option<T>` | `required` and never `null` in request bodies and parameters; a response may still hold `null` |
 
-Rules on an `Option<T>` field constrain the non-null value. A keyword set by the field's `#[schema(...)]` wins, and bounds implied by the type (`u32` gives `minimum: 0`) are only tightened. These rules are not documented because they have no exact equivalent: `alphanumeric` (Unicode classes), `required` (the same component documents responses), `credit_card`, `phone_number`, `matches`, `custom`, `dive`, `if`, non-literal arguments (consts, static regexes), and byte / grapheme / UTF-16 length bounds above 1. Use `length(chars, ...)` when the bound should appear in the spec.
+Rules on an `Option<T>` field constrain the non-null value. A keyword set by the field's `#[schema(...)]` wins, and bounds implied by the type (`u32` gives `minimum: 0`) are only tightened. These rules are not documented because they have no exact equivalent: `alphanumeric` (Unicode classes), `credit_card`, `phone_number`, `matches`, `custom`, `dive`, `if`, non-literal arguments (consts, static regexes), and byte / grapheme / UTF-16 length bounds above 1. Use `length(chars, ...)` when the bound should appear in the spec.
 
 See the [garde documentation](https://docs.rs/garde) for the full list of available constraints.

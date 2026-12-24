@@ -17,10 +17,11 @@ use crate::{
     parser::{
         response::Shadows,
         schema::{
-            SerdeKeys, SerdeSide, absent_is_none, apply_field_rules, extract_default,
-            extract_doc_comment, flattened_member, parse_struct_to_schema,
-            parse_type_to_schema_ref, peel,
+            SerdeKeys, SerdeSide, apply_field_rules, extract_default, extract_doc_comment,
+            flattened_member, may_be_missing, parse_struct_to_schema, parse_type_to_schema_ref,
+            peel, refuses_none,
             schema_attrs::{SchemaConstraints, extract_schema_constraints},
+            some_value,
             wire_override::{field_documented_type, field_schema_ref},
         },
         type_groups::strip_type_groups,
@@ -167,7 +168,7 @@ fn enum_parameter(
 /// enum is one parameter ([`enum_parameter`]) named after its field, and a map
 /// has no fixed names and is left out.
 /// A key may be left out when serde fills it: a `default`, or a type it reads
-/// as an `Option` ([`absent_is_none`], the rule of a struct's `required`).
+/// as an `Option` ([`may_be_missing`], the rule of a struct's `required`).
 /// (serde buffers flattened values as strings, so with `serde_urlencoded`
 /// only flattened fields read from a string deserialize from a query string:
 /// any other one is documented as a plain string, without the `style` /
@@ -286,7 +287,7 @@ fn collect_query_struct_parameters(
             // serde sees the keys through the pointers around the member.
             let (member, optional) = flattened_member(field, constraints.value_type.as_ref());
             let member_reached = Reached {
-                optional: reached.optional || optional,
+                optional: reached.optional || optional && !refuses_none(field),
                 flattened: true,
             };
             let mut flattened = Vec::new();
@@ -342,21 +343,29 @@ fn own_parameter(
     // an absent key with `None` only when it reads the field itself: a
     // custom `deserialize_with` / `with` makes the key mandatory
     // (`missing_field`) unless the field has a `default`.
-    let optional = reached.optional
-        || keys.default.is_some()
-        || (!keys.codec.deserialize
-            && absent_is_none(&field.ty, known_schemas, struct_definitions));
+    let optional =
+        reached.optional || may_be_missing(field, keys, known_schemas, struct_definitions);
+    // What garde asks for is never `null`, and the value of its `Option` alone.
+    let refuses_none = refuses_none(field);
+    let some = refuses_none
+        .then(|| some_value(field, constraints))
+        .flatten();
+    let (documented, documented_constraints) = some
+        .as_ref()
+        .map_or((field, constraints), |(field, constraints)| {
+            (&**field, constraints)
+        });
     let mut field_schema = field_schema_ref(
-        field,
-        constraints,
+        documented,
+        documented_constraints,
         SerdeSide::Deserialize,
         known_schemas,
         struct_definitions,
     );
     inline_nested_definition(
         &mut field_schema,
-        field,
-        constraints,
+        documented,
+        documented_constraints,
         known_schemas,
         struct_definitions,
     );
@@ -366,15 +375,16 @@ fn own_parameter(
     let schema = if reached.flattened
         && !is_read_from_a_string(
             &field_schema,
-            field,
-            constraints,
+            documented,
+            documented_constraints,
             known_schemas,
             struct_definitions,
         ) {
         SchemaRef::Inline(Box::new(Schema::string()))
     } else {
         // A `$t:ty` fragment or `(T)` field is the same type.
-        convert_to_inline_schema(field_schema, is_option_type(strip_type_groups(&field.ty)))
+        let nullable = !refuses_none && is_option_type(strip_type_groups(&field.ty));
+        convert_to_inline_schema(field_schema, nullable)
     };
     let is_array = matches!(
         &schema,

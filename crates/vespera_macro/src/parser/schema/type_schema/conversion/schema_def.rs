@@ -6,7 +6,10 @@ use std::collections::BTreeSet;
 use proc_macro2::{TokenStream, TokenTree};
 use syn::{Type, ext::IdentExt};
 
-use super::super::super::generics::substitute_checked;
+use super::super::super::{
+    generics::{parameter_bounds, substitute_checked, substitute_type},
+    ident_text::ident_text,
+};
 
 /// Parse a known schema's definition (a struct or an enum) into a `syn::Item`.
 ///
@@ -20,11 +23,8 @@ use super::super::super::generics::substitute_checked;
 /// dropped within the same invocation that parsed it.
 pub(super) fn parse_schema_def(def: &str) -> Option<SchemaDef> {
     // Moves the parse out when the memo does not share it (a clone otherwise).
-    match std::rc::Rc::unwrap_or_clone(crate::parser::schema::item_memo::parse_item(def)?) {
-        syn::Item::Struct(item) => Some(SchemaDef::Struct(item)),
-        syn::Item::Enum(item) => Some(SchemaDef::Enum(item)),
-        _ => None,
-    }
+    let item = crate::parser::schema::item_memo::parse_item(def)?;
+    SchemaDef::of(std::rc::Rc::unwrap_or_clone(item))
 }
 
 /// Plain data read off a definition string's attributes, memoised per macro
@@ -169,7 +169,7 @@ pub(in crate::parser) fn const_argument_exprs(
 /// The type arguments of `args` (`Buf<u8, LEN>`: `u8`). An argument paired
 /// with a const parameter of `generics` is a value even when it parses as a
 /// type (a bare identifier), so it is not one.
-pub(super) fn type_argument_types(
+fn type_argument_types(
     generics: &syn::Generics,
     args: &syn::AngleBracketedGenericArguments,
 ) -> Vec<Type> {
@@ -188,6 +188,97 @@ pub(super) fn type_argument_types(
             (!matches!(param, Some(syn::GenericParam::Const(_)))).then(|| ty.clone())
         })
         .collect()
+}
+
+/// What stands for the parameters of a generic definition where it is used.
+pub(super) struct Arguments {
+    pub(super) names: Vec<String>,
+    /// The type of each of `names`, up to the first one that is given none.
+    pub(super) types: Vec<Type>,
+    pub(super) consts: Vec<(String, syn::Expr)>,
+}
+
+impl Arguments {
+    /// Of a use that gives `given` to the parameters `generics`. A type
+    /// parameter left out takes its default (`Page<T, M = Meta>` used as
+    /// `Page<User>` is `Page<User, Meta>`), which may name the parameters
+    /// before it. A const argument spelled as a bare identifier (`Buf<u8, LEN>`)
+    /// is no type argument. Const parameters take their argument's expression
+    /// (`Buf<u8, 4>` pins `[T; N]` to 4). A default may name one too
+    /// (`T = [u8; N]`), so it takes the same values.
+    pub(super) fn of(
+        generics: &syn::Generics,
+        given: &syn::AngleBracketedGenericArguments,
+    ) -> Self {
+        let consts = const_argument_exprs(generics, given);
+        let mut types = type_argument_types(generics, given);
+        let names: Vec<String> = generics
+            .type_params()
+            .map(|parameter| ident_text(&parameter.ident))
+            .collect();
+        for parameter in generics.type_params().skip(types.len()) {
+            let Some((_, default)) = &parameter.default else {
+                break;
+            };
+            let earlier: Vec<&Type> = types.iter().collect();
+            // Consts first (see `SchemaDef::instantiate`).
+            let sized = substitute_const_type(default, &consts);
+            types.push(substitute_type(&sized, &names[..earlier.len()], &earlier));
+        }
+        Self {
+            names,
+            types,
+            consts,
+        }
+    }
+
+    /// Whether there is something to replace, and something for all of it. A
+    /// definition with neither a type nor a const argument (`Borrowed<'a>`) is its
+    /// own component; a const-only one (`Matrix<3>`) is inlined with its lengths.
+    pub(super) const fn is_complete(&self) -> bool {
+        (!self.names.is_empty() || !self.consts.is_empty()) && self.names.len() == self.types.len()
+    }
+}
+
+/// `item` as it is meant by a use without arguments: `Resp`, of `struct Resp<T =
+/// User>`, is `Resp<User>`. `None` when that is `item` as it stands: it has no
+/// parameters, or one without a default, and then nothing names it alone (its
+/// component documents a parameter as any value).
+///
+/// The parameters stay declared: a `Resp<User>` inside is the type itself
+/// (`generic_instances::with_definition`).
+pub fn with_default_arguments(item: &syn::Item) -> Option<syn::Item> {
+    let (syn::Item::Struct(syn::ItemStruct { generics, .. })
+    | syn::Item::Enum(syn::ItemEnum { generics, .. })) = item
+    else {
+        return None;
+    };
+    let mut defaulted = generics
+        .params
+        .iter()
+        .filter_map(|parameter| match parameter {
+            syn::GenericParam::Type(parameter) => Some(parameter.default.is_some()),
+            syn::GenericParam::Const(parameter) => Some(parameter.default.is_some()),
+            syn::GenericParam::Lifetime(_) => None,
+        });
+    if !defaulted.next()? || !defaulted.all(|has_default| has_default) {
+        return None;
+    }
+    let arguments = Arguments::of(
+        generics,
+        &syn::AngleBracketedGenericArguments {
+            colon2_token: None,
+            lt_token: syn::token::Lt::default(),
+            args: syn::punctuated::Punctuated::new(),
+            gt_token: syn::token::Gt::default(),
+        },
+    );
+    let mut definition = SchemaDef::of(item.clone())?;
+    definition.instantiate(&arguments);
+    Some(match definition {
+        SchemaDef::Struct(item) => syn::Item::Struct(item),
+        SchemaDef::Enum(item) => syn::Item::Enum(item),
+    })
 }
 
 /// Replaces a path expression naming a const parameter by the expression the
@@ -237,6 +328,14 @@ pub(super) enum SchemaDef {
 }
 
 impl SchemaDef {
+    fn of(item: syn::Item) -> Option<Self> {
+        match item {
+            syn::Item::Struct(item) => Some(Self::Struct(item)),
+            syn::Item::Enum(item) => Some(Self::Enum(item)),
+            _ => None,
+        }
+    }
+
     pub(super) const fn attrs(&self) -> &Vec<syn::Attribute> {
         match self {
             Self::Struct(item) => &item.attrs,
@@ -274,6 +373,19 @@ impl SchemaDef {
                 .map(|param| param.ident.unraw().to_string()),
         );
         super::super::generic_instances::body_literals(self.field_types(), &scope)
+    }
+
+    /// Puts `arguments` in the place of the parameters, in every field (named AND
+    /// tuple fields: tuple structs map to their inner / prefixItems schema; every
+    /// variant's fields for an enum) and in the types its attributes name
+    /// (`value_type`, `into`). Consts first: a type argument spelled like a const
+    /// parameter (`Buf<N, 4>` with a user type `N`) must not be rewritten by the
+    /// const.
+    pub(super) fn instantiate(&mut self, arguments: &Arguments) {
+        self.substitute_consts(&arguments.consts);
+        let bounds = parameter_bounds(self.generics_mut());
+        let types: Vec<&Type> = arguments.types.iter().collect();
+        self.substitute(&arguments.names, &types, &bounds);
     }
 
     /// Replace the generic parameters `params` by `concrete` in every field
@@ -500,6 +612,48 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    /// What stands for the parameters of a definition named without arguments: every
+    /// default, in its fields and in the types its attributes name. A definition
+    /// that is never named so is not touched.
+    #[rstest]
+    #[case::types(
+        "struct S<T = User, M = Vec<T>> { a: T, b: Option<M>, c: u8 }",
+        Some("struct S<T = User, M = Vec<T>> { a: User, b: Option<Vec<User>>, c: u8 }")
+    )]
+    #[case::attributes(
+        "#[serde(into = \"Wire<T>\", rename = \"T\")] struct S<T = u8>(#[schema(value_type = [T; 2])] T);",
+        Some(
+            "#[serde(into = \"Wire < u8 >\", rename = \"T\")] struct S<T = u8>(#[schema(value_type = [u8; 2])] u8);"
+        )
+    )]
+    #[case::constants(
+        "struct S<const N: usize = 4, T = [u8; N]> { a: T, b: Buf<N> }",
+        Some("struct S<const N: usize = 4, T = [u8; N]> { a: [u8; 4], b: Buf<4> }")
+    )]
+    #[case::variants(
+        "enum E<'a, T = &'a str> { A(T), B { b: T }, C }",
+        Some("enum E<'a, T = &'a str> { A(&'a str), B { b: &'a str }, C }")
+    )]
+    #[case::projection(
+        "struct S<T: Clone + Deref = Box<u8>> { a: T::Target }",
+        Some("struct S<T: Clone + Deref = Box<u8>> { a: <Box<u8> as Deref>::Target }")
+    )]
+    #[case::a_type_without_a_default("struct S<T, M = u8> { a: T, b: M }", None)]
+    #[case::a_constant_without_a_default("struct S<const N: usize, T = u8> { a: [T; N] }", None)]
+    #[case::a_lifetime("struct S<'a> { a: &'a str }", None)]
+    #[case::no_parameters("struct S { a: T }", None)]
+    #[case::no_type("fn s<T>() {}", None)]
+    fn a_definition_named_without_arguments(#[case] item: &str, #[case] expected: Option<&str>) {
+        let text = |item: &syn::Item| quote::quote!(#item).to_string();
+        let parsed = |item: &str| syn::parse_str::<syn::Item>(item).unwrap();
+        let filled = with_default_arguments(&parsed(item));
+        let expected = expected.map(|expected| text(&parsed(expected)));
+        assert_eq!(filled.as_ref().map(text), expected);
+        // Filled, it names no parameter any more.
+        let again = filled.as_ref().and_then(with_default_arguments);
+        assert_eq!(again.as_ref().map(text), expected);
+    }
 
     /// The memoised facts match a fresh parse, on a miss and on a hit, and
     /// survive no epoch change.

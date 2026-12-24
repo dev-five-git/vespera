@@ -8,6 +8,8 @@ use syn::{
     punctuated::Punctuated,
 };
 
+use crate::parser::parse_type;
+
 /// Input for the schema! macro
 ///
 /// Supports:
@@ -34,16 +36,6 @@ impl SchemaInput {
         };
         path.map_or_else(proc_macro2::Span::call_site, |first| first.ident.span())
     }
-}
-
-/// The type `input` goes on with, without the invisible group a `macro_rules!` hands
-/// a `$t:ty` on in.
-fn parse_type(input: ParseStream) -> syn::Result<Type> {
-    let mut ty = input.parse()?;
-    while let Type::Group(group) = ty {
-        ty = *group.elem;
-    }
-    Ok(ty)
 }
 
 impl Parse for SchemaInput {
@@ -283,7 +275,7 @@ impl Parse for AddField {
         parenthesized!(content in input);
         let name: LitStr = content.parse()?;
         content.parse::<Token![:]>()?;
-        let ty: Type = content.parse()?;
+        let ty = parse_type(&content)?;
         Ok(Self { name, ty })
     }
 }

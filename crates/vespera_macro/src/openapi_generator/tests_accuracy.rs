@@ -9,6 +9,8 @@ use crate::{
     route_impl::StoredRouteInfo,
 };
 
+mod as_served;
+
 /// A GET route at `path` handled by `fn_name` in `virtual/<fn_name>.rs` (its
 /// signature comes from the matching [`stored`] entry).
 pub(super) fn route(path: &str, fn_name: &str) -> RouteMetadata {

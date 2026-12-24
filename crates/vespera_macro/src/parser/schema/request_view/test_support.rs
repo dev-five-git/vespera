@@ -18,11 +18,8 @@ pub(super) fn sources_of(items: &[syn::Item]) -> Vec<ViewSource<'_>> {
 /// The [`FlatKinds`] of `sources`, their facts read as `compute_input_names`
 /// reads them.
 pub(super) fn flat_kinds(sources: &[ViewSource<'_>]) -> FlatKinds {
-    let facts: Vec<_> = sources
-        .iter()
-        .map(|source| ItemFacts::of(source.item))
-        .collect();
-    FlatKinds::of(sources, &facts)
+    let filled = named_alone(sources);
+    FlatKinds::of(sources, &filled, &facts_of(sources, &filled))
 }
 
 /// The [`FlatKind`] of each of `items` that has one, by Rust ident (the test

@@ -29,14 +29,31 @@ use crate::schema_macro::instantiate::instantiate;
 #[case::non_ascii("m::사용자 (é_1)", &[("", "m"), ("m", "사용자"), ("", "é_1")])]
 #[case::empty(" :: ", &[])]
 fn words_with_their_segment(#[case] text: &str, #[case] expected: &[(&str, &str)]) {
-    assert_eq!(words(text, &[true; 256]).collect::<Vec<_>>(), expected);
+    // Each stands right before the text after it.
+    let pair = |(segment, word, after): (_, _, &str)| {
+        let before = &text[..text.len() - after.len()];
+        assert!(before.ends_with(word) && text.ends_with(after), "{after}");
+        (segment, word)
+    };
+    let all = words(text, &[true; 256]).map(pair);
+    assert_eq!(all.collect::<Vec<_>>(), expected);
 
     // Fewer initials leave words out, never a segment.
     let mut initials = [false; 256];
     initials[usize::from(b'F')] = true;
     let of_f = expected.iter().filter(|(_, word)| word.starts_with('F'));
     let of_f: Vec<_> = of_f.copied().collect();
-    assert_eq!(words(text, &initials).collect::<Vec<_>>(), of_f);
+    assert_eq!(words(text, &initials).map(pair).collect::<Vec<_>>(), of_f);
+}
+
+#[rstest]
+#[case::one(" < K , V >", " < K ")]
+#[case::nested("::<(A, B), V>", "::<(A, B)")]
+#[case::generic(" < Id < A , B > , V > , u8", " < Id < A , B > ")]
+#[case::alone(" < K >", " < K >")]
+#[case::none(" , V", " ")]
+fn the_first_argument_of_a_type(#[case] after: &str, #[case] first: &str) {
+    assert_eq!(first_argument(after), first);
 }
 
 /// The types of `files` as `#[derive(Schema)]` stores them, in a crate on
@@ -188,6 +205,40 @@ fn without(types: &CollectedMetadata, name: &str) -> CollectedMetadata {
        struct Body { no: u8 } struct User { no: u8 }")],
     "Asked Body Event Note Paid Text User?"
 )]
+#[case::map_key(
+    "Asked",
+    &[("lib.rs", "struct Asked { by: HashMap<Key, User> } struct Key(Inner); struct Inner(u8); \
+       struct User { card: Card } struct Card { no: u8 }")],
+    "Asked Card? Inner Key User"
+)]
+#[case::renamed_map_key(
+    "Asked",
+    &[("lib.rs", "struct Asked { by: BTreeMap<Key, u8> } #[schema(name = \"KeyDto\")] struct Key(Inner); \
+       struct Inner(u8);")],
+    "Asked Inner KeyDto"
+)]
+#[case::map_value(
+    "Asked",
+    &[("lib.rs", "struct Asked { by: BTreeMap<String, User> } struct User { card: Card } struct Card { no: u8 }")],
+    "Asked User"
+)]
+#[case::map_key_of_a_parameter(
+    "Asked<Key>",
+    &[("lib.rs", "struct Asked<T> { by: HashMap<T, u8> } struct Key(Inner); struct Inner(u8);")],
+    "Asked Inner Key"
+)]
+#[case::map_key_of_an_instance(
+    "Asked",
+    &[("lib.rs", "struct Asked { page: Page<Key> } struct Page<K, V = u8> { by: Vec<BTreeMap<K, V>> } \
+       struct Key(Inner); struct Inner(u8);")],
+    "Asked Inner Key Page"
+)]
+#[case::map_value_of_a_parameter(
+    "Asked<User>",
+    &[("lib.rs", "struct Asked<T> { by: HashMap<String, T>, of: BTreeMap<Uuid, T> } struct User { card: Card } \
+       struct Card { no: u8 }")],
+    "Asked User"
+)]
 #[case::renamed(
     "Asked",
     &[
@@ -337,6 +388,11 @@ fn schema_macro(call: &str, storage: &HashMap<String, StructMetadata>) -> serde_
     ("lib.rs", "mod a; mod b; use a::User as UserModel; use b::Again; struct Asked { by: UserModel, before: Vec<Again> }"),
     ("a.rs", "struct User { no: u8 }"),
     ("b.rs", "pub use crate::a::User as Again;"),
+])]
+#[case::renamed_to_a_map(&[
+    ("lib.rs", "mod a; mod b; use a::Registry as HashMap; struct Asked { by: HashMap<Key, u8> } struct Key(u8);"),
+    ("a.rs", "struct Registry<K, V> { of: Vec<(K, V)>, by: crate::b::User }"),
+    ("b.rs", "struct User { no: u8 }"),
 ])]
 #[case::imported_twin(&[
     ("lib.rs", "mod a; mod b; use b::User; struct Asked { by: User, of: a::User }"),
@@ -559,7 +615,12 @@ fn type_text(choices: &mut Choices, planned: &[Planned], place: Place, depth: us
     match (place, choices.below(16)) {
         (_, 0) => format!("Vec<{}>", inner(choices)),
         (_, 1) => format!("Option<Box<{}>>", inner(choices)),
-        (_, 2) => format!("std::collections::HashMap<String, {}>", inner(choices)),
+        (_, 2) => {
+            let of_strings = choices.one_in(2);
+            let key = of_strings.then(|| "String".to_string());
+            let key = key.unwrap_or_else(|| inner(choices));
+            format!("std::collections::HashMap<{key}, {}>", inner(choices))
+        }
         (_, 3) => format!("({}, {})", inner(choices), inner(choices)),
         (_, 4) => format!("[{}; 2]", inner(choices)),
         (Place::Definition { .. }, 5) => {
@@ -634,6 +695,9 @@ fn definition(choices: &mut Choices, planned: &[Planned], index: usize) -> Strin
         write!(fields, "f{field}: {}, ", ty(choices)).unwrap();
     }
     let single = ty(choices);
+    if !own.generic && choices.one_in(10) {
+        return format!("{attrs}enum {ident} {{ One, Two }}");
+    }
     match choices.below(8) {
         0 => format!("{attrs}struct {ident}{parameters}({single});"),
         1 => {
@@ -653,10 +717,10 @@ fn definition(choices: &mut Choices, planned: &[Planned], index: usize) -> Strin
 }
 
 /// Over generated type sets (shared Rust names, modules of one name, generics,
-/// cycles, flattening, tagged enums, conversions, relations) every struct gets
-/// the schema all types give it, their names read as the document reads them, and
-/// leaving out one of the taken types often does not: the comparison sees a missing
-/// rule.
+/// cycles, flattening, keys of maps, tagged enums, conversions, relations) every
+/// struct gets the schema all types give it, their names read as the document reads
+/// them, and leaving out one of the taken types often does not: the comparison sees
+/// a missing rule.
 #[test]
 fn reachable_types_answer_as_the_whole_storage() {
     let [schemas, in_storage, taken, needed] = compare_as_in_rustc(1..=24);
@@ -738,9 +802,16 @@ fn compare(seeds: std::ops::RangeInclusive<u64>) -> [usize; 4] {
                 schema_of(own, read.unwrap_or(&ty), types)
             };
             let named_as = ty.to_token_stream().to_string();
-            let (every, read) = read_by_the_document(all.clone(), &named_as);
-            let schema = schema_in(&every, read.as_ref());
             let (types, read) = resolved_types(asked, &ty, &storage);
+            // All but the namesakes of `asked` that nothing names, which are not
+            // taken (`a_type_does_not_take_its_namesakes`).
+            let mut every = all.clone();
+            every.structs.retain(|ty| {
+                rust_ident(ty) != rust_ident(asked)
+                    || types.structs.iter().any(|taken| taken.name == ty.name)
+            });
+            let (every, read_in_every) = read_by_the_document(every, &named_as);
+            let schema = schema_in(&every, read_in_every.as_ref());
             assert_eq!(
                 schema_in(&types, read.as_ref()),
                 schema,

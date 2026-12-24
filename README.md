@@ -407,6 +407,7 @@ deterministic JSON Schema equivalent, so the spec documents these constraints
 | `email` / `url` / `ipv4` / `ipv6` / `ip` | `format: email` / `uri` / `ipv4` / `ipv6` / `anyOf` of both |
 | `pattern("...")` / `prefix("x")` / `suffix("x")` / `contains("x")` / `ascii` | `pattern` (literals escaped; extra patterns as `allOf`) |
 | `inner(...)` on `Vec<T>` / `[T; N]` (on `Option<T>`: the value) | the rules on `items` |
+| `required` on `Option<T>` | `required` and never `null` in request bodies and parameters; a response may still hold `null` |
 
 `format` values are annotations under OpenAPI 3.1, so a schema validator does
 not enforce them; the `422` still runs the garde check.
@@ -414,11 +415,10 @@ not enforce them; the `422` still runs the garde check.
 Rules on an `Option<T>` field constrain the non-null value. A keyword the
 field's `#[schema(...)]` sets wins over the derived one, and type-implied bounds
 (`u32` → `minimum: 0`) are only tightened. Not documented (no exact
-equivalent): `alphanumeric` (Unicode), `required` (the component also documents
-responses), `credit_card`, `phone_number`, `matches`, `custom`, `dive`, `if`,
-non-literal arguments (consts, static regexes), and byte / grapheme / UTF-16
-length bounds above 1. Prefer `length(chars, ...)` when the bound should
-appear in the spec.
+equivalent): `alphanumeric` (Unicode), `credit_card`, `phone_number`, `matches`,
+`custom`, `dive`, `if`, non-literal arguments (consts, static regexes), and
+byte / grapheme / UTF-16 length bounds above 1. Prefer `length(chars, ...)` when
+the bound should appear in the spec.
 
 **Failure response (`HTTP/1.1 422 Unprocessable Entity`):**
 
@@ -1052,7 +1052,7 @@ Fields with database defaults automatically get `default` values in the generate
 | `default_value = "gen_random_uuid()"` | `"00000000-0000-0000-0000-000000000000"` |
 | `default_value = "true"` | `true` (literal passthrough) |
 
-> **Note:** In responses every field serde writes is `required` — defaulted fields, and `Option<T>` too (written as `null`, its type is nullable); only `skip_serializing_if` fields are optional — with `Option::is_none` (or serde_with's `#[skip_serializing_none]`) also not nullable, since `null` is never written — and `skip_serializing` fields are absent. In request bodies (`{Name}Input`, or `{Name}` for a request-only type) `#[serde(default)]` and `Option<T>` fields are optional.
+> **Note:** In responses every field serde writes is `required` — defaulted fields, and `Option<T>` too (written as `null`, its type is nullable); only `skip_serializing_if` fields are optional — with `Option::is_none` (or serde_with's `#[skip_serializing_none]`) also not nullable, since `null` is never written — and `skip_serializing` fields are absent. In request bodies (`{Name}Input`, or `{Name}` for a request-only type) `#[serde(default)]` and `Option<T>` fields are optional (an `Option<T>` with `#[garde(required)]` is not).
 
 ### SeaORM Integration
 
@@ -1486,7 +1486,7 @@ the overlap panics when the merged router is built (a documented limit).
 | `bool` | `boolean` |
 | `Vec<T>` | `array` with items |
 | `Option<T>` | nullable T |
-| `HashMap<K, V>` | `object` with additionalProperties |
+| `HashMap<K, V>` | `object` with additionalProperties; `propertyNames` says which keys the server reads when `K` is not just any string (an integer, `bool`, `char`, `Uuid`, a date, a unit enum, a newtype of one of these) |
 | `BTreeSet<T>`, `HashSet<T>` | `array`; `uniqueItems: true` in responses only (request views omit it) |
 | `Uuid` | `string` with `format: uuid` |
 | `Decimal` | `string` with `format: decimal` |
@@ -1496,7 +1496,8 @@ the overlap panics when the merged router is built (a documented limit).
 | `DateTime<Tz>`, `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal` | `string` with `format: date-time` |
 | `FieldData<NamedTempFile>` | `string` with `format: binary` |
 | `Ipv4Addr` / `Ipv6Addr` | `string` with `format: ipv4` / `ipv6` |
-| `IpAddr`, `SocketAddr` (`V4` / `V6`), `PathBuf` | `string` |
+| `IpAddr`, `SocketAddr` (`V4` / `V6`), `PathBuf`, `Box<Path>` | `string` |
+| `PhantomData<T>` | `null` |
 | `url::Url` | `string` with `format: uri` |
 | `serde_json::Value` | `{}` (any JSON value) |
 | `std::time::Duration` / `core::time::Duration` | `object` `{secs, nanos}` (serde's std shape); request views are `anyOf` that object or a `[secs, nanos]` array (serde reads both) |
