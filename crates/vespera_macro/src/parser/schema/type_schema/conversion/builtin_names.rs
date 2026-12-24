@@ -4,7 +4,7 @@
 /// an OpenAPI schema — Rust primitives, `String`/`str`, the chrono/time
 /// date-time set, `Uuid`/`Decimal`/`StatusCode`, `FieldData`/`NamedTempFile`
 /// (multipart binary), the string-serialized `std::net` addresses / `PathBuf` /
-/// `url::Url`, and the framework wrapper idents (`Vec`, `Option`,
+/// `url::Url`, `PhantomData`, and the framework wrapper idents (`Vec`, `Option`,
 /// `Box`, `HashSet`, `BTreeSet`, `HashMap`, `BTreeMap`, `HasOne`, `HasMany`,
 /// `BelongsTo`, `Result`, `Json`, `Path`, `Query`, `Header`).
 ///
@@ -68,7 +68,10 @@ pub const fn is_builtin_openapi_type(ident: &str) -> bool {
         | b"NonZeroUsize"
         // SeaORM relation wrappers
         | b"HasOne" | b"HasMany" | b"BelongsTo"
+        // std::marker — a unit struct to serde
+        | b"PhantomData"
         // Result + axum extractor wrappers that have no schema themselves
+        // (`Path` without an argument is std::path's, a string)
         | b"Result" | b"Json" | b"Path" | b"Query" | b"Header"
     )
 }

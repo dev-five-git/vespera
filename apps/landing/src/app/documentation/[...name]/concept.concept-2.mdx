@@ -193,8 +193,12 @@ No `Input` component is emitted when both views are identical or no request body
       <TableCell>`string` with `format: ipv4` / `ipv6`</TableCell>
     </TableRow>
     <TableRow>
-      <TableCell>`IpAddr`, `SocketAddr`, `PathBuf`</TableCell>
+      <TableCell>`IpAddr`, `SocketAddr`, `PathBuf`, `Box<Path>`</TableCell>
       <TableCell>`string`</TableCell>
+    </TableRow>
+    <TableRow>
+      <TableCell>`PhantomData<T>`</TableCell>
+      <TableCell>`null`</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`url::Url`</TableCell>

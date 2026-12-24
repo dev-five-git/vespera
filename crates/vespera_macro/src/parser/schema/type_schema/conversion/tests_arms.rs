@@ -186,3 +186,26 @@ fn bare_map_is_a_json_object_unless_it_is_a_known_schema() {
         SchemaRef::Ref(_)
     ));
 }
+
+/// `PhantomData<T>` is a unit to serde, and `std::path::Path` (behind a pointer)
+/// its text. axum's `Path<T>` always has an argument, and a type of the crate
+/// keeps its name.
+#[rstest::rstest]
+#[case::marker("PhantomData<User>", r#"{"type":"null"}"#)]
+#[case::marker_by_path("std::marker::PhantomData<fn() -> u8>", r#"{"type":"null"}"#)]
+#[case::boxed("Box<Path>", r#"{"type":"string"}"#)]
+#[case::shared("Arc<std::path::Path>", r#"{"type":"string"}"#)]
+#[case::borrowed("&'a Path", r#"{"type":"string"}"#)]
+#[case::owned_or_not("Cow<'a, Path>", r#"{"type":"string"}"#)]
+#[case::optional("Option<Box<Path>>", r#"{"type":["string","null"]}"#)]
+#[case::extractor("Path<u32>", "{}")]
+#[case::extractor_by_path("axum::extract::Path<PathBuf>", "{}")]
+#[case::own_type("Box<models::Path>", r##"{"$ref":"#/components/schemas/Path"}"##)]
+fn a_marker_is_null_and_a_path_is_text(#[case] ty: &str, #[case] expected: &str) {
+    let own = ty.contains("models::");
+    let known = std::collections::HashSet::from([if own { "Path" } else { "User" }]);
+    let definitions = std::collections::HashMap::<String, String>::new();
+    let ty: syn::Type = syn::parse_str(ty).unwrap();
+    let schema = super::parse_type_to_schema_ref(&ty, &known, &definitions);
+    assert_eq!(serde_json::to_string(&schema).unwrap(), expected);
+}

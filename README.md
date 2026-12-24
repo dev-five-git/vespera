@@ -1496,7 +1496,8 @@ the overlap panics when the merged router is built (a documented limit).
 | `DateTime<Tz>`, `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal` | `string` with `format: date-time` |
 | `FieldData<NamedTempFile>` | `string` with `format: binary` |
 | `Ipv4Addr` / `Ipv6Addr` | `string` with `format: ipv4` / `ipv6` |
-| `IpAddr`, `SocketAddr` (`V4` / `V6`), `PathBuf` | `string` |
+| `IpAddr`, `SocketAddr` (`V4` / `V6`), `PathBuf`, `Box<Path>` | `string` |
+| `PhantomData<T>` | `null` |
 | `url::Url` | `string` with `format: uri` |
 | `serde_json::Value` | `{}` (any JSON value) |
 | `std::time::Duration` / `core::time::Duration` | `object` `{secs, nanos}` (serde's std shape); request views are `anyOf` that object or a `[secs, nanos]` array (serde reads both) |

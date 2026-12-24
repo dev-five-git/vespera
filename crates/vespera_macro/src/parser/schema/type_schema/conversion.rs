@@ -535,6 +535,11 @@ fn parse_type_impl(
                 // of the user's own wins, see `user_shadowed`.)
                 "Ipv4Addr" | "Ipv6Addr" | "Url" | "IpAddr" | "SocketAddr" | "SocketAddrV4"
                 | "SocketAddrV6" | "PathBuf" => Some(string_like_std_schema(&ident_str)),
+                // `std::path::Path`, behind a pointer: axum's `Path<T>` (below)
+                // is never written without its argument.
+                "Path" if segment.arguments.is_none() => Some(string_like_std_schema(&ident_str)),
+                // serde writes and reads a unit struct.
+                "PhantomData" => Some(SchemaRef::Inline(Box::new(Schema::new(SchemaType::Null)))),
                 // std::num::NonZeroU* can never be 0, so they carry `minimum: 1`
                 // (signed NonZeroI* share the base integer arms above).
                 "NonZeroU8" => Some(non_zero_unsigned(Some("uint8"), Some(u8::MAX.into()))),
@@ -858,7 +863,7 @@ fn first_type_arg(args: &syn::AngleBracketedGenericArguments) -> Option<&Type> {
 // String schema of a std / `url` type whose serde impl writes a JSON string:
 /// `Ipv4Addr` / `Ipv6Addr` carry the `ipv4` / `ipv6` formats and `Url` the
 /// `uri` format. `IpAddr` (either family), the `SocketAddr` set
-/// (`ip:port` — no registered format) and `PathBuf` stay plain strings.
+/// (`ip:port` — no registered format), `PathBuf` and `Path` stay plain strings.
 fn string_like_std_schema(ident: &str) -> SchemaRef {
     match ident {
         "Ipv4Addr" => string_with_format("ipv4"),

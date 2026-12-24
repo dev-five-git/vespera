@@ -2,11 +2,15 @@
 //! their own: `BinaryHeap<T>`, a sequence like `VecDeque` (M44-MR4-1), and the
 //! bare `Map` of `use serde_json::Map;`, a JSON object (L44-MR4-2). The fields
 //! used to fail the compile-time `T: Schema` assertion (`BinaryHeap`) or
-//! documented a dangling `$ref` (`Map`).
+//! documented a dangling `$ref` (`Map`). `PhantomData<T>` and a `Path` behind a
+//! pointer are read and written as JSON too, and were documented as any value.
 #![deny(warnings)]
 
+use std::{borrow::Cow, marker::PhantomData, path::Path};
+
+use serde::{Deserialize, Serialize};
 use vespera::Schema;
-use vespera::serde_json::{Map, Value, to_value};
+use vespera::serde_json::{Map, Value, from_value, json, to_value};
 
 #[derive(Schema)]
 pub struct Job {
@@ -85,5 +89,61 @@ fn serde_json_map_of_a_struct_documents_a_ref_member() {
             .as_str()
             .is_some_and(|reference| reference.ends_with("Job")),
         "{by_id}"
+    );
+}
+
+#[derive(Deserialize, Serialize, Schema)]
+pub struct Place {
+    pub of: PhantomData<Job>,
+    pub pair: (u8, PhantomData<Job>),
+    pub dir: Box<Path>,
+    pub root: Cow<'static, std::path::Path>,
+    pub up: Option<Box<Path>>,
+    #[serde(flatten)]
+    pub also: PhantomData<Job>,
+}
+
+#[test]
+fn a_marker_is_null_and_a_path_is_its_text() {
+    let place = json!({ "of": null, "pair": [1, null], "dir": "/a", "root": "b", "up": null });
+    let with = |key: &str, value: Option<Value>| {
+        let mut place = place.clone();
+        let members = place.as_object_mut().unwrap();
+        members.remove(key);
+        members.extend(value.map(|value| (key.to_string(), value)));
+        from_value::<Place>(place)
+    };
+    let read = with("up", Some(json!("c"))).ok().unwrap();
+    assert_eq!(to_value(&read).unwrap()["up"], "c");
+    assert_eq!(
+        to_value(from_value::<Place>(place.clone()).unwrap()).unwrap(),
+        place
+    );
+    for (key, value) in [
+        ("of", None),
+        ("of", Some(json!({}))),
+        ("of", Some(json!("a"))),
+        ("pair", Some(json!([1]))),
+        ("dir", Some(json!(1))),
+        ("root", Some(json!(["b"]))),
+        ("root", Some(json!(null))),
+    ] {
+        assert!(with(key, value.clone()).is_err(), "{key}: {value:?}");
+    }
+
+    let schema = to_value(vespera::schema!(Place)).unwrap();
+    let properties = &schema["properties"];
+    let text = json!({ "type": "string" });
+    assert_eq!(properties["of"], json!({ "type": "null" }));
+    assert_eq!(
+        properties["pair"]["prefixItems"][1],
+        json!({ "type": "null" })
+    );
+    assert_eq!([&properties["dir"], &properties["root"]], [&text, &text]);
+    assert_eq!(properties["up"], json!({ "type": ["string", "null"] }));
+    assert_eq!(properties.as_object().unwrap().len(), 5);
+    assert_eq!(
+        schema["required"],
+        json!(["of", "pair", "dir", "root", "up"])
     );
 }

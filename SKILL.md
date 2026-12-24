@@ -263,7 +263,8 @@ pub async fn reindex() {}
 | `DateTime<Tz>`, `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal` | `string` + `format: date-time` | |
 | `FieldData<NamedTempFile>` | `string` + `format: binary` | File upload field |
 | `Ipv4Addr` / `Ipv6Addr` | `string` + `format: ipv4` / `ipv6` | |
-| `IpAddr`, `SocketAddr` (+`V4`/`V6`), `PathBuf` | `string` | serde writes them as strings |
+| `IpAddr`, `SocketAddr` (+`V4`/`V6`), `PathBuf`, `Box<Path>` | `string` | serde writes them as strings |
+| `PhantomData<T>` | `null` | A request must have the key; `#[serde(skip)]` leaves it out |
 | `url::Url` | `string` + `format: uri` | |
 | `serde_json::Value`, SeaORM `Json` / `JsonValue` | `{}` | Any JSON value (a `Json<T>` with a type argument is axum's wrapper) |
 | field `#[schema(value_type = T)]` | `T`'s schema | Use with `#[serde(with = ..)]` etc. |

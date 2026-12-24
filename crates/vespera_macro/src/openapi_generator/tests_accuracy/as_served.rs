@@ -231,3 +231,27 @@ fn a_parameter_without_a_default_is_any_value() {
     let page = &components["Asked"]["properties"]["page"]["properties"];
     assert_eq!(page["meta"], json!({ "type": "string" }));
 }
+
+/// serde writes a `PhantomData` as `null` and asks a request for it, and a
+/// flattened one is no key at all.
+#[test]
+fn a_marker_is_a_null_of_both_views() {
+    let asked = "struct Asked<T = u8> {
+        of: PhantomData<T>,
+        #[serde(flatten)]
+        also: std::marker::PhantomData<T>,
+        #[serde(default)]
+        by: PhantomData<T>,
+    }";
+    let null = json!({ "type": "null" });
+    let of = |required: Value| {
+        json!({
+            "type": "object",
+            "properties": { "of": &null, "by": &null },
+            "required": required
+        })
+    };
+    let components = components(&[("Asked", asked)], Used::Both);
+    let both = json!({ "Asked": of(json!(["of", "by"])), "AskedInput": of(json!(["of"])) });
+    assert_eq!(components, both);
+}
