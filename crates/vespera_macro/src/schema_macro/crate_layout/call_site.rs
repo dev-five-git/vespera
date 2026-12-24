@@ -14,6 +14,13 @@ pub fn call_site_file() -> Option<PathBuf> {
     call_site_path().as_deref().map(Path::to_path_buf)
 }
 
+/// The file `span` stands in, else the one of the macro call site: an attribute
+/// a macro of another file writes has its call site in that file, while the
+/// name the macro was given has its place in the file of the call.
+pub fn file_of(span: proc_macro2::Span) -> Option<PathBuf> {
+    span.local_file().or_else(call_site_file)
+}
+
 /// [`call_site_file`] as the shared path this thread keeps: every ask of one
 /// macro invocation gets the same allocation, so two answers compare by
 /// address.

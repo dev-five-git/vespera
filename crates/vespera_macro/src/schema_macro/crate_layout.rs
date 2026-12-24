@@ -18,7 +18,8 @@ mod call_site;
 #[cfg(test)]
 pub use call_site::test_call_site;
 pub use call_site::{
-    CallSite, CallSitePin, call_site_file, expansion_site, install_call_site, pin_call_site,
+    CallSite, CallSitePin, call_site_file, expansion_site, file_of, install_call_site,
+    pin_call_site,
 };
 /// The layout of the current macro invocation, kept with its call site.
 mod current;

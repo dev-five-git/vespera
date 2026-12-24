@@ -36,6 +36,8 @@ pub mod typed_header;
 pub mod users;
 pub mod uuid_items;
 pub mod validated;
+#[cfg(test)]
+pub mod written;
 
 /// Root endpoint.
 #[vespera::route(get)]
