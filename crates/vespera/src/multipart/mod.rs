@@ -160,9 +160,8 @@ impl<'a> MeteredField<'a> {
         limit: Option<usize>,
         initial_capacity: usize,
     ) -> Result<WholeField, TypedMultipartError> {
-        let Some(first) = self.chunk_within(limit, 0).await? else {
-            return Ok(WholeField::Chunk(axum::body::Bytes::new()));
-        };
+        // A custom parser may have taken the only chunk itself: nothing is left.
+        let first = self.chunk_within(limit, 0).await?.unwrap_or_default();
         // Past its first chunk only a part that was not buffered whole reads on.
         set_collecting(true);
         let whole = self.read_on(first, limit, initial_capacity).await;
