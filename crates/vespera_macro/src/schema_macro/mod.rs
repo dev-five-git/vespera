@@ -55,8 +55,9 @@ pub use input::{SchemaInput, SchemaTypeInput};
 
 use std::collections::{HashMap, HashSet};
 
-use codegen::{generate_filtered_schema, validate_filter_names};
+use codegen::{generate_filtered_schema, reachable_types, validate_filter_names};
 use proc_macro2::TokenStream;
+use quote::ToTokens as _;
 use type_utils::extract_type_name;
 
 use crate::metadata::StructMetadata;
@@ -278,11 +279,12 @@ pub fn generate_schema_code(
     // Generate schema with filtering; the struct's field types resolve in
     // the module it is declared in.
     let source_module = storage_module_path(struct_def).unwrap_or_default();
+    let named_as = input.ty.to_token_stream().to_string();
     let schema_tokens = generate_filtered_schema(
         &parsed_struct,
         &omit_set,
         &pick_set,
-        schema_storage,
+        &reachable_types(struct_def, &named_as, schema_storage),
         &struct_def.field_defaults,
         &source_module,
     )?;
