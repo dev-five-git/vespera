@@ -4,18 +4,26 @@
 //! `vespera!` expands to one [`Routes`](crate::__router::Routes) chain with a
 //! call per route. What axum puts around a handler (`MethodRouter`, the
 //! boxed service, its futures) is generic over the handler's type, so the
-//! user's crate compiles all of it again for every route.
+//! user's crate compiles all of it again for every route: some twenty
+//! functions.
 //!
-//! With `debug_assertions` each handler is therefore mounted behind a
-//! `dyn Fn` (`erased`): axum's part is compiled once per state type, and only
-//! the call of the handler per route. Without them a route is exactly
-//! `router.route(path, axum::routing::get(handler))`: a release build pays
-//! neither the indirect call nor the box around the handler's future.
+//! A handler is therefore mounted behind a `dyn Fn` ([`Erased`]): axum's part
+//! is compiled once per state type, and only the call of the handler per
+//! route. A request takes the allocations it takes without that: axum clones
+//! the boxed service of a route for each one, and the state is in it. The
+//! exception is a router without state. There axum's service of a function
+//! has no size and its clone no allocation, but a pointer to an erased handler
+//! has one, so an optimised build mounts the function as it is:
+//! `router.route(path, axum::routing::get(handler))`.
+
+use std::pin::Pin;
 
 use axum::{
     Router,
+    extract::Request,
     handler::Handler,
-    routing::{MethodFilter, on},
+    response::Response,
+    routing::{MethodFilter, MethodRouter, on},
 };
 
 /// The routes of one `vespera!`, added a call at a time.
@@ -44,12 +52,10 @@ macro_rules! route_methods {
                 #[track_caller]
                 pub fn $name<H, T>(self, path: &str, handler: H) -> Self
                 where
-                    H: Handler<T, S>,
+                    H: Handler<T, S, Future = Reply>,
                     T: 'static,
                 {
-                    #[cfg(debug_assertions)]
-                    let handler = erased::Erased::<S>::new(handler);
-                    Self(self.0.route(path, on(MethodFilter::$filter, handler)))
+                    Self(self.0.route(path, mounted(MethodFilter::$filter, handler)))
                 }
             )*
 
@@ -73,43 +79,52 @@ route_methods!(
     trace = TRACE,
 );
 
-/// The handler of an unoptimised build.
-#[cfg(debug_assertions)]
-mod erased {
-    use std::pin::Pin;
+/// What axum makes of a handler that is a function: its boxed future.
+type Reply = Pin<Box<dyn Future<Output = Response> + Send>>;
 
-    use axum::{extract::Request, handler::Handler, response::Response};
-
-    type Reply = Pin<Box<dyn Future<Output = Response> + Send>>;
-
-    /// A handler whose type is gone: one type for every route of a state.
-    #[derive(Clone)]
-    pub struct Erased<S: 'static>(&'static (dyn Fn(Request, S) -> Reply + Send + Sync));
-
-    impl<S: 'static> Erased<S> {
-        /// The box is leaked, but it holds nothing: a function named by its
-        /// path and a closure without captures (all that `vespera!` emits) have
-        /// no size, and `Box` allocates only for a value that has one.
-        pub fn new<H, T>(handler: H) -> Self
-        where
-            H: Handler<T, S>,
-            T: 'static,
-        {
-            Self(Box::leak(Box::new(move |request, state| -> Reply {
-                Box::pin(handler.clone().call(request, state))
-            })))
-        }
+/// `axum::routing::on(filter, handler)`, with as little of axum compiled for this one
+/// handler as costs no request anything.
+fn mounted<H, T, S>(filter: MethodFilter, handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S, Future = Reply>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    // The condition is a constant, so what is not taken is not compiled either.
+    #[cfg(not(debug_assertions))]
+    if const { size_of::<S>() == 0 } {
+        return on(filter, handler);
     }
+    on(filter, Erased::new(handler))
+}
 
-    impl<S> Handler<(), S> for Erased<S>
+/// A handler whose type is gone: one type for every route of a state.
+#[derive(Clone)]
+struct Erased<S: 'static>(&'static (dyn Fn(Request, S) -> Reply + Send + Sync));
+
+impl<S: 'static> Erased<S> {
+    /// The box is leaked, but it holds nothing: a function named by its path and a
+    /// closure without captures (all that `vespera!` emits) have no size, and `Box`
+    /// allocates only for a value that has one.
+    fn new<H, T>(handler: H) -> Self
     where
-        S: Clone + Send + Sync + 'static,
+        H: Handler<T, S, Future = Reply>,
+        T: 'static,
     {
-        type Future = Reply;
+        Self(Box::leak(Box::new(move |request, state| {
+            handler.clone().call(request, state)
+        })))
+    }
+}
 
-        fn call(self, request: Request, state: S) -> Reply {
-            (self.0)(request, state)
-        }
+impl<S> Handler<(), S> for Erased<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    type Future = Reply;
+
+    fn call(self, request: Request, state: S) -> Reply {
+        (self.0)(request, state)
     }
 }
 
@@ -118,7 +133,7 @@ mod tests {
     use axum::{
         body::{Body, to_bytes},
         extract::{Path, State},
-        http::{Method, Request, StatusCode},
+        http::{Method, StatusCode},
     };
     use rstest::rstest;
     use tower::ServiceExt;
