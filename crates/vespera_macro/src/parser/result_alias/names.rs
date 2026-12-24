@@ -9,14 +9,16 @@
 //! an alias, and the lookup (scope clones, import and glob walks over every
 //! `src/` file) is skipped before it starts: [`AliasNames`].
 //!
-//! The `src/` side is read off each file's token stream ([`FileNames`], once
-//! per content version): every ident right after the ident `type`, and every
-//! ident right after the ident `as`, at any group depth. That covers every
-//! `type` item and every `use` rename the parsed items can hold (an `impl`'s
-//! associated type, a `type` inside a `macro_rules!` body, a cast `x as u32`
-//! only add names). A file the lexer rejects makes the set unknown: then
-//! every name is looked up as before. The handler's file is read off its
-//! parsed items instead (the caller may hand an AST that is not on disk).
+//! The `src/` side is read off each file's tokens ([`FileNames`], once per
+//! content version): every ident right after the ident `type`, and every
+//! ident right after the ident `as` between a `use` and its `;`, at any group
+//! depth. That covers every `type` item and every `use` rename the parsed items
+//! can hold (an `impl`'s associated type, a `type` inside a `macro_rules!` body
+//! only add names), and leaves out the casts: `x as u64` anywhere in the crate
+//! would otherwise send each handler that returns a `Json<u64>` to the lookup.
+//! A file the lexer rejects makes the set unknown: then every name is looked up
+//! as before. The handler's file is read off its parsed items instead (the
+//! caller may hand an AST that is not on disk).
 //!
 //! The idents right after `mod` serve the module lookups the same way
 //! ([`may_declare_mod`]): a file whose tokens never spell `mod <name>` holds
@@ -30,7 +32,11 @@ use std::{
 };
 
 use super::binary_roots::{self, BuildIdentity, build_identity};
-use crate::{parser::ident_text, schema_macro::file_cache};
+use crate::{
+    parser::ident_text,
+    schema_macro::file_cache,
+    source_tokens::{self, Token},
+};
 
 /// The names one file's tokens may declare (see the module docs).
 #[derive(Default, PartialEq)]
@@ -39,7 +45,7 @@ pub(super) struct FileNames {
     lexed: bool,
     /// The idents right after `type`.
     types: HashSet<String>,
-    /// The idents right after `as`.
+    /// The idents right after the `as` of a `use`.
     renames: HashSet<String>,
     /// The idents right after `mod`.
     mods: HashSet<String>,
@@ -47,41 +53,37 @@ pub(super) struct FileNames {
 
 impl FileNames {
     fn read(content: &str) -> Self {
-        fn collect(tokens: proc_macro2::TokenStream, names: &mut FileNames) {
-            use proc_macro2::TokenTree;
-            // The text of the previous token when it was an ident.
-            let mut after: Option<String> = None;
-            for tree in tokens {
-                let TokenTree::Ident(ident) = &tree else {
-                    after = None;
-                    if let TokenTree::Group(group) = &tree {
-                        collect(group.stream(), names);
-                    }
-                    continue;
-                };
-                // One `to_string` per ident: under a real compiler each one
-                // crosses the proc-macro bridge.
-                let text = ident.to_string();
-                let set = match after.as_deref() {
-                    Some("type") => Some(&mut names.types),
-                    Some("as") => Some(&mut names.renames),
-                    Some("mod") => Some(&mut names.mods),
-                    _ => None,
-                };
-                if let Some(set) = set {
-                    set.insert(text.strip_prefix("r#").unwrap_or(&text).to_owned());
-                }
-                after = Some(text);
-            }
-        }
-        let Ok(tokens) = content.parse::<proc_macro2::TokenStream>() else {
-            return Self::default();
-        };
         let mut names = Self {
             lexed: true,
             ..Self::default()
         };
-        collect(tokens, &mut names);
+        // The text of the previous token when it was an ident (no raw one).
+        let mut after = "";
+        // Whether the token stands between a `use` and its `;`.
+        let mut importing = false;
+        // Not through the compiler: a `src/` tree of 1 MB crossed the
+        // proc-macro bridge once per ident and group.
+        let read = source_tokens::read(content, &mut |token| {
+            let Token::Ident { name, raw, .. } = token else {
+                after = "";
+                importing &= token != Token::Semicolon;
+                return;
+            };
+            let set = match after {
+                "type" => Some(&mut names.types),
+                "as" if importing => Some(&mut names.renames),
+                "mod" => Some(&mut names.mods),
+                _ => None,
+            };
+            if let Some(set) = set {
+                set.insert(name.to_owned());
+            }
+            after = if raw { "" } else { name };
+            importing |= after == "use";
+        });
+        if read.is_none() {
+            return Self::default();
+        }
         names
     }
 
@@ -255,10 +257,6 @@ impl AliasNames {
 /// files. `false` means `expand_return_type_alias` would leave the signature
 /// as written, so the caller may skip parsing the file. A file that cannot be
 /// read or lexed may declare any name.
-#[allow(
-    dead_code,
-    reason = "the pre-check of the `#[route]` caller (route_impl)"
-)]
 pub fn return_type_may_name_alias(
     sig: &syn::Signature,
     source_file: &Path,

@@ -71,6 +71,7 @@ mod schema_assertions;
 mod schema_impl;
 mod schema_macro;
 mod security;
+mod source_tokens;
 mod trust;
 mod vespera_impl;
 

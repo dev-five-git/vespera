@@ -35,6 +35,7 @@ vespera_macro/
 │   ├── schema_impl.rs + schema_impl/ # #[derive(Schema)] implementation
 │   ├── schema_macro/             # schema!/schema_type! macros, SeaORM, file_cache
 │   ├── security.rs + security/   # Route security requirements vs declared schemes / OAuth2 scopes
+│   ├── source_tokens.rs          # Source text read as tokens in one pass, without a parse
 │   └── vespera_impl.rs + vespera_impl/ # vespera!/export_app! orchestration
 └── tests/                        # trybuild UI diagnostics (tests/ui/*.rs + .stderr)
 ```
@@ -98,6 +99,7 @@ Where the macro keeps work between invocations (approximate line counts):
 | `parser/schema/type_schema/conversion/recursion.rs` | ~190 | The recursion limit and the per-conversion flatten resolution budget (starts over at depth 0, never per thread), the stops a generation reports (`openapi_generator/limits.rs` prints one warning) |
 | `parser/result_alias/{names,item_index,parse_memo}.rs` | ~280 / ~160 / ~80 | Alias-name gate (`return_type_may_name_alias`), name index of memo-held items, per-resolution parse memo |
 | `parser/schema/item_memo.rs` | ~150 | One parse per stored definition per conversion |
+| `source_tokens.rs`, `route_impl/module_fns.rs` | ~350 / ~350 | `#[route]` PARSES NO FILE FOR A PLAIN HANDLER: which inline module it stands in, whether its name is declared twice and whether its return type may name an alias are read off the file's tokens (one pass per content; a parse only for a text `source_tokens::read` gives up on). Ask `module_fns`, not `cron_impl::inline_module_of`, whose index is the `facets` parse (`route_impl/tests_scope.rs`, `handlers_that_name_no_alias_parse_no_file`) |
 | `route_impl/signatures.rs` | ~340 | Stored `#[route]` signature strings per file content; `unstored_signatures`: the same expansion for the route files `#[route]` has not stored yet (a `vespera!` written above its `mod routes;`), part of the storage-verdict hash so an alias defined outside the route folder is an input |
 | `openapi_generator/component_schemas/refs.rs` | ~330 | Typed reach / `$ref` walks of the document |
 | `vespera_impl/cron_discovery/{summary,summary_parse,persist}.rs` | ~300 / ~290 / ~240 | Per-file cron summaries, their partial parse, persisted to `target/vespera/cron-<crate tag>.cache` (fingerprint + content hash per file; keyed by the `--cfg` set, `--test`, the crate name and the `--extern` names, not the whole argv) |
