@@ -197,7 +197,7 @@ impl SharedIdents {
     /// only for an ident at least two structs were declared with, or whose
     /// name a renamed type took.
     pub fn of<'a>(structs: impl IntoIterator<Item = &'a StructMetadata>) -> Self {
-        let structs: Vec<&StructMetadata> = structs.into_iter().collect();
+        let structs: Vec<&StructMetadata> = structs.into_iter().into_list();
         Self::among(&structs).0
     }
 
@@ -237,7 +237,7 @@ impl SharedIdents {
                 && declarations.len() == 1
                 && let Some(path) = paths.keys().next()
             {
-                let path = path.split("::").map(str::to_string).collect();
+                let path = path.split("::").map(str::to_string).into_list();
                 shared.only.insert(ident.to_string(), path);
             }
             // Declarations sharing one path are `cfg` twins: one type.
@@ -252,7 +252,7 @@ impl SharedIdents {
                 && declarations.iter().any(|meta| has_position(meta))
             {
                 let names: BTreeSet<&str> = declarations.iter().map(|m| m.name.as_str()).into_set();
-                let names = names.into_iter().map(str::to_string).collect();
+                let names = names.into_iter().map(str::to_string).into_list();
                 shared.ambiguous.insert(ident.to_string(), names);
             }
         }
@@ -314,7 +314,7 @@ impl SharedIdents {
             .chain(route_files.iter().copied());
         let files: BTreeSet<&Path> = files.into_set();
         let scopes = files.into_iter().filter_map(homonyms::Scope::of);
-        let mut scopes: Vec<homonyms::Scope<'_>> = scopes.collect();
+        let mut scopes: Vec<homonyms::Scope<'_>> = scopes.into_list();
 
         let (shared, names) = Self::among(structs);
         let written = homonyms::Written::of(&scopes, &route_files, routes);
@@ -479,7 +479,7 @@ impl SharedIdents {
                     == Some(owner)
         });
         let registered = here.map(|(registered, _)| registered).min()?;
-        Some(registered.split("::").map(str::to_string).collect())
+        Some(registered.split("::").map(str::to_string).into_list())
     }
 
     /// What to write for `written`, which names the undocumented type at `path`:
@@ -496,7 +496,7 @@ impl SharedIdents {
             })
         };
         // `use ::axum::Json as Body;` starts with an empty segment.
-        let path: Vec<String> = path.into_iter().filter(|s| !s.is_empty()).collect();
+        let path: Vec<String> = path.into_iter().filter(|s| !s.is_empty()).into_list();
         let (root, name, ident) = (path.first()?, path.last()?, written.last()?);
         let known = root != "crate" && is_known_type_name(name);
         if known && (is_known_crate(root) || !documented(name)) {
@@ -545,7 +545,7 @@ impl SharedIdents {
     /// declarations.
     fn refusal(&self, ident: &str) -> syn::Error {
         let names = self.ambiguous.get(ident).map_or(&[][..], Vec::as_slice);
-        let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+        let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).into_list();
         syn::Error::new(
             proc_macro2::Span::call_site(),
             format!(
@@ -666,7 +666,7 @@ impl SharedIdents {
             .paths
             .iter()
             .map(|(path, declared)| format!("{path}\u{0}{}", declared.schema))
-            .collect();
+            .into_list();
         material.extend(structs.into_iter().filter_map(|meta| {
             let definition = if resolved {
                 self.qualify_definition(meta)
@@ -926,7 +926,7 @@ impl Qualify<'_> {
         {
             return;
         }
-        let written: Vec<String> = segments.iter().map(|s| ident_text(&s.ident)).collect();
+        let written: Vec<String> = segments.iter().map(|s| ident_text(&s.ident)).into_list();
         let arguments = segments
             .last_mut()
             .map(|tail| std::mem::take(&mut tail.arguments))

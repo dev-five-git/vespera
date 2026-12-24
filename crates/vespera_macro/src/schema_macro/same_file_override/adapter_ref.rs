@@ -7,6 +7,7 @@
 //! refused with a spanned error instead of E0107 in the generated code
 //! (R33-SM3-L1).
 
+use crate::gather::Gather as _;
 use syn::parse::ParseStream;
 use syn::punctuated::Punctuated;
 
@@ -54,7 +55,7 @@ fn active_cfg_attr_schema_name(attrs: &[syn::Attribute]) -> Option<String> {
         .into_iter()
         .filter(|(predicate, meta)| statically_active(predicate) && meta.path().is_ident("schema"))
         .map(|(_, meta)| syn::parse_quote!(#[#meta]))
-        .collect();
+        .into_list();
     crate::schema_impl::extract_schema_name_attr(&schema)
 }
 

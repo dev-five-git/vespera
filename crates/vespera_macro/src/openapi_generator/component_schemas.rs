@@ -50,7 +50,7 @@ pub(super) fn input_names(
         types.filter_map(|(meta, requested)| requested.then_some(meta))
     };
     let documented: Vec<&crate::metadata::StructMetadata> =
-        requested().filter(|s| s.include_in_openapi).collect();
+        requested().filter(|s| s.include_in_openapi).into_list();
     if !documented.iter().any(|s| {
         [
             "serde",
@@ -74,7 +74,7 @@ pub(super) fn input_names(
     let items: Vec<Option<syn::Item>> = documented
         .iter()
         .map(|s| syn::parse_str::<syn::Item>(&s.definition).ok())
-        .collect();
+        .into_list();
     // Each type's scoped keys, in `scoped` order (one pass, not one scan of
     // `scoped` per type).
     let mut scoped_keys: HashMap<&str, Vec<&str>> = documented
@@ -97,7 +97,7 @@ pub(super) fn input_names(
                 item: item.as_ref()?,
             })
         })
-        .collect();
+        .into_list();
     // The known names the views ask about: those an input could be called, and
     // those a relation of a requested type stands for (requested itself then).
     let named = requested().flat_map(|meta| [Some(&meta.name), meta.rust_ident.as_ref()]);
@@ -162,7 +162,7 @@ pub(super) fn prune_unreferenced_inputs(
     let reached = reach(schemas, path_refs(paths).request);
     let unreached: Vec<&String> = built()
         .filter(|name| !reached.contains(name.as_str()))
-        .collect();
+        .into_list();
     for name in unreached {
         schemas.remove(name);
     }
@@ -350,7 +350,7 @@ pub(super) fn scoped_rust_idents(metadata: &CollectedMetadata) -> Vec<ScopedRust
                 definition: &meta.definition,
             })
         })
-        .collect()
+        .into_list()
 }
 
 /// Build file AST cache — parse each unique route file exactly once.
@@ -382,7 +382,7 @@ pub(super) fn build_struct_file_index(
     let mut index = HashMap::with_capacity(file_cache.len() * 4);
     // Path order (not `HashMap` order) decides which file a struct declared
     // in several route files resolves to, so the result is deterministic.
-    let mut files: Vec<(&String, &syn::File)> = file_cache.iter().collect();
+    let mut files: Vec<(&String, &syn::File)> = file_cache.iter().into_list();
     files.sort_unstable_by_key(|(path, _)| *path);
     for (path, ast) in files {
         for item in &ast.items {

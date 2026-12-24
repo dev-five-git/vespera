@@ -31,6 +31,7 @@
 //! declaration anywhere under `src/`) keeps the common case — no cron jobs at
 //! all — free of any parsing.
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -143,7 +144,7 @@ fn same_target<'a>(
                 })
             })
             .cloned()
-            .collect(),
+            .into_list(),
     )
 }
 
@@ -379,7 +380,7 @@ fn crate_roots(src_dir: &Path, with_binaries: bool) -> Vec<PathBuf> {
                 }
             })
             .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-            .collect();
+            .into_list();
         binaries.sort();
         roots.extend(binaries);
     }
@@ -606,13 +607,13 @@ impl ModuleTree {
                                     .index
                                     .claims_module_cron(scope.module_path, &attr.segments)
                         })
-                        .collect();
+                        .into_list();
                     if !claimed.is_empty() {
                         let jobs: Vec<&CronJob> = claimed
                             .iter()
                             .filter(|attr| !(foreign && attr.is_bare(at_root)))
                             .filter_map(|attr| attr.job.as_ref())
-                            .collect();
+                            .into_list();
                         self.add_cron_fn(name, &jobs, &gate.inside(&scope.gate), scope);
                     }
                 }

@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -88,7 +89,7 @@ pub fn collect_files(folder_path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(collect_files_with_mtimes(folder_path)?
         .into_iter()
         .map(|(path, _)| path)
-        .collect())
+        .into_list())
 }
 
 /// The `.rs` files below `folder`, build folders left out: what a test that reads the sources
@@ -300,7 +301,7 @@ pub fn file_to_segments(file: &Path, base_path: &Path) -> Vec<String> {
         .split('/')
         .filter(|s| !s.is_empty())
         .map(std::string::ToString::to_string)
-        .collect();
+        .into_list();
     if let Some(last) = segments.last()
         && last == "mod"
     {

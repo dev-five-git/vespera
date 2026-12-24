@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::cell::OnceCell;
 
 use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
@@ -30,7 +31,7 @@ impl<'a> SeaOrmAttrs<'a> {
         fields
             .iter()
             .map(|field| Self::read(&field.attrs))
-            .collect()
+            .into_list()
     }
 
     fn entry(&self, key: &str) -> Option<&SeaOrmEntry> {
@@ -151,7 +152,7 @@ pub fn normalize_columns(value: &str, fields: &syn::Fields) -> String {
             .map(str::trim)
             .filter(|column| !column.is_empty())
             .map(|column| column_field_name(column, fields))
-            .collect();
+            .into_list();
         return format!("({})", columns.join(", "));
     }
     column_field_name(trimmed, fields)
@@ -266,7 +267,7 @@ pub fn extract_sea_orm_default_expr_sql(sea_orm: &SeaOrmAttrs<'_>) -> Option<Str
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .collect();
+        .into_list();
     let is_cust = matches!(
         names.as_slice(),
         [.., owner, name] if owner == "Expr" && name == "cust"
@@ -433,7 +434,7 @@ pub fn primary_key_count(
         .take(definition.matches("primary_key").count())
         .filter(|(field, _)| !crate::schema_macro::cfg_eval::compiled_out(&field.attrs))
         .filter_map(|(field, _)| field.ident.as_ref().map(ToString::to_string))
-        .collect();
+        .into_list();
     names.sort_unstable();
     names.dedup();
     names.len()

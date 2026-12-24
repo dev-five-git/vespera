@@ -134,7 +134,7 @@ impl Reader<'_> for Types<'_> {
 fn metas(tokens: proc_macro2::TokenStream) -> Vec<syn::Meta> {
     Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
         .parse2(tokens)
-        .map(|items| items.into_iter().collect())
+        .map(|items| items.into_iter().into_list())
         .unwrap_or_default()
 }
 
@@ -212,7 +212,7 @@ fn string_items(metas: &[syn::Meta]) -> Vec<(String, String)> {
             },
             _ => None,
         })
-        .collect()
+        .into_list()
 }
 
 /// A serde function / module path copied into the proxy (`default = "f"`,
@@ -227,7 +227,7 @@ fn path_is_unresolved(text: &str, ns: Namespace, unresolved: Judge) -> Option<St
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .collect();
+        .into_list();
     // The root is judged unraw (`r#type::de` names the `type` module).
     let root = crate::parser::strip_raw_prefix_owned(segments.first()?.clone());
     let root_ns = if segments.len() == 1 {

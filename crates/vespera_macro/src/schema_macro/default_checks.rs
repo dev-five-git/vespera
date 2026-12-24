@@ -43,7 +43,7 @@ fn serde_items(attrs: &[syn::Attribute]) -> Vec<(Option<Predicate>, syn::Meta)> 
                 items
                     .into_iter()
                     .map(|item| (Some(predicate.clone()), item))
-                    .collect::<Vec<_>>(),
+                    .into_list(),
             )
         })
         .flatten();

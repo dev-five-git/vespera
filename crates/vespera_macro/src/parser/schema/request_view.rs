@@ -229,7 +229,7 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
     let facts: Vec<Option<ItemFacts<'_>>> = sources
         .iter()
         .map(|source| ItemFacts::of(source.item))
-        .collect();
+        .into_list();
     let flat = FlatKinds::of(sources, &facts);
     // (Only a struct or enum has anything to read.)
     let types = || {
@@ -242,7 +242,7 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
         .into_set();
     let referenced: Vec<(&str, BTreeSet<String>)> = types()
         .map(|(name, facts)| (name, referenced_idents(facts, taken)))
-        .collect();
+        .into_list();
     loop {
         let before = differs.len();
         for (name, idents) in &referenced {

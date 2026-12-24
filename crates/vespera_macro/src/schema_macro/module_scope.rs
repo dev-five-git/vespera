@@ -140,7 +140,7 @@ pub fn fast_path_is_plain<S: AsRef<str>>(src: &Path, roots: &[PathBuf], segments
         let parents: Vec<PathBuf> = if level == 0 {
             roots.to_vec()
         } else {
-            let joined: Vec<&str> = segments[..level].iter().map(AsRef::as_ref).collect();
+            let joined: Vec<&str> = segments[..level].iter().map(AsRef::as_ref).into_list();
             let joined = joined.join("/");
             vec![
                 src.join(format!("{joined}.rs")),
@@ -250,7 +250,9 @@ impl ModuleScope {
         let mut scope = Self {
             path: module_path.to_vec(),
             imports,
-            globs: globs.map(|glob| glob.path_in(module_path, names)).collect(),
+            globs: globs
+                .map(|glob| glob.path_in(module_path, names))
+                .into_list(),
             index: Arc::clone(index),
         };
         scope.reroot_chained_imports();

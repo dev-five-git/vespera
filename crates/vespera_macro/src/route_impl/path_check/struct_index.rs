@@ -8,6 +8,7 @@
 //! token string of the one struct a name resolves to, re-parsed per lookup
 //! (a `syn` value cannot outlive the invocation that parsed it).
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -40,7 +41,7 @@ pub(super) fn struct_in_file(file: &Path, scope: &str, name: &str) -> Option<syn
         .split("::")
         .filter(|segment| !segment.is_empty())
         .map(str::to_owned)
-        .collect();
+        .into_list();
     let found = index
         .0
         .get(&module)?

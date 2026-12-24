@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::HashSet;
 
 use proc_macro2::TokenStream;
@@ -157,7 +158,7 @@ pub(super) fn process_fields<'a>(
         let aliases: Vec<String> = extract_aliases(&field.attrs)
             .into_iter()
             .filter(|alias| seen.insert(alias.clone()))
-            .collect();
+            .into_list();
         let wires = std::iter::once((&field_name, false)).chain(aliases.iter().map(|a| (a, true)));
         for (wire, is_alias) in wires {
             claim_wire_name(wire, field_ident, is_alias, &mut wire_names, &mut cg.errors);

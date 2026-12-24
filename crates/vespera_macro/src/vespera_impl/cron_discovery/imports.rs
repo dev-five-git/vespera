@@ -40,6 +40,7 @@
 //! the walked tree); following it needs a named-import resolution step beside
 //! `path_globs`, left to the owner.
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 
 use syn::ext::IdentExt as _;
@@ -183,7 +184,7 @@ impl NameScope {
                 },
                 _ => None,
             })
-            .collect();
+            .into_list();
         // `use v as w;` of a name already declared as vespera's alias (or a
         // module) declares `w` too, so `use w::cron;` is not another crate's
         // with no `--extern` list (R65-MR5-L1). Resolved to a fixed point.

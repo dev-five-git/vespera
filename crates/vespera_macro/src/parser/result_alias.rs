@@ -46,6 +46,7 @@
 //! response parser then documents it by description only instead of
 //! inventing a schema.
 
+use crate::gather::Gather as _;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -490,7 +491,7 @@ fn find_alias<'a>(
                 }
             })
             .cloned()
-            .collect();
+            .into_list();
         // `pub use error::AppResult as ApiResponse;` re-exports an alias under
         // another name: that alias, expanded like its own definition.
         if named.is_empty()
@@ -709,7 +710,7 @@ fn glob_parents(items: &[syn::Item]) -> Vec<Qualifier> {
     glob_parent_entries(items)
         .into_iter()
         .map(|(parent, _)| parent)
-        .collect()
+        .into_list()
 }
 
 /// [`glob_parents`], each with whether its `use` is a re-export (`pub` or

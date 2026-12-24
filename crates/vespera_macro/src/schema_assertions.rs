@@ -123,7 +123,7 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
         .generics
         .type_params()
         .map(|param| param.ident.to_string())
-        .collect();
+        .into_list();
     let params: Vec<Type> = input
         .generics
         .type_params()
@@ -131,8 +131,8 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
             let ident = &param.ident;
             syn::parse_quote!(#ident)
         })
-        .collect();
-    let concrete: Vec<&Type> = params.iter().collect();
+        .into_list();
+    let concrete: Vec<&Type> = params.iter().into_list();
     // A union is not checked (it has no schema to document).
     let mut attrs: Vec<&[syn::Attribute]> = vec![&input.attrs];
     let mut field_types: Vec<&Type> = Vec::new();
@@ -296,7 +296,7 @@ fn field_span(field: &syn::Field) -> Span {
 fn other_documented_fields(data: &syn::Data) -> Vec<&syn::Field> {
     match data {
         syn::Data::Struct(data_struct) if !matches!(data_struct.fields, syn::Fields::Named(_)) => {
-            data_struct.fields.iter().collect()
+            data_struct.fields.iter().into_list()
         }
         syn::Data::Enum(data_enum) => data_enum
             .variants
@@ -587,7 +587,7 @@ impl<'s> Leaves<'s> {
         let mut checks = self.asserted.iter().map(|(leaves, span)| {
             let types: Vec<syn::Ident> = (0..leaves.len())
                 .map(|index| syn::Ident::new(&format!("T{index}"), Span::call_site()))
-                .collect();
+                .into_list();
             let bound = marker_path(*span);
             let f = syn::Ident::new("__vespera_assert_schema", *span);
             quote! { const fn #f<#(#types),*>() where #(#types: #bound),* {} let _ = #f::<#(#leaves),*>; }

@@ -45,7 +45,7 @@ impl<'a> GardeSource<'a> {
                 && !conditionally_skipped(&field.attrs)
         });
         let checked = checked.filter_map(|field| Some(field.ident.as_ref()?.unraw().to_string()));
-        let container: Vec<String> = context.into_iter().collect();
+        let container: Vec<String> = context.into_iter().into_list();
         Self {
             module,
             fields: container.iter().cloned().chain(checked).into_list(),

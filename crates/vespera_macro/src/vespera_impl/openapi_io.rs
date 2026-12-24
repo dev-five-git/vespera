@@ -1,5 +1,6 @@
 mod pretty;
 
+use crate::gather::Gather as _;
 use std::{collections::HashMap, path::Path};
 
 use crate::{
@@ -26,7 +27,7 @@ pub(super) fn display_merge_path(path: &syn::Path) -> String {
     path.segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .collect::<Vec<_>>()
+        .into_list()
         .join("::")
 }
 

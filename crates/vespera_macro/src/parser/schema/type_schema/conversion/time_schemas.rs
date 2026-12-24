@@ -142,7 +142,7 @@ pub fn is_chrono_time_delta_path(path: &syn::Path) -> bool {
         .segments
         .iter()
         .map(|segment| ident_text(&segment.ident))
-        .collect();
+        .into_list();
     let rooted = match names.as_slice() {
         [vespera, rest @ ..] if vespera == "vespera" => rest,
         all => all,

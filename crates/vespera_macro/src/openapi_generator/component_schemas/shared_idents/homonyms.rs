@@ -68,7 +68,7 @@ impl<'a> Written<'a> {
             routes,
             off_file: unstored
                 .filter_map(|scope| Some((scope.file, get_file_content(scope.file)?)))
-                .collect(),
+                .into_list(),
         }
     }
 }
@@ -148,7 +148,9 @@ pub(super) fn homonyms<'a>(
         }
     }
     let found = finder.found.into_iter();
-    found.map(|(name, index)| (name, structs[index])).collect()
+    found
+        .map(|(name, index)| (name, structs[index]))
+        .into_list()
 }
 
 /// The line of a struct's source identity (`file::Ident@line:column`).
@@ -306,7 +308,7 @@ impl Finder<'_, '_> {
             if let Some(name) = segments.last()
                 && self.names.contains_key(*name)
             {
-                let path: Vec<String> = segments.iter().map(ToString::to_string).collect();
+                let path: Vec<String> = segments.iter().map(ToString::to_string).into_list();
                 self.check(name, &path, scope, chain);
             }
         }

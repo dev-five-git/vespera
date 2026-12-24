@@ -7,6 +7,7 @@
 //! (`partial`: `matches` then compares `T` with `Option<T>`, E0277) — both
 //! are reported as `schema_type!` diagnostics naming the parameter.
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
@@ -64,7 +65,7 @@ fn rename_if_args(
     refs: &mut Vec<(String, bool)>,
     rules: bool,
 ) -> TokenStream {
-    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let tokens: Vec<TokenTree> = stream.into_iter().into_list();
     let comma = tokens
         .iter()
         .enumerate()
@@ -104,7 +105,7 @@ fn rename_tokens(
     refs: &mut Vec<(String, bool)>,
     rules: bool,
 ) -> TokenStream {
-    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let tokens: Vec<TokenTree> = tokens.into_iter().into_list();
     let renamed = |ident: &syn::Ident| {
         rename_map
             .get(&ident.unraw().to_string())

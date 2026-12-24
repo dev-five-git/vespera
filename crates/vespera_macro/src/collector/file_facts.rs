@@ -17,6 +17,7 @@
 //! in what is left out: it yields its facts instead of none (rustc rejects such a
 //! file anyway).
 
+use crate::gather::Gather as _;
 use std::{path::Path, rc::Rc, sync::Arc};
 
 use syn::Item;
@@ -300,7 +301,7 @@ fn signed_fns(file: &Path, ast: &syn::File, mut fns: Vec<FnDefinition>) -> Vec<F
         Item::Fn(function) => Some(function),
         _ => None,
     });
-    let names: Vec<String> = fns.iter().map(|def| def.name.clone()).collect();
+    let names: Vec<String> = fns.iter().map(|def| def.name.clone()).into_list();
     // One parse of each `src/` file the alias resolutions of its fns read.
     crate::parser::with_parse_memo(|| {
         for (def, function) in fns.iter_mut().zip(functions) {

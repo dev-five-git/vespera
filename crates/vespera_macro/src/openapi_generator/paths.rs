@@ -468,7 +468,7 @@ fn module_segments(route: &crate::metadata::RouteMetadata) -> Vec<&str> {
         .module_path
         .split("::")
         .filter(|segment| !segment.is_empty())
-        .collect()
+        .into_list()
 }
 
 /// Number of leading module segments shared by EVERY route — normally the

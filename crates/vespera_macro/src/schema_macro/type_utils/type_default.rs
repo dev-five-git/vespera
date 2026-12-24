@@ -2,6 +2,7 @@
 //! explicit `default = "fn"` ([`get_type_default`]): the zero of a primitive or
 //! ecosystem type, decided by how the type path resolves in its module.
 
+use crate::gather::Gather as _;
 use syn::Type;
 
 use super::{is_prelude_name, is_primitive_or_known_type};
@@ -96,7 +97,7 @@ fn alias_target(path: &[String]) -> Option<(Vec<String>, SegmentArgs)> {
 /// ::rust_decimal::Decimal;` leaves an empty first segment: only that one is
 /// skipped, R45-SM4-L1).
 fn path_segments(path: &[String]) -> Vec<&str> {
-    let segments: Vec<&str> = path.iter().map(String::as_str).collect();
+    let segments: Vec<&str> = path.iter().map(String::as_str).into_list();
     match segments.first() {
         Some(&"") => segments[1..].to_vec(),
         _ => segments,
@@ -143,7 +144,7 @@ pub fn get_type_default(ty: &Type, source_module: &[String]) -> Option<serde_jso
                 .segments
                 .iter()
                 .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-                .collect();
+                .into_list();
             // The name is the one the path resolves to, not the written one: an
             // ecosystem type under an alias is that type (`use chrono::NaiveDate
             // as Time;` is `NaiveDate`). A crate-local type of an ecosystem name

@@ -429,7 +429,7 @@ fn variant_keys(schema: &SchemaRef) -> Vec<(String, SchemaRef)> {
 fn lenient_keys(keys: Vec<(String, SchemaRef)>, optional: bool) -> Vec<(String, SchemaRef)> {
     keys.into_iter()
         .map(|(key, schema)| (key, if optional { lenient(schema) } else { schema }))
-        .collect()
+        .into_list()
 }
 
 /// Lists `keys` as properties of the object a deny-closed request view builds.
@@ -475,7 +475,7 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
                             ..Schema::object()
                         }))
                     })
-                    .collect::<Vec<_>>()
+                    .into_list()
             })
     };
     let Some(branches) = &schema.one_of else {
@@ -721,7 +721,7 @@ fn merge(
             .iter()
             .filter(|key| pinned.contains(*key))
             .cloned()
-            .collect()
+            .into_list()
     } else {
         Vec::new()
     };

@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -92,7 +93,7 @@ fn finalize_metadata(
     // Key order, not `HashMap` iteration order: every lookup built from
     // `metadata.structs` (first-wins aliases, duplicate reporting) must not
     // depend on the hasher's per-process seed.
-    let mut keys: Vec<&String> = schema_storage.keys().collect();
+    let mut keys: Vec<&String> = schema_storage.keys().into_list();
     keys.sort_unstable();
     metadata
         .structs
@@ -349,7 +350,7 @@ pub fn process_vespera_macro(
                 docs_gzip_key,
                 docs_gzip_fingerprint: docs_gzip_key.and(docs_gzip_fingerprint),
                 docs_gzip_hash: docs_gzip_key.and(docs_gzip_hash),
-                gated_conflicts: gated_conflicts.iter().map(ToString::to_string).collect(),
+                gated_conflicts: gated_conflicts.iter().map(ToString::to_string).into_list(),
             },
             &cache_metadata,
         );

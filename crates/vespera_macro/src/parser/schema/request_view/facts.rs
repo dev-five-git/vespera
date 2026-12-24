@@ -3,6 +3,7 @@
 //! keys of every member, several times over, so each attribute list is parsed
 //! once, here. A sidecar of `request_view`.
 
+use crate::gather::Gather as _;
 use std::{ops::Deref, rc::Rc};
 
 use super::super::{
@@ -44,7 +45,7 @@ impl<'a> Members<'a> {
             keys: SerdeKeys::of(&variant.attrs),
             fields: FieldFacts::all_of(&variant.fields, plain),
         });
-        Self::Enum(variants.collect())
+        Self::Enum(variants.into_list())
     }
 }
 
@@ -96,7 +97,7 @@ impl<'a> FieldFacts<'a> {
                 };
                 Self { field, attrs }
             })
-            .collect()
+            .into_list()
     }
 
     /// Whether serde reads the field on input: a field skipped there (`skip`,

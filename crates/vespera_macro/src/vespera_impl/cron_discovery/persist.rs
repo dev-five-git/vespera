@@ -21,6 +21,7 @@
 //! read, so a file edited mid-expansion is recorded with its older
 //! fingerprint and verified by content next time.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hasher;
@@ -117,7 +118,7 @@ fn cache_key() -> u64 {
     }
     let mut externs: Vec<(String, String)> = super::super::merge_lookup::extern_crates()
         .into_iter()
-        .collect();
+        .into_list();
     externs.sort_unstable();
     for (name, krate) in &externs {
         feed_str(&mut hasher, name);

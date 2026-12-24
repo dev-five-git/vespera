@@ -4,6 +4,7 @@
 //! follows them), `#[garde(..)]`, `#[deprecated]`, `#[cfg(..)]` and the
 //! carriable part of `#[cfg_attr(..)]`.
 
+use crate::gather::Gather as _;
 use crate::tree_walk::nested_meta;
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -208,7 +209,7 @@ fn carried_cfg_serde(
     let mut items: Vec<syn::Meta> = items
         .into_iter()
         .filter(|item| keep_rename || serde_key(item) != "rename")
-        .collect();
+        .into_list();
     reroot_serde_metas(items.iter_mut(), module_path);
     if !items.is_empty() {
         carried.cfg_serde.push((predicate.clone(), items));
@@ -316,12 +317,12 @@ impl CarriedAttrs {
             .schema
             .into_iter()
             .filter_map(option_wrap_schema)
-            .collect();
+            .into_list();
         self.cfg_schema = self
             .cfg_schema
             .into_iter()
             .filter_map(|(predicate, attr)| Some((predicate, option_wrap_schema(attr)?)))
-            .collect();
+            .into_list();
         // A codec keeps its predicate in `cfg_codecs` (the DTO's `Option`
         // adapters carry it); a `default` no longer fits the `Option` field.
         let mut codecs = Vec::new();
@@ -375,7 +376,7 @@ impl CarriedAttrs {
             .iter()
             .filter(|(_, items)| items.iter().any(|item| serde_key(item) == "default"))
             .map(|(predicate, _)| predicate.clone())
-            .collect()
+            .into_list()
     }
 
     /// The `#[cfg_attr(pred, schema(..))]` attributes.
@@ -386,7 +387,7 @@ impl CarriedAttrs {
                 let meta = &attr.meta;
                 quote! { #[cfg_attr(#predicate, #meta)] }
             })
-            .collect()
+            .into_list()
     }
 
     /// The `#[schema(..)]` of the `cfg_attr`s whose predicate is known to
@@ -397,7 +398,7 @@ impl CarriedAttrs {
             .iter()
             .filter(|(predicate, _)| super::cfg_eval::statically_active(predicate))
             .map(|(_, attr)| attr)
-            .collect()
+            .into_list()
     }
 
     /// The `#[cfg_attr(pred, serde(..))]` attributes.
@@ -405,7 +406,7 @@ impl CarriedAttrs {
         self.cfg_serde
             .iter()
             .map(|(predicate, items)| quote! { #[cfg_attr(#predicate, serde(#(#items),*))] })
-            .collect()
+            .into_list()
     }
 
     /// The `#[cfg_attr(pred, serde(..))]` attributes of a `multipart` DTO:
@@ -421,10 +422,10 @@ impl CarriedAttrs {
                 let items: Vec<&syn::Meta> = items
                     .iter()
                     .filter(|item| KEYS.contains(&serde_key(item).as_str()))
-                    .collect();
+                    .into_list();
                 (!items.is_empty()).then(|| quote! { #[cfg_attr(#predicate, serde(#(#items),*))] })
             })
-            .collect()
+            .into_list()
     }
 }
 
@@ -473,7 +474,7 @@ fn option_wrap_schema(attr: syn::Attribute) -> Option<syn::Attribute> {
             Some(ty) => quote! { value_type = ::std::option::Option<#ty> },
             None => item.tokens,
         })
-        .collect();
+        .into_list();
     (!kept.is_empty()).then(|| syn::parse_quote! { #[schema(#(#kept),*)] })
 }
 

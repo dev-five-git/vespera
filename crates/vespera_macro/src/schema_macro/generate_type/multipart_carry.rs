@@ -47,7 +47,7 @@ pub(super) fn field_attr(
             }
             syn::Meta::List(_) => false,
         })
-        .collect();
+        .into_list();
     if kept.is_empty() {
         TokenStream::new()
     } else {
@@ -140,7 +140,7 @@ fn source_default(
     let mut defaults: Vec<syn::Meta> = serde_metas(source_attrs)
         .into_iter()
         .filter(|meta| meta.path().is_ident("default"))
-        .collect();
+        .into_list();
     reroot_serde_metas(&mut defaults, module_path);
     defaults.into_iter().find_map(|meta| match meta {
         syn::Meta::Path(_) => {

@@ -140,7 +140,7 @@ impl Bound {
         let fields = fields.iter().filter_map(|field| field.ident.as_ref());
         names.extend(fields.map(|ident| ident.unraw().to_string()));
         let split = names.iter().filter(|name| !name.chars().all(word_char));
-        let split = split.cloned().collect();
+        let split = split.cloned().into_list();
         Some(Self {
             context,
             names,
@@ -266,7 +266,7 @@ fn list_rules(tokens: TokenStream) -> Option<Vec<Rule>> {
     }
     plain(tokens.clone()).or_else(|| {
         let rules = syn::parse::Parser::parse2(Rules::parse_terminated, tokens).ok()?;
-        Some(rules.into_iter().collect())
+        Some(rules.into_iter().into_list())
     })
 }
 
@@ -380,7 +380,7 @@ fn walk_field(
     let lists: Vec<TokenStream> = lists
         .into_iter()
         .map(|rules| walk.rules(rules, 0))
-        .collect();
+        .into_list();
     (!walk.failed && !walk.taken.is_empty()).then_some((walk.taken, lists))
 }
 
@@ -677,7 +677,7 @@ impl FieldMarks {
                 let list: TokenStream = list.parse().unwrap_or_default();
                 calling(list, &self.annotated).to_string()
             });
-            lists.collect()
+            lists.into_list()
         })
     }
 }
@@ -741,12 +741,12 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
             .filter(|rule| rule.annotated && !names_any(rule.value.clone(), &own))
             .map(|rule| (rule.name.clone(), rule.value.to_string()));
         Some(FieldMarks {
-            named: lists.iter().map(ToString::to_string).collect(),
-            annotated: annotated.collect(),
+            named: lists.iter().map(ToString::to_string).into_list(),
+            annotated: annotated.into_list(),
             calling: OnceCell::new(),
         })
     };
-    item.fields.iter().map(field).collect()
+    item.fields.iter().map(field).into_list()
 }
 
 /// Replaces, in the field attributes of `item`, the expression of every

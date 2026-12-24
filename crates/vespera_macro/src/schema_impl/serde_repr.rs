@@ -15,6 +15,7 @@
 //! defaults are not seen: the stored schema then documents the variant names
 //! and a required part. Write such a declaration out in the source file.
 
+use crate::gather::Gather as _;
 use proc_macro2::{LineColumn, Span, TokenTree};
 
 use super::checked::SerdeKeys;
@@ -207,7 +208,7 @@ impl Declaration {
             is_struct,
             ident: ident.to_owned(),
             position,
-            derives: known.filter(|known| listed.contains(known)).collect(),
+            derives: known.filter(|known| listed.contains(known)).into_list(),
         }
     }
 

@@ -2,6 +2,7 @@
 //! of the source module written inside a string literal, where no path can be
 //! re-rooted.
 
+use crate::gather::Gather as _;
 use syn::punctuated::Punctuated;
 
 /// The macros that take a format string, and the position of that argument
@@ -87,7 +88,7 @@ fn implicit_captures(format: &str) -> Vec<String> {
         // Whitespace may follow the argument (`{MAX }`).
         captures.extend(identifier(arg.trim_end()));
         // Every `$`-terminated word of the spec is a reference (`width$`).
-        let mut parts: Vec<&str> = spec.split('$').collect();
+        let mut parts: Vec<&str> = spec.split('$').into_list();
         parts.pop();
         captures.extend(parts.into_iter().filter_map(|part| {
             identifier(

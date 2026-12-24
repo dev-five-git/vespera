@@ -44,6 +44,7 @@ mod transformation;
 pub mod type_utils;
 mod validation;
 
+use crate::gather::Gather as _;
 pub use file_cache::print_profile_summary;
 #[cfg(test)]
 pub use file_lookup::set_test_call_site_module;
@@ -112,7 +113,7 @@ pub fn stored_item<'a>(
     let mut named: Vec<&StructMetadata> = storage
         .values()
         .filter(|meta| *meta.rust_ident.as_ref().unwrap_or(&meta.name) == ident)
-        .collect();
+        .into_list();
     // An entry's module is read off its file: the file named like the module
     // is asked first.
     let file = module.last()?;

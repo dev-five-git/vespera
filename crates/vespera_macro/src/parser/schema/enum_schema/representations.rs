@@ -28,7 +28,7 @@ use crate::schema_macro::type_utils::option_inner;
 /// `{type: string, enum: keys}` — the tag values of one variant.
 fn tag_value_schema(keys: Vec<String>) -> Schema {
     Schema {
-        r#enum: Some(keys.into_iter().map(serde_json::Value::String).collect()),
+        r#enum: Some(keys.into_iter().map(serde_json::Value::String).into_list()),
         ..Schema::string()
     }
 }
@@ -209,7 +209,7 @@ pub(in crate::parser::schema) fn without_single_key_bounds(schema: &Schema) -> O
             }
             other => other.clone(),
         })
-        .collect();
+        .into_list();
     changed.then(|| Schema {
         one_of: Some(one_of),
         ..schema.clone()
@@ -234,7 +234,7 @@ pub(in crate::parser::schema) fn without_other_map(schema: &Schema) -> Option<Sc
         .iter()
         .filter(|branch| !matches!(branch, SchemaRef::Inline(inline) if is_other_map(inline)))
         .cloned()
-        .collect();
+        .into_list();
     (kept.len() != branches.len()).then(|| Schema {
         one_of: Some(kept),
         ..schema.clone()

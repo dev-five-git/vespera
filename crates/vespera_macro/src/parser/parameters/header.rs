@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
 
@@ -151,7 +152,7 @@ fn is_reserved_header_name(name: &str) -> bool {
 /// its own word. Other single leading letters (`IPAddress` → `ip-address`)
 /// are read as part of an acronym: a type name alone cannot tell them apart.
 fn kebab_case_type_name(ident: &str) -> String {
-    let chars: Vec<char> = ident.chars().collect();
+    let chars: Vec<char> = ident.chars().into_list();
     let mut out = String::with_capacity(ident.len() + 4);
     for (i, &c) in chars.iter().enumerate() {
         if c == '_' {

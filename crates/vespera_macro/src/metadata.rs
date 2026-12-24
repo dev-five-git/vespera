@@ -1,5 +1,6 @@
 //! Metadata collection and storage for routes and schemas
 
+use crate::gather::Gather as _;
 use std::collections::{BTreeMap, HashMap};
 
 /// Header parameter declared at the route site via `headers = [...]`.
@@ -365,7 +366,7 @@ impl CollectedMetadata {
             description: None,
         };
         Self {
-            routes: self.routes.iter().map(mounted).collect(),
+            routes: self.routes.iter().map(mounted).into_list(),
             cfg_routes: self.cfg_routes.clone(),
             ..Self::new()
         }

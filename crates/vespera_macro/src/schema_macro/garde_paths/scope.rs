@@ -2,6 +2,7 @@
 //! bindings, the items of its blocks and of the `mod`s they declare, and what
 //! their `use` items import.
 
+use crate::gather::Gather as _;
 use syn::ext::IdentExt;
 
 use crate::tree_walk::{Node, Reader, walk};
@@ -74,7 +75,7 @@ pub(super) fn block_items(stmts: &[syn::Stmt]) -> Vec<&syn::Item> {
         syn::Stmt::Item(item) => Some(item),
         _ => None,
     });
-    items.collect()
+    items.into_list()
 }
 
 /// The names `items` (of a block, or of a `mod`) declare, and the names
@@ -158,7 +159,7 @@ fn block_variants(items: &[&syn::Item], name: &syn::Ident) -> Vec<Local> {
     let variants = variants.flatten();
     variants
         .map(|variant| Local::new(&variant.ident, TYPE | VALUE))
-        .collect()
+        .into_list()
 }
 
 /// Whether the `use` tree `tree` glob-imports the module `supers` levels up

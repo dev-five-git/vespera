@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
 
@@ -277,7 +278,7 @@ fn collect_query_struct_parameters(
         .iter()
         .map(|field| (field, SerdeKeys::of(&field.attrs)))
         .filter(|(_, keys)| !(keys.skip.skip || keys.skip.skip_deserializing))
-        .collect();
+        .into_list();
     let own_names = own_wire_names(&read, rename_all.as_deref());
 
     for (field, keys) in &read {

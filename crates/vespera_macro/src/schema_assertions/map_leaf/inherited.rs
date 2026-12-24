@@ -154,7 +154,7 @@ impl UseCollector {
                 .is_some()
             })
             .map(str::to_owned)
-            .collect()
+            .into_list()
     }
 
     /// The renamed names (`use std::collections::BTreeMap as M;`) that a `#[cfg]` pair
@@ -179,14 +179,14 @@ impl UseCollector {
                         && gated.name != "JsonValue"
                         && reach.contains(&gated.scope)
                 })
-                .collect()
+                .into_list()
         };
         // The exempt readings: the gated external renames, and the ungated ones of the
         // scopes the derive reads (a block's gated std alias over a module's serde rename).
         let mut externals: Vec<(String, String)> = gated_renames(true)
             .into_iter()
             .map(|gated| (gated.name.clone(), gated.target.clone()))
-            .collect();
+            .into_list();
         externals.extend(
             self.bindings
                 .iter()
@@ -417,12 +417,12 @@ impl UseCollector {
                 visible(scope.as_slice())
                     && explicit_names(binding).is_some_and(|(bound, _)| bound == name)
             })
-            .collect();
+            .into_list();
         let items: Vec<&Declared> = self
             .declared
             .iter()
             .filter(|item| visible(item.scope.as_slice()) && item.name == name)
-            .collect();
+            .into_list();
         let ungated_shadow = bound.iter().any(|(path, binding, scope)| {
             inside(scope) && !self.is_gated(scope, name, &binding_target(path, binding))
         }) || items
@@ -443,7 +443,7 @@ impl UseCollector {
                         && !is_ancestor_glob(scope, path)
                 })
                 .map(|(path, _, _)| glob(path))
-                .collect()
+                .into_list()
         };
         explicit_exempt
             .chain(item_exempt)
@@ -461,7 +461,7 @@ impl UseCollector {
             .last()
             .map(|innermost| module_of(innermost).to_vec())
             .into_iter()
-            .collect();
+            .into_list();
         while let Some(current) = pending.pop() {
             for (path, binding, glob_scope) in &self.bindings {
                 let in_reach = glob_scope == &current || scopes.iter().any(|own| own == glob_scope);

@@ -2,6 +2,7 @@
 //! (sidecar of `map_leaf`): the crate and `std` aliases, and the bare `Map` / `JsonValue`
 //! (R100-SCOPE-1, R101-SCOPE-3) and renamed spellings stored as a full path.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 
 use quote::ToTokens;
@@ -113,7 +114,7 @@ pub(in crate::schema_assertions) fn std_aliases(
         .iter()
         .filter(|(_, target)| is_std_item_path(target))
         .cloned()
-        .collect()
+        .into_list()
 }
 
 /// `ty` as the derive classifies its leaves: every root that aliases a `std` / `core` item

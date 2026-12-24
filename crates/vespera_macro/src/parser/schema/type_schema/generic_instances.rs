@@ -109,7 +109,7 @@ pub fn instance_name_with<'a>(
     component: &dyn Fn(&syn::Path) -> Option<String>,
 ) -> String {
     let mut name = escape_name(base);
-    let args: Vec<&Type> = args.into_iter().collect();
+    let args: Vec<&Type> = args.into_iter().into_list();
     let in_list = args.len() >= 2;
     for arg in args {
         push_type_segments(&mut name, arg, component, in_list);
@@ -256,7 +256,7 @@ fn path_spelling(path: &syn::Path, component: &dyn Fn(&syn::Path) -> Option<Stri
         .iter()
         .skip(skip)
         .map(|segment| escape_name(&ident_text(&segment.ident)))
-        .collect::<Vec<_>>()
+        .into_list()
         .join(".p")
 }
 
@@ -470,13 +470,13 @@ pub fn with_definition<R>(
     let params: Vec<Type> = generics
         .type_params()
         .map(|param| ident_type(&param.ident))
-        .collect();
+        .into_list();
     // A const parameter is spelled by its argument expression (`N`), as a
     // const argument of an instantiation is ([`push_const_segments`]).
     let consts: Vec<syn::Expr> = generics
         .const_params()
         .map(|param| ident_expr(&param.ident))
-        .collect();
+        .into_list();
     let component =
         crate::schema_impl::extract_schema_name_attr(attrs).unwrap_or_else(|| ident_text(ident));
     // A self-reference may omit a defaulted parameter (`Tree<T>` inside
@@ -520,12 +520,12 @@ fn default_filled_params(generics: &syn::Generics, params: &[Type]) -> Vec<Type>
     let names: Vec<String> = generics
         .type_params()
         .map(|param| ident_text(&param.ident))
-        .collect();
+        .into_list();
     let mut filled: Vec<Type> = Vec::with_capacity(params.len());
     for (index, (param, own)) in generics.type_params().zip(params).enumerate() {
         let ty = match &param.default {
             Some((_, default)) => {
-                let earlier: Vec<&Type> = filled.iter().collect();
+                let earlier: Vec<&Type> = filled.iter().into_list();
                 substitute_type(default, &names[..index], &earlier)
             }
             None => own.clone(),
@@ -613,7 +613,7 @@ fn default_filled_consts(generics: &syn::Generics) -> Vec<syn::Expr> {
             }
             ident_expr(&param.ident)
         })
-        .collect()
+        .into_list()
 }
 
 /// The type path `ident` (what `parse_quote!(#ident)` builds, without a parse).

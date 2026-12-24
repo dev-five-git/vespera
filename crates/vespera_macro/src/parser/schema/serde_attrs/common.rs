@@ -4,6 +4,7 @@
 //! to properly generate `OpenAPI` schemas that respect serialization rules.
 
 use super::extract::{walk_attr_keys, walk_serde_keys};
+use crate::gather::Gather as _;
 use syn::ext::IdentExt;
 
 /// Extract doc comments from attributes.
@@ -39,7 +40,7 @@ pub fn extract_doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
                 .or_else(|| value.strip_prefix("/ "))
                 .map_or_else(|| value.clone(), |rest| format!(" {rest}"));
             // A `/** ... */` block arrives as ONE multi-line attribute.
-            let lines: Vec<&str> = value.split('\n').map(str::trim_end).collect();
+            let lines: Vec<&str> = value.split('\n').map(str::trim_end).into_list();
             // rustdoc drops the ` * ` decoration of a block whose every
             // non-blank line starts with `*`.
             let decorated = lines.len() > 1
@@ -78,7 +79,7 @@ pub fn extract_doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
             // Leading whitespace is ASCII: `indent` chars are `indent` bytes.
             line.get(indent..).unwrap_or_default()
         })
-        .collect();
+        .into_list();
     let first = lines.iter().position(|line| !line.is_empty())?;
     let last = lines.iter().rposition(|line| !line.is_empty())?;
     Some(lines[first..=last].join(
@@ -113,7 +114,7 @@ pub use crate::schema_macro::type_utils::capitalize_first;
 pub fn extract_schema_name_from_entity(ty: &syn::Type) -> Option<String> {
     match ty {
         syn::Type::Path(type_path) => {
-            let segments: Vec<_> = type_path.path.segments.iter().collect();
+            let segments: Vec<_> = type_path.path.segments.iter().into_list();
 
             // Need at least 2 segments: module::Entity
             if segments.len() < 2 {

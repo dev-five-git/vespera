@@ -40,7 +40,7 @@ fn derive_paths(attrs: &[syn::Attribute]) -> Vec<syn::Path> {
 /// The paths of a parsed derive list (an unparseable one derives nothing).
 fn paths(parsed: syn::Result<DerivePaths>) -> Vec<syn::Path> {
     parsed
-        .map(|list| list.into_iter().collect())
+        .map(|list| list.into_iter().into_list())
         .unwrap_or_default()
 }
 

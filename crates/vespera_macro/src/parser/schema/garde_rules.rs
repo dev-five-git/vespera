@@ -40,6 +40,7 @@
 //! Unparseable `#[garde]` attributes are ignored — garde's own derive reports
 //! them.
 
+use crate::gather::Gather as _;
 use crate::tree_walk::nested_meta;
 use syn::ext::IdentExt;
 use syn::{Attribute, Expr, ExprLit, ExprUnary, Lit, Type, meta::ParseNestedMeta};
@@ -387,7 +388,7 @@ fn apply_string_rules(schema: &mut Schema, rules: &GardeRules, explicit: &Schema
                 ..Schema::default()
             }))
         })
-        .collect();
+        .into_list();
     if !extra.is_empty() {
         schema.all_of.get_or_insert_with(Vec::new).extend(extra);
     }

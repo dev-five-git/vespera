@@ -3,6 +3,7 @@
 //! Provides functions to detect and handle circular references between
 //! `SeaORM` models when generating schema types.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -200,7 +201,7 @@ fn type_targets_source_schema(
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .collect();
+        .into_list();
     match segments.as_slice() {
         [last] => last == capitalized_schema,
         [.., module, last] => {

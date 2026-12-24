@@ -160,7 +160,7 @@ fn run<T: Sync, R: Send>(jobs: &[T], f: &Job<'_, T, R>, workers: usize) -> Ran<R
 
     let batches: Vec<&[T]> = jobs
         .chunks(jobs.len().div_ceil(workers * BATCHES_PER_WORKER))
-        .collect();
+        .into_list();
     let next = AtomicUsize::new(0);
     let work = || {
         request_view::install(Arc::clone(&input_names));
@@ -200,7 +200,7 @@ fn run<T: Sync, R: Send>(jobs: &[T], f: &Job<'_, T, R>, workers: usize) -> Ran<R
             thread.spawn_scoped(scope, work).ok()
         };
         // Fewer threads than asked for run the same jobs.
-        let threads: Vec<_> = (0..workers).map_while(spawn).collect();
+        let threads: Vec<_> = (0..workers).map_while(spawn).into_list();
         let outcomes = threads.into_iter().map(ScopedJoinHandle::join);
         outcomes.flat_map(Result::unwrap_or_default).into_list()
     });

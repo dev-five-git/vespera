@@ -6,6 +6,7 @@
 //! 3. `#[serde(default)]` / `#[serde(default = "fn_name")]` attributes
 //!    (the function variant needs a parsed file AST)
 
+use crate::gather::Gather as _;
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -253,7 +254,7 @@ pub(super) fn process_default_functions_in(
             );
             (named || stored_defaults.contains_key(&name)).then_some((field, name))
         })
-        .collect();
+        .into_list();
     if fields.is_empty() {
         return;
     }

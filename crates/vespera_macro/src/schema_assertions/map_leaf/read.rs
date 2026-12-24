@@ -6,6 +6,7 @@
 //! parsed, alone. What the two ways give is the same, and the tests hold them against each
 //! other.
 
+use crate::gather::Gather as _;
 use proc_macro2::LineColumn;
 use syn::parse::Parser as _;
 
@@ -149,7 +150,7 @@ impl UseCollector {
         leaves(tree, 0..tree.len(), &mut Vec::new(), &mut |above, leaf| {
             // A leading `::` is an empty segment.
             let above = above.iter().filter(|segment| !segment.is_empty());
-            let mut path: Vec<String> = above.map(|segment| (*segment).to_owned()).collect();
+            let mut path: Vec<String> = above.map(|segment| (*segment).to_owned()).into_list();
             let binding = match leaf {
                 Leaf::Name(name) => Binding::Name(name.to_owned()),
                 Leaf::Rename { name, alias } => {

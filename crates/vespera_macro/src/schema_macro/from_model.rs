@@ -2,6 +2,7 @@
 //!
 //! Generates async `from_model` implementations for `SeaORM` models with relations.
 
+use crate::gather::Gather as _;
 use proc_macro2::{TokenStream, TokenTree};
 
 mod generate;
@@ -67,7 +68,7 @@ pub fn build_entity_path_from_schema_path(
 /// `path` with its last identifier replaced by `to` (only when it is
 /// `from`, if given).
 pub fn replace_last_ident(path: &TokenStream, from: Option<&str>, to: &str) -> TokenStream {
-    let mut tokens: Vec<TokenTree> = path.clone().into_iter().collect();
+    let mut tokens: Vec<TokenTree> = path.clone().into_iter().into_list();
     if let Some(last) = tokens
         .iter()
         .rposition(|token| matches!(token, TokenTree::Ident(_)))

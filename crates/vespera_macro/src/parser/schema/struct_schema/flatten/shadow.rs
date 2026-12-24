@@ -28,6 +28,7 @@
 //! caller relaxes them through [`relax_required`] and `keyed::needs_another_key`
 //! instead (see `opaque::opaque_member`).
 
+use crate::gather::Gather as _;
 use std::collections::BTreeSet;
 
 use vespera_core::schema::{Schema, SchemaRef};
@@ -108,7 +109,7 @@ pub(super) fn relax_required(
     if !listed.iter().any(|(key, _)| required.contains(key)) {
         return false;
     }
-    let keys: Vec<String> = listed.iter().map(|(key, _)| key.clone()).collect();
+    let keys: Vec<String> = listed.iter().map(|(key, _)| key.clone()).into_list();
     if let SchemaRef::Inline(root) = schema {
         for branches in [&mut root.one_of, &mut root.any_of].into_iter().flatten() {
             for branch in branches.iter_mut() {
@@ -126,7 +127,7 @@ fn relax_branch(branch: &mut SchemaRef, keys: &[String], required: &BTreeSet<Str
     let own: Vec<String> = variant_keys(branch)
         .into_iter()
         .map(|(key, _)| key)
-        .collect();
+        .into_list();
     if !own.iter().any(|key| required.contains(key)) {
         return;
     }
@@ -134,7 +135,7 @@ fn relax_branch(branch: &mut SchemaRef, keys: &[String], required: &BTreeSet<Str
         .iter()
         .filter(|key| !own.contains(key))
         .cloned()
-        .collect();
+        .into_list();
     if others.is_empty() {
         *branch = never_present();
     } else if let SchemaRef::Inline(inline) = branch {
@@ -147,7 +148,7 @@ fn relax_branch(branch: &mut SchemaRef, keys: &[String], required: &BTreeSet<Str
                         ..Schema::default()
                     }))
                 })
-                .collect(),
+                .into_list(),
         );
     }
 }

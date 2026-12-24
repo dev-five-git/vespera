@@ -2,6 +2,7 @@
 //! single-value relation schemas without changing handler construction code
 //! (see README "Same-File Relation Adapters").
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -134,7 +135,7 @@ pub(super) fn named_fields(struct_item: &syn::ItemStruct) -> syn::Result<Vec<&sy
             "same-file relation override DTO must be a named-field struct",
         ));
     };
-    Ok(fields_named.named.iter().collect())
+    Ok(fields_named.named.iter().into_list())
 }
 
 /// `field: <source>.field[.clone()]` per DTO field, each behind the
@@ -153,7 +154,7 @@ fn field_assignments(
             let cfgs = field_cfgs(&field.attrs);
             Some(quote! { #(#cfgs)* #ident: #source.#ident #clone })
         })
-        .collect()
+        .into_list()
 }
 
 /// The deserialize proxy's fields: the DTO's types with their `serde` and
@@ -178,7 +179,7 @@ fn proxy_fields(fields: &[&syn::Field]) -> Vec<TokenStream> {
                 #ident: #ty
             })
         })
-        .collect()
+        .into_list()
 }
 
 /// `#[cfg_attr(pred, serde(..), ..)]` of `attrs` reduced to the `serde`
@@ -206,7 +207,7 @@ fn cfg_attr_serde(
         let kept: Vec<syn::Meta> = items
             .into_iter()
             .filter(|item| keep(&predicate, item))
-            .collect();
+            .into_list();
         let key = quote!(#predicate).to_string();
         if let Some(group) = groups.iter_mut().find(|group| group.0 == key) {
             group.2.extend(kept);
@@ -218,7 +219,7 @@ fn cfg_attr_serde(
         .into_iter()
         .filter(|(_, _, items)| !items.is_empty())
         .map(|(_, predicate, items)| quote! { #[cfg_attr(#predicate, serde(#(#items),*))] })
-        .collect()
+        .into_list()
 }
 
 /// The string value of a `key = "..."` serde item, parsed as `T`.
@@ -380,7 +381,7 @@ fn related_model_fields(model_ty: &syn::Type) -> Option<Rc<ModelFields>> {
         .iter()
         .map(|segment| strip_raw_prefix_owned(segment.ident.to_string()));
     let call_site = crate::schema_macro::call_site_module();
-    let key = (crate_layout(), names.collect(), call_site);
+    let key = (crate_layout(), names.into_list(), call_site);
     let kept = MODELS.with(|memo| memo.borrow_mut().get(&key));
     kept.unwrap_or_else(|| {
         let entry = Tracked::compute(|| read_model_fields(&key.1, key.2.as_deref()));
@@ -469,7 +470,7 @@ fn default_checks(
                 container_default,
             )
         })
-        .collect()
+        .into_list()
 }
 
 /// The wrapper's `Deserialize` body (and the proxy items it needs).
@@ -579,7 +580,7 @@ pub(super) fn maybe_generate_same_file_relation_override(
         .attrs
         .iter()
         .filter(|attr| attr.path().is_ident("doc"))
-        .collect();
+        .into_list();
 
     let fields = named_fields(&dto_struct)?;
     let clone_assignments = field_assignments(&fields, &quote! { dto }, true);

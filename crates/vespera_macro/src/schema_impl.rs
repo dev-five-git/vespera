@@ -30,6 +30,7 @@
 //! - [`extract_schema_name_attr`] - Extract custom name from `#[schema]` attribute
 //! - [`derive_schema`] - Process the derive macro input: the metadata to register, and the items
 
+use crate::gather::Gather as _;
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, HashMap},
@@ -657,7 +658,7 @@ fn defaulted_fields<'f>(input: &'f syn::DeriveInput, checked: &Checked) -> Vec<D
                 unread,
             })
         })
-        .collect()
+        .into_list()
 }
 
 /// What `Default::default()` is for the field types of one derive, where it is known.

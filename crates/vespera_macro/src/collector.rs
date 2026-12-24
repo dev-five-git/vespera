@@ -315,7 +315,7 @@ pub fn collect_metadata_from_files<'a>(
 
     // The `mod` chain of every route file of the folder, read off the module
     // tree once (`#[path]` modules of any directory included).
-    let files: Vec<&Path> = files.into_iter().collect();
+    let files: Vec<&Path> = files.into_iter().into_list();
     let modules = module_tree::ModuleTable::shared(folder_path, &files);
     let folder_module = modules
         .folder_module()

@@ -21,7 +21,7 @@ vespera_macro/
 │   ├── error.rs                  # MacroResult<T> = Result<T, syn::Error>, err_call_site
 │   ├── file_utils.rs             # Path manipulation utilities
 │   ├── garde_emit.rs + garde_emit/ # Emit garde::Validate impls (feature = "validation")
-│   ├── gather.rs                 # `collect` compiled once: `into_list` behind a `flat_map` / `flatten` / `chain`, `into_map` / `into_set` / `entry` for every `BTreeMap` / `BTreeSet`
+│   ├── gather.rs                 # `collect` that is cheap to compile: `into_list` for every `Vec`, `into_map` / `into_set` / `entry` for every `BTreeMap` / `BTreeSet`
 │   ├── http.rs                   # HTTP method constants and validation
 │   ├── macro_storage.rs + macro_storage/ # Per-crate storage for #[route] / #[cron] metadata
 │   ├── metadata.rs               # RouteMetadata, StructMetadata types

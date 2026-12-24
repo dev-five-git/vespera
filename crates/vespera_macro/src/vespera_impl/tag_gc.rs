@@ -27,6 +27,7 @@
 //! its files before anything reads them. The registry is no `include_str!`
 //! input, so rewriting it never makes cargo rebuild.
 
+use crate::gather::Gather as _;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -59,7 +60,7 @@ fn note_tag_on(vespera_dir: &Path, crate_tag: &str, tag: &str, today: u64) {
             Some((name.to_owned(), day.parse().ok()?))
         })
         .filter(|(name, _)| is_tag_of(name, crate_tag))
-        .collect();
+        .into_list();
     if entries
         .iter()
         .any(|(name, day)| name == tag && *day == today)

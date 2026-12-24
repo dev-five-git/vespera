@@ -9,6 +9,7 @@
 //! one of another signature, a type of a route file no derive stored) is left to
 //! the parse: a file may be parsed for nothing, never settled for nothing.
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
@@ -146,7 +147,7 @@ fn crate_path<'p>(path: &'p [impl AsRef<str>], current: &'p str) -> Vec<&'p str>
     let first = path.next().unwrap_or_default();
     let mut module: Vec<&str> = match first {
         "crate" => Vec::new(),
-        "self" | "super" => current.split("::").collect(),
+        "self" | "super" => current.split("::").into_list(),
         _ => return Vec::new(),
     };
     if first == "super" {

@@ -3,6 +3,7 @@
 //! This module handles the conversion of Rust types (as parsed by syn)
 //! into OpenAPI-compatible JSON Schema references and inline schemas.
 
+use crate::gather::Gather as _;
 use crate::gather::entry;
 use std::{
     borrow::Borrow,
@@ -687,7 +688,7 @@ fn parse_type_impl(
                         let mut concrete_owned = type_argument_types(parsed.generics_mut(), args);
                         for default in defaults.iter().skip(concrete_owned.len()) {
                             let Some(default) = default else { break };
-                            let given: Vec<&Type> = concrete_owned.iter().collect();
+                            let given: Vec<&Type> = concrete_owned.iter().into_list();
                             // Consts first, as for the explicit arguments below: a type
                             // argument placed here must not be rewritten by a const.
                             let sized = substitute_const_type(default, &const_exprs);
@@ -695,7 +696,7 @@ fn parse_type_impl(
                                 substitute_type(&sized, &generic_params[..given.len()], &given);
                             concrete_owned.push(filled);
                         }
-                        let concrete_types: Vec<&Type> = concrete_owned.iter().collect();
+                        let concrete_types: Vec<&Type> = concrete_owned.iter().into_list();
 
                         // Substitute generic parameters with concrete types in
                         // all fields. A definition with neither a type nor a

@@ -8,6 +8,7 @@
 //! spanned error (`typed_response_assertions`, round 39), and every other entry
 //! (a concrete `NotFound`) gets its schema assertion (round-40 MR3-L1).
 
+use crate::gather::Gather as _;
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 
@@ -53,7 +54,7 @@ impl Params {
     /// module (`a::NotFound` under `<'a>` names the module `a`).
     pub(super) fn mentions(&self, tokens: &impl ToTokens) -> bool {
         fn walk(stream: TokenStream, params: &Params) -> bool {
-            let trees: Vec<TokenTree> = stream.into_iter().collect();
+            let trees: Vec<TokenTree> = stream.into_iter().into_list();
             trees.iter().enumerate().any(|(index, tree)| match tree {
                 TokenTree::Ident(ident) => {
                     let name = syn::ext::IdentExt::unraw(ident).to_string();

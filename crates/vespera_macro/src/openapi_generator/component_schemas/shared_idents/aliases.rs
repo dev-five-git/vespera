@@ -176,7 +176,7 @@ impl Aliases {
         let written = named(structs, documented, scopes, written, &names);
 
         let mut aliases = Self::default();
-        let mut pending: Vec<&str> = written.into_iter().collect();
+        let mut pending: Vec<&str> = written.into_iter().into_list();
         while let Some(name) = pending.pop() {
             if aliases.names.contains_key(name) {
                 continue;
@@ -184,7 +184,8 @@ impl Aliases {
             let sources = renamed
                 .iter()
                 .filter(|(source, renamed)| *renamed == name && names.contains(source));
-            let mut texts: Vec<String> = sources.map(|(source, _)| (*source).to_owned()).collect();
+            let mut texts: Vec<String> =
+                sources.map(|(source, _)| (*source).to_owned()).into_list();
             let mut modules = BTreeSet::new();
             for &(file, chain) in places.get(name).into_iter().flatten() {
                 let Some(mut module) = file_module(file) else {
@@ -236,13 +237,13 @@ fn named<'a>(
     // A glob may bring any of them into a file.
     let known_to = |scope: &'a Scope<'_>| -> Vec<&'a str> {
         if scope.names.globs() {
-            return names.iter().copied().collect();
+            return names.iter().copied().into_list();
         }
         let imports = scope.imports().iter();
         let known: BTreeSet<&str> = imports
             .filter_map(|import| names.get(import.name.as_str()).copied())
             .into_set();
-        known.into_iter().collect()
+        known.into_iter().into_list()
     };
     let files: HashMap<&Path, Vec<&str>> = scopes
         .iter()
@@ -268,7 +269,7 @@ fn named<'a>(
     uses.hidden = hidden;
     for (_, content) in &written.off_file {
         let shown = names.iter().filter(|name| uses.shows(content, name));
-        let shown: Vec<&str> = shown.copied().collect();
+        let shown: Vec<&str> = shown.copied().into_list();
         uses.found.extend(shown);
     }
     uses.found

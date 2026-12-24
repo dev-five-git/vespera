@@ -231,7 +231,7 @@ fn enabled_features() -> Option<Vec<String>> {
             .filter(|pair| pair[0] == "--cfg")
             .filter_map(|pair| pair[1].strip_prefix("feature="))
             .map(|value| value.trim_matches('"').to_string())
-            .collect()
+            .into_list()
     })
 }
 

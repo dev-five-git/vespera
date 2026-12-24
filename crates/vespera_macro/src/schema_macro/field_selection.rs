@@ -76,7 +76,7 @@ pub fn source_fields(struct_item: &syn::ItemStruct) -> Vec<SourceField> {
                 serialized: serialized_field(&field.attrs),
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// Whether serde writes a field with `attrs`: neither `skip` nor
@@ -135,7 +135,7 @@ fn active_serde_items(predicate: &Predicate, items: &[syn::Meta]) -> Vec<syn::At
                 let combined: Predicate = syn::parse_quote!(all(#predicate, #inner));
                 active_serde_items(&combined, &nested)
             }
-            None => serde_item_attr(item).into_iter().collect(),
+            None => serde_item_attr(item).into_iter().into_list(),
         })
         .into_list()
 }
@@ -156,7 +156,7 @@ fn cfg_attr_parts(input: syn::parse::ParseStream) -> syn::Result<(Predicate, Vec
     let predicate: Predicate = input.parse()?;
     input.parse::<syn::Token![,]>()?;
     let items = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?;
-    Ok((predicate, items.into_iter().collect()))
+    Ok((predicate, items.into_iter().into_list()))
 }
 
 /// The `#[serde(..)]` attribute equal to a `serde(..)` item, if it is one.
@@ -175,9 +175,12 @@ fn serde_item_attr(item: &syn::Meta) -> Option<syn::Attribute> {
 /// `type` never selects a field renamed `r#type` (R54-SM5-L1).
 pub fn select<'a>(fields: &'a [SourceField], name: &str) -> Vec<&'a SourceField> {
     let unraw = name.strip_prefix("r#").unwrap_or(name);
-    let by_rust: Vec<&SourceField> = fields.iter().filter(|field| field.rust == unraw).collect();
+    let by_rust: Vec<&SourceField> = fields
+        .iter()
+        .filter(|field| field.rust == unraw)
+        .into_list();
     if by_rust.is_empty() {
-        fields.iter().filter(|field| field.json == name).collect()
+        fields.iter().filter(|field| field.json == name).into_list()
     } else {
         by_rust
     }
@@ -223,7 +226,7 @@ pub fn resolve_name(struct_item: &syn::ItemStruct, name: &str) -> Result<String,
                 .first()
                 .map(|field| field.rust.clone()),
         }),
-        _ => Err(Refusal::Ambiguous(owners.into_iter().collect())),
+        _ => Err(Refusal::Ambiguous(owners.into_iter().into_list())),
     }
 }
 

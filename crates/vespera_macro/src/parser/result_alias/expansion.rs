@@ -1,6 +1,7 @@
 //! In-place expansion of a handler's return type through the alias chain
 //! (the lookup rules are in the parent module's docs).
 
+use crate::gather::Gather as _;
 use proc_macro2::Span;
 
 use super::imports::local_glob_supplies_result;
@@ -172,7 +173,7 @@ fn type_arguments_at<'a>(
 fn response_positions(ident: &syn::Ident, count: usize, body: bool) -> (Vec<usize>, bool) {
     match ident_text(ident).as_str() {
         "Json" | "Form" => (vec![0], true),
-        "Result" => ((0..count).collect(), body),
+        "Result" => ((0..count).into_list(), body),
         "HashMap" | "BTreeMap" if body => (vec![1], true),
         "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet" | "Option"
         | "Box" | "Arc" | "Rc" | "Cow"
@@ -235,10 +236,10 @@ pub fn expand_return_type_alias_in(
         .generics
         .type_params()
         .map(|param| param.ident.clone())
-        .collect();
+        .into_list();
     let placeholders: Vec<syn::Ident> = (0..params.len())
         .map(|index| syn::Ident::new(&format!("{PARAM_PREFIX}generic_{index}"), Span::call_site()))
-        .collect();
+        .into_list();
     let ReturnType::Type(_, ty) = &mut sig.output else {
         return false;
     };
@@ -464,22 +465,22 @@ fn expand_alias(
             const_argument_exprs(&alias.generics, &no_arguments),
         ),
     };
-    let params: Vec<&syn::TypeParam> = alias.generics.type_params().collect();
+    let params: Vec<&syn::TypeParam> = alias.generics.type_params().into_list();
     if args.len() > params.len() {
         return None;
     }
     let param_names: Vec<String> = params
         .iter()
         .map(|param| ident_text(&param.ident))
-        .collect();
+        .into_list();
     let names: Vec<String> = (0..params.len())
         .map(|index| format!("{PARAM_PREFIX}{index}"))
-        .collect();
+        .into_list();
     let placeholders: Vec<Type> = names
         .iter()
         .map(|name| syn::parse_str(name).ok())
         .collect::<Option<Vec<Type>>>()?;
-    let placeholder_refs: Vec<&Type> = placeholders.iter().collect();
+    let placeholder_refs: Vec<&Type> = placeholders.iter().into_list();
     // The use-site arguments are not inside this alias's body: they expand
     // under the caller's active set. An argument may be spliced into a `Json`
     // body by the alias (`type Page<T> = Json<T>`), and the alias's own body
@@ -512,7 +513,7 @@ fn expand_alias(
                 &body_active,
                 true,
             );
-            let earlier: Vec<&Type> = values.iter().collect();
+            let earlier: Vec<&Type> = values.iter().into_list();
             substitute_type(&default, &names[..index], &earlier)
         };
         values.push(value);
@@ -530,7 +531,7 @@ fn expand_alias(
     // The const parameters become their values after the body's nested aliases
     // are expanded, so an alias that takes this one's `N` is substituted too.
     let body = substitute_const_type(&body, &consts);
-    let concrete: Vec<&Type> = values.iter().collect();
+    let concrete: Vec<&Type> = values.iter().into_list();
     Some(substitute_type(&body, &names, &concrete))
 }
 
@@ -559,7 +560,7 @@ fn type_arguments(
             };
             (!matches!(param, Some(syn::GenericParam::Const(_)))).then(|| ty.clone())
         })
-        .collect()
+        .into_list()
 }
 
 #[cfg(test)]

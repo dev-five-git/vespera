@@ -5,6 +5,7 @@
 //! another type that merely shares the leaf module name (see
 //! `parser::schema::scoped_ident`).
 
+use crate::gather::Gather as _;
 use std::{
     borrow::Cow,
     path::{Component, Path, PathBuf},
@@ -57,7 +58,7 @@ impl<'a> CratePaths<'a> {
         }
         let (modules, inline) = self.of_file.as_ref()?;
         let modules = modules.iter().cloned().chain(inline.at(line));
-        Some((modules.collect(), ident.trim_start_matches("r#")))
+        Some((modules.into_list(), ident.trim_start_matches("r#")))
     }
 }
 
@@ -259,7 +260,7 @@ pub(super) fn default_scope<'a>(
         .iter()
         .filter(|item| matches!(item, syn::Item::Fn(_)))
         .cloned()
-        .collect();
+        .into_list();
     Some(Cow::Owned(scoped))
 }
 

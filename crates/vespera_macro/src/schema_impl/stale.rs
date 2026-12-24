@@ -24,6 +24,7 @@
 //! file only when the invocation naming it at its recorded position is gone
 //! (SM0-L2), and its records are pruned by the same test.
 
+use crate::gather::Gather as _;
 use std::{
     collections::HashMap,
     path::Path,
@@ -119,7 +120,7 @@ fn module_own_items(items: &[syn::Item], chain: &[String]) -> Vec<syn::Item> {
     let own = module.into_iter().flatten();
     own.filter(|item| !matches!(item, syn::Item::Mod(_)))
         .cloned()
-        .collect()
+        .into_list()
 }
 
 /// How many `ident` items `items` declares directly in the inline module

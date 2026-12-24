@@ -105,7 +105,7 @@ pub fn compiler_args() -> Cow<'static, [String]> {
                     args.to_string_lossy()
                         .split('\n')
                         .map(str::to_owned)
-                        .collect()
+                        .into_list()
                 })
                 .unwrap_or_default(),
         );
@@ -150,7 +150,9 @@ const PROC_CMDLINE: &str = "/proc/self/cmdline";
 /// `chrono::NaiveDate` was asserted like a user module's type (E0277).
 /// Without the file (any other OS) the list stays empty.
 fn process_args(args: impl Iterator<Item = OsString>, cmdline: &Path) -> Vec<String> {
-    let args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let args: Vec<String> = args
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .into_list();
     if !args.is_empty() {
         return args;
     }
@@ -162,7 +164,7 @@ fn process_args(args: impl Iterator<Item = OsString>, cmdline: &Path) -> Vec<Str
 fn split_cmdline(raw: &[u8]) -> Vec<String> {
     raw.split_inclusive(|byte| *byte == 0)
         .map(|arg| String::from_utf8_lossy(arg.strip_suffix(&[0]).unwrap_or(arg)).into_owned())
-        .collect()
+        .into_list()
 }
 
 /// Whether [`compiler_args`] currently reads a per-thread test override (so
@@ -179,7 +181,7 @@ fn expand_argfiles(args: impl Iterator<Item = String>) -> Vec<String> {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map_or_else(
                 || vec![arg.clone()],
-                |content| content.lines().map(str::to_owned).collect(),
+                |content| content.lines().map(str::to_owned).into_list(),
             )
     })
     .into_list()

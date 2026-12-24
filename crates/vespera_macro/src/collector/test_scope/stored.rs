@@ -8,6 +8,7 @@
 //! so the storage key holds these two and not the position: with the position in
 //! it, one more line in a handler was a miss of the whole route cache.
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -115,7 +116,7 @@ pub fn verdict_hash(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     // By key, so that the types of one identity up to its position (`User` in
     // `mod a` and in `mod b` of one file) keep apart.
-    let mut keys: Vec<&String> = schemas.keys().collect();
+    let mut keys: Vec<&String> = schemas.keys().into_list();
     keys.sort_unstable();
     for key in keys {
         if let Some(identity) = schemas[key].source_identity.as_deref() {
@@ -126,7 +127,7 @@ pub fn verdict_hash(
     let mut files: Vec<&str> = routes
         .iter()
         .filter_map(|route| route.file_path.as_deref())
-        .collect();
+        .into_list();
     files.sort_unstable();
     files.dedup();
     for file in files {

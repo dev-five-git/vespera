@@ -2,6 +2,7 @@
 //! every path the source module names is re-rooted there, and every name the
 //! expression itself declares (a binding, an item of a block) is left alone.
 
+use crate::gather::Gather as _;
 use proc_macro2::Span;
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
@@ -199,7 +200,7 @@ impl<'a> Walker<'a> {
         let depth = self.mods;
         let leaves = |item: &syn::Item| matches!(item, syn::Item::Use(item) if item.leading_colon.is_none() && globs_out(&item.tree, depth));
         let open = items.iter().any(leaves);
-        let declared = open.then(|| item_names(&items.iter().collect::<Vec<_>>()).locals);
+        let declared = open.then(|| item_names(&items.iter().into_list()).locals);
         let locals = std::mem::replace(&mut self.locals, declared.unwrap_or_default());
         let shadowed = std::mem::take(&mut self.shadowed);
         let around = open.then(|| self.names.enter_mod());
@@ -279,7 +280,7 @@ impl<'a> Walker<'a> {
     fn qualifier(&mut self, qself: &mut syn::QSelf, path: &mut syn::Path) {
         self.rewrite(NodeMut::Type(&mut qself.ty));
         let mut segments: Vec<syn::PathSegment> =
-            std::mem::take(&mut path.segments).into_iter().collect();
+            std::mem::take(&mut path.segments).into_iter().into_list();
         let member = segments.split_off(qself.position);
         path.segments = segments.into_iter().collect();
         // `<T>::f` names no trait.
@@ -727,7 +728,7 @@ impl Walker<'_> {
         );
         if let Ok(mut args) = list {
             let captures = format_captures(&name, &args);
-            let mut named: Vec<String> = args.iter().filter_map(named_arg).collect();
+            let mut named: Vec<String> = args.iter().filter_map(named_arg).into_list();
             for arg in &mut args {
                 self.visit_macro_arg(arg);
             }

@@ -363,7 +363,7 @@ pub(super) fn resolve_export(
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .collect();
+        .into_list();
     // An alias only ever replaces the first segment (that is the name the
     // file's `use` brought into scope). An ambiguous one resolves to nothing:
     // `ambiguous_alias_error` reports it.
@@ -416,7 +416,7 @@ pub(super) fn resolve_export(
     let others: Vec<String> = exporters_of(vespera_dir, &app)
         .into_iter()
         .filter(|krate| *krate != current)
-        .collect();
+        .into_list();
     Some(match others.as_slice() {
         [only] => export(only, externs.iter().find(|one| one.krate == *only)),
         _ => own,
@@ -535,7 +535,7 @@ pub(super) fn ambiguous_export_error(
     let candidates = exporters
         .iter()
         .map(|krate| format!("`{krate}`"))
-        .collect::<Vec<_>>()
+        .into_list()
         .join(", ");
     let path = super::openapi_io::display_merge_path(merge_path);
     let (app, root) = (
@@ -590,7 +590,7 @@ pub(super) fn merged_export_checks(
                 const _: () = ::core::assert!(#path::__VESPERA_EXPORT_KEY == #key, #message);
             })
         })
-        .collect()
+        .into_list()
 }
 
 #[cfg(test)]

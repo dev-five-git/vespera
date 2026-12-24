@@ -3,6 +3,7 @@
 //! This module handles the conversion of Rust structs (as parsed by syn)
 //! into OpenAPI-compatible JSON Schema definitions.
 
+use crate::gather::Gather as _;
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -228,11 +229,11 @@ pub(super) fn tuple_fields_schema(
         .iter()
         .map(|field| (field, SerdeKeys::of(&field.attrs)))
         .filter(|(_, keys)| !keys.skip.skipped_on(side))
-        .collect();
+        .into_list();
     let omittable: Vec<bool> = emitted
         .iter()
         .map(|(_, keys)| side == SerdeSide::Serialize && keys.skip.skip_serializing_if)
-        .collect();
+        .into_list();
     let len = emitted.len();
     let min_items = match side {
         SerdeSide::Serialize => omittable.iter().filter(|omittable| !**omittable).count(),
@@ -266,7 +267,7 @@ pub(super) fn tuple_fields_schema(
             );
             annotate_field(schema_ref, field, false)
         })
-        .collect();
+        .into_list();
     // Slot `k` holds field `j >= k` when `j - k` omittable positions precede
     // `j`: one schema per possible field (`anyOf` when several can land there).
     // With nothing omittable slot `k` holds field `k` alone.
@@ -299,7 +300,7 @@ fn omittable_prefix_items(schemas: &[SchemaRef], omittable: &[bool]) -> Vec<Sche
                             .count()
                 })
                 .map(|field| schemas[field].clone())
-                .collect::<Vec<_>>();
+                .into_list();
             if candidates.len() == 1 {
                 candidates.remove(0)
             } else {
@@ -309,7 +310,7 @@ fn omittable_prefix_items(schemas: &[SchemaRef], omittable: &[bool]) -> Vec<Sche
                 }))
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// serde's transparent field on `side` (serde_derive `check_transparent` /
@@ -483,12 +484,12 @@ impl NamedFields {
                                     ..Schema::default()
                                 }))
                             })
-                            .collect(),
+                            .into_list(),
                     ),
                     ..Schema::default()
                 }))
             })
-            .collect();
+            .into_list();
         flatten::assemble(
             flatten::ObjectParts {
                 properties: self.properties,

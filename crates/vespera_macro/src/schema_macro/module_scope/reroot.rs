@@ -45,7 +45,7 @@ impl ModuleScope {
             let mut changed = false;
             // Sorted: a cyclic chain resolves to a value that depends on the
             // order its keys are rerooted in, and `HashMap` order is random.
-            let mut keys: Vec<String> = self.imports.keys().cloned().collect();
+            let mut keys: Vec<String> = self.imports.keys().cloned().into_list();
             keys.sort_unstable();
             for key in keys {
                 // Every import of the name is rerooted: a head that is itself
@@ -55,7 +55,7 @@ impl ModuleScope {
                 let updated: Vec<Vec<String>> = paths
                     .iter()
                     .map(|path| rerooted(&self.imports, &key, path).unwrap_or_else(|| path.clone()))
-                    .collect();
+                    .into_list();
                 if updated != *paths {
                     self.imports.insert(key, updated);
                     changed = true;
@@ -85,7 +85,7 @@ impl ModuleScope {
                         |base| base.iter().chain(&glob[1..]).cloned().into_list(),
                     )
             })
-            .collect();
+            .into_list();
         self.globs = rerooted;
     }
 }

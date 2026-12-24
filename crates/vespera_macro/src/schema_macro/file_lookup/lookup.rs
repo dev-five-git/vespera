@@ -82,7 +82,7 @@ fn render_paths(paths: &[PathBuf]) -> String {
         paths
             .iter()
             .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
+            .into_list()
             .join(", ")
     }
 }
@@ -172,7 +172,7 @@ pub(super) fn find_struct_with_call_site(
         .segments
         .iter()
         .map(|s| crate::parser::strip_raw_prefix_owned(s.ident.to_string()))
-        .collect();
+        .into_list();
 
     // The last segment is the struct name
     let (struct_name, module_part) = segments.split_last().ok_or(LookupError::InvalidTypePath)?;
@@ -201,7 +201,7 @@ pub(super) fn find_struct_with_call_site(
 
     let call_site_module = call_site.map(|file| module_at(&layout, file, line));
     let module_path = absolute_module_path(module_part, call_site_module.as_deref())?;
-    let module_segments: Vec<&str> = module_path[1..].iter().map(String::as_str).collect();
+    let module_segments: Vec<&str> = module_path[1..].iter().map(String::as_str).into_list();
 
     if let Some(definition) = find_struct_in_module(src_dir, &module_segments, &struct_name) {
         return Ok((
@@ -212,7 +212,7 @@ pub(super) fn find_struct_with_call_site(
     // `crate::models::User` through `pub use user::User;` (or `pub use
     // user::Model as User;`) in `models`.
     if let Some((defined_in, defined_name)) = reexported_item(&module_path, &struct_name) {
-        let segments: Vec<&str> = defined_in[1..].iter().map(String::as_str).collect();
+        let segments: Vec<&str> = defined_in[1..].iter().map(String::as_str).into_list();
         if let Some(definition) = find_struct_in_module(src_dir, &segments, &defined_name) {
             return Ok((
                 StructMetadata::new_model(defined_name, definition),
@@ -346,7 +346,7 @@ pub(super) fn find_struct_in_module(
             }
         }
     }
-    let module_path: Vec<String> = module_segments.iter().map(ToString::to_string).collect();
+    let module_path: Vec<String> = module_segments.iter().map(ToString::to_string).into_list();
     crate::schema_macro::module_scope::module_struct(&module_path, struct_name)
 }
 
@@ -595,7 +595,7 @@ fn schema_path_segments(path_str: &str, strip_schema: bool) -> Vec<&str> {
         .split("::")
         .map(|s| s.trim().trim_start_matches("r#"))
         .filter(|s| !(s.is_empty() || (strip_schema && *s == "Schema")))
-        .collect()
+        .into_list()
 }
 
 fn find_in_schema_module(segments: &[&str], struct_name: &str) -> Option<StructMetadata> {
@@ -605,7 +605,7 @@ fn find_in_schema_module(segments: &[&str], struct_name: &str) -> Option<StructM
         .iter()
         .filter(|s| !matches!(**s, "crate" | "self" | "super"))
         .copied()
-        .collect();
+        .into_list();
     find_struct_in_module(&layout.module_dir, &module_segments, struct_name)
         .map(|definition| StructMetadata::new_model(struct_name.to_string(), definition))
 }
@@ -704,7 +704,7 @@ pub fn requested_module_path_in(
         .segments
         .iter()
         .map(|s| crate::parser::strip_raw_prefix_owned(s.ident.to_string()))
-        .collect();
+        .into_list();
     match segments.split_last() {
         // `::shared::user::Model` names the linked crate, never a local module
         // of that name (R49-SM2-L1); `::Model` likewise (R69-SM2-L1).

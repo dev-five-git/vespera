@@ -42,7 +42,7 @@ impl CfgGate {
             .filter_map(|attr| attr.parse_args::<Predicate>().ok())
             .filter(|predicate| !statically_active(predicate))
             .map(|predicate| predicate.to_token_stream().to_string())
-            .collect();
+            .into_list();
         Self {
             dead: compiled_out(attrs),
             predicates,
@@ -264,7 +264,7 @@ fn summarize(items: &[syn::Item], collect_jobs: bool) -> ModuleSummary {
             }
             _ => None,
         })
-        .collect();
+        .into_list();
     ModuleSummary {
         imports,
         items,
@@ -328,7 +328,7 @@ pub(super) fn cron_candidates(attr: &syn::Attribute) -> Vec<CronAttr> {
                 .and_then(syn::MetaList::parse_args::<CronArgs>);
             cron_attr(meta.path(), args, &gate)
         })
-        .collect()
+        .into_list()
 }
 
 /// Whether `path` could be vespera's `cron` spelled through an import: at most
@@ -353,7 +353,7 @@ fn cron_attr(path: &syn::Path, args: syn::Result<CronArgs>, gate: &[String]) -> 
             .iter()
             // `#[r#cron(..)]` is the `cron` attribute: compare the unraw name.
             .map(|segment| segment.ident.unraw().to_string())
-            .collect(),
+            .into_list(),
         job: args
             .ok()
             .map(|args| (args.expression.value(), args.options(), gate.to_vec())),

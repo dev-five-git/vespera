@@ -7,6 +7,7 @@
 //! item is declared in, so a file keeps them per scope ([`ScopeFacts`], with its bindings),
 //! and a derive looks its item up once ([`ItemSite`]) for all of its steps.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -75,7 +76,7 @@ impl ScopeFacts {
             let scopes = self.scopes.as_deref().unwrap_or_default();
             let bindings = collector.bindings.iter().enumerate();
             let written = bindings.filter(|(_, (.., scope))| scopes.contains(scope));
-            written.map(|(index, _)| index).collect()
+            written.map(|(index, _)| index).into_list()
         });
         written
             .iter()
@@ -306,7 +307,7 @@ impl ItemSite {
             .generics
             .type_params()
             .map(|param| param.ident.to_string())
-            .collect();
+            .into_list();
         let shadowed = |name: &str| params.iter().any(|param| param == name);
         let aliases = unshadowed(&self.facts.aliases, shadowed);
         let targets = unshadowed(&self.facts.targets, shadowed);

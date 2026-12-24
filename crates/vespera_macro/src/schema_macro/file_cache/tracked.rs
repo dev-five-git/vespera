@@ -226,7 +226,7 @@ impl Deps {
             let found = !matches!(dep, Dep::File(_, None, _));
             format!("{kind} {id} {} {found}", path.display())
         };
-        self.0.iter().map(line).collect()
+        self.0.iter().map(line).into_list()
     }
 }
 

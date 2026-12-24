@@ -3,7 +3,7 @@
 //! Hosts `generate_schema_type_code` - the orchestrator that turns a
 //! `SchemaTypeInput` (parsed `schema_type!` invocation) into the generated
 //! struct, `From`/`from_model` impls, inline circular types, and metadata.
-
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 
 use proc_macro2::TokenStream;
@@ -736,7 +736,7 @@ pub fn generate_schema_type_code(
             .iter()
             .filter(|attr| attr.path().is_ident("garde"))
             .map(|attr| reroot_garde_attr(attr, garde.container()))
-            .collect()
+            .into_list()
     } else {
         Vec::new()
     };

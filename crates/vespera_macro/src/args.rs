@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use crate::http::is_http_method;
 use crate::metadata::HeaderParam;
 use syn::{LitBool, LitInt, LitStr, bracketed};
@@ -92,7 +93,7 @@ fn unknown_argument(ident: &syn::Ident) -> syn::Error {
     let methods: Vec<String> = vespera_core::route::HttpMethod::ALL
         .iter()
         .map(|method| method.as_str().to_ascii_lowercase())
-        .collect();
+        .into_list();
     syn::Error::new(
         ident.span(),
         format!(

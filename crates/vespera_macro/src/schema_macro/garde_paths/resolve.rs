@@ -184,7 +184,7 @@ impl Globs {
                 });
             // Last in, first out: the module's first glob import is read
             // before the others under as many conditions.
-            let inner: Seen = inner.collect();
+            let inner: Seen = inner.into_list();
             for (inner, cfgs) in inner.into_iter().rev() {
                 unread.entry(cfgs.len()).or_default().push((inner, cfgs));
             }
@@ -414,7 +414,7 @@ impl Resolver {
         Some(Imports {
             outer,
             inner,
-            bound: bound.iter().map(|name| segment_ident(name)).collect(),
+            bound: bound.iter().map(|name| segment_ident(name)).into_list(),
         })
     }
 
@@ -550,7 +550,7 @@ impl Resolver {
     fn variant(&mut self, name: &str) -> Option<Found> {
         let enum_path = self.globs().variants.get(name)?.clone();
         let path = enum_path.iter().cloned().chain([name.to_string()]);
-        Some((path.collect(), enum_path, Namespace::Type))
+        Some((path.into_list(), enum_path, Namespace::Type))
     }
 }
 
@@ -571,7 +571,7 @@ fn import_items(imports: &[Import], globs: Option<&Globs>) -> (TokenStream, Toke
     };
     let globs = globs.iter().flat_map(|globs| &globs.opaque).map(|glob| {
         let cfgs = glob.cfgs.iter().filter_map(|cfg| cfg.parse().ok());
-        let cfgs: Vec<TokenStream> = cfgs.collect();
+        let cfgs: Vec<TokenStream> = cfgs.into_list();
         let path = path_of(&glob.path);
         quote!(#(#cfgs)* use #path::*;)
     });
@@ -700,7 +700,7 @@ fn segments_of(path: &syn::Path) -> Vec<String> {
     path.segments
         .iter()
         .map(|segment| strip_raw_prefix_owned(segment.ident.to_string()))
-        .collect()
+        .into_list()
 }
 
 /// `segments` as a path (`""` first: a leading `::`); keywords are raw again.

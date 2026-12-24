@@ -73,7 +73,7 @@ pub(super) fn resolve_root(path: &syn::Path, aliases: &[(String, String)]) -> Op
     let mut head: Vec<syn::PathSegment> = target
         .split("::")
         .map(|part| syn::PathSegment::from(target_ident(part, span)))
-        .collect();
+        .into_list();
     if let Some(last) = head.last_mut() {
         last.arguments = root.arguments.clone();
     }
@@ -360,7 +360,7 @@ impl UseCollector {
             .gated
             .iter()
             .filter(|gated| gated.name == name && scopes.contains(&gated.scope))
-            .collect();
+            .into_list();
         let bindings = self
             .visible_bindings(Some(scopes))
             .filter(|(_, binding, _)| match binding {

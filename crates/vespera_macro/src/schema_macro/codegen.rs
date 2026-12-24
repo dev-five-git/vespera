@@ -12,6 +12,7 @@
 //! (required-by-nullability, doc descriptions, `flatten`/`transparent`
 //! composition, field constraints, and `$ref` references).
 
+use crate::gather::Gather as _;
 use std::collections::{BTreeMap, HashSet};
 
 use proc_macro2::TokenStream;
@@ -125,7 +126,7 @@ fn emitted_fields(struct_item: &syn::ItemStruct) -> Vec<SourceField> {
     source_fields(struct_item)
         .into_iter()
         .filter(|field| field.serialized)
-        .collect()
+        .into_list()
 }
 
 /// Validates that every `omit` / `pick` name is a field `ty`'s schema
@@ -146,7 +147,7 @@ pub fn validate_filter_names(
                     let available: Vec<String> = emitted_fields(struct_item)
                         .into_iter()
                         .map(|field| field.rust)
-                        .collect();
+                        .into_list();
                     format!(
                         "field `{name}` does not exist in the schema of `{type_name}`. Available fields: {available:?}"
                     )

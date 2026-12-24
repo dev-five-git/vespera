@@ -65,7 +65,7 @@ impl ModuleNames {
         let items: Vec<&syn::Item> = items
             .iter()
             .filter(|item| !cfg_eval::compiled_out(item_attrs(item)))
-            .collect();
+            .into_list();
         let mut names = Self {
             type_aliases: alias_targets(&items),
             aliases: aliases(&items),
@@ -95,7 +95,9 @@ impl ModuleNames {
         }
         if let syn::Item::Enum(item) = item {
             let variants = item.variants.iter();
-            let variants = variants.map(|variant| ident_name(&variant.ident)).collect();
+            let variants = variants
+                .map(|variant| ident_name(&variant.ident))
+                .into_list();
             self.enum_variants.insert(name.clone(), variants);
         }
         // A `fn` / `const` / `static` lives in the value namespace, apart from
@@ -117,7 +119,7 @@ impl ModuleNames {
         self.add_tree(&item.tree, &mut prefix, &Vis::of(&item.vis));
         if first < self.globs.len() {
             let cfgs = field_attrs::field_cfgs(&item.attrs);
-            let cfgs: Vec<String> = cfgs.iter().map(|cfg| quote!(#cfg).to_string()).collect();
+            let cfgs: Vec<String> = cfgs.iter().map(|cfg| quote!(#cfg).to_string()).into_list();
             for glob in &mut self.globs[first..] {
                 glob.cfgs.clone_from(&cfgs);
             }
@@ -302,7 +304,7 @@ pub(super) fn generated_dto(item: &syn::Item, base: usize) -> Option<GeneratedDt
     if mac.path.segments.last()?.ident != "schema_type" {
         return None;
     }
-    let tokens: Vec<TokenTree> = mac.tokens.clone().into_iter().collect();
+    let tokens: Vec<TokenTree> = mac.tokens.clone().into_iter().into_list();
     let Some(TokenTree::Ident(dto)) = tokens.first() else {
         return None;
     };

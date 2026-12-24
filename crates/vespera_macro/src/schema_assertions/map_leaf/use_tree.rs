@@ -41,7 +41,7 @@ pub(super) fn crate_rooted(path: &[String]) -> bool {
 pub(super) fn chain(scope: &[String]) -> Vec<Vec<String>> {
     (module_of(scope).len()..=scope.len())
         .map(|len| scope[..len].to_vec())
-        .collect()
+        .into_list()
 }
 
 /// Whether a scope segment is a block marker (`{block N}`, which no identifier can be).

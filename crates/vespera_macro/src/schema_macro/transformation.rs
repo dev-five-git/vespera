@@ -127,7 +127,7 @@ fn rebuild_rooted_serde_attrs<'a>(
         if let Some(module_path) = module_path {
             reroot_serde_metas(items.iter_mut(), module_path);
         }
-        let kept: Vec<&syn::Meta> = items.iter().filter(|meta| keep(meta)).collect();
+        let kept: Vec<&syn::Meta> = items.iter().filter(|meta| keep(meta)).into_list();
         if !kept.is_empty() {
             out.push(quote! { #[serde(#(#kept),*)] });
         }
@@ -330,7 +330,7 @@ pub fn reroot_serde_paths<'a>(
     attrs: impl IntoIterator<Item = &'a syn::Attribute>,
     module_path: &[String],
 ) -> Vec<syn::Attribute> {
-    let mut rerooted: Vec<syn::Attribute> = attrs.into_iter().cloned().collect();
+    let mut rerooted: Vec<syn::Attribute> = attrs.into_iter().cloned().into_list();
     for attr in &mut rerooted {
         if attr.path().is_ident("serde")
             && let Ok(mut items) =
@@ -442,7 +442,7 @@ pub(super) fn reroot_syn_path(
         .iter()
         // Unraw, like every scope key: `r#type::de` names the `type` module.
         .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-        .collect();
+        .into_list();
     let resolved = match ns {
         Namespace::Type => resolve_name(&segments, module_path),
         Namespace::Value => resolve_value_name(&segments, module_path),
@@ -625,7 +625,7 @@ pub fn renamed_field_serde_rename(
         .iter()
         .filter(|attr| attr.path().is_ident("serde"))
         .cloned()
-        .collect();
+        .into_list();
     let ser = extract_field_rename_for(&serde_only, SerdeSide::Serialize)
         .unwrap_or_else(|| rename_field(source_field_name, rename_all.serialize.as_deref()));
     let de = extract_field_rename_for(&serde_only, SerdeSide::Deserialize)
@@ -657,7 +657,7 @@ pub fn field_form_name(
             .iter()
             .filter(|attr| attr.path().is_ident(name))
             .cloned()
-            .collect()
+            .into_list()
     };
     if extract_field_rename_for(&only("form_data"), SerdeSide::Serialize).is_some() {
         return None;
@@ -675,7 +675,7 @@ pub fn extract_doc_attrs(attrs: &[syn::Attribute]) -> Vec<&syn::Attribute> {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("doc"))
-        .collect()
+        .into_list()
 }
 
 /// The DTO's `rename_all` per serde side. A source with
@@ -757,7 +757,7 @@ pub fn serde_only_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
         .iter()
         .filter(|attr| !attr.path().is_ident("try_from_multipart"))
         .cloned()
-        .collect()
+        .into_list()
 }
 
 /// The [`DtoRenaming`] of a DTO built from a source with `source_attrs`: the
@@ -831,7 +831,7 @@ pub fn extract_form_data_attrs(attrs: &[syn::Attribute]) -> Vec<&syn::Attribute>
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("form_data"))
-        .collect()
+        .into_list()
 }
 
 /// Checks if a field should be filtered out based on omit/pick rules.
@@ -956,7 +956,7 @@ fn unreadable_serde_item(
             .segments
             .iter()
             .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-            .collect();
+            .into_list();
         // The same namespace the reroot resolves this key in (R71-SM4-L1): a
         // `with` module is a type, the other keys are values.
         let ns = serde_path_namespace(&key);

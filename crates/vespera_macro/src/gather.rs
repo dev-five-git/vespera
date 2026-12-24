@@ -1,13 +1,14 @@
-//! `collect` for the iterators that cost most to compile.
+//! `collect` that is cheap to compile.
 //!
 //! Every application compiles this crate, unoptimised, and what `std` collects
-//! with is compiled again for each iterator type: for a `Vec` two growing loops
-//! and the `size_hint` of every adapter (360 lines of LLVM IR for one
-//! `flat_map`), for a `BTreeMap` a stable sort and a bulk build (2,000 lines),
-//! at each place that collects. These are one loop over `next`.
+//! with is compiled again for each iterator type, which is at each place that
+//! collects: for a `Vec` up to two growing loops and the `size_hint` of every
+//! adapter (150 lines of LLVM IR behind a `map`, 360 behind a `flat_map`), for a
+//! `BTreeMap` a stable sort and a bulk build (2,000 lines). These are one loop
+//! over `next`.
 //!
-//! Use them where the iterator has a `flat_map`, `flatten` or `chain`, and for
-//! every `BTreeMap` / `BTreeSet`; a plain `iter().map(..)` can stay a `collect`.
+//! Use them for every `Vec`, `BTreeMap` and `BTreeSet`; what becomes a hash map,
+//! a `String`, tokens or a `Result` stays a `collect`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -106,13 +107,21 @@ mod tests {
             }
             let text = std::fs::read_to_string(&file).unwrap_or_default();
             let built = text.split("\nmod tests").next().unwrap_or_default();
+            let code = |line: &&str| !line.trim_start().starts_with("//");
             for (spelling, instead) in [
+                ("collect::<Vec", "gather::Gather"),
                 ("collect::<BTree", "gather::Gather"),
                 ("BTreeMap::from([", "gather::entry"),
                 ("attr.parse_nested_meta(", "tree_walk::nested_meta"),
             ] {
-                let found = built.contains(spelling) && !name.ends_with("tree_walk.rs");
-                assert!(!found, "{name}: {instead} for `{spelling}`");
+                let found = built
+                    .lines()
+                    .filter(code)
+                    .any(|line| line.contains(spelling));
+                assert!(
+                    !found || name == "tree_walk.rs",
+                    "{name}: {instead} for `{spelling}`"
+                );
             }
         }
     }

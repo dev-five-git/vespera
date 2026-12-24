@@ -198,7 +198,7 @@ fn absolute_schema_segments(segments: &[String], source_module_path: &[String]) 
         Some((target, alias_module)) => absolute_entity_path(&target, &alias_module),
         None => resolved,
     };
-    path.iter().map(entity_to_schema).collect()
+    path.iter().map(entity_to_schema).into_list()
 }
 
 /// [`absolute_schema_segments`] without the alias step.

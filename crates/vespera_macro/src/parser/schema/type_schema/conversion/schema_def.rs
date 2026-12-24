@@ -165,7 +165,7 @@ pub(in crate::parser) fn const_argument_exprs(
             };
             Some((param.ident.unraw().to_string(), expr))
         })
-        .collect()
+        .into_list()
 }
 
 /// The type arguments of `args` (`Buf<u8, LEN>`: `u8`). An argument paired
@@ -189,7 +189,7 @@ pub(super) fn type_argument_types(
             };
             (!matches!(param, Some(syn::GenericParam::Const(_)))).then(|| ty.clone())
         })
-        .collect()
+        .into_list()
 }
 
 /// Replaces a path expression naming a const parameter by the expression the
@@ -265,7 +265,7 @@ impl SchemaDef {
     /// before any substitution.
     pub(super) fn field_types(&self) -> Vec<&syn::Type> {
         match self {
-            Self::Struct(item) => item.fields.iter().map(|field| &field.ty).collect(),
+            Self::Struct(item) => item.fields.iter().map(|field| &field.ty).into_list(),
             Self::Enum(item) => item
                 .variants
                 .iter()
@@ -373,7 +373,7 @@ pub fn attribute_types(attrs: &[syn::Attribute]) -> Vec<Type> {
 /// (the same walk, read only: no token stream is rebuilt, and only the values
 /// of the typed keys are collected and parsed).
 fn collect_tokens(tokens: TokenStream, found: &mut Vec<Type>) {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let trees: Vec<TokenTree> = tokens.into_iter().into_list();
     let mut index = 0;
     while index < trees.len() {
         let key = match &trees[index] {
@@ -427,7 +427,7 @@ pub fn rewrite_attribute_types(attrs: &mut [syn::Attribute], rewrite: &dyn Fn(&T
 /// `value_type =` and to the type string after `into =` / `from =` /
 /// `try_from =` (other keys, `rename = "T"` included, are left alone).
 fn substitute_tokens(tokens: TokenStream, rewrite: &dyn Fn(&Type) -> Type) -> TokenStream {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let trees: Vec<TokenTree> = tokens.into_iter().into_list();
     let mut out = TokenStream::new();
     let mut index = 0;
     while index < trees.len() {

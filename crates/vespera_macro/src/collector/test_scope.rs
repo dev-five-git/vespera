@@ -541,7 +541,7 @@ fn module_segments(src_dir: &Path, file: &Path) -> Option<Vec<String>> {
         .with_extension("")
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect();
+        .into_list();
     if segments.len() == 1 && matches!(segments[0].as_str(), "lib" | "main") {
         segments.clear();
     }
@@ -565,7 +565,7 @@ pub fn route_test_only(
     signature: &str,
     own_test_only: bool,
 ) -> bool {
-    let same_name: Vec<&FnDefinition> = defs.iter().filter(|def| def.name == name).collect();
+    let same_name: Vec<&FnDefinition> = defs.iter().filter(|def| def.name == name).into_list();
     if same_name.is_empty() {
         return own_test_only;
     }
@@ -575,7 +575,7 @@ pub fn route_test_only(
     let same_method: Vec<&FnDefinition> = same_name
         .into_iter()
         .filter(|def| def.method.eq_ignore_ascii_case(method))
-        .collect();
+        .into_list();
     // Both sides hold the alias-expanded signature (`fn_definitions` and
     // `stored_signature`), so the signature only decides between several
     // same-method twins.
@@ -583,7 +583,7 @@ pub fn route_test_only(
         same_method
             .into_iter()
             .filter(|def| def.signature == signature)
-            .collect()
+            .into_list()
     } else {
         same_method
     };
@@ -827,7 +827,7 @@ pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadat
                     .as_deref()
                     .is_some_and(|identity| types.test_only(identity))
         })
-        .collect();
+        .into_list();
     if metadata.test_only_routes.is_empty()
         && metadata.documented_twins.is_empty()
         && !test_structs.contains(&true)

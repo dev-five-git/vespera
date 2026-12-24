@@ -83,7 +83,7 @@ pub(super) fn check_emitted(
     let picked: Vec<(&str, &str)> = picked
         .iter()
         .map(|(written, rust)| (*written, rust.as_str()))
-        .collect();
+        .into_list();
     for (param, names) in [
         (
             "rename",
@@ -197,7 +197,7 @@ fn emitted_fields<'a>(
     fields: &'a syn::Fields,
     emitted: &'a [FieldMapping],
 ) -> impl Iterator<Item = (&'a syn::Field, bool)> {
-    let fields: Vec<&syn::Field> = fields.iter().collect();
+    let fields: Vec<&syn::Field> = fields.iter().into_list();
     emitted
         .iter()
         .filter(|mapping| !mapping.removed)

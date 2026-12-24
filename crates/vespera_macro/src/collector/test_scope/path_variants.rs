@@ -13,6 +13,7 @@
 //! declaration walk.
 
 use crate::collector::module_scope::path_arms;
+use crate::gather::Gather as _;
 
 /// One way a `mod` loads its file: `path` names the file (`None` = the
 /// module's own name, or a non-literal `#[path]` that names nothing), and
@@ -44,7 +45,7 @@ pub(super) fn path_variants(attrs: &[syn::Attribute]) -> Vec<PathVariant> {
             path: Some(arm.path),
             test_only: arm.test_only,
         })
-        .collect();
+        .into_list();
     if arms.own_name.is_some() {
         variants.push(plain(None));
     }

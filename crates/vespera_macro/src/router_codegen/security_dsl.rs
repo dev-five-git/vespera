@@ -309,7 +309,7 @@ fn quoted_list(names: &[&str]) -> String {
     names
         .iter()
         .map(|name| format!("`{name}`"))
-        .collect::<Vec<_>>()
+        .into_list()
         .join(", ")
 }
 

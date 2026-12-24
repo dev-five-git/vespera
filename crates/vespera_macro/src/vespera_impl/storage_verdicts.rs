@@ -175,7 +175,7 @@ pub(super) fn storage_verdicts(
     folder_path: &Path,
     scanned: &[(PathBuf, u64)],
 ) -> u64 {
-    let route_files: Vec<&Path> = scanned.iter().map(|(file, _)| file.as_path()).collect();
+    let route_files: Vec<&Path> = scanned.iter().map(|(file, _)| file.as_path()).into_list();
     let key = record_key(schema_storage, route_storage, folder_path, &route_files);
     // One parse: a record of this key is the usual case (every cache hit), and
     // a check of the key before it would read the text twice for it.
@@ -216,7 +216,7 @@ fn compute(
     crate::collector::module_table_hash(folder_path, route_files).hash(&mut hasher);
     // A type name several documented types share is resolved through the
     // imports of the file that writes it, which no stored definition shows.
-    let structs: Vec<&StructMetadata> = schema_storage.values().collect();
+    let structs: Vec<&StructMetadata> = schema_storage.values().into_list();
     crate::openapi_generator::shared_ident_key(&structs, Some((route_files, route_storage)))
         .hash(&mut hasher);
     // The handlers no `#[route]` stored are documented off their files, their
@@ -328,7 +328,7 @@ fn record_key(
     hasher.write_u64(handlers);
     // The types sharing a Rust name and the definitions naming one (none in
     // the usual crate): which of them a bare use means is part of the hash.
-    let structs: Vec<&StructMetadata> = schema_storage.values().collect();
+    let structs: Vec<&StructMetadata> = schema_storage.values().into_list();
     for item in crate::openapi_generator::shared_ident_key(&structs, None) {
         feed_str(&mut hasher, &item);
     }

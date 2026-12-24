@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
 
@@ -92,7 +93,7 @@ pub(in crate::parser) fn path_extractor_parameters(
                     });
                 path_parameter(name, schema)
             })
-            .collect();
+            .into_list();
     }
 
     path_parameters_from(inner_ty, path_params, known_schemas, struct_definitions, 0)
@@ -135,7 +136,7 @@ fn path_parameters_from(
                     segment_schema(element, known_schemas, struct_definitions),
                 )
             })
-            .collect();
+            .into_list();
     }
 
     let struct_item = struct_definition(inner_ty, struct_definitions);
@@ -202,7 +203,7 @@ fn path_parameters_from(
                     ..path_parameter(name, schema)
                 }
             })
-            .collect();
+            .into_list();
     }
 
     if let Some(syn::Fields::Unnamed(fields)) = struct_item.as_ref().map(|item| &item.fields)
@@ -223,7 +224,7 @@ fn path_parameters_from(
     path_params
         .iter()
         .map(|name| path_parameter(name, string_path_schema()))
-        .collect()
+        .into_list()
 }
 
 /// `Path<Ids>` with `struct Ids(u32, Uuid)`: axum fills a tuple struct
@@ -244,7 +245,7 @@ fn tuple_struct_parameters(
             let flags = extract_serde_skip_flags(&field.attrs);
             !(flags.skip || flags.skip_deserializing)
         })
-        .collect();
+        .into_list();
     if fields.unnamed.len() < 2 || read.is_empty() {
         return None;
     }
@@ -259,7 +260,7 @@ fn tuple_struct_parameters(
             ..path_parameter(name, schema)
         }
     });
-    Some(parameters.collect())
+    Some(parameters.into_list())
 }
 
 /// The type a path segment is read as. serde hands a path segment to an

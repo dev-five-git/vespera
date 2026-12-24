@@ -17,6 +17,7 @@
 
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob};
 use super::{Binding, UseCollector};
+use crate::gather::Gather as _;
 
 /// A name decided by an explicit binding of the scope (see [`UseCollector::decide`]).
 type ExplicitFn<'a, T> = dyn Fn(&[String], &Binding) -> Option<T> + 'a;
@@ -122,7 +123,7 @@ impl UseCollector {
                         && !is_ancestor_glob(scope, path)
                 })
                 .map(|(path, _, _)| path.as_slice())
-                .collect();
+                .into_list();
             if !globs.is_empty() {
                 return globs.into_iter().find_map(|path| glob(scope, path));
             }
@@ -206,7 +207,7 @@ impl UseCollector {
                 }
                 _ => None,
             })
-            .collect()
+            .into_list()
     }
 
     /// Whether the explicit binding `binding` is the one `alias` resolves to in
@@ -232,7 +233,7 @@ impl UseCollector {
                         binding_scope == scope
                             && explicit_names(found).is_some_and(|(bound, _)| bound == alias)
                     })
-                    .collect();
+                    .into_list();
                 if explicit.is_empty() {
                     let glob = self.bindings.iter().any(|(path, found, binding_scope)| {
                         binding_scope == scope
@@ -393,7 +394,7 @@ impl UseCollector {
                 )?;
                 Some((name.to_owned(), target))
             })
-            .collect()
+            .into_list()
     }
 }
 
@@ -415,7 +416,7 @@ pub(super) fn renamed_names(collector: &UseCollector) -> Vec<&str> {
             }
             _ => None,
         })
-        .collect();
+        .into_list();
     names.sort_unstable();
     names.dedup();
     names

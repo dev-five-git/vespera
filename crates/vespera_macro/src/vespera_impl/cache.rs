@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
@@ -311,7 +312,7 @@ impl MergeSpecCache {
             .segments
             .iter()
             .map(|segment| segment.ident.to_string())
-            .collect();
+            .into_list();
         if let Some(resolved) = self.resolved.get(&segments) {
             return resolved.clone();
         }

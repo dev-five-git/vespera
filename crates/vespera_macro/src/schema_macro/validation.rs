@@ -104,7 +104,7 @@ fn sorted_source_fields(source_field_names: &HashSet<String>) -> Vec<&str> {
         .map(String::as_str)
         .into_set()
         .into_iter()
-        .collect()
+        .into_list()
 }
 
 /// Checks that each `rename` / `partial` / `relation_adapters` name is a

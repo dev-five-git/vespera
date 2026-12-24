@@ -11,6 +11,7 @@
 //! never two. A lenient `anyOf [oneOf [..], {}]` would accept every key
 //! combination through its `{}` branch.
 
+use crate::gather::Gather as _;
 use crate::gather::entry;
 use std::collections::BTreeSet;
 
@@ -47,7 +48,7 @@ pub(super) fn needs_another_key(
                         ..Schema::default()
                     }))
                 })
-                .collect();
+                .into_list();
             if others.is_empty() {
                 missing
             } else {
@@ -63,7 +64,7 @@ pub(super) fn needs_another_key(
                 }))
             }
         })
-        .collect();
+        .into_list();
     SchemaRef::Inline(Box::new(Schema {
         all_of: Some(all_of),
         ..Schema::default()
@@ -136,11 +137,11 @@ fn exclusive_branch(taken: &[(String, SchemaRef)], keys: &[(String, SchemaRef)])
                 ..Schema::default()
             }))
         })
-        .collect();
+        .into_list();
     SchemaRef::Inline(Box::new(Schema {
         schema_type: Some(SchemaType::Object),
         properties: (!taken.is_empty()).then(|| taken.iter().cloned().collect()),
-        required: (!taken.is_empty()).then(|| taken.iter().map(|(key, _)| key.clone()).collect()),
+        required: (!taken.is_empty()).then(|| taken.iter().map(|(key, _)| key.clone()).into_list()),
         not: (!others.is_empty()).then(|| {
             SchemaRef::Inline(Box::new(Schema {
                 any_of: Some(others),
@@ -165,7 +166,7 @@ pub(super) fn exactly_one_key(keys: &[(String, SchemaRef)]) -> SchemaRef {
                 ..Schema::default()
             }))
         })
-        .collect();
+        .into_list();
     let named = keys
         .iter()
         .map(|(key, _)| {
@@ -174,7 +175,7 @@ pub(super) fn exactly_one_key(keys: &[(String, SchemaRef)]) -> SchemaRef {
                 ..Schema::default()
             }))
         })
-        .collect();
+        .into_list();
     branches.push(SchemaRef::Inline(Box::new(Schema {
         schema_type: Some(SchemaType::Object),
         not: Some(SchemaRef::Inline(Box::new(Schema {

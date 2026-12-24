@@ -12,6 +12,7 @@
 //! comment, a frontmatter block, a non-ASCII white space character) gives
 //! `None`: the caller falls back to a parse.
 
+use crate::gather::Gather as _;
 use std::path::PathBuf;
 
 use proc_macro2::{Span, TokenStream, TokenTree};
@@ -126,7 +127,7 @@ fn dollar_crates(tokens: TokenStream) -> Vec<Span> {
         TokenTree::Group(group) => dollar_crates(group.stream()),
         tree => Vec::from_iter((tree.to_string() == "$crate").then(|| tree.span())),
     });
-    spans.collect()
+    spans.into_list()
 }
 
 /// Whether `file`, the one a macro is written in, is a file of the crate being compiled.

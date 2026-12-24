@@ -54,7 +54,7 @@ impl ItemSite {
         }
         let segments = path.segments.iter();
         let names = segments.map(|segment| segment.ident.to_string());
-        follow(self.rooted(&facts.unwrap_or_default(), names.collect())?)
+        follow(self.rooted(&facts.unwrap_or_default(), names.into_list())?)
     }
 
     /// What is known of the scopes the names of the item are looked up in. An item a macro

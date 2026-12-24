@@ -17,6 +17,7 @@
 //! child feature that mounts a route overlapping the parent's panics when the
 //! merged router is built instead of failing the expansion.
 
+use crate::gather::Gather as _;
 use syn::spanned::Spanned;
 
 use super::{cache::MergeSpecCache, merge_lookup::axum_path, openapi_io::display_merge_path};
@@ -36,7 +37,7 @@ pub(super) fn doc_routes(
     ]
     .into_iter()
     .filter_map(|(key, url)| url.map(|url| (key, url)))
-    .collect()
+    .into_list()
 }
 
 /// Return a compile error for the first route claimed twice across the app's
@@ -158,7 +159,7 @@ fn gated_child_conflicts(
             };
             Some(quote::quote!(#[cfg(all(#(#predicates),*))] ::core::compile_error!(#message);))
         })
-        .collect()
+        .into_list()
 }
 
 /// `route` (as `METHOD /path` or `/path`) claimed by `owner` against `conflict`.

@@ -5,6 +5,7 @@
 //! unresolved `T`, and `schema_type!(Dto from Page<User>)` emitted fields of
 //! a type `T` that did not exist at the call site.
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 
@@ -98,7 +99,7 @@ fn checked(
     bounds: &[Vec<syn::Path>],
     concrete: &[syn::Type],
 ) -> (syn::Type, Option<syn::Error>) {
-    let concrete: Vec<&syn::Type> = concrete.iter().collect();
+    let concrete: Vec<&syn::Type> = concrete.iter().into_list();
     substitute_checked(ty, names, &concrete, bounds)
 }
 
@@ -146,7 +147,7 @@ pub fn instantiate_with_bindings(
     }
     let given = type_arguments(ty)
         .map_err(|()| error(format!("only type arguments are supported for `{name}`")))?;
-    let params: Vec<&syn::TypeParam> = item.generics.type_params().collect();
+    let params: Vec<&syn::TypeParam> = item.generics.type_params().into_list();
     if params.is_empty() && given.is_empty() {
         return Ok((item, None));
     }
@@ -154,7 +155,7 @@ pub fn instantiate_with_bindings(
         params
             .iter()
             .map(|param| format!("`{}`", param.ident))
-            .collect::<Vec<_>>()
+            .into_list()
             .join(", ")
     };
     if given.len() > params.len() {
@@ -179,7 +180,10 @@ pub fn instantiate_with_bindings(
         });
     }
     let mut bindings = Bindings {
-        names: params.iter().map(|param| param.ident.to_string()).collect(),
+        names: params
+            .iter()
+            .map(|param| param.ident.to_string())
+            .into_list(),
         args,
         bounds: parameter_bounds(&item.generics),
         fields: Vec::with_capacity(item.fields.len()),

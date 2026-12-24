@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use syn::{ReturnType, Type, ext::IdentExt};
@@ -406,7 +407,7 @@ fn result_args<'a>(ty: &'a Type, shadows: Shadows<'_>) -> Option<(&'a Type, Opti
                 syn::GenericArgument::Type(ty) => Some(ty),
                 _ => None,
             })
-            .collect();
+            .into_list();
         if shadows.names_user_type_taking(inner, types.len()) {
             return None;
         }
