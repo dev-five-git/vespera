@@ -93,7 +93,7 @@ mimalloc = ["vespera_jni?/mimalloc"]
 # Runtime validation: `#[derive(Schema)]` additionally emits
 # `impl garde::Validate` and the `Validated<T>` extractor is enabled.
 # The `garde` crate is bundled internally and never named by user code.
-validation = ["dep:garde", "dep:regex", "dep:serde_path_to_error", "vespera_core/pattern", "vespera_macro/validation"]
+validation = ["dep:garde", "dep:pin-project-lite", "dep:regex", "dep:serde_path_to_error", "vespera_core/pattern", "vespera_macro/validation"]
 # axum's `MatchedPath` extractor (`vespera::axum::extract::MatchedPath`, the
 # route template a request matched). Off by default: with it on, axum inserts
 # the extension into every routed request (a boxed `Arc<str>` clone), whether
@@ -152,6 +152,9 @@ regex = { version = "1.13.2", default-features = false, features = ["std", "unic
 # rejections so `Validated<T>` can report them in the 422 envelope (already in
 # the graph via axum's json/form/query features).
 serde_path_to_error = { version = "0.1.20", optional = true }
+# Projects the pinned field of `Validated`'s future (`validated.rs`) without
+# `unsafe`. Already compiled for tokio: no new crate.
+pin-project-lite = { version = "0.2.19", optional = true }
 # `tracing` feature: cron diagnostics as `tracing` events (see the feature).
 tracing = { version = "0.1.45", default-features = false, features = ["std"], optional = true }
 

@@ -6,6 +6,7 @@ use ::axum::{
     response::{IntoResponse, Response},
 };
 use ::serde::{Serialize, Serializer, ser::SerializeStruct};
+use std::any::Any;
 use std::fmt::Display;
 
 /// Turn an inner-extractor rejection into the response `Validated` returns.
@@ -31,68 +32,59 @@ pub(super) fn rejection_response<R>(rejection: R) -> Response
 where
     R: IntoResponse + 'static,
 {
+    let Some(body) = deserialize_error_body(&rejection) else {
+        return rejection.into_response();
+    };
+    unprocessable(body)
+}
+
+/// The envelope of a rejection that is a deserialize error, else `None`.
+fn deserialize_error_body(rejection: &dyn Any) -> Option<Vec<u8>> {
     use ::axum::extract::{
         path::ErrorKind,
         rejection::{FormRejection, JsonRejection, PathRejection, QueryRejection},
     };
-    use std::any::Any;
 
-    fn deserialize_error_entry(any: &dyn Any) -> Option<EnvelopeEntry> {
-        if let Some(json) = any.downcast_ref::<JsonRejection>() {
-            return match json {
-                JsonRejection::JsonDataError(error) => {
-                    Some(serde_error_entry(error, error.body_text()))
-                }
-                _ => None,
-            };
-        }
-        if let Some(form) = any.downcast_ref::<FormRejection>() {
-            return match form {
-                FormRejection::FailedToDeserializeForm(error) => {
-                    Some(serde_error_entry(error, error.body_text()))
-                }
-                FormRejection::FailedToDeserializeFormBody(error) => {
-                    Some(serde_error_entry(error, error.body_text()))
-                }
-                _ => None,
-            };
-        }
-        if let Some(QueryRejection::FailedToDeserializeQueryString(error)) =
-            any.downcast_ref::<QueryRejection>()
-        {
-            return Some(serde_error_entry(error, error.body_text()));
-        }
-        let Some(PathRejection::FailedToDeserializePathParams(error)) =
-            any.downcast_ref::<PathRejection>()
-        else {
-            return None;
+    if let Some(json) = rejection.downcast_ref::<JsonRejection>() {
+        return match json {
+            JsonRejection::JsonDataError(error) => {
+                Some(serde_error_body(error, &|| error.body_text()))
+            }
+            _ => None,
         };
-        let kind = error.kind();
-        let path = match kind {
-            ErrorKind::ParseErrorAtKey { key, .. }
-            | ErrorKind::InvalidUtf8InPathParam { key }
-            | ErrorKind::DeserializeError { key, .. } => key.clone(),
-            ErrorKind::ParseErrorAtIndex { index, .. } => index.to_string(),
-            ErrorKind::ParseError { .. } | ErrorKind::Message(_) => String::new(),
-            // Route/extractor mismatches are server bugs (500): pass through.
-            _ => return None,
-        };
-        Some(EnvelopeEntry {
-            message: bounded_text(kind.to_string()),
-            path,
-        })
     }
-
-    deserialize_error_entry(&rejection).map_or_else(
-        || rejection.into_response(),
-        |entry| envelope_response(&[entry]),
-    )
-}
-
-/// One `{"message","path"}` entry of the 422 envelope.
-struct EnvelopeEntry {
-    message: String,
-    path: String,
+    if let Some(form) = rejection.downcast_ref::<FormRejection>() {
+        return match form {
+            FormRejection::FailedToDeserializeForm(error) => {
+                Some(serde_error_body(error, &|| error.body_text()))
+            }
+            FormRejection::FailedToDeserializeFormBody(error) => {
+                Some(serde_error_body(error, &|| error.body_text()))
+            }
+            _ => None,
+        };
+    }
+    if let Some(QueryRejection::FailedToDeserializeQueryString(error)) =
+        rejection.downcast_ref::<QueryRejection>()
+    {
+        return Some(serde_error_body(error, &|| error.body_text()));
+    }
+    let Some(PathRejection::FailedToDeserializePathParams(error)) =
+        rejection.downcast_ref::<PathRejection>()
+    else {
+        return None;
+    };
+    let kind = error.kind();
+    let path: &dyn Display = match kind {
+        ErrorKind::ParseErrorAtKey { key, .. }
+        | ErrorKind::InvalidUtf8InPathParam { key }
+        | ErrorKind::DeserializeError { key, .. } => key,
+        ErrorKind::ParseErrorAtIndex { index, .. } => index,
+        ErrorKind::ParseError { .. } | ErrorKind::Message(_) => &"",
+        // Route/extractor mismatches are server bugs (500): pass through.
+        _ => return None,
+    };
+    Some(one_error_body(kind, path))
 }
 
 /// Longest envelope `message` or `path` kept verbatim (in characters).  axum
@@ -103,25 +95,27 @@ struct EnvelopeEntry {
 /// reflected values the same way (`MAX_REFLECTED_VALUE_CHARS`).
 const MAX_ENVELOPE_MESSAGE_CHARS: usize = 256;
 
-/// `text` cut to [`MAX_ENVELOPE_MESSAGE_CHARS`] characters on a `char`
-/// boundary, with a marker when shortened.  Short text is returned unchanged.
-fn bounded_text(text: String) -> String {
-    match text.char_indices().nth(MAX_ENVELOPE_MESSAGE_CHARS) {
-        None => text,
-        Some((byte_idx, _)) => format!("{}... (truncated)", &text[..byte_idx]),
-    }
-}
+/// How serde starts a missing-field message, up to the field's name.
+const MISSING_FIELD: &str = "missing field `";
 
-impl Serialize for EnvelopeEntry {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut error = serializer.serialize_struct("ValidationError", 2)?;
-        // Same field order as the `garde` report serializer below.
-        error.serialize_field("message", &self.message)?;
-        error.serialize_field("path", &self.path)?;
-        error.end()
+/// Takes down a message only when it reports a missing field.
+///
+/// Every other message is refused at its first piece (serde writes its text as
+/// one), so asking costs no allocation.
+#[derive(Default)]
+struct MissingFieldMessage(String);
+
+impl std::fmt::Write for MissingFieldMessage {
+    fn write_str(&mut self, piece: &str) -> std::fmt::Result {
+        if self.0.is_empty() {
+            if !piece.starts_with(MISSING_FIELD) {
+                return Err(std::fmt::Error);
+            }
+            // The usual message with its location, without growing.
+            self.0.reserve(96);
+        }
+        self.0.push_str(piece);
+        Ok(())
     }
 }
 
@@ -129,7 +123,7 @@ impl Serialize for EnvelopeEntry {
 /// backticks (`#[serde(rename = "a`b")]`), so it runs to the LAST backtick
 /// before serde_json's ` at line L column C` suffix, not the first one.
 fn missing_field_name(message: &str) -> Option<&str> {
-    let rest = message.strip_prefix("missing field `")?;
+    let rest = message.strip_prefix(MISSING_FIELD)?;
     let body = match rest.rfind(" at line ") {
         Some(at) if is_line_column(&rest[at + " at line ".len()..]) => &rest[..at],
         _ => rest,
@@ -148,74 +142,91 @@ fn is_line_column(location: &str) -> bool {
         })
 }
 
-/// Recover `(path, message)` from axum's `serde_path_to_error`-backed
-/// deserialization rejections; falls back to the rejection text at the root.
-fn serde_error_entry(error: &dyn std::error::Error, fallback: String) -> EnvelopeEntry {
+/// The envelope of axum's `serde_path_to_error`-backed deserialization
+/// rejections: the serde path and message found in the source chain, else the
+/// rejection's own text (`fallback`) at the root.
+fn serde_error_body(error: &dyn std::error::Error, fallback: &dyn Fn() -> String) -> Vec<u8> {
     type JsonPathError = ::serde_path_to_error::Error<::serde_json::Error>;
     type UrlencodedPathError = ::serde_path_to_error::Error<::serde::de::value::Error>;
 
-    // serde reports `missing field `x`` at the PARENT path; point at the field.
-    let entry = |path: &::serde_path_to_error::Path, message: String| {
-        // The root is read from the segments, not the rendered text: a map key
-        // or renamed field spelled `.` / `?` renders like the root (`.`) or
-        // an untracked position (`?`).
-        let mut segments = path.iter();
-        let root = matches!(
-            (segments.next(), segments.next()),
-            (None, _) | (Some(::serde_path_to_error::Segment::Unknown), None)
-        );
-        let mut path = if root {
-            String::new()
-        } else {
-            path.to_string()
-        };
-        // The separator follows `root` too: a value under an empty map key
-        // renders as "" (like the root), yet a field under it still needs `.`.
-        if let Some(field) = missing_field_name(&message) {
-            if !root {
-                path.push('.');
-            }
-            path.push_str(field);
-        }
-        EnvelopeEntry {
-            message: bounded_text(message),
-            path: bounded_text(path),
-        }
-    };
     let mut source = error.source();
     while let Some(current) = source {
         if let Some(inner) = current.downcast_ref::<JsonPathError>() {
-            return entry(inner.path(), inner.inner().to_string());
+            return tracked_error_body(inner.path(), inner.inner());
         }
         if let Some(inner) = current.downcast_ref::<UrlencodedPathError>() {
-            return entry(inner.path(), inner.inner().to_string());
+            return tracked_error_body(inner.path(), inner.inner());
         }
         source = current.source();
     }
-    EnvelopeEntry {
-        message: bounded_text(fallback),
-        path: String::new(),
+    one_error_body(&fallback(), &"")
+}
+
+/// The envelope of one serde error `message` at `path`.
+fn tracked_error_body(path: &::serde_path_to_error::Path, message: &dyn Display) -> Vec<u8> {
+    // The root is read from the segments, not the rendered text: a map key
+    // or renamed field spelled `.` / `?` renders like the root (`.`) or
+    // an untracked position (`?`).
+    let mut segments = path.iter();
+    let root = matches!(
+        (segments.next(), segments.next()),
+        (None, _) | (Some(::serde_path_to_error::Segment::Unknown), None)
+    );
+    let path: &dyn Display = if root { &"" } else { path };
+    // serde reports `missing field `x`` at the PARENT path; point at the field.
+    let mut missing = MissingFieldMessage::default();
+    let _ = std::fmt::Write::write_fmt(&mut missing, format_args!("{message}"));
+    match missing_field_name(&missing.0) {
+        // The separator follows `root` too: a value under an empty map key
+        // renders as "" (like the root), yet a field under it still needs `.`.
+        Some(field) if root => one_error_body(message, &field),
+        Some(field) => one_error_body(message, &format_args!("{path}.{field}")),
+        None => one_error_body(message, path),
     }
 }
 
-/// `422` + `application/json` `{"errors":[...]}` from pre-built entries.
-fn envelope_response(entries: &[EnvelopeEntry]) -> Response {
-    struct Envelope<'a>(&'a [EnvelopeEntry]);
+/// `{"errors":[{"message":..,"path":..}]}` with one entry, both texts written
+/// straight into the body (bounded, see [`Bounded`]).
+fn one_error_body(message: &dyn Display, path: &dyn Display) -> Vec<u8> {
+    struct OneError<'a>(&'a dyn Display, &'a dyn Display);
 
-    impl Serialize for Envelope<'_> {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
+    impl Serialize for OneError<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut error = serializer.serialize_struct("ValidationError", 2)?;
+            // Same field order as the `garde` report serializer below.
+            error.serialize_field("message", &Bounded(self.0))?;
+            error.serialize_field("path", &Bounded(self.1))?;
+            error.end()
+        }
+    }
+
+    // A serde message quotes the value, what was expected and the location.
+    envelope_body(&[OneError(message, path)], 160)
+}
+
+/// `{"errors":<errors>}`, serialized into a buffer that starts at `capacity`.
+///
+/// Straight to bytes: skips the UTF-8 re-validation that `to_string` performs
+/// over the same output, and the body is handed to axum as raw bytes.
+fn envelope_body(errors: &impl Serialize, capacity: usize) -> Vec<u8> {
+    struct Envelope<'a, E>(&'a E);
+
+    impl<E: Serialize> Serialize for Envelope<'_, E> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let mut envelope = serializer.serialize_struct("ValidationEnvelope", 1)?;
             envelope.serialize_field("errors", self.0)?;
             envelope.end()
         }
     }
 
-    let mut body = envelope_buffer(entries.len());
-    ::serde_json::to_writer(&mut body, &Envelope(entries))
+    let mut body = Vec::with_capacity(capacity);
+    ::serde_json::to_writer(&mut body, &Envelope(errors))
         .unwrap_or_else(|_| body = FALLBACK_VALIDATION_ENVELOPE.to_vec());
+    body
+}
+
+/// `422` + `application/json` with an envelope `body`.
+fn unprocessable(body: Vec<u8>) -> Response {
     (
         StatusCode::UNPROCESSABLE_ENTITY,
         [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
@@ -224,13 +235,57 @@ fn envelope_response(entries: &[EnvelopeEntry]) -> Response {
         .into_response()
 }
 
-/// The buffer a `{"errors":[...]}` body of `errors` entries is serialized into:
-/// sized for the typical entry (`{"message":"...","path":"..."}` is ~40-70
-/// bytes) so a usual report serializes without reallocating, where
-/// `serde_json::to_vec`'s fixed 128-byte start grows 2-3 times for 5-10
-/// errors.
-fn envelope_buffer(errors: usize) -> Vec<u8> {
-    Vec::with_capacity(errors.saturating_mul(64).saturating_add(16))
+/// Serializes the `Display` of `T` cut to its first
+/// [`MAX_ENVELOPE_MESSAGE_CHARS`] characters, then `... (truncated)` when there
+/// were more. Streamed through `collect_str`, so no `String` is built.
+struct Bounded<T>(T);
+
+/// The writer behind [`Bounded`]: forwards at most `left` characters to
+/// `out` and records whether anything was cut.
+struct Cut<'a, 'b> {
+    out: &'a mut std::fmt::Formatter<'b>,
+    left: usize,
+    truncated: bool,
+}
+
+impl std::fmt::Write for Cut<'_, '_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        // A cut zeroes `left`: the first character of any later piece
+        // (garde writes a path one component at a time) then meets
+        // `seen == left` and writes an empty prefix.
+        let mut seen = 0;
+        for (byte_idx, _) in s.char_indices() {
+            if seen == self.left {
+                self.left = 0;
+                self.truncated = true;
+                return self.out.write_str(&s[..byte_idx]);
+            }
+            seen += 1;
+        }
+        self.left -= seen;
+        self.out.write_str(s)
+    }
+}
+
+impl<T: Display> Display for Bounded<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut cut = Cut {
+            out: f,
+            left: MAX_ENVELOPE_MESSAGE_CHARS,
+            truncated: false,
+        };
+        std::fmt::Write::write_fmt(&mut cut, format_args!("{}", self.0))?;
+        if cut.truncated {
+            cut.out.write_str("... (truncated)")?;
+        }
+        Ok(())
+    }
+}
+
+impl<T: Display> Serialize for Bounded<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 /// Minimal 422 envelope emitted when serializing the real report fails.
@@ -257,12 +312,7 @@ const FALLBACK_VALIDATION_ENVELOPE: &[u8] =
 /// The envelope shape is a public contract locked by snapshot tests and
 /// the JNI wire header hoisting logic in `vespera_inprocess`.
 pub(super) fn build_validation_response(report: &::garde::Report) -> Response {
-    (
-        StatusCode::UNPROCESSABLE_ENTITY,
-        [(CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-        validation_error_body(report),
-    )
-        .into_response()
+    unprocessable(validation_error_body(report))
 }
 
 /// The `422` envelope body [`build_validation_response`] sends for `report`.
@@ -273,51 +323,12 @@ pub(super) fn build_validation_response(report: &::garde::Report) -> Response {
 #[doc(hidden)]
 #[must_use]
 pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
-    struct DisplayValue<T>(T);
-
-    impl<T> Serialize for DisplayValue<T>
-    where
-        T: Display,
-    {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            serializer.collect_str(&self.0)
-        }
-    }
-
-    struct ValidationEnvelope<'a> {
-        report: &'a ::garde::Report,
-    }
-
-    impl Serialize for ValidationEnvelope<'_> {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            let mut envelope = serializer.serialize_struct("ValidationEnvelope", 1)?;
-            envelope.serialize_field(
-                "errors",
-                &ValidationErrors {
-                    report: self.report,
-                },
-            )?;
-            envelope.end()
-        }
-    }
-
-    struct ValidationErrors<'a> {
-        report: &'a ::garde::Report,
-    }
+    struct ValidationErrors<'a>(&'a ::garde::Report);
 
     impl Serialize for ValidationErrors<'_> {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             serializer.collect_seq(
-                self.report
+                self.0
                     .iter()
                     .map(|(path, err)| ValidationError { path, err }),
             )
@@ -330,84 +341,58 @@ pub fn validation_error_body(report: &::garde::Report) -> Vec<u8> {
     }
 
     impl Serialize for ValidationError<'_> {
-        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let mut error = serializer.serialize_struct("ValidationError", 2)?;
             // Keep field order byte-identical to the snapshot-locked envelope.
             // Bounded like the serde side: a long `#[schema(dive)]` map key
             // reaches the garde path verbatim and would otherwise push the
             // 422 body past the wire hoist cap.
-            // Streamed through `collect_str` with the same cut as
-            // `bounded_text`, so no per-error `String` is built.
-            error.serialize_field("message", &DisplayValue(Bounded(self.err.message())))?;
-            error.serialize_field("path", &DisplayValue(Bounded(self.path)))?;
+            error.serialize_field("message", &Bounded(self.err.message()))?;
+            error.serialize_field("path", &Bounded(self.path))?;
             error.end()
         }
     }
 
-    /// `Display` of `T` cut exactly like [`bounded_text`]: the first
-    /// [`MAX_ENVELOPE_MESSAGE_CHARS`] characters, then `... (truncated)`
-    /// when there were more — written straight to the formatter.
-    struct Bounded<T>(T);
-
-    /// The writer behind [`Bounded`]: forwards at most `left` characters to
-    /// `out` and records whether anything was cut.
-    struct Cut<'a, 'b> {
-        out: &'a mut std::fmt::Formatter<'b>,
-        left: usize,
-        truncated: bool,
-    }
-
-    impl std::fmt::Write for Cut<'_, '_> {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            // A cut zeroes `left`: the first character of any later piece
-            // (garde writes a path one component at a time) then meets
-            // `seen == left` and writes an empty prefix.
-            let mut seen = 0;
-            for (byte_idx, _) in s.char_indices() {
-                if seen == self.left {
-                    self.left = 0;
-                    self.truncated = true;
-                    return self.out.write_str(&s[..byte_idx]);
-                }
-                seen += 1;
-            }
-            self.left -= seen;
-            self.out.write_str(s)
-        }
-    }
-
-    impl<T: Display> Display for Bounded<T> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let mut cut = Cut {
-                out: f,
-                left: MAX_ENVELOPE_MESSAGE_CHARS,
-                truncated: false,
-            };
-            std::fmt::Write::write_fmt(&mut cut, format_args!("{}", self.0))?;
-            if cut.truncated {
-                cut.out.write_str("... (truncated)")?;
-            }
-            Ok(())
-        }
-    }
-
-    // Serialize straight to bytes: skips the UTF-8 re-validation that
-    // `to_string` performs over `to_vec`'s output, and the body is handed
-    // to axum as raw bytes (content-type is overridden to
-    // application/json below regardless).  Byte-identical to the previous
-    // `to_string` body.
-    let mut body = envelope_buffer(report.iter().count());
-    ::serde_json::to_writer(&mut body, &ValidationEnvelope { report })
-        .unwrap_or_else(|_| body = FALLBACK_VALIDATION_ENVELOPE.to_vec());
-    body
+    // Sized for the typical entry (`{"message":"...","path":"..."}` is ~40-70
+    // bytes) so a usual report serializes without reallocating, where
+    // `serde_json::to_vec`'s fixed 128-byte start grows 2-3 times for 5-10
+    // errors.
+    let capacity = report.iter().count().saturating_mul(64).saturating_add(16);
+    envelope_body(&ValidationErrors(report), capacity)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FALLBACK_VALIDATION_ENVELOPE, serde_error_entry};
+    use super::{Bounded, FALLBACK_VALIDATION_ENVELOPE, serde_error_body};
+
+    /// The `message` and `path` of an envelope's first error.
+    struct Entry {
+        message: String,
+        path: String,
+    }
+
+    fn entry(body: &[u8]) -> Entry {
+        let body: serde_json::Value =
+            serde_json::from_slice(body).expect("the 422 body must be valid JSON");
+        let text = |key: &str| {
+            body["errors"][0][key]
+                .as_str()
+                .expect("a string")
+                .to_owned()
+        };
+        Entry {
+            message: text("message"),
+            path: text("path"),
+        }
+    }
+
+    /// The entry of a rejection that carries a serde path error (its own text,
+    /// the fallback, is then never asked for).
+    fn serde_entry(error: &dyn std::error::Error) -> Entry {
+        entry(&serde_error_body(error, &|| {
+            unreachable!("a path error is found")
+        }))
+    }
 
     /// A rejection whose source chain carries no `serde_path_to_error` error
     /// (every axum extractor wraps one today, so this guards against axum
@@ -415,7 +400,7 @@ mod tests {
     #[test]
     fn serde_error_without_path_source_falls_back_to_root_entry() {
         let error = std::io::Error::other("opaque rejection");
-        let entry = serde_error_entry(&error, "fallback text".to_owned());
+        let entry = entry(&serde_error_body(&error, &|| "fallback text".to_owned()));
         assert_eq!(entry.message, "fallback text");
         assert_eq!(entry.path, "");
     }
@@ -451,7 +436,7 @@ mod tests {
             .expect_err("`a`b` is missing");
         let rejection = PathRejection(error);
         assert_eq!(rejection.to_string(), "rejected");
-        let entry = serde_error_entry(&rejection, String::new());
+        let entry = serde_entry(&rejection);
         assert_eq!(entry.path, "a`b");
         assert!(
             entry.message.starts_with("missing field `a`b`"),
@@ -504,20 +489,20 @@ mod tests {
     #[test]
     fn envelope_messages_are_bounded_at_the_character_limit() {
         let at_limit = "é".repeat(super::MAX_ENVELOPE_MESSAGE_CHARS);
-        assert_eq!(super::bounded_text(at_limit.clone()), at_limit);
+        assert_eq!(Bounded(&at_limit).to_string(), at_limit);
 
         let over = format!("{at_limit}x");
-        let bounded = super::bounded_text(over);
+        let bounded = Bounded(over).to_string();
         assert_eq!(bounded, format!("{at_limit}... (truncated)"));
     }
 
     /// A reflected value far past the bound (axum echoes the whole segment)
-    /// is cut by `bounded_text` (the envelope message helper), so the
+    /// is cut by `Bounded` (every envelope text goes through it), so the
     /// message stays small.
     #[test]
-    fn bounded_text_cuts_an_oversized_reflected_value() {
+    fn bounded_cuts_an_oversized_reflected_value() {
         let value = "a".repeat(70_000);
-        let bounded = super::bounded_text(format!("Cannot parse `{value}` to a `u32`"));
+        let bounded = Bounded(format!("Cannot parse `{value}` to a `u32`")).to_string();
         assert!(
             bounded.len() < 512,
             "bounded message is {} bytes",
@@ -526,7 +511,7 @@ mod tests {
         assert!(bounded.ends_with("... (truncated)"));
     }
 
-    /// Wraps a path error the way axum's rejections do: `serde_error_entry`
+    /// Wraps a path error the way axum's rejections do: `serde_error_body`
     /// finds the `serde_path_to_error` error by walking the source chain.
     #[derive(Debug)]
     struct Wrapped(serde_path_to_error::Error<serde_json::Error>);
@@ -555,7 +540,7 @@ mod tests {
                 .expect_err("a string value must not deserialize as u32");
         let wrapped = Wrapped(error);
         assert!(wrapped.to_string().contains("invalid type"), "{wrapped}");
-        let entry = serde_error_entry(&wrapped, String::new());
+        let entry = serde_entry(&wrapped);
         assert!(entry.path.len() < 512, "path is {} bytes", entry.path.len());
         assert!(entry.path.ends_with("... (truncated)"));
     }
@@ -573,14 +558,13 @@ mod tests {
                 std::collections::BTreeMap<String, u32>,
             >(&mut de)
             .expect_err("a string value must not deserialize as u32");
-            let entry = serde_error_entry(&Wrapped(error), String::new());
-            assert_eq!(entry.path, key);
+            assert_eq!(serde_entry(&Wrapped(error)).path, key);
         }
         let mut de = serde_json::Deserializer::from_str("[]");
         let error =
             serde_path_to_error::deserialize::<_, std::collections::BTreeMap<String, u32>>(&mut de)
                 .expect_err("an array is not a map");
-        assert_eq!(serde_error_entry(&Wrapped(error), String::new()).path, "");
+        assert_eq!(serde_entry(&Wrapped(error)).path, "");
     }
 
     /// A value under an empty map key renders as `""`, the root's spelling, so
@@ -591,7 +575,7 @@ mod tests {
         let error =
             serde_path_to_error::deserialize::<_, std::collections::BTreeMap<String, u32>>(&mut de)
                 .expect_err("a string value must not deserialize as u32");
-        assert_eq!(serde_error_entry(&Wrapped(error), String::new()).path, "");
+        assert_eq!(serde_entry(&Wrapped(error)).path, "");
     }
 
     #[derive(Debug, serde::Deserialize)]
@@ -611,7 +595,7 @@ mod tests {
                 &mut de,
             )
             .expect_err("`a` is missing under the empty key");
-        let entry = serde_error_entry(&Wrapped(error), String::new());
+        let entry = serde_entry(&Wrapped(error));
         assert_eq!(entry.path, ".a");
         assert!(
             entry.message.starts_with("missing field `a`"),
@@ -650,11 +634,11 @@ mod tests {
 
     /// garde writes a path one component at a time: a cut inside one piece
     /// ends the output, so the later pieces (`.name`) add nothing and the
-    /// path is exactly what `bounded_text` makes of the whole text.
+    /// path is exactly what the whole text in one piece is cut to.
     #[test]
     fn garde_path_cut_in_one_piece_drops_the_later_pieces() {
         let path = garde::Path::new("k".repeat(300)).join("name");
-        let expected = super::bounded_text(path.to_string());
+        let expected = Bounded(path.to_string()).to_string();
         let mut report = garde::Report::new();
         report.append(path, garde::Error::new("bad"));
         let parsed: serde_json::Value =

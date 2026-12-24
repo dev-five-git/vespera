@@ -3535,6 +3535,7 @@ dependencies = [
  "http-body",
  "insta",
  "miniz_oxide",
+ "pin-project-lite",
  "regex",
  "rstest",
  "serde",
