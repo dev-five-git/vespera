@@ -129,7 +129,11 @@ final class ReactorNettyRequest {
         }
     }
 
-    /** The event loop of the connection of {@code request}; {@code null} when its server has none to show. */
+    /**
+     * The event loop of the connection of {@code request}; {@code null} when its server has none to
+     * show, or no longer: once an exchange is over (its client left), reactor-netty puts a channel in
+     * the place of the connection that is registered to no loop.
+     */
     static Executor eventLoop(ServerHttpRequest request) {
         Object connection = nativeRequest(request);
         if (!EventLoop.CONNECTION.isInstance(connection)) {
@@ -138,6 +142,8 @@ final class ReactorNettyRequest {
         try {
             Object channel = (Object) EventLoop.CHANNEL.invokeExact(connection);
             return (Executor) EventLoop.OF_CHANNEL.invokeExact(channel);
+        } catch (IllegalStateException unregistered) {
+            return null;
         } catch (Throwable failure) {
             throw unchecked(failure);
         }

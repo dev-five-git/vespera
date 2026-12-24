@@ -16,6 +16,7 @@ import java.security.Principal;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -24,6 +25,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.web.server.WebFilter;
 import reactor.core.publisher.Hooks;
@@ -43,6 +45,8 @@ class ReactiveNettyThreadTest {
         ReactiveStreamFixture.Script stream = (header, body) -> {
             throw new AssertionError("nothing is streamed");
         };
+        /** What Rust waits for before it answers. */
+        Runnable before = ReactiveNettyThreadTest::pause;
 
         @Override
         public boolean isInitialized() {
@@ -54,7 +58,7 @@ class ReactiveNettyThreadTest {
             CompletableFuture<byte[]> completion = new CompletableFuture<>();
             byte[] completed = answer;
             new Thread(() -> {
-                pause();
+                before.run();
                 if (completed != null) {
                     completion.complete(completed);
                 } else {
@@ -67,7 +71,7 @@ class ReactiveNettyThreadTest {
         @Override
         public void dispatchStreaming(byte[] wireRequest, Consumer<byte[]> header, OutputStream body)
                 throws IOException {
-            pause();
+            before.run();
             stream.run(header, body);
         }
     }
@@ -86,15 +90,21 @@ class ReactiveNettyThreadTest {
     private final BlockingQueue<String> ends = new LinkedBlockingQueue<>();
     /** The principal of every request. */
     private Mono<Principal> principal;
+    /** The last request the server got. */
+    private volatile ServerHttpRequest received;
+    /** Whether a filter keeps the chain running when the server cancels the exchange. */
+    private boolean kept;
 
     /** Outside the proxy: sees the signal the server gets, on the thread it gets it on. */
     private final WebFilter watching = (exchange, chain) -> {
         Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
         assertNotNull(loop);
         assertTrue(ReactorNettyRequest.isCurrentThread(loop), "a request arrives on it");
-        return chain.filter(principal == null ? exchange : exchange.mutate().principal(principal).build())
+        received = exchange.getRequest();
+        Mono<Void> chained = chain.filter(principal == null ? exchange : exchange.mutate().principal(principal).build())
                 .doFinally(signal -> ends.add(signal + " " + (ReactorNettyRequest.isCurrentThread(loop)
                         ? "on the event loop" : "on " + Thread.currentThread().getName())));
+        return kept ? chained.cache() : chained;
     };
 
     private ReactiveNettyFixture server(VesperaStreamingExecutor streaming) {
@@ -199,6 +209,36 @@ class ReactiveNettyThreadTest {
                 ReactiveNettyFixture server = server(streaming); Connection client = server.connect()) {
             assertThrows(IOException.class, () -> client.exchange(get("text/event-stream")));
             assertEquals("onError on the event loop", ends.poll(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * The client leaves, and a filter that caches the chain does not pass that on: Rust answers a
+     * connection which has no event loop any more. The exchange has to end all the same, and the
+     * fixture finds a buffer nobody released.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"POST", "text/event-stream", "*/*"})
+    void anAnswerForAClientThatLeft(String how) throws Exception {
+        kept = true;
+        CountDownLatch asked = new CountDownLatch(1);
+        rust.before = () -> {
+            asked.countDown();
+            while (!ReactorNettyRequest.connectionClosed(received)) {
+                pause();
+            }
+        };
+        rust.stream = (header, body) -> {
+            header.accept(header(200, "{\"content-type\":\"text/plain\"}"));
+            body.write("late".getBytes(StandardCharsets.US_ASCII));
+        };
+        try (VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(1, 0);
+                ReactiveNettyFixture server = server(streaming)) {
+            try (Connection client = server.connect()) {
+                client.send(how.equals("POST") ? POST : get(how));
+                assertTrue(asked.await(10, TimeUnit.SECONDS));
+            }
+            assertNotNull(ends.poll(10, TimeUnit.SECONDS), "the exchange never ended");
         }
     }
 
