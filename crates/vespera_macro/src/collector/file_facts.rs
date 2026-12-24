@@ -1,5 +1,5 @@
 //! Everything the collector reads off one source file, from ONE parse per
-//! content version (`file_cache::derived`).
+//! content version, whichever threads ask (`file_cache::Latest`).
 //!
 //! A `vespera!` cache miss used to parse each route file up to seven times
 //! through separate readers that shared no AST: its inner attributes, the
@@ -17,7 +17,7 @@
 //! in what is left out: it yields its facts instead of none (rustc rejects such a
 //! file anyway).
 
-use std::{path::Path, rc::Rc};
+use std::{path::Path, rc::Rc, sync::Arc};
 
 use syn::{Item, punctuated::Punctuated};
 
@@ -51,9 +51,11 @@ pub(super) struct FileFacts {
     pub(super) places: Option<item_scan::Places>,
 }
 
-/// The [`FileFacts`] of `file`; `None` when it cannot be read.
-pub(super) fn of(file: &Path) -> Option<Rc<FileFacts>> {
-    file_cache::derived(file, |content| {
+/// The [`FileFacts`] of `file`, one value for every thread of the process;
+/// `None` when it cannot be read.
+pub(super) fn of(file: &Path) -> Option<Arc<FileFacts>> {
+    static FACTS: file_cache::Latest<FileFacts> = file_cache::Latest::new();
+    FACTS.of(file, |content| {
         item_scan::scan(content).map_or_else(FileFacts::default, FileFacts::of_scan)
     })
 }
@@ -101,7 +103,7 @@ fn facts_of(ast: &syn::File) -> FileFacts {
 
 /// What the names written in one file may refer to: the names it binds, and the
 /// inline modules around its lines.
-pub struct FileScope(Rc<FileFacts>);
+pub struct FileScope(Arc<FileFacts>);
 
 impl FileScope {
     /// `None` when `file` cannot be read; nothing is bound in one that does not
@@ -175,7 +177,7 @@ pub struct FnDefinitions(Defs);
 
 enum Defs {
     /// No two fns share a name: the facts' own (unsigned) list.
-    Facts(Option<Rc<FileFacts>>),
+    Facts(Option<Arc<FileFacts>>),
     /// Some fns share a name: the list with their signatures.
     Signed(Rc<SignedFns>),
 }

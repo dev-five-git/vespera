@@ -166,7 +166,7 @@ pub struct TestScope {
     /// The [`compiled_root`] of the crate.
     root: Option<PathBuf>,
     /// Declaring file → its facts (test-gated `mod` declarations).
-    gated_mods: HashMap<PathBuf, std::rc::Rc<super::file_facts::FileFacts>>,
+    gated_mods: HashMap<PathBuf, std::sync::Arc<super::file_facts::FileFacts>>,
     /// The files the `#[path]` modules of `src/` name, found by one scan of
     /// the crate (`None` until a file needs it).
     path_targets: Option<PathTargets>,
@@ -406,7 +406,7 @@ impl TestScope {
     /// declarer is unchanged. Every declarer's `mod`s load their files in some
     /// build (ungated ones in every build), whatever cfg text the file holds,
     /// so each file that declares any `mod` is read.
-    fn gated_mods_of(&mut self, declarer: &Path) -> std::rc::Rc<super::file_facts::FileFacts> {
+    fn gated_mods_of(&mut self, declarer: &Path) -> std::sync::Arc<super::file_facts::FileFacts> {
         if let Some(gated) = self.gated_mods.get(declarer) {
             return gated.clone();
         }

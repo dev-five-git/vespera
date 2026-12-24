@@ -94,7 +94,7 @@ pub(in crate::collector) struct ModDecls {
 
 /// The `mod` declarations of `file` (none when it is unreadable or does not
 /// parse), read off its `file_facts`.
-fn mod_decls(file: &Path) -> std::rc::Rc<crate::collector::file_facts::FileFacts> {
+fn mod_decls(file: &Path) -> std::sync::Arc<crate::collector::file_facts::FileFacts> {
     crate::collector::file_facts::of(file).unwrap_or_default()
 }
 
