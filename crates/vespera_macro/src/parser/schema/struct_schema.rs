@@ -660,10 +660,11 @@ pub(super) fn collect_named_fields(
                 .entry(alias.clone())
                 .or_insert_with(|| schema_ref.clone());
         }
-        let required = !optional
-            && !(request
+        let may_be_absent = optional
+            || (request
                 && !keys.codec.deserialize
                 && absent_is_none(&field.ty, known_schemas, struct_definitions));
+        let required = !may_be_absent;
         if aliases.is_empty() {
             if required {
                 out.required.push(field_name.clone());
