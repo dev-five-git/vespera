@@ -218,6 +218,10 @@ fn scoped_default_self_reference_is_the_component(
     "u8"
 )]
 #[case::arguments_in_turn("struct Nested<A, B> { a: Vec<Nested<B, Vec<A>>> }", "u8, String")]
+#[case::another_wrapper_each_time(
+    "struct Nested<T> { a: Vec<Nested<HashMap<String, T>>>, b: Vec<Nested<(T, T)>> }",
+    "u8"
+)]
 fn polymorphic_recursion_ends_after_a_few_instances(#[case] nested: &str, #[case] args: &str) {
     take_materialized();
     let _ = crate::parser::schema::take_stopped();
@@ -252,6 +256,33 @@ fn polymorphic_recursion_ends_after_a_few_instances(#[case] nested: &str, #[case
         "{stopped:?}"
     );
     assert!(!stopped.is_empty());
+}
+
+/// Generic types that nest each other twice double with every level, though none grows:
+/// what is past the cap is any value and named, not left out without a word.
+#[test]
+fn the_instances_of_one_type_are_bounded() {
+    let _ = crate::parser::schema::take_stopped();
+    let level = |n: u8, next: &str| (format!("L{n}"), format!("struct L{n}<T> {{ {next} }}"));
+    let mut defs: HashMap<String, String> = (0..13)
+        .map(|n| level(n, &format!("a: L{0}<T>, b: L{0}<T>", n + 1)))
+        .collect();
+    defs.extend([level(13, "own: T")]);
+    let known: HashSet<String> = defs.keys().cloned().collect();
+    let build = |ty: &str| {
+        let ty: Type = syn::parse_str(ty).unwrap();
+        serde_json::to_string(&parse_type_to_schema_ref(&ty, &known, &defs)).unwrap()
+    };
+    // The type itself and the 4095 instances of its `a`, 2048 of them innermost.
+    let schema = build("L1<u8>");
+    assert_eq!(schema.matches("\"own\":").count(), 2048);
+    let told = "Schema generation stopped after reaching generic instance limit (4096) for `";
+    assert_eq!(schema.matches(told).count(), 1);
+    let stopped = crate::parser::schema::take_stopped();
+    assert_eq!(stopped.iter().collect::<Vec<_>>(), ["L2 < u8 >"]);
+    // The next type starts over.
+    assert!(!build("L3<u8>").contains(told));
+    assert!(crate::parser::schema::take_stopped().is_empty());
 }
 
 /// Instances of one type inside each other that do not grow so are all built: ever

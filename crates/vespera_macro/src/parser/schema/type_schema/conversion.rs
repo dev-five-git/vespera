@@ -18,7 +18,7 @@ pub(in crate::parser::schema) use recursion::{
     Bound, halfway_to_a_bound, limited_answers, note_limited_answer, one_level_deeper,
     resolve_definition, stopped_schema,
 };
-pub use recursion::{LIMITS, merge_stopped, take_stopped};
+pub use recursion::{LIMITS, Limits, merge_stopped, take_stopped};
 #[cfg(test)]
 pub(super) use recursion::{MAX_SCHEMA_RECURSION_DEPTH, SCHEMA_RECURSION_DEPTH};
 
@@ -757,11 +757,6 @@ fn parse_type_impl(
                             {
                                 name.push_str(".Input");
                             }
-                            if super::generic_instances::grows_on(&name) {
-                                note_limited_answer();
-                                let stopped = stopped_schema(quote::quote!(#ty), Bound::Growth);
-                                return SchemaRef::Inline(Box::new(stopped));
-                            }
                             let arg_idents = super::generic_instances::argument_identifiers(
                                 &concrete_types,
                                 &const_exprs,
@@ -770,6 +765,10 @@ fn parse_type_impl(
                                 &name,
                                 &arg_idents,
                                 literals,
+                                |bound| {
+                                    note_limited_answer();
+                                    stopped_schema(quote::quote!(#ty), bound)
+                                },
                                 || {
                                     match &parsed {
                                         SchemaDef::Struct(item) => {

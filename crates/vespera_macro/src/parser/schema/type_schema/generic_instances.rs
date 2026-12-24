@@ -21,12 +21,13 @@
 //! where its arguments have grown [`MAX_GROWING_INSTANCES`] times ([`grows_on`]).
 //! rustc drops no value of such a type (E0320), but the macro runs before it says
 //! so, and 4096 instances of up to 32 levels took 40 seconds. A type nesting others
-//! may still fan out with every level: the instances built for one
-//! OUTERMOST generic instance are capped at [`MAX_INSTANCES_PER_ROOT`]: the
-//! counter resets whenever an instance is entered while none is being inlined
-//! (typically each field's type), so the total grows linearly with the number
-//! of fields and stays bounded. Past the cap an instance is documented as any
-//! value (`{}`), like an unknown type.
+//! may still fan out with every level (`struct L1<T> { a: L2<T>, b: L2<T> }`, and so
+//! on): the instances built for one OUTERMOST generic instance are capped at
+//! [`MAX_INSTANCES_PER_ROOT`]. The counter resets whenever an instance is entered
+//! while none is being inlined (typically each field's type), so the total grows
+//! linearly with the number of fields and stays bounded. Past either bound an
+//! instance is documented as any value, and a warning names it
+//! (`conversion::recursion`).
 //!
 //! A `#[serde(flatten)]` member is written into its object, and the payload of
 //! an internally tagged variant stands beside the tag, so the `$ref` of an
@@ -52,7 +53,7 @@ use syn::Type;
 use vespera_core::schema::{Reference, Schema, SchemaRef};
 
 use crate::parser::{
-    schema::{ident_text::ident_text, substitute_type},
+    schema::{ident_text::ident_text, substitute_type, type_schema::Bound},
     type_groups::strip_expr_groups,
 };
 
@@ -100,7 +101,7 @@ enum Reached {
 
 /// How many generic instances one top-level instance may build inline before
 /// a polymorphically recursive expansion is cut (see the module docs).
-const MAX_INSTANCES_PER_ROOT: usize = 4096;
+pub const MAX_INSTANCES_PER_ROOT: usize = 4096;
 
 /// How many instances of one generic type are built inside each other while their
 /// arguments grow: each names all that the one around it names, and more.
@@ -108,7 +109,7 @@ pub const MAX_GROWING_INSTANCES: usize = 6;
 
 /// Whether `name` would be one instance too many of a type whose arguments grow
 /// with each level: `Nested<Vec<Vec<T>>>` in `Nested<Vec<T>>` in `Nested<T>` ..
-pub fn grows_on(name: &str) -> bool {
+fn grows_on(name: &str) -> bool {
     IN_PROGRESS.with_borrow(|stack| {
         if stack.len() < MAX_GROWING_INSTANCES {
             return false;
@@ -116,13 +117,13 @@ pub fn grows_on(name: &str) -> bool {
         // No name has a `_` of its own: the type's is the first word.
         let of_type = |open: &&str| open.split('_').next() == name.split('_').next();
         let around = stack.iter().rev().map(|(open, _)| open.as_str());
-        let grown = around.filter(of_type).map(sorted_words);
-        let grown = grown.scan(sorted_words(name), |inner, outer| {
-            let grows = outer.len() < inner.len() && holds(inner, &outer);
+        let levels = around.filter(of_type).map(sorted_words);
+        let growing = levels.scan(sorted_words(name), |inner, outer| {
+            let longer = outer.len() < inner.len() && holds(inner, &outer);
             *inner = outer;
-            grows.then_some(())
+            longer.then_some(())
         });
-        grown.count() >= MAX_GROWING_INSTANCES
+        growing.count() >= MAX_GROWING_INSTANCES
     })
 }
 
@@ -343,11 +344,12 @@ pub fn none_open() -> bool {
 /// would recurse forever — then a `$ref` to the materialised component.
 /// `args` are the identifiers the instance's arguments spell
 /// ([`argument_identifiers`]) and `literals` the identifiers the definition's
-/// body writes itself ([`body_literals`]).
+/// body writes itself ([`body_literals`]). `stopped` answers past a bound.
 pub fn inline_or_reference(
     name: &str,
     args: &BTreeSet<String>,
     literals: BTreeSet<String>,
+    stopped: impl FnOnce(Bound) -> Schema,
     build: impl FnOnce() -> Schema,
 ) -> SchemaRef {
     let reached = REACHED.take();
@@ -405,8 +407,13 @@ pub fn inline_or_reference(
         BUILT.with(|built| built.set(0));
     }
     let earlier = BUILT.with(|built| built.replace(built.get() + 1));
-    if earlier >= MAX_INSTANCES_PER_ROOT {
-        return SchemaRef::Inline(Box::default());
+    let bound = if earlier >= MAX_INSTANCES_PER_ROOT {
+        Some(Bound::Instances)
+    } else {
+        grows_on(name).then_some(Bound::Growth)
+    };
+    if let Some(bound) = bound {
+        return SchemaRef::Inline(Box::new(stopped(bound)));
     }
     IN_PROGRESS.with(|stack| stack.borrow_mut().push((name.to_string(), reached)));
     // The definition `build` inlines takes these in `with_definition`.
@@ -866,8 +873,12 @@ mod tests {
     fn recursion_is_materialised_and_reused() {
         take_materialized();
         let object = || Schema::new(SchemaType::Object);
-        let outer = inline_or_reference("Tree_i32", &BTreeSet::new(), BTreeSet::new(), || {
-            let inner = inline_or_reference("Tree_i32", &BTreeSet::new(), BTreeSet::new(), object);
+        let instance = |name: &str, build: &dyn Fn() -> Schema| {
+            let stopped = |_| unreachable!("neither bound is reached");
+            inline_or_reference(name, &BTreeSet::new(), BTreeSet::new(), stopped, build)
+        };
+        let outer = instance("Tree_i32", &|| {
+            let inner = instance("Tree_i32", &object);
             assert!(matches!(inner, SchemaRef::Ref(_)));
             object()
         });
@@ -875,18 +886,11 @@ mod tests {
             matches!(outer, SchemaRef::Ref(ref r) if r.ref_path == "#/components/schemas/Tree_i32")
         );
         // Already materialised: referenced without rebuilding.
-        let again = inline_or_reference(
-            "Tree_i32",
-            &BTreeSet::new(),
-            BTreeSet::new(),
-            || unreachable!(),
-        );
+        let again = instance("Tree_i32", &|| unreachable!());
         assert!(matches!(again, SchemaRef::Ref(_)));
         // Non-recursive instantiations stay inline.
-        assert!(matches!(
-            inline_or_reference("Page_u8", &BTreeSet::new(), BTreeSet::new(), object),
-            SchemaRef::Inline(_)
-        ));
+        let page = instance("Page_u8", &object);
+        assert!(matches!(page, SchemaRef::Inline(_)));
 
         let drained = take_materialized();
         assert_eq!(drained.keys().collect::<Vec<_>>(), ["Tree_i32"]);

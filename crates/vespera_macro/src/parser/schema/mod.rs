@@ -66,7 +66,7 @@ pub(in crate::parser) use type_schema::is_external_crate_root;
 // is reached directly via the `type_schema` submodule path where needed.
 pub use type_schema::generic_instances;
 pub use type_schema::nullable::nullable as nullable_schema_ref;
-pub use type_schema::{LIMITS as CONVERSION_LIMITS, merge_stopped, take_stopped};
+pub use type_schema::{LIMITS as CONVERSION_LIMITS, Limits, merge_stopped, take_stopped};
 pub use type_schema::{attribute_types, rewrite_attribute_types};
 pub(in crate::parser) use type_schema::{const_argument_exprs, substitute_const_type};
 pub use type_schema::{

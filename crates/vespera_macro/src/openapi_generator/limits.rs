@@ -12,12 +12,16 @@ pub(super) fn warning(stopped: &BTreeSet<String>) -> Option<String> {
         return None;
     }
     let names: Vec<String> = stopped.iter().map(|name| format!("`{name}`")).collect();
-    let (depth, resolutions) = crate::parser::schema::CONVERSION_LIMITS;
+    let crate::parser::schema::Limits {
+        depth,
+        resolutions,
+        instances,
+    } = crate::parser::schema::CONVERSION_LIMITS;
     Some(format!(
         "warning: vespera: schema generation stopped at {}: a type nested deeper than {depth} \
-         levels, a generic type that holds itself with ever longer arguments, or one whose \
-         `#[serde(flatten)]` members need more than {resolutions} definition resolutions, \
-         is documented as any value (`{{}}`). The OpenAPI document is incomplete for it; \
+         levels or made of more than {instances} generic instances, a generic type that holds \
+         itself with ever longer arguments, or one whose `#[serde(flatten)]` members need \
+         more than {resolutions} definition resolutions, is documented as any value (`{{}}`). The OpenAPI document is incomplete for it; \
          shorten the nesting or the flatten chain.",
         names.join(", ")
     ))

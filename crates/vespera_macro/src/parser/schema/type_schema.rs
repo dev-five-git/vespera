@@ -9,7 +9,7 @@ pub(in crate::parser::schema) use conversion::{
     Bound, documented_path, halfway_to_a_bound, limited_answers, may_assign, note_limited_answer,
     one_level_deeper, resolve_definition, stopped_schema,
 };
-pub use conversion::{LIMITS, merge_stopped, take_stopped};
+pub use conversion::{LIMITS, Limits, merge_stopped, take_stopped};
 pub use conversion::{attribute_types, rewrite_attribute_types};
 pub(in crate::parser) use conversion::{const_argument_exprs, substitute_const_type};
 pub use conversion::{
