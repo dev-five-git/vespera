@@ -196,9 +196,11 @@ jobs:
       # `validation` alone: the only `regex` features in this graph are the
       # ones vespera itself asks for (garde asks only for `std`), so a Unicode
       # `#[schema(pattern)]` (`\w`, `(?i)`, `\p{..}`) that compiles here also
-      # compiles in a user app whose one dependency is vespera.
-      - name: vespera validation alone (Unicode pattern regex at runtime)
-        run: cargo test -p vespera --no-default-features --features validation --test pattern_unicode --test derive_garde_emit
+      # compiles in a user app whose one dependency is vespera. The allocation
+      # budget counts in its own global allocator, which the workspace runs
+      # (`jni` + `mimalloc`) have no room for.
+      - name: vespera validation alone (Unicode pattern regex at runtime, allocation budget)
+        run: cargo test -p vespera --no-default-features --features validation --test pattern_unicode --test derive_garde_emit --test derive_garde_budget
       - name: vespera cron without cron-tz (cron_tz_needs_feature, time_zone_without_feature, macro tz check)
         run: |
           cargo test -p vespera --features cron --test trybuild_diagnostics

@@ -32,80 +32,64 @@
 use proc_macro2::TokenStream;
 use syn::DeriveInput;
 
-// `SchemaConstraints` appears in the public signature of
-// `emit_garde_validate`, so it must be in scope in BOTH the
-// `validation`-on and `validation`-off arms — the off-arm signature still
-// names the slice type even though it ignores the argument.
+// `Checked` appears in the public signature of `emit_garde_validate`, so it
+// must be in scope in BOTH the `validation`-on and `validation`-off arms — the
+// off-arm signature still names the type even though it ignores the argument.
+use crate::schema_impl::checked::Checked;
+
+#[cfg(feature = "validation")]
 use crate::parser::schema::schema_attrs::SchemaConstraints;
+#[cfg(feature = "validation")]
+use crate::schema_impl::checked::SerdeKeys;
+#[cfg(feature = "validation")]
+use proc_macro2::{Literal, Span};
+#[cfg(feature = "validation")]
+use quote::quote;
+#[cfg(feature = "validation")]
+use syn::{Data, Type};
 
-#[cfg(feature = "validation")]
-use proc_macro2::Span;
-#[cfg(feature = "validation")]
-use quote::{format_ident, quote};
-#[cfg(feature = "validation")]
-use syn::{Data, Fields, Type};
-
-/// Public entry point used by `process_derive_schema`.
+/// Public entry point used by `derive_schema`.
 ///
 /// When `validation` is **off** on `vespera_macro`, this expands to an
 /// empty stub via the `#[cfg(...)]` switch at the bottom of this file.
 ///
-/// `field_constraints` is the pre-parsed `#[schema(...)]` slice already
-/// produced by `process_derive_schema` (one entry per named field, in
-/// declaration order). Threading it through here removes the third walk
-/// over every field's `attrs` the previous code performed inside
-/// `emit_impl`.
+/// `checked` is what the derive read off the attributes (one entry per named
+/// field, in declaration order): no attribute is walked again for a field
+/// without a rule.
 #[cfg(feature = "validation")]
 #[must_use]
-pub fn emit_garde_validate(
-    input: &DeriveInput,
-    field_constraints: &[SchemaConstraints],
-) -> TokenStream {
-    emit_impl(input, field_constraints)
-}
-
-#[cfg(not(feature = "validation"))]
-#[must_use]
-pub fn emit_garde_validate(
-    _input: &DeriveInput,
-    _field_constraints: &[SchemaConstraints],
-) -> TokenStream {
-    TokenStream::new()
-}
-
-#[cfg(feature = "validation")]
-fn emit_impl(input: &DeriveInput, field_constraints: &[SchemaConstraints]) -> TokenStream {
-    // Only structs with named fields are validated; everything else
-    // produces an empty token stream so the derive remains a no-op.
-    let Data::Struct(data_struct) = &input.data else {
+pub fn emit_garde_validate(input: &DeriveInput, checked: &Checked) -> TokenStream {
+    // Only structs with named fields are validated (`checked` has no entry for another
+    // field); everything else produces an empty token stream so the derive remains a no-op.
+    let Data::Struct(data) = &input.data else {
         return TokenStream::new();
     };
-    let Fields::Named(fields_named) = &data_struct.fields else {
-        return TokenStream::new();
-    };
-
-    // `process_derive_schema` parsed every field's `#[schema(...)]` once and
-    // bailed early on the `Err` arm via `to_compile_error`, so by the time we
-    // reach this function we already have a slice with one valid entry per
-    // named field. Pairwise zip recovers the `(&Field, &SchemaConstraints)`
-    // view the previous code reproduced by re-parsing the attrs.
-    let per_field: Vec<(&syn::Field, &SchemaConstraints)> =
-        fields_named.named.iter().zip(field_constraints).collect();
-
-    // A rule on a serde-skipped field is never checked (see `field_blocks`), but
-    // the impl is still emitted when such a rule exists: its body is empty (the
-    // skipped field's bindings are `allow(unused_variables)`), and that impl is
+    // A rule on a serde-skipped field is never checked (see `read`), but the impl
+    // is still emitted when such a rule exists: its body is empty, and that impl is
     // what lets `Validated<Json<S>>` accept the struct. A struct with no runtime
-    // rule at all gets no impl (below), so `Validated` rejects it at compile
-    // time (`crates/vespera/tests/ui/validated_payload_without_validate.rs`).
-    if per_field.iter().all(|(_, c)| !c.has_runtime_rule()) {
-        // No field requested a runtime rule — skip Validate emission.
-        // OpenAPI annotation-only constraints (example / read_only /
-        // write_only / unique_items / exclusive bounds / multiple_of /
-        // format=uuid) still made it into the schema via the OpenAPI
-        // path; they just don't need a garde impl.
+    // rule at all gets no impl, so `Validated` rejects it at compile time
+    // (`crates/vespera/tests/ui/validated_payload_without_validate.rs`): its
+    // annotation-only constraints (example / read_only / write_only / unique_items /
+    // exclusive bounds / multiple_of / format=uuid) still made it into the schema via
+    // the OpenAPI path.
+    if !checked
+        .fields
+        .iter()
+        .any(SchemaConstraints::has_runtime_rule)
+    {
         return TokenStream::new();
     }
+    // The fields serde reads that have a rule. serde never reads a skipped field (it
+    // holds its default): a rule on it would reject every request.
+    let read: Vec<(&syn::Field, &SchemaConstraints)> = data
+        .fields
+        .iter()
+        .zip(checked.fields.iter().zip(&checked.keys))
+        .filter(|(field, (constraints, keys))| {
+            constraints.has_runtime_rule() && !(keys.has(SerdeKeys::SKIP) && skipped_on_read(field))
+        })
+        .map(|(field, (constraints, _))| (field, constraints))
+        .collect();
 
     // Bail with a clear compile error for generic types — supporting
     // them properly would require synthesising `where` bounds based on
@@ -113,10 +97,7 @@ fn emit_impl(input: &DeriveInput, field_constraints: &[SchemaConstraints]) -> To
     // of scope for v1.  Only a rule serde reads needs those bounds: when
     // every rule sits on a skipped field, the empty impl below is emitted
     // with the struct's generics (no bounds are needed for an empty body).
-    let reads_a_rule = per_field
-        .iter()
-        .any(|(field, c)| c.has_runtime_rule() && !skipped_on_read(field));
-    if reads_a_rule && !input.generics.params.is_empty() {
+    if !read.is_empty() && !input.generics.params.is_empty() {
         let msg = format!(
             "vespera::Schema validation does not yet support generic / \
              lifetime-parameterised types (struct `{}`).  Move the \
@@ -127,14 +108,6 @@ fn emit_impl(input: &DeriveInput, field_constraints: &[SchemaConstraints]) -> To
         return quote! { ::std::compile_error!(#msg); };
     }
 
-    let struct_ident = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let field_idents: Vec<&syn::Ident> = fields_named
-        .named
-        .iter()
-        .filter_map(|f| f.ident.as_ref())
-        .collect();
-
     // Error paths name the field as the CLIENT sent it: serde's deserialize
     // side (`rename(deserialize = ..)` / `rename_all`, raw `r#` stripped) —
     // the same resolution the request-view schema documents.
@@ -144,59 +117,53 @@ fn emit_impl(input: &DeriveInput, field_constraints: &[SchemaConstraints]) -> To
     // flattened field, its errors keep the parent's path (`""`, or
     // `contact` — not `contact.value`).
     let transparent = crate::parser::schema::extract_transparent(&input.attrs);
-    let field_blocks: Vec<TokenStream> = per_field
-        .iter()
-        .filter_map(|(field, constraints)| {
-            let ident = field.ident.as_ref()?;
-            // serde never reads a skipped field (it holds its default): a
-            // rule on it would reject every request.
-            if skipped_on_read(field) {
-                return None;
-            }
-            let wire_name = crate::parser::extract_field_rename_for(
+    let checks = read.into_iter().filter_map(|(field, constraints)| {
+        let ident = field.ident.as_ref()?;
+        let name = ident.to_string();
+        // A flattened field's keys sit at the parent's level on the
+        // wire, so its errors keep the parent's path.
+        let nested = !transparent && !crate::parser::schema::extract_flatten(&field.attrs);
+        let segment = nested.then(|| {
+            crate::parser::extract_field_rename_for(
                 &field.attrs,
                 crate::parser::SerdeSide::Deserialize,
             )
             .unwrap_or_else(|| {
                 crate::parser::rename_field(
-                    &crate::parser::strip_raw_prefix_owned(ident.to_string()),
+                    &crate::parser::strip_raw_prefix_owned(name.clone()),
                     rename_all.as_deref(),
                 )
-            });
-            // A flattened field's keys sit at the parent's level on the
-            // wire, so its errors keep the parent's path.
-            let flatten = transparent || crate::parser::schema::extract_flatten(&field.attrs);
-            emit_field_block(ident, (&wire_name, flatten), field, constraints)
-        })
-        .collect();
-    // Non-empty: the gate above found a field with a runtime rule that serde
-    // reads, and every such (named) field emits a block.
+            })
+        });
+        Some(emit_field_checks(field, ident, &name, segment, constraints))
+    });
 
+    let struct_ident = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    // No lint attribute: an `allow` is refused in a crate that forbids the lint, and
+    // none is needed, for every token of the body is the derive's own (no lint is
+    // reported in another crate's macro).
     quote! {
-        #[allow(
-            clippy::all,
-            clippy::pedantic,
-            clippy::nursery,
-            unused_variables,
-            unused_mut,
-            unused_parens,
-            non_upper_case_globals,
-        )]
+        #[automatically_derived]
         impl #impl_generics ::vespera::__validation::garde::Validate for #struct_ident #ty_generics #where_clause {
             type Context = ();
 
             fn validate_into(
                 &self,
-                __garde_user_ctx: &Self::Context,
-                mut __garde_path: &mut dyn ::core::ops::FnMut() -> ::vespera::__validation::garde::Path,
+                __garde_user_ctx: &(),
+                __garde_path: &mut dyn ::core::ops::FnMut() -> ::vespera::__validation::garde::Path,
                 __garde_report: &mut ::vespera::__validation::garde::Report,
             ) {
-                let _ = __garde_user_ctx; // suppress unused warning when no `custom` rules
-                let Self { #(#field_idents),* } = self;
-                #(#field_blocks)*
+                #(#checks)*
             }
         }
     }
+}
+
+#[cfg(not(feature = "validation"))]
+#[must_use]
+pub fn emit_garde_validate(_input: &DeriveInput, _checked: &Checked) -> TokenStream {
+    TokenStream::new()
 }
 
 /// Whether serde never reads `field` (`skip` / `skip_deserializing`): a rule
@@ -207,351 +174,309 @@ fn skipped_on_read(field: &syn::Field) -> bool {
     skip.skip || skip.skip_deserializing
 }
 
+/// The statements that check the field `ident` (`name` as text), whose errors are
+/// reported under `segment` (`None`: at the parent's path).
+///
+/// A rule is one call: `field(report, path, "segment", rule::apply(&self.field, args))`.
+/// The field is read through `self`, never bound to a name of its own: a pattern
+/// `Self { max }` reads a constant, a static or a unit struct called `max` where the
+/// struct is declared (every column struct a `dsl::*` glob brings in). Its ident takes
+/// the derive's span, so no lint is reported for it.
 #[cfg(feature = "validation")]
-fn emit_field_block(
-    field_ident: &syn::Ident,
-    (field_name_str, flatten): (&str, bool),
+fn emit_field_checks(
     field: &syn::Field,
-    c: &SchemaConstraints,
-) -> Option<TokenStream> {
-    if !c.has_runtime_rule() {
-        return None;
-    }
-
-    let field_ty = &field.ty;
+    ident: &syn::Ident,
+    name: &str,
+    segment: Option<String>,
+    constraints: &SchemaConstraints,
+) -> TokenStream {
     // Every `Option` layer: `Option<Option<i32>>` still ranges as an `i32`.
-    let mut numeric_ty = field_ty;
+    let mut innermost = &field.ty;
     let mut option_layers = 0_usize;
-    while let Some(inner) = crate::schema_macro::type_utils::option_inner(numeric_ty) {
-        numeric_ty = inner;
+    while let Some(inner) = crate::schema_macro::type_utils::option_inner(innermost) {
+        innermost = inner;
         option_layers += 1;
     }
-    let numeric_kind = rust_numeric_kind(numeric_ty);
-    let exact = ExactBounds::from_attrs(&field.attrs);
-    let rule_blocks = emit_rule_blocks(c, &exact, field_ident, numeric_kind.as_deref());
-    // `has_runtime_rule` holds, so at least one of the two is non-empty.
-    let dive_block = emit_dive_block(c);
-
-    // The field's own path segment; a flattened field keeps the parent's.
-    let nest = if flatten {
-        TokenStream::new()
-    } else {
-        quote! { let mut __garde_path = ::vespera::__validation::garde::util::nested_path!(__garde_path, #field_name_str); }
+    let mut member = ident.clone();
+    member.set_span(Span::call_site());
+    let whole = quote! { &self.#member };
+    let rules = Rules {
+        name,
+        span: ident.span(),
+        segment,
+        value: if option_layers == 0 {
+            whole.clone()
+        } else {
+            quote! { __garde_value }
+        },
     };
-    let block = if crate::schema_macro::type_utils::is_option_type(field_ty) {
-        // `field_ident` is `&Option<T>` after the `let Self { .. } = self` destructure.
-        // Match ergonomics make `inner` end up as `&T`. Each further layer is
-        // peeled the same way, so the rules see the innermost value.
-        let mut checked = quote! {
-            #rule_blocks
-            #dive_block
+    let mut checks = rules.emit(constraints, innermost, &field.attrs);
+    // Each layer is peeled by its own `if let`, so the rules see the innermost value.
+    for layer in (0..option_layers).rev() {
+        let layer = if layer == 0 {
+            whole.clone()
+        } else {
+            quote! { __garde_value }
         };
-        for _ in 1..option_layers {
-            checked = quote! {
-                if let ::std::option::Option::Some(__garde_binding) = __garde_binding {
-                    #checked
-                }
-            };
-        }
-        quote! {
-            {
-                #nest
-                if let ::std::option::Option::Some(__garde_binding) = #field_ident {
-                    #checked
-                }
-            }
-        }
-    } else {
-        quote! {
-            {
-                #nest
-                let __garde_binding = &*#field_ident;
-                #rule_blocks
-                #dive_block
-            }
-        }
-    };
-
-    Some(block)
+        checks = quote! {
+            if let ::std::option::Option::Some(__garde_value) = #layer { #checks }
+        };
+    }
+    checks
 }
 
-/// Emit the `garde::Validate::validate_into` call for fields annotated
-/// with `#[schema(dive)]`.
-///
-/// Garde's runtime `Validate` impls for `Option<T>`, `Vec<T>`,
-/// `HashMap<K, V>`, and `BTreeMap<K, V>` automatically unwrap /
-/// iterate, so the emitted call is identical regardless of container —
-/// it dispatches to the appropriate impl by trait resolution and the
-/// runtime pushes the right path components (`name`, `tags[0]`,
-/// `m["key"]`, …).
-///
-/// For Option-typed fields we already emit an outer `if let Some(...)`
-/// so `__garde_binding` is the unwrapped inner value here; the
-/// `Option`-aware behaviour is therefore intentionally bypassed for
-/// uniformity with the other rule blocks in this file.
+/// The rules of one field: what each of their calls says besides the rule.
 #[cfg(feature = "validation")]
-fn emit_dive_block(c: &SchemaConstraints) -> TokenStream {
-    if c.dive == Some(true) {
-        quote! {
-            ::vespera::__validation::garde::Validate::validate_into(
-                &*__garde_binding,
-                __garde_user_ctx,
-                &mut __garde_path,
-                __garde_report,
-            );
-        }
-    } else {
-        TokenStream::new()
-    }
+struct Rules<'a> {
+    /// The field's name, for the messages of the refused declarations.
+    name: &'a str,
+    /// Where those are reported.
+    span: Span,
+    /// The field's own segment in the error paths; `None` keeps the parent's path.
+    segment: Option<String>,
+    /// The (borrowed) value the rules read.
+    value: TokenStream,
 }
 
 #[cfg(feature = "validation")]
-#[allow(clippy::too_many_lines)] // exhaustive rule-to-emit dispatcher
-fn emit_rule_blocks(
-    c: &SchemaConstraints,
-    exact: &ExactBounds,
-    field_ident: &syn::Ident,
-    numeric_kind: Option<&str>,
-) -> TokenStream {
-    let field_name = &field_ident.to_string();
-    let mut blocks: Vec<TokenStream> = Vec::new();
-
-    // A length window with no value in it (`min_length > max_length`) rejects
-    // every value at runtime while the schema advertises it: a compile error.
-    let inverted = inverted_length(c.min_length, c.max_length, "min_length", "max_length")
-        .or_else(|| inverted_length(c.min_items, c.max_items, "min_items", "max_items"));
-    if let Some(msg) = inverted {
-        let msg = format!("vespera: `#[schema(...)]` on field `{field_name}`: {msg}");
-        return syn::Error::new(field_ident.span(), msg).to_compile_error();
-    }
-
-    // ── String length (min_length / max_length → length::chars) ───────
-    if c.min_length.is_some() || c.max_length.is_some() {
-        let min = c.min_length.unwrap_or(0);
-        let max = usize_bound(c.max_length);
-        blocks.push(quote! {
-            if let ::std::result::Result::Err(__garde_error) =
-                (::vespera::__validation::garde::rules::length::chars::apply)(
-                    &*__garde_binding,
-                    (#min, #max),
-                )
-            {
-                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-            }
-        });
-    }
-
-    // ── Array length (min_items / max_items → length::simple) ─────────
-    if c.min_items.is_some() || c.max_items.is_some() {
-        let min = c.min_items.unwrap_or(0);
-        let max = usize_bound(c.max_items);
-        blocks.push(quote! {
-            if let ::std::result::Result::Err(__garde_error) =
-                (::vespera::__validation::garde::rules::length::simple::apply)(
-                    &*__garde_binding,
-                    (#min, #max),
-                )
-            {
-                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-            }
-        });
-    }
-
-    // The runtime bound is the documented one: past 2^53 the constraint copy
-    // is rounded outward (see `schema_attrs::outward_bound`), and `loosen`
-    // below keeps the exact literal only where it is looser, so the validator
-    // accepts exactly the advertised range.
-    let runtime_min = c.minimum;
-    let runtime_max = c.maximum;
-    // ── Numeric range (minimum / maximum → range::apply) ──────────────
-    if runtime_min.is_some() || runtime_max.is_some() {
-        let bounds = numeric_some(runtime_min, exact.minimum, Bound::Min, numeric_kind)
-            .and_then(|min| {
-                numeric_some(runtime_max, exact.maximum, Bound::Max, numeric_kind)
-                    .map(|max| (min, max))
-            })
-            .and_then(|bounds| {
-                empty_integer_range(numeric_kind, runtime_min, runtime_max, exact)
-                    .or_else(|| float_range_unsatisfiable(numeric_kind, runtime_min, runtime_max))
-                    .or_else(|| literal_range_unsatisfiable(numeric_kind, exact))
-                    .map_or(Ok(bounds), Err)
-            });
-        let (min_expr, max_expr) = match bounds {
-            Ok(bounds) => bounds,
-            Err(msg) => {
-                let msg = format!("vespera: `#[schema(...)]` on field `{field_name}`: {msg}");
-                blocks.push(syn::Error::new(field_ident.span(), msg).to_compile_error());
-                return quote! { #(#blocks)* };
-            }
-        };
-        let range = quote! {
-            if let ::std::result::Result::Err(__garde_error) =
-                (::vespera::__validation::garde::rules::range::apply)(
-                    __garde_binding,
-                    (#min_expr, #max_expr),
-                )
-            {
-                ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-            }
-        };
-        // An aliased field's fractional bound saturates into its type's range
-        // (`minimum = 300.5` on `type Small = u8` would admit `255`); reject a
-        // bound no value of the type reaches before the range rule runs.
-        // A literal wider than `i128` takes the `f64` path too, so it is
-        // checked here as well: `minimum = 2e38` on `type Small = u8` would
-        // otherwise saturate to `255`.
-        let min_literal = exact.minimum.as_ref().is_some_and(alias_literal_used);
-        let max_literal = exact.maximum.as_ref().is_some_and(alias_literal_used);
-        let fractional = |value: Option<f64>, literal: bool| match value {
-            Some(v) if numeric_kind.is_none() && !literal => {
-                quote!(::std::option::Option::Some(#v))
-            }
-            _ => quote!(::std::option::Option::None),
-        };
-        let unreachable_min = fractional(runtime_min, min_literal);
-        let unreachable_max = fractional(runtime_max, max_literal);
-        let has_fractional = numeric_kind.is_none()
-            && (!min_literal && runtime_min.is_some() || !max_literal && runtime_max.is_some());
-        let guard = if has_fractional {
-            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::range_unsatisfiable(__garde_binding, #unreachable_min, #unreachable_max) { ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error); } else }
+impl Rules<'_> {
+    /// Every rule of `c`, in a fixed order: the one its errors are reported in.
+    fn emit(&self, c: &SchemaConstraints, ty: &Type, attrs: &[syn::Attribute]) -> TokenStream {
+        // A length window with no value in it (`min_length > max_length`) rejects
+        // every value at runtime while the schema advertises it: a compile error.
+        let inverted = inverted_length(c.min_length, c.max_length, "min_length", "max_length")
+            .or_else(|| inverted_length(c.min_items, c.max_items, "min_items", "max_items"));
+        let mut checks = if let Some(msg) = inverted {
+            self.refused(&msg)
         } else {
-            TokenStream::new()
-        };
-        // `garde`'s range rule admits `NaN` (every comparison with it is
-        // false); a float field, or one whose type the macro cannot see
-        // through, rejects a non-finite value first.
-        let finite = if matches!(numeric_kind, None | Some("f32" | "f64")) {
-            quote! { if let ::std::option::Option::Some(__garde_error) = ::vespera::__validation::non_finite(__garde_binding) { ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error); } else }
-        } else {
-            TokenStream::new()
-        };
-        // An alias pair crossing once rounded holds no value (`range_inverted`).
-        let inverted = inverted_guard(numeric_kind, runtime_min, runtime_max);
-        blocks.push(quote! { #finite #guard #inverted #range });
-    }
-
-    // ── Pattern (pattern = "..." → static LazyLock<Regex>) ────────────
-    if let Some(pattern) = &c.pattern {
-        // Compile the user-supplied regex at MACRO-EXPANSION time with the
-        // builder the validator calls (`pattern::pattern_error` →
-        // `vespera_core::pattern::build`: ECMA-262 `\d` `\w` `\s` `\b`, same
-        // limits), so a pattern that is invalid, or valid but too large to
-        // compile, becomes a COMPILE error naming the field instead of a
-        // field whose validator rejects every value at run time.
-        if let Some(msg) = pattern::pattern_error(pattern, field_name) {
-            blocks.push(quote! { ::std::compile_error!(#msg); });
-        } else {
-            // Sanitize the field name into a valid identifier fragment before
-            // splicing it into a `static` name: strip a raw-identifier `r#`
-            // prefix and map any non-alphanumeric byte to `_`.  A raw ident
-            // (`r#type`) or otherwise unusual field name would otherwise make
-            // `format_ident!` PANIC at macro-expansion time (e.g.
-            // `__VESPERA_PATTERN_R#TYPE` is not a valid ident).  Each pattern
-            // block is emitted in its own `{ }` scope, so the sanitized name
-            // never needs to be unique across fields.
-            let ident_fragment: String = field_name
-                .trim_start_matches("r#")
-                .chars()
-                .map(|ch| {
-                    if ch.is_ascii_alphanumeric() {
-                        ch.to_ascii_uppercase()
-                    } else {
-                        '_'
-                    }
+            self.emit_values(c, ty, attrs)
+                .unwrap_or_else(|(checks, msg)| {
+                    let refused = self.refused(&msg);
+                    quote! { #checks #refused }
                 })
-                .collect();
-            let static_ident = format_ident!("__VESPERA_PATTERN_{}", ident_fragment);
-            blocks.push(quote! {
-                {
-                    static #static_ident: ::std::sync::LazyLock<
-                        ::vespera::__validation::garde::rules::pattern::regex::Regex,
-                    > = ::std::sync::LazyLock::new(|| ::vespera::__validation::compile_pattern(#pattern));
-                    if let ::std::result::Result::Err(__garde_error) =
-                        (::vespera::__validation::garde::rules::pattern::apply)(
-                            &*__garde_binding,
-                            (&*#static_ident,),
-                        )
-                    {
-                        ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-                    }
-                }
-            });
+        };
+        if c.dive == Some(true) {
+            checks.extend([self.dive()]);
         }
+        checks
     }
 
-    // ── Format-driven rules (email / uri / ipv4 / ipv6 / ip) ──────────
-    if let Some(fmt) = c.format.as_deref() {
-        match fmt {
-            "email" => blocks.push(quote! {
-                if let ::std::result::Result::Err(__garde_error) =
-                    (::vespera::__validation::garde::rules::email::apply)(
-                        &*__garde_binding,
-                        (),
-                    )
-                {
-                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-                }
-            }),
-            "uri" | "url" => blocks.push(quote! {
-                if let ::std::result::Result::Err(__garde_error) =
-                    (::vespera::__validation::garde::rules::url::apply)(
-                        &*__garde_binding,
-                        (),
-                    )
-                {
-                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-                }
-            }),
-            "ipv4" => blocks.push(quote! {
-                if let ::std::result::Result::Err(__garde_error) =
-                    (::vespera::__validation::garde::rules::ip::apply)(
-                        &*__garde_binding,
-                        (::vespera::__validation::garde::rules::ip::IpKind::V4,),
-                    )
-                {
-                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-                }
-            }),
-            "ipv6" => blocks.push(quote! {
-                if let ::std::result::Result::Err(__garde_error) =
-                    (::vespera::__validation::garde::rules::ip::apply)(
-                        &*__garde_binding,
-                        (::vespera::__validation::garde::rules::ip::IpKind::V6,),
-                    )
-                {
-                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-                }
-            }),
-            "ip" => blocks.push(quote! {
-                if let ::std::result::Result::Err(__garde_error) =
-                    (::vespera::__validation::garde::rules::ip::apply)(
-                        &*__garde_binding,
-                        (::vespera::__validation::garde::rules::ip::IpKind::Any,),
-                    )
-                {
-                    ::vespera::__validation::report_error(__garde_report, &mut __garde_path, __garde_error);
-                }
-            }),
+    /// The compile error of a declaration no value satisfies.
+    fn refused(&self, msg: &str) -> TokenStream {
+        let msg = format!("vespera: `#[schema(...)]` on field `{}`: {msg}", self.name);
+        syn::Error::new(self.span, msg).to_compile_error()
+    }
+
+    /// The rules of `c` that read the value itself. `Err`: those before a range that no
+    /// value satisfies, and what is wrong with it.
+    fn emit_values(
+        &self,
+        c: &SchemaConstraints,
+        ty: &Type,
+        attrs: &[syn::Attribute],
+    ) -> Result<TokenStream, (TokenStream, String)> {
+        let mut checks = TokenStream::new();
+        // ── String length (min_length / max_length → length::chars) ───────
+        if c.min_length.is_some() || c.max_length.is_some() {
+            let window = length_window(c.min_length, c.max_length);
+            checks.extend([self.rule(&quote!(length::chars), &window)]);
+        }
+        // ── Array length (min_items / max_items → length::simple) ─────────
+        if c.min_items.is_some() || c.max_items.is_some() {
+            let window = length_window(c.min_items, c.max_items);
+            checks.extend([self.rule(&quote!(length::simple), &window)]);
+        }
+        // ── Numeric range (minimum / maximum → range::apply) ──────────────
+        if c.minimum.is_some() || c.maximum.is_some() {
+            match self.range(c, ty, attrs) {
+                Ok(range) => checks.extend([range]),
+                Err(msg) => return Err((checks, msg)),
+            }
+        }
+        // ── Pattern (pattern = "..." → a static compiled on first use) ────
+        if let Some(pattern) = &c.pattern {
+            // Compile the user-supplied regex at MACRO-EXPANSION time with the
+            // builder the validator calls (`pattern::pattern_error` →
+            // `vespera_core::pattern::build`: ECMA-262 `\d` `\w` `\s` `\b`, same
+            // limits), so a pattern that is invalid, or valid but too large to
+            // compile, becomes a COMPILE error naming the field instead of a
+            // field whose validator rejects every value at run time.
+            checks.extend([
+                if let Some(msg) = pattern::pattern_error(pattern, self.name) {
+                    quote! { ::std::compile_error!(#msg); }
+                } else {
+                    let rule = self.rule(&quote!(pattern), &quote!((&__VESPERA_PATTERN,)));
+                    // A block of its own: the field may have another static of the name.
+                    quote! {
+                        {
+                            static __VESPERA_PATTERN: ::vespera::__validation::Pattern =
+                                ::vespera::__validation::Pattern::new(#pattern);
+                            #rule
+                        }
+                    }
+                },
+            ]);
+        }
+        // ── Format-driven rules (email / uri / ipv4 / ipv6 / ip) ──────────
+        let ip = |kind: &str| {
+            let kind = syn::Ident::new(kind, Span::call_site());
+            let kind = quote!((::vespera::__validation::garde::rules::ip::IpKind::#kind,));
+            self.rule(&quote!(ip), &kind)
+        };
+        match c.format.as_deref() {
+            Some("email") => checks.extend([self.rule(&quote!(email), &quote!(()))]),
+            Some("uri" | "url") => checks.extend([self.rule(&quote!(url), &quote!(()))]),
+            Some("ipv4") => checks.extend([ip("V4")]),
+            Some("ipv6") => checks.extend([ip("V6")]),
+            Some("ip") => checks.extend([ip("Any")]),
             // "uuid" / "date" / "date-time" / "byte" / "binary" /
             // "password" / "hostname" / "regex" → OpenAPI annotation
             // only; no garde counterpart.  Silently skip.
             _ => {}
         }
+        Ok(checks)
     }
 
-    quote! { #(#blocks)* }
+    /// The statement that checks garde's rule `module` with `args`.
+    fn rule(&self, module: &TokenStream, args: &TokenStream) -> TokenStream {
+        self.report(&self.apply(module, args))
+    }
+
+    /// garde's rule `module` applied to the value: a `garde::Result`.
+    fn apply(&self, module: &TokenStream, args: &TokenStream) -> TokenStream {
+        let value = &self.value;
+        quote! { ::vespera::__validation::garde::rules::#module::apply(#value, #args) }
+    }
+
+    /// The statement that reports the `garde::Result` `checked` at the field's path.
+    fn report(&self, checked: &TokenStream) -> TokenStream {
+        self.segment.as_ref().map_or_else(
+            || {
+                quote! {
+                    ::vespera::__validation::flattened(__garde_report, __garde_path, #checked);
+                }
+            },
+            |segment| {
+                quote! {
+                    ::vespera::__validation::field(__garde_report, __garde_path, #segment, #checked);
+                }
+            },
+        )
+    }
+
+    /// The `garde::Validate::validate_into` call of a field annotated with
+    /// `#[schema(dive)]`.
+    ///
+    /// Garde's runtime `Validate` impls for `Option<T>`, `Vec<T>`,
+    /// `HashMap<K, V>`, and `BTreeMap<K, V>` automatically unwrap /
+    /// iterate, so the emitted call is identical regardless of container —
+    /// it dispatches to the appropriate impl by trait resolution and the
+    /// runtime pushes the right path components (`name`, `tags[0]`,
+    /// `m["key"]`, …).
+    fn dive(&self) -> TokenStream {
+        let value = &self.value;
+        let path = self.segment.as_ref().map_or_else(
+            || quote! { __garde_path },
+            |segment| quote! { &mut ::vespera::__validation::nested(__garde_path, #segment) },
+        );
+        quote! {
+            ::vespera::__validation::garde::Validate::validate_into(
+                #value, __garde_user_ctx, #path, __garde_report,
+            );
+        }
+    }
+
+    /// The statement that checks the `minimum` / `maximum` of a value of type `ty`, or what
+    /// is wrong with them.
+    fn range(
+        &self,
+        c: &SchemaConstraints,
+        ty: &Type,
+        attrs: &[syn::Attribute],
+    ) -> Result<TokenStream, String> {
+        let kind = rust_numeric_kind(ty);
+        let kind = kind.as_deref();
+        let exact = ExactBounds::from_attrs(attrs);
+        // The runtime bound is the documented one: past 2^53 the constraint copy
+        // is rounded outward (see `schema_attrs::outward_bound`), and `loosen`
+        // below keeps the exact literal only where it is looser, so the validator
+        // accepts exactly the advertised range.
+        let (minimum, maximum) = (c.minimum, c.maximum);
+        let min = numeric_some(minimum, exact.minimum, Bound::Min, kind)?;
+        let max = numeric_some(maximum, exact.maximum, Bound::Max, kind)?;
+        empty_integer_range(kind, minimum, maximum, &exact)
+            .or_else(|| float_range_unsatisfiable(kind, minimum, maximum))
+            .or_else(|| literal_range_unsatisfiable(kind, &exact))
+            .map_or(Ok(()), Err)?;
+
+        let value = &self.value;
+        let mut checked = self.apply(&quote!(range), &quote!((#min, #max)));
+        // What is refused before the rule is asked, the first check last: each wraps the
+        // result of the ones after it.
+        if kind.is_none() {
+            // An alias pair crossing once rounded holds no value (`range_inverted`).
+            if let (Some(min), Some(max)) = (minimum, maximum) {
+                checked = refused_first(
+                    &quote!(::vespera::__validation::range_inverted(#value, #min, #max)),
+                    &checked,
+                );
+            }
+            // An aliased field's fractional bound saturates into its type's range
+            // (`minimum = 300.5` on `type Small = u8` would admit `255`); reject a
+            // bound no value of the type reaches before the range rule runs.
+            // A literal wider than `i128` takes the `f64` path too, so it is
+            // checked here as well: `minimum = 2e38` on `type Small = u8` would
+            // otherwise saturate to `255`.
+            let fractional = |bound: Option<f64>, exact: &Option<ExactInt>| {
+                bound.filter(|_| !exact.as_ref().is_some_and(alias_literal_used))
+            };
+            let low = fractional(minimum, &exact.minimum);
+            let high = fractional(maximum, &exact.maximum);
+            if low.is_some() || high.is_some() {
+                let some = |bound: Option<f64>| {
+                    bound.map_or_else(
+                        || quote!(::std::option::Option::None),
+                        |bound| quote!(::std::option::Option::Some(#bound)),
+                    )
+                };
+                let (low, high) = (some(low), some(high));
+                checked = refused_first(
+                    &quote!(::vespera::__validation::range_unsatisfiable(#value, #low, #high)),
+                    &checked,
+                );
+            }
+        }
+        // `garde`'s range rule admits `NaN` (every comparison with it is
+        // false); a float field, or one whose type the macro cannot see
+        // through, rejects a non-finite value first.
+        if matches!(kind, None | Some("f32" | "f64")) {
+            checked = refused_first(
+                &quote!(::vespera::__validation::non_finite(#value)),
+                &checked,
+            );
+        }
+        Ok(self.report(&checked))
+    }
+}
+
+/// The `garde::Result` that is `refusal`'s error (an `Option<garde::Error>`) when it has
+/// one, else `checked`.
+#[cfg(feature = "validation")]
+fn refused_first(refusal: &TokenStream, checked: &TokenStream) -> TokenStream {
+    quote! { ::vespera::__validation::refused_first(#refusal, #checked) }
 }
 
 // ── helpers ──────────────────────────────────────────────────────────
 
-/// The `usize` upper bound of a length rule: the declared value, or the
-/// TARGET's `usize::MAX` — never the host's value baked in as a literal
+/// The `(min, max)` of a length rule. A missing upper bound is the TARGET's
+/// `usize::MAX` — never the host's value baked in as a literal
 /// (`18446744073709551615usize` does not compile for 32-bit targets).
 #[cfg(feature = "validation")]
-fn usize_bound(value: Option<usize>) -> TokenStream {
-    value.map_or_else(
-        || quote! { ::core::primitive::usize::MAX },
-        |max| quote! { #max },
+fn length_window(min: Option<usize>, max: Option<usize>) -> TokenStream {
+    let min = min.unwrap_or(0);
+    max.map_or_else(
+        || quote! { (#min, ::core::primitive::usize::MAX) },
+        |max| quote! { (#min, #max) },
     )
 }
 
@@ -729,19 +654,13 @@ const fn integer_range(kind: &str) -> Option<(i128, u128)> {
     })
 }
 
-/// The bound of a direct float field (`f32` / `f64`) as an `Option` value.
-/// `f64` takes the documented bound as is. `f32` keeps the nearest `f32` when
-/// its shortest decimal is the written bound (`0.1` stays `0.1f32`). Only a
-/// bound the `f32` cannot hold exactly rounds INWARD: the nearest `f32` may lie
-/// past it (`16777217.0` rounds to `16777216.0`, which would admit a value the
-/// schema forbids), so a minimum steps up and a maximum steps down when the
-/// rounded value overshoots. `f32::next_up` / `next_down` are stable from Rust
-/// 1.86 (MSRV 1.88). A bound past the `f32` range is an error (`Err`).
+/// The bound of a direct float field (`f32` / `f64`) as an `Option` value:
+/// `f64` takes the documented bound as is, `f32` the one [`f32_bound`] makes of
+/// it. A bound past the `f32` range is an error (`Err`).
 #[cfg(feature = "validation")]
 fn float_some(kind: &str, v: f64, bound: Bound, key: &str) -> Result<TokenStream, String> {
     if kind != "f32" {
-        let ty_ident = syn::Ident::new(kind, Span::call_site());
-        return Ok(quote! { ::std::option::Option::Some(#v as #ty_ident) });
+        return Ok(quote! { ::std::option::Option::Some(#v) });
     }
     #[allow(clippy::cast_possible_truncation)]
     let nearest = v as f32;
@@ -757,23 +676,8 @@ fn float_some(kind: &str, v: f64, bound: Bound, key: &str) -> Result<TokenStream
             f32::MAX
         ));
     }
-    #[allow(clippy::float_cmp)]
-    let round_trips = format!("{nearest}").parse::<f64>() == Ok(v);
-    if round_trips {
-        let literal: TokenStream = format!("{nearest}f32")
-            .parse()
-            .expect("a float literal with an f32 suffix is a valid token stream");
-        return Ok(quote! { ::std::option::Option::Some(#literal) });
-    }
-    let inward = match bound {
-        Bound::Min => {
-            quote! { if f64::from(__garde_bound) < #v { __garde_bound.next_up() } else { __garde_bound } }
-        }
-        Bound::Max => {
-            quote! { if f64::from(__garde_bound) > #v { __garde_bound.next_down() } else { __garde_bound } }
-        }
-    };
-    Ok(quote! { ::std::option::Option::Some({ let __garde_bound = #v as f32; #inward }) })
+    let literal = Literal::f32_suffixed(f32_bound(v, bound));
+    Ok(quote! { ::std::option::Option::Some(#literal) })
 }
 
 /// The message for an integer field whose declared interval holds no value:
@@ -809,7 +713,7 @@ fn empty_integer_range(
 
 /// Whether an alias bound's integer literal is emitted as an `i128` literal
 /// (`i128::MIN`'s magnitude for a negative one); a wider one takes the `f64`
-/// path instead, which the range check `emit_rule_blocks` emits (the
+/// path instead, which the check `Rules::range` emits (the
 /// `range_unsatisfiable` call) then covers.
 #[cfg(feature = "validation")]
 fn alias_literal_used(exact: &ExactInt) -> bool {
@@ -975,7 +879,7 @@ mod pattern;
 mod range_unsatisfiable;
 #[cfg(feature = "validation")]
 use range_unsatisfiable::{
-    float_range_unsatisfiable, inverted_guard, inverted_length, literal_range_unsatisfiable,
+    f32_bound, float_range_unsatisfiable, inverted_length, literal_range_unsatisfiable,
 };
 
 // ── tests ────────────────────────────────────────────────────────────

@@ -15,11 +15,27 @@
 //!   alone never saw that. (`\w`, `\d` and `\s` are the small ECMA-262
 //!   classes, so `^\w{1,2000}$` compiles.)
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+thread_local! {
+    /// The patterns that compiled: the types of a crate repeat them (a `schema_type!` DTO
+    /// has its source's), and a build is the dearest step of a derive that has one.
+    static COMPILED: RefCell<HashSet<String>> = RefCell::default();
+}
+
 /// Why `pattern` cannot be the regex of field `field_name`; `None` when the
-/// runtime compiles it. One build serves the check; the message says which of
-/// the three refusals applies (ECMA-262 meaning, size limit, syntax).
+/// runtime compiles it. One build serves the check, once per distinct pattern; the
+/// message says which of the three refusals applies (ECMA-262 meaning, size limit,
+/// syntax).
 pub(super) fn pattern_error(pattern: &str, field_name: &str) -> Option<String> {
-    let error = vespera_core::pattern::build(pattern).err()?;
+    if COMPILED.with_borrow(|compiled| compiled.contains(pattern)) {
+        return None;
+    }
+    let Err(error) = vespera_core::pattern::build(pattern) else {
+        COMPILED.with_borrow_mut(|compiled| compiled.insert(pattern.to_owned()));
+        return None;
+    };
     let field = format!("`#[schema(pattern = {pattern:?})]` on field `{field_name}`");
     if let Some(reason) = vespera_core::pattern::ecma_incompatibility(pattern) {
         return Some(format!(
@@ -57,6 +73,21 @@ mod tests {
     #[case::small_unicode_repetition(r"^\p{L}{1,20}$")]
     fn compilable_patterns_pass(#[case] pattern: &str) {
         assert_eq!(pattern_error(pattern, "name"), None);
+    }
+
+    /// Only a pattern that compiled is remembered: a refused one names each of its fields.
+    #[test]
+    fn a_pattern_is_built_once_and_refused_each_time() {
+        let known = || COMPILED.with_borrow(HashSet::len);
+        assert_eq!(pattern_error("^once$", "a"), None);
+        let after_one = known();
+        assert_eq!(pattern_error("^once$", "b"), None);
+        assert_eq!(known(), after_one);
+        for field in ["a", "b"] {
+            let error = pattern_error("(", field).expect("unclosed group");
+            assert!(error.contains(&format!("field `{field}`")), "{error}");
+        }
+        assert_eq!(known(), after_one);
     }
 
     /// An invalid pattern keeps the parser's message.
