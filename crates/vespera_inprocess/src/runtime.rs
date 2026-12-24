@@ -24,6 +24,7 @@ use std::{
         Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering, fence},
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -273,6 +274,24 @@ impl RuntimeLease {
         }
     }
 
+    /// Poll `future` once on the calling host thread inside the shared
+    /// runtime's context ([`Self::enter_host`]): the poll-first entry of a
+    /// parked virtual thread (`AsyncDispatch.dispatchPollFirst0`), which hands
+    /// a dispatch that waits over to a worker.  The thread counts as driving
+    /// meanwhile, as in [`Self::block_on`]: a handler that calls
+    /// [`shutdown_runtime`] during this poll must not wait for the lease of
+    /// its own dispatch.
+    pub fn poll_host<F: Future>(
+        &self,
+        future: Pin<&mut F>,
+        cx: &mut Context<'_>,
+    ) -> Poll<F::Output> {
+        let _context = self.enter_host();
+        // Any other state is inside a context or a drive already.
+        let _driving = (HOST_THREAD.get() == HostThread::Entered).then(Driving::start);
+        future.poll(cx)
+    }
+
     /// Drive `future` to completion on the calling (host) thread, inside the
     /// shared runtime's context — the hot path of every synchronous host
     /// dispatch ([`block_on_shared_runtime`]).  Shadows
@@ -388,8 +407,7 @@ impl RuntimeLease {
             }
             _ => return self.block_on_nested(pin!(future)),
         }
-        HOST_THREAD.set(HostThread::Driving);
-        let _driving = Driving;
+        let _driving = Driving::start();
         let mut future = pin!(future);
         // The thread's parker and its waker are borrowed for the whole
         // drive: no reference count is touched per dispatch.  Like
@@ -423,6 +441,13 @@ enum HostThread {
 /// Marks the thread as driving; back to [`HostThread::Entered`] when the
 /// drive ends, by return or by unwind.
 struct Driving;
+
+impl Driving {
+    fn start() -> Self {
+        HOST_THREAD.set(HostThread::Driving);
+        Self
+    }
+}
 
 impl Drop for Driving {
     fn drop(&mut self) {
