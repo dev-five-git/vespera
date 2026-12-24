@@ -71,29 +71,7 @@ impl Drop for FallbackGuard {
     }
 }
 
-/// The threads the jobs of a document may run on.
-pub(super) fn cores() -> usize {
-    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-}
-
-/// How many of `cores` threads `jobs` jobs are worth; the calling thread runs
-/// them itself when it is one.
-pub(super) fn workers_for(jobs: usize, cores: usize) -> usize {
-    cores.min(jobs.div_ceil(PARALLEL_THRESHOLD))
-}
-
-/// [`parallel_filter_map`] with nothing beside the jobs.
-pub(super) fn parallel_filter_map_on<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &Job<'_, T, R>,
-    cores: usize,
-) -> syn::Result<Vec<R>> {
-    parallel_filter_map(jobs, f, cores, || ())
-}
-
-/// `filter_map` across worker threads for compile-time job fan-out, on `cores`
-/// available threads (tests pass a fixed count, so a 1-vCPU runner still covers
-/// the parallel path).
+/// `filter_map` across worker threads for compile-time job fan-out.
 ///
 /// Sequential up to [`PARALLEL_THRESHOLD`] jobs, scoped `std` threads
 /// otherwise — zero new dependencies.  `f` typically parses source *strings*
@@ -106,21 +84,25 @@ pub(super) fn parallel_filter_map_on<T: Sync, R: Send>(
 /// Workers only ever create fallback tokens, so no compiler/fallback
 /// token mixing can occur; the guard restores normal mode even if a
 /// worker panics.
-///
-/// `beside` runs on the calling thread, which has nothing to do while the
-/// workers run (without workers: before the jobs). The fallback is forced
-/// around it too, so it may hand on no token and no span it makes.
 pub(super) fn parallel_filter_map<T: Sync, R: Send>(
     jobs: &[T],
     f: &Job<'_, T, R>,
-    cores: usize,
-    beside: impl FnOnce(),
 ) -> syn::Result<Vec<R>> {
-    let workers = workers_for(jobs.len(), cores);
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    parallel_filter_map_on(jobs, f, cores)
+}
+
+/// [`parallel_filter_map`] on `cores` available threads (tests pass a fixed
+/// count, so a 1-vCPU runner still covers the parallel path).
+pub(super) fn parallel_filter_map_on<T: Sync, R: Send>(
+    jobs: &[T],
+    f: &Job<'_, T, R>,
+    cores: usize,
+) -> syn::Result<Vec<R>> {
+    let workers = cores.min(jobs.len().div_ceil(PARALLEL_THRESHOLD));
     let ran = if workers > 1 {
-        run(jobs, f, workers, beside)
+        run(jobs, f, workers)
     } else {
-        beside();
         Ran::NotAll
     };
     // An error is built only here, once `run` has restored normal mode: a
@@ -157,12 +139,7 @@ struct Outcome<R> {
 /// The parallel section of [`parallel_filter_map`]; runs with the fallback
 /// forced until it returns, so it makes no span: a job's own error carries a
 /// fallback span its worker created, and is handed back as its message.
-fn run<T: Sync, R: Send>(
-    jobs: &[T],
-    f: &Job<'_, T, R>,
-    workers: usize,
-    beside: impl FnOnce(),
-) -> Ran<R> {
+fn run<T: Sync, R: Send>(jobs: &[T], f: &Job<'_, T, R>, workers: usize) -> Ran<R> {
     // The call-site module is read on the caller's thread BEFORE the fallback
     // is forced: once forced, `Span::call_site()` is a fallback span with no
     // file, so a snapshot taken afterwards is always `None` and every worker
@@ -224,7 +201,6 @@ fn run<T: Sync, R: Send>(
                 thread.spawn_scoped(scope, work).ok()
             })
             .collect();
-        beside();
         let outcomes = threads.into_iter().map(ScopedJoinHandle::join);
         outcomes.flat_map(Result::unwrap_or_default).collect()
     });
@@ -278,7 +254,7 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
 }
 
 /// A worker's `message` as an error at the call site. Must run with the
-/// fallback no longer forced (see [`parallel_filter_map`]).
+/// fallback no longer forced (see [`parallel_filter_map_on`]).
 fn worker_error(message: &str) -> syn::Error {
     #[cfg(test)]
     assert!(

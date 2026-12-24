@@ -14,13 +14,13 @@ use crate::{
     openapi_generator::{
         defaults::{OwnTypes, process_default_functions_in},
         paths::with_own_instances,
-        workers::{cores, parallel_filter_map, workers_for},
+        workers::parallel_filter_map,
     },
     parser::{
         ident_text, parse_enum_to_schema, parse_struct_to_schema,
         schema::{
             SerdeSide, attribute_types, generic_instances,
-            item_memo::{parse_item, with_item_memo},
+            item_memo::{parse_own_item, with_item_memo},
             registry_keys, request_view,
         },
     },
@@ -486,24 +486,17 @@ impl<'a> FileLookup<'a> {
     }
 }
 
-/// The struct or enum a type was stored as, shared with the conversions that
-/// open it from another type (a flattened member, the payload of a tagged
-/// variant).
+/// The struct or enum a type was stored as.
 fn parse_definition(meta: &crate::metadata::StructMetadata) -> syn::Result<Rc<syn::Item>> {
-    if let Some(item) = parse_item(&meta.definition) {
-        return Ok(item);
-    }
-    syn::parse_str(&meta.definition)
-        .map(Rc::new)
-        .map_err(|err| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!(
-                    "failed to parse component schema `{}` metadata: {err}",
-                    meta.name
-                ),
-            )
-        })
+    parse_own_item(&meta.definition).map_err(|err| {
+        syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!(
+                "failed to parse component schema `{}` metadata: {err}",
+                meta.name
+            ),
+        )
+    })
 }
 
 /// Whether a type `item` names (a field's, or one its attributes give) is the
@@ -541,9 +534,7 @@ pub(super) enum Views {
     /// The response view of every type, the request view of each type the
     /// installed input names name.
     Both,
-    /// The response views alone.
-    Response,
-    /// The request views alone.
+    /// Those request views alone.
     Request,
 }
 
@@ -555,8 +546,7 @@ pub(super) enum Views {
 /// A candidate whose built request view turns out identical to its response
 /// view is dropped and the request views are built again, until every remaining
 /// input really differs (dropping one can make a referencing type identical).
-/// The response views name no input, so they are built once, and where worker
-/// threads build them, the inputs are named beside them.
+/// The response views name no input, so they are built once.
 pub(super) fn build_component_schemas(
     metadata: &CollectedMetadata,
     known_schema_names: &HashSet<&str>,
@@ -566,7 +556,7 @@ pub(super) fn build_component_schemas(
     file_cache: &HashMap<String, syn::File>,
 ) -> syn::Result<BTreeMap<String, vespera_core::schema::Schema>> {
     let struct_file_index = build_struct_file_index(file_cache);
-    let parse = |views, beside: &dyn Fn()| {
+    let parse = |views| {
         parse_component_schemas(
             metadata,
             known_schema_names,
@@ -574,24 +564,11 @@ pub(super) fn build_component_schemas(
             file_cache,
             &struct_file_index,
             views,
-            beside,
         )
     };
-    let named = std::cell::OnceCell::new();
-    let name_inputs = || {
-        named.get_or_init(|| input_names(metadata, known_schema_names, scoped, requested));
-    };
-    let documented = metadata.structs.iter().filter(|s| s.include_in_openapi);
-    let mut views = Views::Both;
-    let mut schemas = BTreeMap::new();
-    if workers_for(documented.count(), cores()) > 1 {
-        schemas = parse(Views::Response, &name_inputs)?;
-        views = Views::Request;
-    }
-    name_inputs();
-    let mut names = named.into_inner().unwrap_or_default();
+    let mut names = input_names(metadata, known_schema_names, scoped, requested);
     request_view::install(std::sync::Arc::clone(&names));
-    schemas.extend(parse(views, &|| ())?);
+    let mut schemas = parse(Views::Both)?;
     while let Some(reduced) = without_identical_inputs(&names, &schemas) {
         let inputs: HashSet<&String> = names.values().collect();
         schemas.retain(|name, _| !inputs.contains(name));
@@ -601,13 +578,13 @@ pub(super) fn build_component_schemas(
         generic_instances::merge_materialized(instances);
         request_view::install(std::sync::Arc::clone(&reduced));
         names = reduced;
-        schemas.extend(parse(Views::Request, &|| ())?);
+        schemas.extend(parse(Views::Request)?);
     }
     Ok(schemas)
 }
 
 /// Parse struct and enum definitions into `OpenAPI` component schemas (the
-/// `views` asked for), with `beside` run while worker threads do that.
+/// `views` asked for).
 ///
 /// Only includes structs where `include_in_openapi` is true
 /// (i.e., from `#[derive(Schema)]`, not from cross-file lookup).
@@ -622,7 +599,6 @@ pub(super) fn parse_component_schemas(
     file_cache: &HashMap<String, syn::File>,
     struct_file_index: &HashMap<String, &str>,
     views: Views,
-    beside: &dyn Fn(),
 ) -> syn::Result<BTreeMap<String, vespera_core::schema::Schema>> {
     // Parse a definition string and build its schema, applying the
     // default-value pipeline.  `file_ast` is only needed for the
@@ -686,15 +662,14 @@ pub(super) fn parse_component_schemas(
             Some(schema)
         };
         let mut built = Vec::with_capacity(2);
-        if views != Views::Request {
+        if views == Views::Both {
             let Some(schema) = with_own_instances(|| build_view(SerdeSide::Serialize)) else {
                 return Ok(None);
             };
             built.push((struct_meta.name.clone(), schema));
         }
         // The `{Name}Input` request view, when it differs.
-        if views != Views::Response
-            && let Some(input_name) = request_view::input_name(&struct_meta.name)
+        if let Some(input_name) = request_view::input_name(&struct_meta.name)
             && let Some(input) = with_own_instances(|| {
                 request_view::with_request_view(|| build_view(SerdeSide::Deserialize))
             })
@@ -703,7 +678,8 @@ pub(super) fn parse_component_schemas(
         }
         Ok(Some(built))
     };
-    // One parse of each definition for both views and whatever they open.
+    // What the views open (a flattened member, the payload of a tagged variant)
+    // is parsed once for both.
     let build_one = |struct_meta: &crate::metadata::StructMetadata,
                      file_ast: Option<&syn::File>| {
         with_item_memo(|| build_views(struct_meta, file_ast))
@@ -718,7 +694,7 @@ pub(super) fn parse_component_schemas(
     let mut parallel_jobs: Vec<&crate::metadata::StructMetadata> = Vec::new();
     for struct_meta in metadata.structs.iter().filter(|s| {
         s.include_in_openapi
-            && (views != Views::Request || request_view::input_name(&s.name).is_some())
+            && (views == Views::Both || request_view::input_name(&s.name).is_some())
     }) {
         // Use ONLY the struct's own indexed file AST for Priority-2
         // (`#[serde(default = "fn")]`) default extraction.  The former
@@ -746,8 +722,6 @@ pub(super) fn parse_component_schemas(
     for views in parallel_filter_map(
         &parallel_jobs,
         &|meta: &&crate::metadata::StructMetadata| build_one(meta, None),
-        cores(),
-        beside,
     )? {
         schemas.extend(views);
     }
@@ -896,6 +870,9 @@ mod tests_literal_refs;
 
 #[cfg(test)]
 mod tests_identical_inputs;
+
+#[cfg(test)]
+mod tests_views;
 
 #[cfg(test)]
 mod tests_instances;

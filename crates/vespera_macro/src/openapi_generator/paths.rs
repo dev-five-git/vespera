@@ -13,10 +13,8 @@ use std::{
 use vespera_core::route::{HttpMethod, PathItem};
 
 use super::{
-    component_schemas::shared_idents::SharedIdents,
-    path_keys::PathKeys,
-    route_claims::spelling,
-    workers::{cores, parallel_filter_map_on},
+    component_schemas::shared_idents::SharedIdents, path_keys::PathKeys, route_claims::spelling,
+    workers::parallel_filter_map_on,
 };
 use crate::{
     metadata::CollectedMetadata,
@@ -631,7 +629,8 @@ fn run_route_jobs_parallel(
     jobs: &[RouteJob<'_>],
     build_one: &OperationBuilder<'_>,
 ) -> syn::Result<Vec<BuiltOperation>> {
-    run_route_jobs_parallel_on(jobs, build_one, cores())
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    run_route_jobs_parallel_on(jobs, build_one, cores)
 }
 
 /// [`run_route_jobs_parallel`] on `cores` available threads (tests pass a

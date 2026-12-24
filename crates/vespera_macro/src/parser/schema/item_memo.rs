@@ -88,17 +88,26 @@ thread_local! {
     pub(super) static PARSES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The parse [`parse_item`] memoises.
-fn parse(definition: &str) -> Option<Rc<syn::Item>> {
+fn parse(definition: &str) -> syn::Result<Rc<syn::Item>> {
     #[cfg(test)]
     PARSES.set(PARSES.get() + 1);
-    syn::parse_str::<syn::Item>(definition).ok().map(Rc::new)
+    syn::parse_str::<syn::Item>(definition).map(Rc::new)
+}
+
+/// The definition a documented type is stored as, for the one conversion that
+/// builds its component: the memo's parse where another type opened it before,
+/// else a parse the memo does NOT keep. A worker's memo lives as long as the
+/// worker, and the items of all the types it builds took half as much memory
+/// again as the rest of a large document.
+pub fn parse_own_item(definition: &str) -> syn::Result<Rc<syn::Item>> {
+    let opened = ITEMS.with_borrow(|items| items.as_ref()?.get(definition).cloned().flatten());
+    opened.map_or_else(|| parse(definition), Ok)
 }
 
 /// `syn::parse_str::<syn::Item>(definition)`, through the memo when one is
 /// installed (see the module docs). The result is shared with the memo: read
 /// it through `&*`, do not expect to own it.
-pub fn parse_item(definition: &str) -> Option<Rc<syn::Item>> {
+pub(super) fn parse_item(definition: &str) -> Option<Rc<syn::Item>> {
     let hit = ITEMS.with(|items| {
         items
             .borrow()
@@ -107,10 +116,10 @@ pub fn parse_item(definition: &str) -> Option<Rc<syn::Item>> {
     });
     match hit {
         // No memo installed, or a miss: parse.
-        None => parse(definition),
+        None => parse(definition).ok(),
         Some(Some(parsed)) => parsed,
         Some(None) => {
-            let parsed = parse(definition);
+            let parsed = parse(definition).ok();
             // (The memo found above is still installed: parsing cannot drop it.)
             ITEMS.with(|items| {
                 items.borrow_mut().as_mut().map(|memo| {
@@ -169,6 +178,30 @@ mod tests {
 
     fn memo_len() -> Option<usize> {
         ITEMS.with(|items| items.borrow().as_ref().map(HashMap::len))
+    }
+
+    /// A type's own definition is read off the memo and never put into it: the
+    /// memo of a worker does not grow with the types the worker builds.
+    #[test]
+    fn an_own_definition_is_not_kept() {
+        std::thread::spawn(|| {
+            let parses = |own: &str| {
+                let before = PARSES.get();
+                assert!(parse_own_item(own).is_ok());
+                PARSES.get() - before
+            };
+            assert_eq!(parses("struct A;"), 1);
+            with_item_memo(|| {
+                assert_eq!((parses("struct A;"), memo_len()), (1, Some(0)));
+                parse_item("struct A;");
+                assert_eq!((parses("struct A;"), memo_len()), (0, Some(1)));
+                assert!(parse_own_item("not rust").is_err());
+                parse_item("not rust");
+                assert!(parse_own_item("not rust").is_err());
+            });
+        })
+        .join()
+        .unwrap();
     }
 
     /// Without a memo every call parses; inside one a definition is parsed

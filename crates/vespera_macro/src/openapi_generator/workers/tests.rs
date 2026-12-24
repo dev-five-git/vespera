@@ -45,34 +45,11 @@ fn what_the_workers_build_is_in_job_order(#[case] cores: usize) {
 fn any_number_of_cores_builds_the_same() {
     let jobs = numbers(PARALLEL_THRESHOLD * 2);
     let odd = |job: &usize| Ok((job % 2 == 1).then_some(*job));
-    let built = parallel_filter_map_on(&jobs, &odd, cores()).expect("values");
+    let built = parallel_filter_map(&jobs, &odd).expect("values");
     assert_eq!(
         built,
         jobs.iter().copied().skip(1).step_by(2).collect::<Vec<_>>()
     );
-}
-
-/// What stands beside the jobs runs once and on the calling thread: while the
-/// workers run (here each waits for it), or before the jobs without a worker.
-#[rstest::rstest]
-#[case::workers(3)]
-#[case::no_worker(1)]
-fn the_calling_thread_works_beside_the_workers(#[case] cores: usize) {
-    let caller = std::thread::current().id();
-    let ran = AtomicUsize::new(0);
-    let build = |_: &usize| {
-        let start = std::time::Instant::now();
-        while ran.load(Ordering::Acquire) == 0 && start.elapsed().as_secs() < 30 {
-            std::thread::yield_now();
-        }
-        Ok(Some(ran.load(Ordering::Acquire)))
-    };
-    let jobs = numbers(PARALLEL_THRESHOLD * 3);
-    let built = parallel_filter_map(&jobs, &build, cores, || {
-        assert_eq!(std::thread::current().id(), caller);
-        ran.fetch_add(1, Ordering::Release);
-    });
-    assert_eq!(built.expect("values"), vec![1; jobs.len()]);
 }
 
 /// Few jobs run where they are asked for.

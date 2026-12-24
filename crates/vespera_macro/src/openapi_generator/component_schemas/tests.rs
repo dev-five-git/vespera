@@ -765,7 +765,6 @@ fn renamed_self_reference_resolves_to_its_own_component() {
         &HashMap::new(),
         &HashMap::new(),
         Views::Both,
-        &|| (),
     )
     .unwrap();
     for name in ["TreeA", "TreeB"] {
