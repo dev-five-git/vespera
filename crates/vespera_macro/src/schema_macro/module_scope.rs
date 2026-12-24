@@ -474,7 +474,7 @@ pub fn alias(module: &[String], name: &str) -> Option<Alias> {
 
 /// The name of the DTO the `schema_type!` item `item` writes into its module.
 pub fn generated_name(item: &syn::Item) -> Option<String> {
-    module_items::generated_dto(item).map(|(dto, _)| dto)
+    module_items::generated_dto(item, 0).map(|dto| dto.name)
 }
 
 /// What a name written inside a module refers to.
