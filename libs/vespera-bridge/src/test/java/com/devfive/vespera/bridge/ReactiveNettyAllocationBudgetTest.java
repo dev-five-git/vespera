@@ -10,6 +10,7 @@ import java.io.OutputStream;
 import java.lang.management.ManagementFactory;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -255,10 +256,31 @@ class ReactiveNettyAllocationBudgetTest {
             socket.getOutputStream().write(request);
             InputStream in = socket.getInputStream();
             for (int left = answer; left > 0; ) {
-                int read = in.read(buffer, 0, left);
+                int read;
+                try {
+                    read = in.read(buffer, answer - left, left);
+                } catch (SocketTimeoutException stalled) {
+                    throw new AssertionError(stalled(answer - left, answer), stalled);
+                }
                 assertTrue(read > 0, "the connection closed");
                 left -= read;
             }
+        }
+
+        /** What there was of an answer that did not come to its end, and what the server's threads were doing. */
+        private String stalled(int received, int answer) {
+            StringBuilder report = new StringBuilder("received ").append(received).append(" of ").append(answer)
+                    .append(" bytes; streams in use: ").append(streaming.inUse())
+                    .append(", queued: ").append(streaming.queuedTaskCount());
+            Thread.getAllStackTraces().forEach((thread, stack) -> {
+                if (thread.getName().startsWith("budget-loop") || thread.getName().startsWith("vespera-streaming")) {
+                    report.append("\n").append(thread.getName());
+                    for (StackTraceElement frame : stack) {
+                        report.append("\n    ").append(frame);
+                    }
+                }
+            });
+            return report.append("\n").append(new String(buffer, 0, received, StandardCharsets.ISO_8859_1)).toString();
         }
 
         void close() throws IOException {

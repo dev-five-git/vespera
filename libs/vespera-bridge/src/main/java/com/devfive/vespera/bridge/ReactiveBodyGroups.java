@@ -33,7 +33,11 @@ import reactor.core.publisher.Operators;
  *
  * <p>A subscribed group is its own subscription: it hands its buffer over with
  * the first request, or releases it when it is cancelled before that, so each
- * buffer is released exactly once on every path.
+ * buffer is released exactly once on every path. Two requests may arrive at
+ * once: the streaming thread passes the demand there is on to the group it
+ * subscribes, while the event loop, which has just written the one before, asks
+ * for more. Exactly one of them is answered (a second answer cost a stream one
+ * of its events, or stopped it for good).
  */
 final class ReactiveBodyGroups {
     /** Groups not subscribed yet, oldest first (the writer subscribes them in order). */
@@ -86,11 +90,16 @@ final class ReactiveBodyGroups {
         }
     }
 
-    /** Holds its buffer until the single subscription (or {@link #discard()}) takes it. */
-    private final class Group extends AtomicReference<DataBuffer> implements Publisher<DataBuffer>, Subscription {
+    /** What a {@link Group} holds once it was answered or cancelled. */
+    private static final Object OVER = new Object();
+
+    /**
+     * Holds its buffer until the single subscription (or {@link #discard()})
+     * takes it, then nothing, and {@link #OVER} from its one answer on.
+     */
+    private final class Group extends AtomicReference<Object> implements Publisher<DataBuffer>, Subscription {
         private static final long serialVersionUID = 1L;
 
-        /** Who subscribed, until the group completed or was cancelled. */
         private transient Subscriber<? super DataBuffer> taker;
 
         Group(DataBuffer buffer) {
@@ -98,8 +107,8 @@ final class ReactiveBodyGroups {
         }
 
         void discard() {
-            DataBuffer buffer = getAndSet(null);
-            if (buffer != null) {
+            Object held = get();
+            if (held instanceof DataBuffer buffer && compareAndSet(held, null)) {
                 DataBufferUtils.release(buffer);
             }
         }
@@ -107,7 +116,7 @@ final class ReactiveBodyGroups {
         @Override
         public void subscribe(Subscriber<? super DataBuffer> subscriber) {
             taken(this);
-            if (taker != null || get() == null) {
+            if (taker != null || !(get() instanceof DataBuffer)) {
                 // Discarded, or a second subscription: nothing left to write.
                 Operators.complete(subscriber);
                 return;
@@ -118,22 +127,25 @@ final class ReactiveBodyGroups {
 
         @Override
         public void request(long n) {
-            Subscriber<? super DataBuffer> subscriber = taker;
-            if (subscriber == null || !Operators.validate(n)) {
+            if (!Operators.validate(n)) {
                 return;
             }
-            taker = null;
-            DataBuffer buffer = getAndSet(null);
-            if (buffer != null) {
-                subscriber.onNext(buffer);
+            Object held = getAndSet(OVER);
+            if (held == OVER) {
+                return;
+            }
+            Subscriber<? super DataBuffer> subscriber = taker;
+            if (held != null) {
+                subscriber.onNext((DataBuffer) held);
             }
             subscriber.onComplete();
         }
 
         @Override
         public void cancel() {
-            taker = null;
-            discard();
+            if (getAndSet(OVER) instanceof DataBuffer buffer) {
+                DataBufferUtils.release(buffer);
+            }
         }
     }
 }
