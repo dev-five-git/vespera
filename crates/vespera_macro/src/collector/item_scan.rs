@@ -354,7 +354,7 @@ pub(super) struct Scan {
     pub(super) items: syn::File,
     /// The names it binds.
     pub(super) names: Names,
-    /// Where its types sit; `None` for a file only the parser could read.
+    /// Where its types and fns sit; `None` for a file only the parser could read.
     pub(super) places: Option<Places>,
 }
 
@@ -382,7 +382,7 @@ pub(super) fn scan(content: &str) -> Option<Scan> {
 }
 
 /// Writes the [`Scan::items`] of what `text` holds in `range` to `out`, and
-/// notes its types and the names it binds in `places`.
+/// notes its types, its fns and the names it binds in `places`.
 fn reduce(
     text: &str,
     range: Range<usize>,
@@ -413,6 +413,7 @@ fn reduce(
             }
             (Item::Fn { .. }, Some(body)) => {
                 let name = text.get(item.name.start..item.name.end)?;
+                places.function(name, item.name.start);
                 let inner = text.get(inner_attributes(text, body)?)?;
                 for part in ["\n", attributes, "\nfn ", name, "(){", inner, "\n}"] {
                     out.push_str(part);
@@ -475,7 +476,7 @@ enum Reader {
 /// what its `impl`s and traits hold, all of them left empty. No reader opens
 /// one of those, and whoever did would read what the key of the route cache
 /// does not cover.
-pub(super) fn route_file(content: &str) -> Option<syn::File> {
+pub fn route_file(content: &str) -> Option<syn::File> {
     parse_for(content, Reader::Routes)
 }
 

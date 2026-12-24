@@ -15,12 +15,12 @@ fn source_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
 /// A directory link `link` -> `target`, or the reason the platform refused it.
 /// Windows uses a junction, which needs no privilege.
 #[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+pub(in crate::collector) fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
 #[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+pub(in crate::collector) fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     let status = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(link)

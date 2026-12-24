@@ -214,6 +214,7 @@ fn same_named_route_twins_are_told_apart_by_method_and_signature() {
     // A method or signature no definition has is not a test-only route.
     assert!(!route_test_only(&defs, "list", "put", &signature, false));
     assert!(!route_test_only(&defs, "missing", "get", &signature, false));
+    assert!(route_test_only(&defs, "missing", "get", &signature, true));
     // A name whose only definitions are test-only needs no method match.
     assert!(route_test_only(&defs, "other", "put", "anything", false));
 }

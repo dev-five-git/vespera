@@ -64,7 +64,7 @@ impl FileNames {
         // Not through the compiler: a `src/` tree of 1 MB crossed the
         // proc-macro bridge once per ident and group.
         let read = source_tokens::read(content, &mut |token| {
-            let Token::Ident { name, raw, .. } = token else {
+            let Token::Ident { name, raw } = token else {
                 after = "";
                 importing &= token != Token::Semicolon;
                 return;

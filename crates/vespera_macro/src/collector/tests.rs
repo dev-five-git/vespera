@@ -976,7 +976,7 @@ fn cfg_gated_path_loaded_route_file_in_subdirectory_is_called_through_its_declar
     );
 }
 
-/// [`stored_test_only_routes`] with the verdicts `record_test_only_routes`
+/// [`twins::stored_test_only_routes`] with the verdicts `record_stored_test_only_routes`
 /// takes for the stored routes of a file (`file_test_only` for the whole file).
 fn test_only_of(
     file_path: &str,
@@ -986,7 +986,7 @@ fn test_only_of(
 ) -> Vec<crate::metadata::TestOnlyRoute> {
     let verdicts: Vec<bool> = stored_routes
         .iter()
-        .map(|stored| file_test_only || stored_is_test_only(defs, stored))
+        .map(|stored| file_test_only || twins::stored_is_test_only(defs, stored))
         .collect();
-    stored_test_only_routes(file_path, stored_routes, &verdicts)
+    twins::stored_test_only_routes(file_path, stored_routes, &verdicts)
 }

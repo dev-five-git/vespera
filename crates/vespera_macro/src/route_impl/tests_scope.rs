@@ -37,8 +37,8 @@ fn test_inline_module_of_locates_route_handlers() {
 /// A budget: what `#[route]` derives from the crate's files for all handlers
 /// of a file together. No return type here names an alias, so the file is
 /// never parsed (a parse is what one `#[route]` per file used to pay most
-/// for), only read once as tokens for its functions, and once per file of the
-/// crate for the names an alias could have.
+/// for), only read once as tokens for the facts the collector needs of it too,
+/// and once per file of the crate for the names an alias could have.
 #[test]
 fn handlers_that_name_no_alias_parse_no_file() {
     const HANDLERS: [&str; 4] = [
@@ -74,7 +74,7 @@ fn handlers_that_name_no_alias_parse_no_file() {
             quote!(#sig).to_string()
         );
     }
-    // `users.rs`: its functions, its struct index (`Path<UserId>`; empty, as
-    // the file spells no `deny_unknown_fields`), its names; `lib.rs`: its names.
+    // `users.rs`: its facts, its struct index (`Path<UserId>`; empty, as the file
+    // spells no `deny_unknown_fields`), its names; `lib.rs`: its names.
     assert_eq!(file_cache::derived_computes() - before, 4);
 }

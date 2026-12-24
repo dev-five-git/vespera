@@ -1,5 +1,5 @@
 //! Where the types of a file sit: the inline modules around them, and whether
-//! only a `cfg(test)` build has them.
+//! only a `cfg(test)` build has them; and where its fns do.
 
 use std::ops::Range;
 
@@ -32,14 +32,26 @@ struct Spot {
     test_only: bool,
 }
 
-/// The types and macro calls of a file by position, with the inline module each
-/// is written in. What a macro call expands to carries positions inside the
+/// A fn of a file or of an inline module.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+struct Function {
+    /// Where its name stands.
+    at: Position,
+    /// Its name, unraw.
+    name: String,
+    module: usize,
+}
+
+/// The types, macro calls and fns of a file by position, with the inline module
+/// each is written in. What a macro call expands to carries positions inside the
 /// call (the name of a `schema_type!` DTO).
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(in crate::collector) struct Places {
     modules: Vec<Module>,
     /// In source order, so by position.
     spots: Vec<Spot>,
+    /// In source order as well.
+    functions: Vec<Function>,
 }
 
 /// What [`Places::at`] knows about a position.
@@ -74,6 +86,26 @@ impl Places {
     /// [`crate::schema_macro::module_scope::inline_chain_in`] gives them.
     pub(in crate::collector) fn modules_at(&self, line: usize) -> Vec<String> {
         self.around(self.module_on(line)).0
+    }
+
+    /// The path of the inline module that declares the fn `name` (unraw) whose
+    /// name stands at `position`, empty at the top of the file; `None` when no
+    /// such fn stands there.
+    pub(in crate::collector) fn fn_module(&self, name: &str, position: Position) -> Option<String> {
+        let functions = &self.functions;
+        let found = functions.binary_search_by(|function| function.at.cmp(&position));
+        let function = &functions[found.ok()?];
+        (function.name == name).then(|| self.around(function.module).0.join("::"))
+    }
+
+    /// Whether more than one module declares a fn `name`. The same module written
+    /// twice (its `#[cfg]` twins) is one.
+    pub(in crate::collector) fn repeats_fn(&self, name: &str) -> bool {
+        let of_name = self.functions.iter().filter(|it| it.name == name);
+        let mut modules = of_name.map(|function| function.module);
+        modules.next().is_some_and(|first| {
+            modules.any(|other| first != other && self.around(first).0 != self.around(other).0)
+        })
     }
 
     /// The names of `module` and of those around it, outermost first, and
@@ -170,6 +202,7 @@ impl<'a> Collect<'a> {
                     test_only: false,
                 }],
                 spots: Vec::new(),
+                functions: Vec::new(),
             },
             names: Names::default(),
         }
@@ -206,6 +239,16 @@ impl<'a> Collect<'a> {
             end,
             module: self.module,
             test_only: test_only([attributes, ""], is_type),
+        });
+    }
+
+    /// Notes the fn whose `name` starts at `start`.
+    pub(super) fn function(&mut self, name: &str, start: usize) {
+        let at = self.lines.position(start);
+        self.places.functions.push(Function {
+            at,
+            name: unraw(name),
+            module: self.module,
         });
     }
 

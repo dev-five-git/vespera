@@ -223,9 +223,18 @@ pub struct FnIndex {
     /// `#[cron]` function that a `macro_rules!` expands takes its name from one
     /// of them, at the invocation's position (see [`collect_macro_idents`]).
     macro_idents: Vec<(String, LineColumn, String)>,
-    /// `(unraw name, name position)` of every function declared anywhere other
-    /// than at module level (see [`nested_fns`]).
-    nested: HashSet<(String, LineColumn)>,
+    /// Every function declared anywhere other than at module level.
+    nested: NestedFns,
+}
+
+/// The functions of a file that stand anywhere other than at module level (see
+/// [`nested_fns`]).
+#[derive(Debug, Default)]
+struct NestedFns {
+    /// `(unraw name, name position)` of each.
+    all: HashSet<(String, LineColumn)>,
+    /// The unraw names of those with a `#[route]`.
+    routes: HashSet<String>,
 }
 
 impl FnIndex {
@@ -282,6 +291,16 @@ impl FnIndex {
     }
 }
 
+/// Whether `file` writes a `#[route]` handler `fn_name` (unraw) in the body of
+/// another function (a test's own probe) or in an `impl` / `trait` block, where
+/// no path leads `vespera!` to it.
+///
+/// Of the handlers alone: the route-cache key holds no fn body, but it holds
+/// what `#[route]` stored of one written there.
+pub fn writes_nested_route(file: &std::path::Path, fn_name: &str) -> bool {
+    fn_index(file).is_some_and(|index| index.nested.routes.contains(fn_name))
+}
+
 /// Reject a cron function `vespera!` could not call as
 /// `crate::module::function`: one declared (its name at `at` in `file`) inside
 /// an `impl` / `trait` block or another function's body.  Without this the job
@@ -295,7 +314,7 @@ pub fn check_free_function(
     let fn_name = syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string();
     let nested = file
         .and_then(|file| fn_index(std::path::Path::new(file)))
-        .is_some_and(|index| index.nested.contains(&(fn_name, at)));
+        .is_some_and(|index| index.nested.all.contains(&(fn_name, at)));
     if nested {
         return Err(syn::Error::new_spanned(
             &item_fn.sig.ident,
@@ -305,11 +324,11 @@ pub fn check_free_function(
     Ok(())
 }
 
-/// `(unraw name, name position)` of every function `items` declare anywhere
-/// other than at module level: in an `impl` / `trait` block, a function body
-/// (also inside nested blocks, closures and `async` blocks) or a `const` /
-/// `static` initialiser (`const _: () = { .. };`).
-fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, LineColumn)> {
+/// Every function `items` declare anywhere other than at module level: in an
+/// `impl` / `trait` block, a function body (also inside nested blocks, closures
+/// and `async` blocks) or a `const` / `static` initialiser
+/// (`const _: () = { .. };`).
+fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> NestedFns {
     use syn::visit::Visit;
 
     /// Walks every item and expression; `depth` counts the enclosing scopes
@@ -317,12 +336,18 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
     #[derive(Default)]
     struct Finder {
         depth: usize,
-        found: HashSet<(String, LineColumn)>,
+        found: NestedFns,
     }
     impl Finder {
-        fn record(&mut self, sig: &syn::Signature) {
+        fn record(&mut self, attrs: &[syn::Attribute], sig: &syn::Signature) {
             let name = syn::ext::IdentExt::unraw(&sig.ident).to_string();
-            self.found.insert((name, sig.ident.span().start()));
+            if attrs
+                .iter()
+                .any(|attr| crate::route::check_route_by_meta(&attr.meta))
+            {
+                self.found.routes.insert(name.clone());
+            }
+            self.found.all.insert((name, sig.ident.span().start()));
         }
         fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
             self.depth += 1;
@@ -333,16 +358,16 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
     impl<'ast> Visit<'ast> for Finder {
         fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
             if self.depth > 0 {
-                self.record(&function.sig);
+                self.record(&function.attrs, &function.sig);
             }
             self.nested(|this| syn::visit::visit_item_fn(this, function));
         }
         fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
-            self.record(&function.sig);
+            self.record(&function.attrs, &function.sig);
             self.nested(|this| syn::visit::visit_impl_item_fn(this, function));
         }
         fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
-            self.record(&function.sig);
+            self.record(&function.attrs, &function.sig);
             self.nested(|this| syn::visit::visit_trait_item_fn(this, function));
         }
         // An `impl` / `trait` item macro (`impl S { job!(tick); }`) generates
@@ -371,8 +396,8 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> HashSet<(String, L
             if self.depth > 0 && !mac.path.is_ident("macro_rules") {
                 let mut idents = Vec::new();
                 push_ident_tokens(mac.tokens.clone(), "", &mut idents);
-                self.found
-                    .extend(idents.into_iter().map(|(name, at, _)| (name, at)));
+                let names = idents.into_iter().map(|(name, at, _)| (name, at));
+                self.found.all.extend(names);
             }
         }
     }

@@ -19,7 +19,7 @@
 
 use std::{path::Path, rc::Rc, sync::Arc};
 
-use syn::{Item, punctuated::Punctuated};
+use syn::Item;
 
 use super::{item_scan, module_scope, module_tree, test_scope};
 use crate::{metadata::RouteMetadata, schema_macro::file_cache};
@@ -39,15 +39,16 @@ pub(super) struct FileFacts {
     pub(super) gated: test_scope::GatedMods,
     /// Its `mod` declarations for the `#[path]` resolver (`path_tree`).
     pub(super) mod_decls: test_scope::path_tree::ModDecls,
-    /// Its `#[route]` handlers (`module_scope`); `None` when it does not parse.
-    pub(super) routes: Option<module_scope::FileRoutes>,
+    /// The `#[route]` handlers of its inline modules (`module_scope`); `None`
+    /// when it does not parse.
+    pub(super) routes: Option<module_scope::InlineRoutes>,
     /// Its top-level fns, in source order.
     pub(super) fns: Vec<FnDefinition>,
     /// Its top-level `#[route]` fns that are no test harness.
     pub(super) route_fns: Vec<RouteFn>,
     /// The names it binds.
     pub(super) names: item_scan::Names,
-    /// Where its types sit; `None` when only the parser could read the file.
+    /// Where its types and fns sit; `None` when only the parser could read it.
     pub(super) places: Option<item_scan::Places>,
 }
 
@@ -81,22 +82,23 @@ fn facts_of(ast: &syn::File) -> FileFacts {
     let mut gated = test_scope::GatedMods::default();
     gated.inner_test_only = inner_test_only;
     test_scope::gated_mod_paths(&ast.items, "", inner_test_only, &mut gated);
+    let mut fns = Vec::new();
+    let mut route_fns = Vec::new();
+    for item in &ast.items {
+        let Item::Fn(function) = item else { continue };
+        let route = crate::route::conditional_route_info(&function.attrs);
+        fns.push(FnDefinition::of(function, route.as_ref()));
+        route_fns.extend(route.and_then(|route| RouteFn::with(function, route)));
+    }
     FileFacts {
         inner_cfgs,
         inner_test_only,
         declared,
         gated,
         mod_decls: test_scope::path_tree::mod_decls_of(&ast.items, inner_test_only),
-        routes: Some(module_scope::file_routes_of(&ast.items)),
-        fns: fn_definitions_of(ast),
-        route_fns: ast
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                Item::Fn(function) => RouteFn::of(function),
-                _ => None,
-            })
-            .collect(),
+        routes: Some(module_scope::InlineRoutes::of(&ast.items)),
+        fns,
+        route_fns,
         ..FileFacts::default()
     }
 }
@@ -132,6 +134,24 @@ impl FileScope {
     pub fn handlers(&self) -> impl Iterator<Item = &str> {
         let handlers = self.0.route_fns.iter();
         handlers.map(|handler| handler.name.trim_start_matches("r#"))
+    }
+
+    /// Whether what follows is known: only a parse can read any other file.
+    pub fn is_walked(&self) -> bool {
+        self.0.places.is_some()
+    }
+
+    /// The path of the inline module that declares the fn `name` (unraw) whose
+    /// name stands at `position`, empty at the top of the file; `None` when no
+    /// such fn is known there.
+    pub fn fn_module(&self, name: &str, position: test_scope::Position) -> Option<String> {
+        self.0.places.as_ref()?.fn_module(name, position)
+    }
+
+    /// Whether more than one module of the file may declare a fn `name`.
+    pub fn may_repeat_fn(&self, name: &str) -> bool {
+        let places = self.0.places.as_ref();
+        places.is_none_or(|places| places.repeats_fn(name))
     }
 
     /// The inline modules whose braces hold `line`, outermost first; `None` when
@@ -275,66 +295,25 @@ fn signed_fns(file: &Path, ast: &syn::File, mut fns: Vec<FnDefinition>) -> Vec<F
     fns
 }
 
-/// The [`FnDefinition`]s of `ast`'s top-level fns, without signatures (see
-/// [`fn_definitions`]).
-fn fn_definitions_of(ast: &syn::File) -> Vec<FnDefinition> {
-    ast.items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Fn(function) => Some(FnDefinition {
-                name: function
-                    .sig
-                    .ident
-                    .to_string()
-                    .trim_start_matches("r#")
-                    .to_owned(),
-                method: route_method(&function.attrs),
-                signature: String::new(),
-                test_only: test_scope::fn_test_only(&function.attrs),
-            }),
-            _ => None,
-        })
-        .collect()
+impl FnDefinition {
+    /// The definition of `function`, whose `#[route]` says `route`, without its
+    /// signature (see [`fn_definitions`]).
+    fn of(function: &syn::ItemFn, route: Option<&crate::route::RouteInfo>) -> Self {
+        let name = function.sig.ident.to_string();
+        Self {
+            name: name.trim_start_matches("r#").to_owned(),
+            method: route.map_or_else(
+                || "get".to_owned(),
+                |route| route.method.to_ascii_lowercase(),
+            ),
+            signature: String::new(),
+            test_only: test_scope::fn_test_only(&function.attrs),
+        }
+    }
 }
 
-/// The `#[route]` method of `attrs`, lower case (`get` when none is named).
-/// Both spellings count: `#[route(..)]` and `#[vespera::route(..)]`.
-fn route_method(attrs: &[syn::Attribute]) -> String {
-    attrs
-        .iter()
-        .filter(|attr| crate::route::check_route_by_meta(&attr.meta))
-        .find_map(|attr| method_of_meta(&attr.meta))
-        .unwrap_or_else(|| "get".to_owned())
-}
-
-/// The HTTP method one `#[route]` attribute names, lower case: a bare method
-/// in the list (`#[route(post)]`). A bare `#[route]` and the name-value form
-/// (`#[route = "post"]`, no route) name none.
-fn method_of_meta(meta: &syn::Meta) -> Option<String> {
-    let candidates: Vec<String> = match meta {
-        syn::Meta::List(list) => list
-            .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-            .ok()?
-            .iter()
-            .filter_map(|meta| match meta {
-                syn::Meta::Path(path) => path.get_ident().map(ToString::to_string),
-                _ => None,
-            })
-            .collect(),
-        // `#[route = "post"]` is no route (R56-MR3-L1); `check_route_by_meta`
-        // already drops it before this is called.
-        syn::Meta::Path(_) | syn::Meta::NameValue(_) => return None,
-    };
-    // The method set is `HttpMethod::ALL` (via `is_http_method`), so `trace`
-    // is named like the others.
-    candidates
-        .into_iter()
-        .map(|method| method.to_ascii_lowercase())
-        .find(|method| crate::http::is_http_method(method))
-}
-
-/// A top-level `#[route]` fn that is no test harness, as the `not(test)`
-/// route reader (`collector::not_test_twin_routes`) needs it.
+/// A top-level `#[route]` fn that is no test harness, with all the collector
+/// reads of one.
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct RouteFn {
     /// The fn ident as written (`r#match` keeps its `r#`).
@@ -344,6 +323,8 @@ pub(super) struct RouteFn {
     /// Whether it is test-only (`#[cfg(test)]` and the like, see
     /// [`test_scope::fn_test_only`]).
     pub(super) test_only: bool,
+    /// Whether it carries Rust's own `#[deprecated]`.
+    pub(super) deprecated_attr: bool,
     /// The `#[route(path = ..)]` suffix.
     pub(super) custom_path: Option<String>,
     /// Its route metadata, `path` / `module_path` / `file_path` left empty.
@@ -354,15 +335,25 @@ impl RouteFn {
     /// The [`RouteFn`] of `function`: `None` for a fn without `#[route]` and
     /// for a test harness fn (never a handler).
     pub(super) fn of(function: &syn::ItemFn) -> Option<Self> {
+        let route_info = crate::route::conditional_route_info(&function.attrs)?;
+        Self::with(function, route_info)
+    }
+
+    /// The [`RouteFn`] of `function`, whose `#[route]` says `route_info`.
+    ///
+    /// A test harness fn is never a handler: `#[route]` refuses it (see
+    /// `route_impl::validate_route_fn`), so it is not mounted either. Under
+    /// `--test` `#[tokio::test]` leaves a sync wrapper that axum rejects.
+    fn with(function: &syn::ItemFn, mut route_info: crate::route::RouteInfo) -> Option<Self> {
         if test_scope::attrs_test_harness(&function.attrs) {
             return None;
         }
-        let mut route_info = crate::route::conditional_route_info(&function.attrs)?;
         let custom_path = route_info.path.take();
         Some(Self {
             name: function.sig.ident.to_string(),
             own_cfg: module_scope::cfg_predicates(&function.attrs),
             test_only: test_scope::fn_test_only(&function.attrs),
+            deprecated_attr: crate::route::has_deprecated_attr(&function.attrs),
             custom_path,
             route: super::parsed_route_metadata(
                 function,

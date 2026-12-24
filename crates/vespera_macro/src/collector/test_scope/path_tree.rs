@@ -408,4 +408,4 @@ fn walk_crate(src_dir: &Path, root: Option<&Path>) -> CrateWalk {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::collector) mod tests;
