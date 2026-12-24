@@ -151,3 +151,28 @@ fn qualified_flatten_uses_its_module_definition() {
     assert!(json.contains("\"b_field\""), "{json}");
     assert!(!json.contains("a_field"), "{json}");
 }
+
+/// A closed payload with a field called like the tag: the object the tag joins
+/// requires the key once, and it is the tag that is read there.
+#[test]
+fn a_payload_field_called_like_the_tag_is_required_once() {
+    let known = HashSet::from(["Closed".to_string()]);
+    let definitions = HashMap::from([(
+        "Closed".to_string(),
+        "#[serde(deny_unknown_fields)] struct Closed { id: u8, kind: bool }".to_string(),
+    )]);
+    let item: syn::ItemEnum =
+        syn::parse_str("#[serde(tag = \"kind\")] enum E { V(Closed) }").unwrap();
+    let schema = serde_json::to_value(parse_enum_to_schema(&item, &known, &definitions)).unwrap();
+    let variant = &schema["oneOf"][0];
+    assert_eq!(
+        variant["required"],
+        serde_json::json!(["id", "kind"]),
+        "{schema}"
+    );
+    assert_eq!(
+        variant["properties"]["kind"],
+        serde_json::json!({ "type": "string", "enum": ["V"] }),
+        "{schema}"
+    );
+}

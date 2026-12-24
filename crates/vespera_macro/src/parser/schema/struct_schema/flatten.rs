@@ -103,8 +103,8 @@ mod keyed;
 mod opaque;
 use opaque::{OpaqueMember, opaque_member};
 mod resolve;
-pub(in crate::parser::schema) use resolve::forget_resolutions;
 use resolve::resolve_name;
+pub(in crate::parser::schema) use resolve::{forget_resolutions, resolved_apart};
 mod shadow;
 
 /// Keys and constraints of an object, ready to be merged.
@@ -171,10 +171,8 @@ pub(super) fn flatten_part(
     let convert = || parse_type_to_schema_ref(ty, known_schemas, struct_definitions);
     let schema = if custom {
         SchemaRef::Inline(Box::default())
-    } else if is_instance(ty) {
-        generic_instances::flattened(convert)
     } else {
-        convert()
+        written_into_parent(ty, convert)
     };
     let (resolved, reference) = match &schema {
         SchemaRef::Inline(inline) => (Some((**inline).clone()), None),
@@ -255,6 +253,20 @@ pub(super) fn flatten_part(
         content,
         definition: definition.map(Box::new),
     })
+}
+
+/// Runs `convert`, the conversion of a `ty` whose keys are written into the
+/// object around it: a flattened member, the payload of an internally tagged
+/// variant (see `generic_instances::flattened`).
+pub(in crate::parser::schema) fn written_into_parent(
+    ty: &syn::Type,
+    convert: impl FnOnce() -> SchemaRef,
+) -> SchemaRef {
+    if is_instance(ty) {
+        generic_instances::flattened(convert)
+    } else {
+        convert()
+    }
 }
 
 /// Whether `ty` is itself an instance of a generic type of the crate's own

@@ -25,7 +25,8 @@
 //! of fields and stays bounded. Past the cap an instance is documented as any
 //! value (`{}`), like an unknown type.
 //!
-//! A `#[serde(flatten)]` member is written into its object, so the `$ref` of an
+//! A `#[serde(flatten)]` member is written into its object, and the payload of
+//! an internally tagged variant stands beside the tag, so the `$ref` of an
 //! instance that is still being inlined is not enough there: an enum refuses
 //! every key but its variant's, a closed struct every key but its own. The
 //! member is then built as a copy of the open instance ([`copy_of_open`]), but
@@ -87,8 +88,8 @@ enum Reached {
     /// As the type of a field, an element or a variant: an object of its own.
     #[default]
     Apart,
-    /// As a `#[serde(flatten)]` member ([`flattened`]): its keys are written
-    /// into the object around it.
+    /// As a `#[serde(flatten)]` member or the payload of an internally tagged
+    /// variant ([`flattened`]): its keys are written into the object around it.
     Flattened,
     /// The same, for one that is open further out ([`copy_of_open`]).
     Copied,
@@ -362,7 +363,11 @@ pub fn inline_or_reference(
     IN_PROGRESS.with(|stack| stack.borrow_mut().push((name.to_string(), reached)));
     // The definition `build` inlines takes these in `with_definition`.
     PENDING_LITERALS.with(|pending| *pending.borrow_mut() = Some(literals));
-    let schema = build();
+    let schema = if reached == Reached::Apart {
+        super::super::struct_schema::resolved_apart(build)
+    } else {
+        build()
+    };
     PENDING_LITERALS.with(|pending| *pending.borrow_mut() = None);
     IN_PROGRESS.with(|stack| stack.borrow_mut().pop());
     // A copy is never the component: its instance, open further out, is.
@@ -374,8 +379,9 @@ pub fn inline_or_reference(
     }
 }
 
-/// Runs `convert`, the conversion of a `#[serde(flatten)]` member whose type is
-/// itself a generic instance.
+/// Runs `convert`, the conversion of a `#[serde(flatten)]` member (or the
+/// payload of an internally tagged variant) whose type is itself a generic
+/// instance.
 pub fn flattened(convert: impl FnOnce() -> SchemaRef) -> SchemaRef {
     reached_as(Reached::Flattened, convert)
 }
@@ -390,6 +396,26 @@ pub fn copy_of_open(convert: impl FnOnce() -> SchemaRef) -> Option<Schema> {
         SchemaRef::Inline(schema) => Some(*schema),
         SchemaRef::Ref(_) => None,
     }
+}
+
+/// What `attempt` builds. When it builds nothing, the components and the
+/// instances reached from inside themselves that it met inside another instance
+/// or generic definition are forgotten: no schema refers to them. (Outside of
+/// any, the conversion keeps the definitions it resolved, `$ref`s and all.)
+pub fn undone_unless_some<R>(attempt: impl FnOnce() -> Option<R>) -> Option<R> {
+    if none_open() {
+        return attempt();
+    }
+    let cyclic = CYCLIC.with_borrow(Clone::clone);
+    let materialized: BTreeSet<String> =
+        MATERIALIZED.with_borrow(|components| components.keys().cloned().collect());
+    let built = attempt();
+    if built.is_none() {
+        CYCLIC.set(cyclic);
+        MATERIALIZED
+            .with_borrow_mut(|components| components.retain(|name, _| materialized.contains(name)));
+    }
+    built
 }
 
 fn reached_as(reached: Reached, convert: impl FnOnce() -> SchemaRef) -> SchemaRef {

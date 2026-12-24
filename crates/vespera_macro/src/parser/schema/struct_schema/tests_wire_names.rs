@@ -292,3 +292,52 @@ fn known_and_opaque_members_carrying_the_tag_key_leave_it_unconstrained() {
         "{schema}"
     );
 }
+
+/// Two fields of one wire name (serde takes them): `required` holds the key
+/// once, or no validator accepts the document. serde reads the key into the
+/// first field, and writes both entries, of which a reader keeps the last.
+#[rstest]
+#[case::both_required(
+    r#"struct S { #[serde(rename = "a")] first: bool, #[serde(rename = "a")] last: String }"#,
+    true,
+    true
+)]
+#[case::renamed_to_the_next_field(
+    r#"struct S { #[serde(rename = "a")] first: bool, a: String }"#,
+    true,
+    true
+)]
+#[case::the_last_may_be_missing(
+    r#"struct S { #[serde(rename = "a")] first: bool, #[serde(default)] a: String }"#,
+    true,
+    true
+)]
+#[case::the_first_may_be_missing(
+    r#"struct S { #[serde(rename = "a", default)] first: bool, a: String }"#,
+    true,
+    true
+)]
+#[case::both_may_be_missing(
+    r#"struct S { #[serde(rename = "a", default)] first: bool, #[serde(default)] a: String }"#,
+    false,
+    true
+)]
+fn two_fields_of_one_wire_name_are_one_key(
+    #[case] src: &str,
+    #[case] required_in_requests: bool,
+    #[case] required_in_responses: bool,
+) {
+    for (request, ty, required) in [
+        (true, "boolean", required_in_requests),
+        (false, "string", required_in_responses),
+    ] {
+        let schema: serde_json::Value = serde_json::from_str(&render(src, request)).unwrap();
+        let expected = if required {
+            serde_json::json!(["a"])
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(schema["required"], expected, "{request}: {schema}");
+        assert_eq!(schema["properties"]["a"]["type"], ty, "{request}: {schema}");
+    }
+}

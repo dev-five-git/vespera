@@ -33,7 +33,7 @@ mod missing_key;
 use flatten::{FlatPart, flatten_part};
 pub(super) use flatten::{
     flattened_member, flattened_unit_variants, forget_resolutions, peel, resolve_reference,
-    resolve_type,
+    resolve_type, resolved_apart, written_into_parent,
 };
 pub(super) use missing_key::{absent_is_none, read_in_place, reads_missing_as_none};
 
@@ -665,8 +665,11 @@ pub(super) fn collect_named_fields(
                 && !keys.codec.deserialize
                 && absent_is_none(&field.ty, known_schemas, struct_definitions));
         let required = !may_be_absent;
+        // Two fields of one wire name: serde writes both entries, of which a
+        // reader keeps the last, and reads the key into the first field.
+        let repeated = out.properties.contains_key(&field_name);
         if aliases.is_empty() {
-            if required {
+            if required && !(repeated && out.required.contains(&field_name)) {
                 out.required.push(field_name.clone());
             }
         } else {
@@ -675,7 +678,9 @@ pub(super) fn collect_named_fields(
             out.alias_groups.push((names, required));
         }
 
-        out.properties.insert(field_name, schema_ref);
+        if !(repeated && request) {
+            out.properties.insert(field_name, schema_ref);
+        }
     }
     out
 }

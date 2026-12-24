@@ -31,8 +31,8 @@ use super::super::super::{
     item_memo::parse_item,
     request_view,
     type_schema::{
-        generic_instances, limited_answers, note_limited_answer, recursion_limit_schema,
-        resolve_definition,
+        generic_instances, halfway_to_a_bound, limited_answers, note_limited_answer,
+        recursion_limit_schema, resolve_definition,
     },
 };
 use super::super::parse_struct_to_schema;
@@ -77,6 +77,26 @@ pub(in crate::parser::schema) fn forget_resolutions() {
         }
         resolutions.built.iter_mut().for_each(HashMap::clear);
     });
+}
+
+/// Runs `build`, the schema of a generic instance that is an object of its own
+/// (the type of a field) inside the definitions being resolved. Their keys are
+/// no part of that object, so one it flattens itself is resolved for it too:
+/// the `Page<Post>` in `struct Links { related: Vec<Page<Post>> }` has the
+/// `related` of the `Links` every page flattens. An instance inside itself is a
+/// `$ref`, so this ends; in a conversion near one of its bounds nothing is
+/// resolved twice (each instance nests the next one in it).
+pub(in crate::parser::schema) fn resolved_apart<R>(build: impl FnOnce() -> R) -> R {
+    let around = if halfway_to_a_bound() {
+        Vec::new()
+    } else {
+        RESOLUTIONS.with_borrow_mut(|resolutions| std::mem::take(&mut resolutions.open))
+    };
+    let built = build();
+    if !around.is_empty() {
+        RESOLUTIONS.with_borrow_mut(|resolutions| resolutions.open = around);
+    }
+    built
 }
 
 /// The schema of the definition stored under `name` in the current view. A
