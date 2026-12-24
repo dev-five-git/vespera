@@ -141,3 +141,93 @@ fn a_required_option_with_a_default_of_its_own_has_one_component() {
     let asked = json!({ "type": "object", "properties": { "by": { "type": "string" } } });
     assert_eq!(components, json!({ "Asked": asked }));
 }
+
+/// A generic type named alone is the one of its parameters' defaults, in both
+/// views and wherever the name stands.
+#[test]
+fn a_type_named_without_arguments_has_those_of_its_defaults() {
+    let types = [
+        ("User", "struct User { #[serde(default)] name: String }"),
+        (
+            "Asked",
+            "struct Asked<T = User, M = Vec<T>, const N: usize = 2> { data: T, more: M, pair: [T; N] }",
+        ),
+    ];
+    let of = |user: &str| {
+        let user = json!({ "$ref": format!("#/components/schemas/{user}") });
+        json!({
+            "type": "object",
+            "properties": {
+                "data": user,
+                "more": { "type": "array", "items": user },
+                "pair": { "type": "array", "items": user, "minItems": 2, "maxItems": 2 }
+            },
+            "required": ["data", "more", "pair"]
+        })
+    };
+    let both = components(&types, Used::Both);
+    assert_eq!(both["Asked"], of("User"));
+    assert_eq!(both["AskedInput"], of("UserInput"));
+    for used in [Used::Request, Used::Response] {
+        let components = components(&types, used);
+        assert_eq!(components["Asked"], of("User"));
+        assert_eq!(components.as_object().unwrap().len(), 2);
+    }
+}
+
+/// The type with its defaults is still itself where it names itself, and what it
+/// has is there for whoever flattens it.
+#[test]
+fn a_type_named_without_arguments_is_itself_and_may_be_flattened() {
+    let types = [
+        (
+            "Asked",
+            "struct Asked { #[serde(flatten)] tree: Tree, by: BTreeMap<String, Node<u8>> }",
+        ),
+        (
+            "Tree",
+            "#[serde(deny_unknown_fields)] struct Tree<T = u16> { value: T, kids: Vec<Tree<T>>, all: Vec<Self> }",
+        ),
+        (
+            "Node",
+            "enum Node<T = String> { Leaf(T), Pair(Box<Node<T>>, Box<Node>) }",
+        ),
+    ];
+    let components = components(&types, Used::Response);
+    let tree = json!({ "type": "array", "items": { "$ref": "#/components/schemas/Tree" } });
+    let value = json!({ "type": "integer", "format": "uint16", "minimum": 0, "maximum": 65535 });
+    assert_eq!(
+        components["Tree"]["properties"],
+        json!({ "value": value, "kids": tree, "all": tree })
+    );
+    assert_eq!(components["Asked"]["properties"]["value"], value);
+    let leaf = |component: &str| components[component]["oneOf"][0]["properties"]["Leaf"].clone();
+    let pair = |component: &str| {
+        let pair = &components[component]["oneOf"][1]["properties"]["Pair"];
+        pair["prefixItems"].clone()
+    };
+    let reference = |name: &str| json!({ "$ref": format!("#/components/schemas/{name}") });
+    assert_eq!(leaf("Node"), json!({ "type": "string" }));
+    assert_eq!(pair("Node"), json!([reference("Node"), reference("Node")]));
+    assert_eq!(leaf("Node_u8")["maximum"], 255);
+    assert_eq!(
+        pair("Node_u8"),
+        json!([reference("Node_u8"), reference("Node")])
+    );
+    assert_eq!(components.as_object().unwrap().len(), 4);
+}
+
+/// A parameter without a default is any value in the component of its type, which
+/// nothing names alone.
+#[test]
+fn a_parameter_without_a_default_is_any_value() {
+    let types = [
+        ("Asked", "struct Asked { page: Page<u8> }"),
+        ("Page", "struct Page<T, M = String> { data: T, meta: M }"),
+    ];
+    let components = components(&types, Used::Response);
+    let any = json!({ "data": {}, "meta": {} });
+    assert_eq!(components["Page"]["properties"], any);
+    let page = &components["Asked"]["properties"]["page"]["properties"];
+    assert_eq!(page["meta"], json!({ "type": "string" }));
+}

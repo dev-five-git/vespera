@@ -107,6 +107,7 @@ not from their defining submodule.
 - **BTreeMap**: Always use for deterministic output
 - **SchemaRef**: Inline or $ref - prefer $ref for complex types
 - **known_schemas**: Pass around to resolve cross-references
+- **Component of a generic type**: the type as a use without arguments means it, its parameters' defaults put in (`with_default_arguments`, through `item_memo::{parse_own_item, named_alone}`). A use WITH arguments starts from the definition as written (`parse_schema_def`, `FlatKinds::param_of`)
 
 ## TYPE MAPPING
 

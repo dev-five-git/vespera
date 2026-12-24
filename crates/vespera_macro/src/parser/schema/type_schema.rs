@@ -10,7 +10,7 @@ pub(in crate::parser::schema) use conversion::{
     one_level_deeper, resolve_definition, stopped_schema,
 };
 pub use conversion::{LIMITS, merge_stopped, take_stopped};
-pub use conversion::{attribute_types, rewrite_attribute_types};
+pub use conversion::{attribute_types, rewrite_attribute_types, with_default_arguments};
 pub(in crate::parser) use conversion::{const_argument_exprs, substitute_const_type};
 pub use conversion::{
     is_builtin_openapi_type, is_chrono_time_delta_path, is_primitive_type, is_std_duration_path,

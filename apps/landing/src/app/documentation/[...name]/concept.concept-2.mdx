@@ -228,6 +228,8 @@ struct Paginated<T: Schema> {
 }
 ```
 
+A type named without arguments has the defaults of its parameters: with `struct Reply<T = User> { data: T }`, the component `Reply` documents `data` as a `User`.
+
 ## SeaORM Integration
 
 `schema_type!` has first-class support for SeaORM models (the SeaORM 2 entity format, `#[sea_orm::model]`). Relation fields are converted automatically:

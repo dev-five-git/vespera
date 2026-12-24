@@ -28,7 +28,7 @@ use vespera_core::schema::Schema;
 
 use super::super::super::{
     enum_schema::parse_enum_to_schema,
-    item_memo::parse_item,
+    item_memo::{named_alone, parse_item},
     request_view,
     type_schema::{
         Bound, generic_instances, halfway_to_a_bound, limited_answers, note_limited_answer,
@@ -128,7 +128,7 @@ pub(super) fn resolve_name(
     if answer.is_some() {
         return answer;
     }
-    let item = parse_item(definition.as_ref())?;
+    let item = named_alone(parse_item(definition.as_ref())?);
     let limited = limited_answers();
     // Each definition resolved inside another one is a level of the recursion
     // (a chain of structs that each flatten the next), and the definitions one
