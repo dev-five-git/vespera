@@ -367,6 +367,11 @@ pub fn force_fallback() -> Forced {
     }
 }
 
+/// Whether a hold of [`force_fallback`] is out, on whatever thread.
+pub fn fallback_forced() -> bool {
+    *FALLBACK_FORCE.lock() > 0
+}
+
 /// Parse `content` with proc-macro2's fallback implementation forced, so
 /// every span carries its real line / column (tokens parsed from a string
 /// through the compiler bridge all carry the call-site span), and hand the
@@ -405,6 +410,14 @@ mod tests {
     }
 
     use super::*;
+
+    /// (Other tests hold the force too, so only the state under a hold is known.)
+    #[test]
+    fn a_hold_is_seen_until_it_drops() {
+        let hold = force_fallback();
+        assert!(fallback_forced());
+        drop(hold);
+    }
 
     struct Len(usize);
 

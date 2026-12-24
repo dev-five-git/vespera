@@ -116,6 +116,7 @@ mod lookups;
 #[cfg(test)]
 pub use derived::derived_computes;
 pub use derived::derived_cutoff;
+use derived::fallback_forced;
 pub use derived::{Forced, canonicalize_cached, derived, force_fallback, with_fallback_parse};
 /// Line-accurate per-file data, all from one fallback parse.
 mod facets;
@@ -678,21 +679,41 @@ fn ensure_file_list_untracked(cache: &mut FileCache, src_dir: &Path) -> Arc<[Pat
     files
 }
 
-/// Parse a struct definition string via `syn::parse_str`.
+/// Parse a struct definition string: the text a stored definition has, or
+/// `get_struct_definition` gave ([`parse_printed`]).
 ///
 /// NOTE: Results are NOT cached across calls. `syn::ItemStruct` contains
 /// `proc_macro::Span` handles that are tied to a specific macro invocation
 /// context — caching them causes "use-after-free" panics in the proc_macro bridge.
-/// File I/O caching (via `get_struct_definition`) is the primary performance win;
-/// definition string parsing is fast (microseconds per struct).
 pub fn parse_struct_cached(definition: &str) -> Result<syn::ItemStruct, syn::Error> {
-    // Scope the `RefCell` borrow to the counter bump alone: holding it across
-    // `syn::parse_str` would make any re-entrant cache access (directly, or from
-    // a `Drop` running during the parse) panic with `BorrowMutError` inside a
-    // proc macro.
+    count_struct_parse();
+    parse_printed(definition)
+}
+
+/// Parse a struct's text cut out of its file, whose tokens nobody has seen yet.
+pub fn parse_struct_text(text: &str) -> Result<syn::ItemStruct, syn::Error> {
+    count_struct_parse();
+    syn::parse_str(text)
+}
+
+fn count_struct_parse() {
     FILE_CACHE.with(|cache| cache.borrow_mut().struct_parses += 1);
     profile::bump(profile::Counter::StructParse);
-    syn::parse_str(definition)
+}
+
+/// `syn::parse_str` of a text some tokens were printed as.
+///
+/// Inside the compiler, proc-macro2 lexes a text twice: with its own lexer to learn
+/// whether the compiler's would refuse it (which the compilation does not survive on
+/// every toolchain), then with the compiler's. In an unoptimised proc-macro the first
+/// costs as much as the parse. Printed tokens always lex, so only the compiler's lexer
+/// reads them here. NEVER hand it a text of another origin (a file, an attribute's
+/// string): one that does not lex must stay an `Err`.
+fn parse_printed<T: syn::parse::Parse>(text: &str) -> syn::Result<T> {
+    let compiled = proc_macro::is_available() && !fallback_forced();
+    let tokens = compiled.then(|| text.parse::<proc_macro::TokenStream>());
+    let tokens = tokens.and_then(Result::ok);
+    tokens.map_or_else(|| syn::parse_str(text), |tokens| syn::parse2(tokens.into()))
 }
 
 /// Print profiling summary to stderr if `VESPERA_PROFILE` env var is set.
