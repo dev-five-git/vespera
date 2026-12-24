@@ -616,4 +616,4 @@ const BUDGET_N: Budget = budget((14, 1060), (15, 1076)); // A + the header map, 
 const BUDGET_O: Budget = budget((30, 5168), (31, 5184)); // C + query join and response strings; no envelope clone
 const BUDGET_P: Budget = budget((66, 7264), (67, 7280)); // O + the clone the run itself makes
 const BUDGET_Q: Budget = budget((24, 1889), (25, 1905)); // J + address and scheme, in one map allocation
-const BUDGET_R: Budget = budget((31, 16481), (32, 16497)); // O with a larger body, and the text in one piece
+const BUDGET_R: Budget = budget((26, 15795), (27, 15811)); // O with a larger body, and the text in one piece
