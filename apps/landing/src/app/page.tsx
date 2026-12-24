@@ -46,7 +46,7 @@ const EXAMPLES = [
 export default function HomePage() {
   return (
     <>
-      <Box bg="#0A0E1A" color="#FFF" minH="100vh">
+      <Box as="main" bg="#0A0E1A" color="#FFF" minH="100vh">
         <Center
           bg="url(/images/hero.webp) center/cover no-repeat"
           flexDir="column"
@@ -63,7 +63,13 @@ export default function HomePage() {
             w="100%"
           >
             <VStack alignItems="center" gap="$spacingSpacing32" w="100%">
-              <Text color="$title" textAlign="center" typography="displaySm">
+              <Text
+                as="h1"
+                color="$title"
+                m="0"
+                textAlign="center"
+                typography="displaySm"
+              >
                 The fastest way to ship <br />
                 documented Rust APIs.
               </Text>
@@ -88,7 +94,7 @@ export default function HomePage() {
         >
           <VStack gap="40px" maxW="1280px" w="100%">
             <VStack gap="16px">
-              <Text color="$title" typography="h3">
+              <Text as="h2" color="$title" m="0" typography="h3">
                 FastAPI-grade DX, Rust-grade performance
               </Text>
               <Text color="$text" typography="body">
@@ -134,7 +140,7 @@ export default function HomePage() {
                     flex="1"
                     gap={['10px', null, null, '$spacingSpacing12']}
                   >
-                    <Text color="$title" typography="title">
+                    <Text as="h3" color="$title" m="0" typography="title">
                       {title}
                     </Text>
                     <Text color="$textSub" typography="body">
@@ -164,7 +170,7 @@ export default function HomePage() {
           >
             <VStack gap="40px" maxW={[null, null, null, '1280px']} w="100%">
               <VStack gap="16px">
-                <Text color="#FFF" typography="h3">
+                <Text as="h2" color="#FFF" m="0" typography="h3">
                   Zero to documented API in three steps
                 </Text>
                 <Text color="#FFF" typography="body">
@@ -197,7 +203,7 @@ export default function HomePage() {
                     pos="absolute"
                     transform="translateX(-50%)"
                   >
-                    <Button href="/documentation">Learn more</Button>
+                    <Button href="/documentation/overview">Learn more</Button>
                   </Box>
                 </Flex>
                 <VStack gap="$spacingSpacing12" w="100%">
@@ -252,7 +258,7 @@ export default function HomePage() {
               zIndex="10"
             >
               <VStack gap="16px">
-                <Text color="#FFF" typography="h3">
+                <Text as="h2" color="#FFF" m="0" typography="h3">
                   Join our community
                 </Text>
                 <Text color="#FFF" typography="body">
@@ -337,7 +343,7 @@ export default function HomePage() {
               </Flex>
             </VStack>
             <Image
-              alt="join our community background image"
+              alt=""
               bottom="-305px"
               boxSize="500px"
               left="-142px"

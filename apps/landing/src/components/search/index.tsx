@@ -63,6 +63,8 @@ export function Search({
       onChange={(e) => {
         propOnChange?.(e)
         setValue(e.target.value)
+        // A reader who tabs to the field never clicks it.
+        setDimmed(true)
       }}
       onClick={(e) => {
         propOnClick?.(e)

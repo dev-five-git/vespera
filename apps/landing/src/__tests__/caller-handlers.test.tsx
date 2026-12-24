@@ -66,6 +66,7 @@ describe('caller handlers are composed, not replaced', () => {
     const onAnimationEnd = () => ends.push('caller')
     const { getByLabelText, queryByLabelText, rerender } = render(
       <ContainerAnimator
+        aria-label="side-bar"
         isOpen
         onAnimationEnd={onAnimationEnd}
         setIsOpen={() => {}}
@@ -80,6 +81,7 @@ describe('caller handlers are composed, not replaced', () => {
 
     rerender(
       <ContainerAnimator
+        aria-label="side-bar"
         isOpen={false}
         onAnimationEnd={onAnimationEnd}
         setIsOpen={() => {}}
@@ -187,9 +189,7 @@ describe('caller handlers are composed, not replaced', () => {
     const { getByText, queryByText } = render(
       <SheetProvider defaultOpen>
         <SideMenuClickDetector onClick={() => calls.push('caller')}>
-          <Link aria-label="side menu" href="/documentation/overview">
-            Leaf item
-          </Link>
+          <Link href="/documentation/overview">Leaf item</Link>
         </SideMenuClickDetector>
         <SheetBoundary>sheet is open</SheetBoundary>
       </SheetProvider>,
@@ -311,6 +311,7 @@ describe('caller refs are composed, not replaced', () => {
         <SheetRouter defaultRoute="search">
           <SearchSheetRouteContainer
             ref={(el) => void seen.push(el)}
+            aria-label="side-bar"
             name="search"
           >
             <p>route body</p>

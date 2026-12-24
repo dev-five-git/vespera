@@ -48,8 +48,12 @@ globalCss({
   'pre,code,figure': {
     overflowX: 'auto',
   },
+  // The `pre` is what the keyboard can focus, so it has to be what scrolls.
   'pre>code': {
-    overflowX: 'auto',
+    boxSizing: 'border-box',
+    minW: '100%',
+    overflowX: 'visible',
+    w: 'max-content',
   },
   a: {
     textDecoration: 'none',
