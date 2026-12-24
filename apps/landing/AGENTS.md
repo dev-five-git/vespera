@@ -14,6 +14,9 @@ props only.
   (per devfive-frontend conventions).
 - Styling uses devup-ui shorthand props (`bg`, `p`, `w`, `_hover`,
   `[mobile,null,pc]` responsive arrays). Never `style={{...}}` or Tailwind.
+- A link needs a box: Chromium's Tab key skips an `a` with `display: contents`.
+- The web fonts are subsets (`src/lib/fonts.ts`): a character the site did not
+  use before fails `fonts.test.tsx` until the file that holds it is listed.
 
 ## TESTS
 
