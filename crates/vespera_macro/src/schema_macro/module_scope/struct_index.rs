@@ -143,11 +143,12 @@ pub fn module_struct(module_path: &[String], name: &str) -> Option<String> {
     definition(&module.file, module.index.structs.0.get(name)?)
 }
 
-/// Token-string definition of the struct `name` at the top level of the file at
-/// `path`. `None` when the file cannot be read or parsed, or defines no such
-/// struct.
+/// Token-string definition of the struct `name` (`r#type` and `type` are one) at
+/// the top level of the file at `path`. `None` when the file cannot be read or
+/// parsed, or defines no such struct.
 pub fn file_struct(path: &Path, name: &str) -> Option<String> {
     let lines = file_lines(path)?;
+    let name = name.strip_prefix("r#").unwrap_or(name);
     definition(path, lines.top.structs.0.get(name)?)
 }
 
