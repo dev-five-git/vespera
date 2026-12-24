@@ -41,8 +41,8 @@ use vespera_core::{
 
 use super::{
     cache::hash_str,
-    openapi_io::{PreviousOutputs, embed_spec_path, vespera_dir, write_sidecar_if_changed},
-    sidecar_write::{content_addressed_bin, prune_superseded},
+    openapi_io::{PreviousOutputs, embed_spec_path, vespera_dir, write_sidecar},
+    sidecar_write::content_addressed_bin,
     stable_hash::{StableHasher, feed_str},
     stamps::{fingerprint_holds, note_fallback},
 };
@@ -194,7 +194,7 @@ pub(super) fn write_docs_gzip(
     }
     let bundle = docs.bundle(spec)?;
     let hash = Some(crate::trust::content_hash(&bundle));
-    let fingerprint = write_sidecar_if_changed(&path, bundle).map_err(|e| {
+    let fingerprint = write_sidecar(&path, &stem(tag), bundle).map_err(|e| {
         syn::Error::new(
             Span::call_site(),
             format!(
@@ -203,7 +203,6 @@ pub(super) fn write_docs_gzip(
             ),
         )
     })?;
-    prune_superseded(&path, &stem(tag));
     Ok(GzipWrite {
         tokens: bundle_tokens(&path),
         key,

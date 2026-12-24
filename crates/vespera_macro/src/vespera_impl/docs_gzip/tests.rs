@@ -135,15 +135,21 @@ fn write_then_load_round_trips_and_a_lost_bundle_is_a_miss() {
     let path = bundle_path("t", written.key);
     assert_eq!(fs::read(&path).unwrap(), docs.bundle(spec).unwrap());
     assert!(written.tokens.to_string().contains("include_bytes"));
-    assert_eq!(written.fingerprint, None, "just written: not trusted yet");
-    let recorded = (Some(written.key), written.fingerprint, written.hash);
-
-    // A hit: the recomputed key matches and the content hash verifies.
-    let loaded = load_docs_gzip("t", Some(docs), Some(7), recorded).unwrap();
-    assert_eq!(
-        loaded.map(|tokens| tokens.to_string()),
-        Some(written.tokens.to_string())
+    assert!(
+        written.fingerprint.is_some(),
+        "a later write shows by its time"
     );
+    let trusted = (Some(written.key), written.fingerprint, None);
+    let recorded = (Some(written.key), None, written.hash);
+
+    // A hit: the recomputed key matches, and the fingerprint or the content.
+    for recorded in [trusted, recorded] {
+        let loaded = load_docs_gzip("t", Some(docs), Some(7), recorded).unwrap();
+        assert_eq!(
+            loaded.map(|tokens| tokens.to_string()),
+            Some(written.tokens.to_string())
+        );
+    }
     // Nothing to compress: always valid.
     assert!(matches!(
         load_docs_gzip("t", None, None, (None, None, None)),

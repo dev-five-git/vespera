@@ -199,9 +199,9 @@ fn an_output_edited_to_the_same_length_is_restored() {
     assert_eq!(fs::read_to_string(&openapi).unwrap(), written);
 }
 
-/// `export_app!`: the hit after the files aged verifies the sidecar and the
-/// include copy by content once, re-records their fingerprints, and the next
-/// hit reads neither.
+/// `export_app!`: the include copy is trusted at once, by its old time. The hit
+/// after the files aged verifies it and the published sidecar by content once,
+/// re-records their fingerprints, and the next hit reads neither.
 #[test]
 fn an_export_hit_restamps_what_it_verified_by_content() {
     let temp = TempDir::new().unwrap();
@@ -232,11 +232,9 @@ fn an_export_hit_restamps_what_it_verified_by_content() {
     let (first, _) = export();
     let cache = get_export_cache_path("TrustApp", &folder, "");
     let header = || fs::read_to_string(&cache).unwrap();
-    assert!(
-        header().contains("\"include_fingerprint\":null"),
-        "{}",
-        header()
-    );
+    let unknown = ["spec_json_fingerprint", "include_fingerprint"]
+        .map(|name| header().contains(&format!("\"{name}\":null")));
+    assert_eq!(unknown, [true, false], "{}", header());
 
     backdate_tree(temp.path());
     let (again, counters) = export();

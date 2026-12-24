@@ -34,7 +34,7 @@ use super::{
     },
     path_utils::{find_folder_path, find_target_dir},
     route_merge::merge_route_storage_data,
-    sidecar_write::{content_addressed, prune_superseded},
+    sidecar_write::content_addressed,
     stamps::{
         file_stamps, fingerprint_holds, note_fallback, recordable_fingerprint, take_fallbacks,
     },
@@ -621,8 +621,7 @@ pub fn process_export_app(
         let spec_json_fingerprint = super::openapi_io::write_if_changed(&spec_file, &sidecar_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", spec_file.display(), e)))?;
         let hash = hash_str(&sidecar_json);
         let include_file = content_addressed(&export_dir, &include_stem, hash);
-        let include_fingerprint = super::openapi_io::write_sidecar_if_changed(&include_file, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
-        prune_superseded(&include_file, &include_stem);
+        let include_fingerprint = super::openapi_io::write_sidecar(&include_file, &include_stem, &spec_json).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to write OpenAPI spec file '{}'. Error: {}. Ensure the file path is writable.", include_file.display(), e)))?;
         let spec_json_hash = Some(hash);
         write_cache(
             &cache_path,

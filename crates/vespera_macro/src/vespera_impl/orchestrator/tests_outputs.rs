@@ -306,3 +306,42 @@ fn builds_with_and_without_a_bundle_share_the_cache() {
     assert_eq!(build(optimised), (embedded, false));
     assert_eq!(fs::read(bundle).unwrap(), made);
 }
+
+/// The files the generated code includes are inputs of the crate to cargo, which
+/// compiles it again when one is newer than the start of the build that read it:
+/// the build that wrote it. So they are old from the start, and the build after
+/// one that changed the document has nothing to do.
+#[test]
+fn what_the_code_includes_is_older_than_the_build() {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let _args = compiled_with("rustc\n-C\nopt-level=3");
+    let (mut processed, openapi) = app(&dir);
+    processed.docs_url = Some("/docs".to_string());
+    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let router = process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site())
+        .expect("vespera! expands");
+    let export = process_export_app(
+        &syn::parse_quote!(OldApp),
+        &processed.folder_name,
+        &HashMap::new(),
+        &dir.path().to_string_lossy(),
+        &[],
+        "",
+        Span::call_site(),
+    )
+    .expect("export_app! expands");
+    for (tokens, files) in [(router, 2), (export, 1)] {
+        let tokens = tokens.to_string();
+        let included = tokens
+            .split('"')
+            .filter(|text| [".json", ".bin"].iter().any(|ext| text.ends_with(ext)));
+        let times: Vec<_> = included
+            .map(|file| fs::metadata(file).unwrap().modified().unwrap())
+            .collect();
+        assert_eq!(times.len(), files, "{tokens}");
+        assert!(times.iter().all(|time| *time < started), "{times:?}");
+    }
+    // The document of the user has the time it was written at.
+    assert!(fs::metadata(openapi).unwrap().modified().unwrap() > started);
+}
