@@ -279,9 +279,43 @@ fn open(path: &Path, force_mod_rs: bool) -> Option<Cursor> {
     })
 }
 
-/// Step from `cursor` into its child module `segment` (a cfg twin the
-/// compiler drops is skipped: `#[cfg(feature = "pg")] #[path = ..] mod m;`).
+/// Where a `mod` of a module leads.
+enum Child {
+    /// Its inline block, in the same file.
+    Inline(Cursor),
+    /// The files it may be in, the one that can be read first is it, each with
+    /// what [`open`] is told of it.
+    Files(Vec<(PathBuf, bool)>),
+}
+
+impl Child {
+    /// Whether it is the module of the file whose path key is `target`, one that
+    /// exists. It is not opened to tell.
+    fn is(&self, target: &str) -> bool {
+        match self {
+            Self::Inline(_) => false,
+            Self::Files(files) => files.iter().any(|(file, _)| path_key(file) == target),
+        }
+    }
+
+    fn opened(self) -> Option<Cursor> {
+        match self {
+            Self::Inline(cursor) => Some(cursor),
+            Self::Files(files) => files
+                .into_iter()
+                .find_map(|(file, force_mod_rs)| open(&file, force_mod_rs)),
+        }
+    }
+}
+
+/// Step from `cursor` into its child module `segment`.
 fn descend(cursor: Cursor, segment: &str) -> Option<Cursor> {
+    child(cursor, segment)?.opened()
+}
+
+/// The child module `segment` of `cursor` (a cfg twin the compiler drops is
+/// skipped: `#[cfg(feature = "pg")] #[path = ..] mod m;`).
+fn child(cursor: Cursor, segment: &str) -> Option<Child> {
     let module = cursor
         .index
         .mods
@@ -293,11 +327,11 @@ fn descend(cursor: Cursor, segment: &str) -> Option<Cursor> {
     if let Some(index) = &module.inline {
         let mut inline = cursor.inline.clone();
         inline.push(module.path.clone().unwrap_or_else(|| segment.to_string()));
-        return Some(Cursor {
+        return Some(Child::Inline(Cursor {
             index: Arc::clone(index),
             inline,
             ..cursor
-        });
+        }));
     }
     let mut base = if cursor.mod_rs {
         cursor.file_dir.clone()
@@ -311,24 +345,29 @@ fn descend(cursor: Cursor, segment: &str) -> Option<Cursor> {
         } else {
             base.join(custom)
         };
-        return open(&file, true);
+        return Some(Child::Files(vec![(file, true)]));
     }
-    open(&base.join(format!("{segment}.rs")), false)
-        .or_else(|| open(&base.join(segment).join("mod.rs"), true))
+    Some(Child::Files(vec![
+        (base.join(format!("{segment}.rs")), false),
+        (base.join(segment).join("mod.rs"), true),
+    ]))
 }
 
-/// [`declared_module_of`] for the file whose path key is `target`.
+/// [`declared_module_of`] for the file whose path key is `target`. The files
+/// around it tell, so it is not parsed for its own place.
 fn find(layout: &CrateLayout, target: &str, disk: &[String]) -> Option<Vec<String>> {
     #[cfg(test)]
     FINDS.with(|finds| finds.set(finds.get() + 1));
     let roots = || layout.roots.iter().filter_map(|root| open(root, true));
     // The common case: the disk path is the declared one (no full walk).
     let loads = |cursor: Cursor| {
-        disk.get(1..)
-            .unwrap_or_default()
-            .iter()
-            .try_fold(cursor, |cursor, segment| descend(cursor, segment))
-            .is_some_and(|found| found.inline.is_empty() && path_key(&found.file) == target)
+        let Some((last, around)) = disk.get(1..).and_then(<[String]>::split_last) else {
+            return path_key(&cursor.file) == target;
+        };
+        let mut around = around.iter();
+        let parent = around.try_fold(cursor, |cursor, segment| descend(cursor, segment));
+        let module = parent.and_then(|parent| child(parent, last));
+        module.is_some_and(|module| module.is(target))
     };
     if roots().any(loads) {
         return None;
@@ -348,20 +387,20 @@ fn walk(
     let children = cursor.index.mods.iter();
     let children: Vec<String> = children.map(|child| child.name.clone()).collect();
     for name in children {
-        let Some(child) = descend(cursor.clone(), &name) else {
+        let Some(child) = child(cursor.clone(), &name) else {
             continue;
         };
         let mut child_module = module.to_vec();
         child_module.push(name);
+        if child.is(target) {
+            return Some(child_module);
+        }
+        let Some(child) = child.opened() else {
+            continue;
+        };
         // A module file of its own (an inline `mod` keeps walking its file).
-        if child.inline.is_empty() {
-            let key = path_key(&child.file);
-            if key == target {
-                return Some(child_module);
-            }
-            if !visited.insert(key) {
-                continue;
-            }
+        if child.inline.is_empty() && !visited.insert(path_key(&child.file)) {
+            continue;
         }
         if let Some(found) = walk(&child, &child_module, target, visited) {
             return Some(found);
@@ -420,6 +459,39 @@ mod tests {
         // Dropping the `#[path]` leaves the file to its place on disk.
         write("src/lib.rs", "pub mod generated;");
         assert_eq!(module_of(&file), "crate::generated::models");
+    }
+
+    /// The files around a file tell its module, whichever declaration loads it:
+    /// the file itself is not parsed for it, and need not even parse.
+    #[rstest::rstest]
+    #[case::by_its_name("mod a;", "src/a.rs", "crate::a", 1)]
+    #[case::mod_rs("mod a;", "src/a/mod.rs", "crate::a", 1)]
+    #[case::below_another("mod b;", "src/b/a.rs", "crate::b::a", 2)]
+    #[case::by_a_path("#[path = \"a.rs\"] mod c;", "src/a.rs", "crate::c", 1)]
+    #[case::by_a_path_below("mod b;", "src/a.rs", "crate::b::d", 2)]
+    #[case::the_root("", "src/lib.rs", "crate", 1)]
+    #[case::not_loaded("", "src/a.rs", "crate::a", 1)]
+    fn a_file_is_placed_without_a_parse_of_it(
+        #[case] root: &str,
+        #[case] file: &str,
+        #[case] expected: &str,
+        #[case] parses: usize,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (path, content) in [
+            ("src/b.rs", "mod a; #[path = \"a.rs\"] mod d;"),
+            (file, "struct {"),
+            ("src/lib.rs", root),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        file_cache::bump_epoch();
+        let parsed = file_cache::facet_parses();
+        let module = layout_for(dir.path(), None).module_path_of(&dir.path().join(file));
+        assert_eq!(module.join("::"), expected);
+        assert_eq!(file_cache::facet_parses() - parsed, parses);
     }
 
     /// The answer is one of the epoch (an edit is seen by the next one) or,

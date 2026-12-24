@@ -620,20 +620,24 @@ pub fn storage_module_path(metadata: &StructMetadata) -> Option<Vec<String>> {
     let layout = crate::schema_macro::crate_layout::crate_layout()?;
     let file = Path::new(file);
     let mut module = layout.own_module_of(file)?.to_vec();
-    // Only disambiguates a repeated name: an unreadable line is no line.
-    let line = position
-        .split(':')
-        .next()
-        .and_then(|line| line.parse().ok())
-        .unwrap_or_default();
-    // The file's cached line index (no parse per storage hit).
-    if let Some(chain) = crate::schema_macro::module_scope::item_module_chain_cached(
-        file,
-        ident.trim_start_matches("r#"),
-        line,
-    ) {
-        module.extend(chain);
-    }
+    let mut position = position.split(':').map(|part| part.parse().ok());
+    let (line, column) = (position.next().flatten(), position.next().flatten());
+    // The walk over the file's text places every type but one in a fn body: that
+    // one (and a type without a position) is looked for in the file's line index,
+    // which costs a parse of the file.
+    let walked = line.zip(column).and_then(|position| {
+        let scope = crate::collector::FileScope::of(file)?;
+        scope.modules_around(position)
+    });
+    let chain = walked.or_else(|| {
+        crate::schema_macro::module_scope::item_module_chain_cached(
+            file,
+            ident.trim_start_matches("r#"),
+            // Only disambiguates a repeated name: an unreadable line is no line.
+            line.unwrap_or_default(),
+        )
+    });
+    module.extend(chain.unwrap_or_default());
     Some(module)
 }
 
