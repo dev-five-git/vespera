@@ -50,10 +50,9 @@ fn object_empty_helper_avoids_empty_collection_allocations() {
 }
 
 #[test]
-fn serialize_number_constraint_none_serializes_null() {
-    // Direct call bypasses skip_serializing_if to cover the None branch
-    let result = super::serialize_number_constraint(&None, serde_json::value::Serializer).unwrap();
-    assert_eq!(result, serde_json::Value::Null);
+fn an_absent_number_constraint_is_not_written() {
+    let value = serde_json::to_value(Schema::number()).unwrap();
+    assert_eq!(value, serde_json::json!({ "type": "number" }));
 }
 
 #[rstest]
@@ -67,8 +66,11 @@ fn serialize_number_constraint_preserves_value_and_uses_safe_integer_form(
     #[case] number: f64,
     #[case] should_be_integer: bool,
 ) {
-    let result =
-        super::serialize_number_constraint(&Some(number), serde_json::value::Serializer).unwrap();
+    let schema = Schema {
+        minimum: Some(number),
+        ..Schema::number()
+    };
+    let result = serde_json::to_value(schema).unwrap()["minimum"].take();
 
     assert_eq!(result.as_f64(), Some(number));
     assert_eq!(result.is_i64(), should_be_integer);
@@ -104,9 +106,6 @@ fn non_finite_number_constraint_is_a_serialize_error(#[case] number: f64) {
         let err = serde_json::to_string(&schema).unwrap_err().to_string();
         assert!(err.contains("numeric constraint must be finite"), "{err}");
     }
-    assert!(
-        super::serialize_number_constraint(&Some(number), serde_json::value::Serializer).is_err()
-    );
 }
 
 #[test]

@@ -1,32 +1,23 @@
 //! Schema-related structure definitions
 
 mod components;
+mod read;
 mod schema_ref;
-mod serde_impls;
+mod write;
 
 pub use components::{
     Components, OAuthFlow, OAuthFlows, SecurityRequirement, SecurityScheme, SecuritySchemeType,
 };
+pub(crate) use read::SchemaSlot;
 pub use schema_ref::{
     AdditionalProperties, Reference, SchemaRef, escape_schema_name, schema_name_of_ref,
     split_schema_ref, unescape_schema_name,
 };
 
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-#[allow(clippy::ref_option)] // serde serialize_with mandates &Option<T> signature
-fn serialize_number_constraint<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serde_impls::serialize_number_constraint(value, serializer)
-}
-
 /// JSON Schema type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaType {
     String,
     Number,
@@ -37,15 +28,17 @@ pub enum SchemaType {
     Null,
 }
 
-#[allow(clippy::ref_option)] // serde skip_serializing_if mandates &Option<T> signature
-fn is_empty_properties(value: &Option<BTreeMap<String, SchemaRef>>) -> bool {
-    value.as_ref().is_none_or(BTreeMap::is_empty)
-}
-
-#[allow(clippy::ref_option)] // serde skip_serializing_if mandates &Option<T> signature
-fn is_empty_required(value: &Option<Vec<String>>) -> bool {
-    value.as_ref().is_none_or(Vec::is_empty)
-}
+crate::record::names!(
+    SchemaType = String {
+        String: "string",
+        Number: "number",
+        Integer: "integer",
+        Boolean: "boolean",
+        Array: "array",
+        Object: "object",
+        Null: "null",
+    }
+);
 
 /// JSON Schema definition
 ///
@@ -307,33 +300,37 @@ fn schema_parse_failure_sentinel(error: &serde_json::Error) -> Schema {
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs),
 /// and so is any key other than `description` and `url`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ExternalDocumentation {
     /// Documentation description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Documentation URL
     pub url: String,
 }
 
+crate::record!(ExternalDocumentation {
+    description: "description" some,
+    url: "url" required,
+});
+
 /// Discriminator object for polymorphism support (`OpenAPI` 3.0/3.1)
 ///
 /// Used with `oneOf`, `anyOf`, `allOf` to aid in serialization, deserialization,
 /// and validation when request bodies or response payloads may be one of several types.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Discriminator {
     /// The name of the property in the payload that will hold the discriminator value
     pub property_name: String,
     /// An object to hold mappings between payload values and schema names or references
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub mapping: Option<BTreeMap<String, String>>,
 }
+
+crate::record!(Discriminator {
+    property_name: "propertyName" required,
+    mapping: "mapping" some by Once,
+});
+
+crate::record::serde!(ExternalDocumentation Discriminator);
 
 #[cfg(test)]
 mod tests;
