@@ -20,9 +20,62 @@ use crate::schema_macro::type_utils::resolve_type_to_absolute_path;
 #[case::no_dto("schema_type!();", None)]
 #[case::no_macro("struct Dto;", None)]
 fn a_schema_type_item_writes_a_dto(#[case] item: &str, #[case] expected: Option<(&str, &str)>) {
-    let found = generated_dto(&syn::parse_str(item).unwrap());
-    let found = found.as_ref().map(|(dto, prefix)| (&**dto, &**prefix));
-    assert_eq!(found, expected);
+    let found = generated_dto(&syn::parse_str(item).unwrap(), 0);
+    let found = found.as_ref();
+    let names = found.map(|dto| (&*dto.name, &*dto.inline_types));
+    assert_eq!(names, expected);
+}
+
+/// The input a relation reads of its target's DTO: what stands between the macro's
+/// braces, wherever the item stands in its file and whatever stands around it.
+#[rstest]
+#[case::plain("", "\n")]
+#[case::carriage_returns("", "\r\n")]
+#[case::byte_order_mark("\u{feff}", "\n")]
+#[case::shebang("#!/usr/bin/env 한글\n", "\n")]
+fn the_input_of_a_generated_dto_is_read_where_it_is_written(
+    #[case] head: &str,
+    #[case] newline: &str,
+) {
+    let source = "//! Docs, 한글.
+#[cfg(any())] schema_type!(Dto from Dropped);
+pub struct Model { pub id: i32 }
+/* why */ vespera::schema_type! { Dto from Model, /* é */ omit = [\"id\"] } fn after() {}
+schema_type!(r#type from self::Model, add = [(\"note\": Option<String>)]);
+#[cfg(feature = \"x\")] schema_type!(Twin from Model);
+#[cfg(not(feature = \"x\"))] schema_type!(Twin from Other);
+pub mod inner { schema_type![Nested from super::Model]; }"
+        .replace('\n', newline);
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub mod models;").unwrap();
+    let models = dir.path().join("src/models.rs");
+    std::fs::write(models, format!("{head}{source}")).unwrap();
+    let _guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    file_cache::bump_epoch();
+    let input = |module: &str, dto| {
+        let module: Vec<String> = module.split("::").map(str::to_string).collect();
+        dto_input(&module, dto)
+    };
+    let models = |dto| input("crate::models", dto);
+    assert_eq!(
+        models("Dto").as_deref().map(str::trim),
+        Some("Dto from Model, /* é */ omit = [\"id\"]")
+    );
+    let raw = "r#type from self::Model, add = [(\"note\": Option<String>)]";
+    assert_eq!(models("r#type").as_deref(), Some(raw));
+    assert_eq!(models("type").as_deref(), Some(raw));
+    assert_eq!(models("Twin").as_deref(), Some("Twin from Model"));
+    let nested = input("models::inner", "Nested");
+    assert_eq!(nested.as_deref(), Some("Nested from super::Model"));
+    // A struct of the file, a DTO of another module, a module that is not there.
+    for (module, none) in [
+        ("crate::models", "Model"),
+        ("crate::models", "Nested"),
+        ("crate::nowhere", "Dto"),
+    ] {
+        assert_eq!(input(module, none), None, "{none}");
+    }
 }
 
 /// A field typed with such a DTO, in a module whose one external glob import

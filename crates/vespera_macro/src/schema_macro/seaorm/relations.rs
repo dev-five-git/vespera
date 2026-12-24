@@ -259,20 +259,10 @@ fn local_alias_target(path: &[String]) -> Option<(Vec<String>, Vec<String>)> {
     if name == "Entity" {
         return None;
     }
-    let items = crate::schema_macro::module_scope::module_items(module)?;
-    items.iter().find_map(|item| match item {
-        syn::Item::Type(alias)
-            if alias.ident == name.as_str()
-                && !crate::schema_macro::cfg_eval::compiled_out(&alias.attrs) =>
-        {
-            let syn::Type::Path(target) = alias.ty.as_ref() else {
-                return None;
-            };
-            let segments = entity_segments(&target.path);
-            (segments.len() > 1).then(|| (segments, module.to_vec()))
-        }
-        _ => None,
-    })
+    let target = crate::schema_macro::module_scope::type_alias(module, name)?;
+    let root = target.rooted.then(String::new);
+    let segments: Vec<String> = root.into_iter().chain(target.segments).collect();
+    (segments.len() > 1).then(|| (segments, module.to_vec()))
 }
 
 fn entity_to_schema(segment: &String) -> String {
