@@ -245,7 +245,9 @@ pub(super) fn build_path_items(
         for (idx, route_meta, fn_sig, file_ast) in ast_jobs {
             let fn_sig =
                 expanded_signature(fn_sig, &route_meta.file_path, file_ast, src_dir.as_deref());
-            if let Some((method, operation)) = build_one(route_meta, &fn_sig)? {
+            if let Some((method, operation)) =
+                with_own_instances(|| build_one(route_meta, &fn_sig))?
+            {
                 results.push((idx, method, operation));
             }
         }
@@ -700,7 +702,7 @@ fn run_route_jobs_parallel_on(
                     ),
                 )
             })?;
-            let built = build_one(route_meta, &fn_sig).map_err(|error| {
+            let built = with_own_instances(|| build_one(route_meta, &fn_sig)).map_err(|error| {
                 // A worker's error loses its span when `parallel_filter_map`
                 // rebuilds it, so the message names the handler it came from.
                 syn::Error::new(
@@ -715,6 +717,21 @@ fn run_route_jobs_parallel_on(
         },
         cores,
     )
+}
+
+/// Runs `build` (one operation, one view of a type) with no recursive generic
+/// instance of an earlier one in sight. An instance another job materialised
+/// is referenced where this one would inline or name another, so a document
+/// depended on which jobs shared a thread: on the number of cores.
+pub(super) fn with_own_instances<R>(build: impl FnOnce() -> R) -> R {
+    let earlier = generic_instances::take_materialized();
+    let result = build();
+    let own = generic_instances::take_materialized();
+    // The first instance of a name is kept, whichever thread built it: the
+    // threads' sets are merged in job order.
+    generic_instances::merge_materialized(earlier);
+    generic_instances::merge_materialized(own);
+    result
 }
 
 /// `filter_map` across worker threads for compile-time job fan-out.

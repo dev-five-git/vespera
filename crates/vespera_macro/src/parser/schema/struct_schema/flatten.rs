@@ -91,8 +91,9 @@ use super::{
         schema_attrs::{SchemaConstraints, extract_schema_constraints},
         serde_attrs::{SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
         type_schema::{
-            generic_instances, is_external_crate_path, is_external_json_value,
-            parse_type_to_schema_ref, recursion_limit_schema, resolve_definition,
+            generic_instances, is_builtin_openapi_type, is_external_crate_path,
+            is_external_json_value, parse_type_to_schema_ref, recursion_limit_schema,
+            resolve_definition,
         },
         wire_override::codec_applies,
     },
@@ -172,18 +173,22 @@ pub(super) fn flatten_part(
         flat_enum(ty, struct_definitions, WRAPPER_DEPTH)
     };
     let variant_keyed = matches!(takes, Some(FlatEnum::External));
+    let convert = || parse_type_to_schema_ref(ty, known_schemas, struct_definitions);
     let schema = if custom {
         SchemaRef::Inline(Box::default())
+    } else if is_instance(ty) {
+        generic_instances::flattened(convert)
     } else {
-        parse_type_to_schema_ref(ty, known_schemas, struct_definitions)
+        convert()
     };
     let (resolved, reference) = match &schema {
         SchemaRef::Inline(inline) => (Some((**inline).clone()), None),
         // A recursive generic instance (`Tree<u8>`) has no definition of its
-        // own, but its materialised component.
+        // own, but its materialised component, or none yet.
         SchemaRef::Ref(reference) => (
             resolve_type(ty, known_schemas, struct_definitions)
-                .or_else(|| resolve_reference(reference, known_schemas, struct_definitions)),
+                .or_else(|| resolve_reference(reference, known_schemas, struct_definitions))
+                .or_else(|| generic_instances::copy_of_open(convert)),
             Some(schema.clone()),
         ),
     };
@@ -255,6 +260,15 @@ pub(super) fn flatten_part(
         content,
         definition: definition.map(Box::new),
     })
+}
+
+/// Whether `ty` is itself an instance of a generic type of the crate's own
+/// (through `Box` / ...), not a map or another builtin holding one.
+fn is_instance(ty: &syn::Type) -> bool {
+    let generic = |last: &syn::PathSegment| {
+        !last.arguments.is_none() && !is_builtin_openapi_type(&last.ident.unraw().to_string())
+    };
+    matches!(peel(ty), syn::Type::Path(ty) if ty.path.segments.last().is_some_and(generic))
 }
 
 /// How many newtype / transparent wrappers [`leaves_keys`] looks through

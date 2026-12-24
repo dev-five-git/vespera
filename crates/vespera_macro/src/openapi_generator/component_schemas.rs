@@ -9,7 +9,10 @@ use vespera_core::schema::schema_name_of_ref;
 
 use crate::{
     metadata::CollectedMetadata,
-    openapi_generator::{defaults::process_default_functions_for, paths::parallel_filter_map},
+    openapi_generator::{
+        defaults::process_default_functions_for,
+        paths::{parallel_filter_map, with_own_instances},
+    },
     parser::{
         parse_enum_to_schema, parse_struct_to_schema,
         schema::{SerdeSide, registry_keys, request_view},
@@ -743,14 +746,15 @@ pub(super) fn parse_component_schemas(
             }
             Some(schema)
         };
-        let Some(schema) = build_view(SerdeSide::Serialize) else {
+        let Some(schema) = with_own_instances(|| build_view(SerdeSide::Serialize)) else {
             return Ok(None);
         };
         let mut views = vec![(struct_meta.name.clone(), schema)];
         // The `{Name}Input` request view, when it differs.
         if let Some(input_name) = request_view::input_name(&struct_meta.name)
-            && let Some(input) =
+            && let Some(input) = with_own_instances(|| {
                 request_view::with_request_view(|| build_view(SerdeSide::Deserialize))
+            })
         {
             views.push((input_name, input));
         }
@@ -931,3 +935,6 @@ mod tests_identical_inputs;
 
 #[cfg(test)]
 mod tests_default_fn;
+
+#[cfg(test)]
+mod tests_instances;
