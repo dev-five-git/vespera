@@ -104,9 +104,12 @@ class ReactiveNettyThreadTest {
                 ctx -> ctx.registerBean("watching", WebFilter.class, () -> watching));
     }
 
-    /** Three requests on one connection, each answered like the first. */
+    /**
+     * Three requests on one connection, each answered like the first. More than one streaming
+     * thread: the client has the answer, and asks again, before the thread that gave it is free.
+     */
     private Response exchange(String request) throws Exception {
-        try (VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(1, 0);
+        try (VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(4, 4);
                 ReactiveNettyFixture server = server(streaming); Connection client = server.connect()) {
             Response first = client.exchange(request);
             assertEquals("onComplete on the event loop", ends.poll(10, TimeUnit.SECONDS));
