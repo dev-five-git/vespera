@@ -514,6 +514,9 @@ mod tests {
             assert_eq!(ref_override_of(named), None);
             assert_eq!(ref_override_of(reffed), Some(("Other".to_owned(), false)));
             assert_eq!(ref_override_of("not rust"), None);
+            // Rust, but no type.
+            assert_eq!(schema_name_of("fn user() {}"), None);
+            assert_eq!(ref_override_of("fn user() {}"), None);
         }
         crate::schema_macro::file_cache::bump_epoch();
         assert_eq!(schema_name_of(named).as_deref(), Some("UserDto"));

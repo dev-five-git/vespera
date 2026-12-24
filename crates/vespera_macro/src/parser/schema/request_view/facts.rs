@@ -30,6 +30,24 @@ pub(super) enum Members<'a> {
     Enum(Vec<VariantFacts<'a>>),
 }
 
+impl<'a> Members<'a> {
+    fn of_struct(item: &'a syn::ItemStruct, plain: &Rc<FieldAttrs>) -> Self {
+        Self::Struct {
+            fields: &item.fields,
+            facts: FieldFacts::all_of(&item.fields, plain),
+        }
+    }
+
+    fn of_enum(item: &'a syn::ItemEnum, plain: &Rc<FieldAttrs>) -> Self {
+        let variants = item.variants.iter().map(|variant| VariantFacts {
+            variant,
+            keys: SerdeKeys::of(&variant.attrs),
+            fields: FieldFacts::all_of(&variant.fields, plain),
+        });
+        Self::Enum(variants.collect())
+    }
+}
+
 pub(super) struct VariantFacts<'a> {
     pub(super) variant: &'a syn::Variant,
     pub(super) keys: SerdeKeys,
@@ -100,23 +118,8 @@ impl<'a> ItemFacts<'a> {
     pub(super) fn of(item: &'a syn::Item) -> Option<Self> {
         let plain = Rc::default();
         let (attrs, generics, members) = match item {
-            syn::Item::Struct(item) => {
-                let facts = FieldFacts::all_of(&item.fields, &plain);
-                let members = Members::Struct {
-                    fields: &item.fields,
-                    facts,
-                };
-                (&item.attrs, &item.generics, members)
-            }
-            syn::Item::Enum(item) => {
-                let variants = item.variants.iter().map(|variant| VariantFacts {
-                    variant,
-                    keys: SerdeKeys::of(&variant.attrs),
-                    fields: FieldFacts::all_of(&variant.fields, &plain),
-                });
-                let members = Members::Enum(variants.collect());
-                (&item.attrs, &item.generics, members)
-            }
+            syn::Item::Struct(it) => (&it.attrs, &it.generics, Members::of_struct(it, &plain)),
+            syn::Item::Enum(it) => (&it.attrs, &it.generics, Members::of_enum(it, &plain)),
             _ => return None,
         };
         Some(Self {
