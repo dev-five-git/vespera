@@ -52,7 +52,9 @@ class DirectRequestBodyTest {
         @Override
         public int read() throws IOException {
             byte[] one = new byte[1];
-            return read(one, 0, 1) < 0 ? -1 : one[0] & 0xFF;
+            int n = read(one, 0, 1);
+            arrayReads--;
+            return n < 0 ? -1 : one[0] & 0xFF;
         }
 
         @Override
@@ -230,18 +232,53 @@ class DirectRequestBodyTest {
         }
     }
 
-    /** A failing read reaches the caller as the stream's own {@link IOException}, undispatched. */
+    /**
+     * A filter that unpacks or rewrites the body and overrides only {@code getInputStream()}
+     * (the usual request-decompression wrapper) leaves the length of the original in place.
+     * Spring's own converters read to the end; cut at the declared length, Rust got a
+     * truncated body that looked complete.
+     */
     @Test
-    void aFailingReadSurfacesAsItsIoException() {
+    void aBodyAFilterMadeLongerThanDeclaredIsForwardedWhole() throws Exception {
+        byte[] body = pattern(5000);
+        byte[] declared = Arrays.copyOf(body, 456);
+        for (PiecewiseStream stream : new PiecewiseStream[] {
+                new PiecewiseStream(body, 500), new BufferStream(body, 500), new BufferStream(body, 500, true)}) {
+            List<byte[]> requests = new ArrayList<>();
+            ServletProxyFakes.Response response = new ServletProxyFakes.Response();
+            controller(requests).proxyContainerResponse(request(declared, stream), response);
+            assertEquals(200, response.status);
+            assertEquals(1, requests.size());
+            assertArrayEquals(body, bodyOf(requests.get(0)));
+            String header = new String(requests.get(0), 4, VesperaWireCodec.readHeaderLength(requests.get(0)),
+                    StandardCharsets.UTF_8);
+            assertTrue(header.contains("\"content-length\":\"5000\""), header);
+        }
+    }
+
+    /**
+     * A failing read is judged by the stream's own {@link IOException}: the
+     * container's, for a client that went away, reaches the caller as it is, any
+     * other one is the proxy's {@code 500}. Nothing is dispatched either way.
+     */
+    @Test
+    void aFailingReadSurfacesAsItsIoException() throws Exception {
         byte[] declared = pattern(5000);
         PiecewiseStream stream = new PiecewiseStream(declared, 500);
-        stream.failAt = new IOException("connection reset");
+        stream.failAt = new org.apache.catalina.connector.ClientAbortException("connection reset");
         stream.failPosition = 1000;
         List<byte[]> requests = new ArrayList<>();
         ServletProxyFakes.Response response = new ServletProxyFakes.Response();
         IOException thrown = assertThrows(IOException.class,
                 () -> controller(requests).proxyContainerResponse(request(declared, stream), response));
         assertSame(stream.failAt, thrown);
+        assertEquals(0, requests.size());
+
+        PiecewiseStream unpacked = new PiecewiseStream(declared, 500);
+        unpacked.failAt = new java.util.zip.ZipException("invalid distance too far back");
+        unpacked.failPosition = 1000;
+        controller(requests).proxyContainerResponse(request(declared, unpacked), response);
+        assertEquals(500, response.status);
         assertEquals(0, requests.size());
     }
 

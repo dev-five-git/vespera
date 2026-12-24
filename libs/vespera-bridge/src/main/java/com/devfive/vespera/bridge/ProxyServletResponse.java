@@ -175,6 +175,15 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         return new AsyncRequestNotUsableException(what + ": " + failure.getMessage(), failure);
     }
 
+    /**
+     * Send {@code Connection: close}. Not recorded as a header of the Rust
+     * response, so a proxy error written afterwards ({@link #resetProxyOutput()})
+     * keeps it.
+     */
+    void closeConnection() {
+        super.setHeader("Connection", "close");
+    }
+
     /** Echo the resolved request id unless the Rust response sets its own. */
     void applyDefaultRequestId() {
         if (requestIdHeader != null && !upstreamRequestId) {
@@ -474,9 +483,12 @@ final class ProxyServletResponse extends HttpServletResponseWrapper {
         }
         Map<String, List<String>> foreign = new LinkedHashMap<>();
         for (String name : getHeaderNames()) {
+            // getHeaders ignores case, so the first spelling answers for all of
+            // them (Tomcat lists a filter's `Vary` and Rust's `vary` apart).
             if (name.equalsIgnoreCase("Content-Type")
                     || name.equalsIgnoreCase("Content-Length")
-                    || (requestIdHeader != null && requestIdHeader.equalsIgnoreCase(name))) {
+                    || (requestIdHeader != null && requestIdHeader.equalsIgnoreCase(name))
+                    || containsName(foreign, name)) {
                 continue;
             }
             Collection<String> current = getHeaders(name);
