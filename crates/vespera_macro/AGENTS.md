@@ -91,18 +91,21 @@ Where the macro keeps work between invocations (approximate line counts):
 | `schema_macro/module_scope/{aliases,declared,file_lines}.rs` | ~140 / ~340 / ~240 | Alias targets of a scope; the module a file is declared as (walks the per-file `mod` index); per-file line index |
 | `schema_macro/module_scope/attribute_macros.rs` | ~250 | `inert`: the attributes of a struct that cannot be an attribute macro (rustc's own, tool attributes, the helpers `serde` / `garde` / `schema` of the derives a struct with a function carries, a `cfg_attr` of those); `inert_on_module`: the same for a `mod` item, where no name is a helper (a `mod` has no derive); `under_attribute_macro`: whether a `mod` between the crate root and a module carries any other attribute, read off the `mod` index of the files on the way (`declared::ModEntry::macro_attr`, `declared::module_mods`: no file is parsed for it and no scope built) |
 | `schema_macro/module_scope/struct_index.rs` | ~390 | `module_struct`: the struct definitions of ONE module as text (of `#[cfg]` twins the first the build keeps), one walk of the module tree per (crate layout, module) while the files it read or looked for are unchanged (`TrackedMemo`, thread-local, swept like the scopes; each worker thread builds its own, nothing is shared). Every struct lookup that goes through the module tree reads it: a source in an inline `mod` or behind `#[path]`, a bare name the call site imports, a re-export, a relation's related model (`file_lookup/lookup.rs`, `same_file_override.rs`). The walk also builds the module's scope from the same items when the thread keeps none (`scope_from` / `keep_scope`: the lookup asks for it next), both entries with the walk's inputs: `ModuleScope::build` reads nothing but the items (a glob's target is opened when a name is resolved), so that scope equals the one `module_scope` builds, names and inputs (`module_scope/tests_round12.rs` holds them against each other for every place a module can live in; "keeps none" asks the memo, so a stale scope is built again). `module_items` itself is never memoized: its `syn` items die with the expansion |
-| `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, one shallow parse per content |
+| `collector/item_scan.rs` + `item_scan/{lexer,places}.rs` | ~530 / ~400 / ~230 | A file cut into items by one walk over its TEXT: no `syn` token buffer, no bridge call (0.7 ms for 100 KB where a parse takes 40..90). `scan`: the few items `file_facts` needs, and where the types sit (`Places`). `document_hash`: what the document and the router may read off a route file, its tokens without the fn bodies no reader opens. `route_file` / `job_file`: the parse of a file without what its readers never open. The walk may only give up (`None`: the caller parses the file), never guess |
+| `collector/file_facts.rs` | ~280 | Everything the collector reads off one file, from one parse of the items `item_scan` leaves of it, per content |
+| `collector/test_scope/stored.rs` | ~150 | What the route-cache key holds of a stored type's position: its inline modules and its test-only verdict (the raw position and the file's content where the walk cannot place it, a type in a fn body) |
 | `collector/module_tree.rs` | ~570 | The `mod` chain of every route file: the folder's own declarers, and, only when a scanned route file is left unloaded by them, a second walk from the crate root (`crate_layout`) for `#[path]` declarations outside the folder (`crate_rooted`: the call path then starts at the crate root). Keyed by the scanned file list. A `cfg_attr(p, path = "..")` declares both files whatever the build decides about `p` (`module_scope::gated_path_arms`): the one this build does not load is the module under the `#[cfg(..)]` that would load it, never a module no `mod` declares |
 | `collector/module_scope.rs` (`undecided_cfgs`) | ~700 | A `#[cfg]` predicate the build is known to satisfy (`cfg_eval`: an enabled feature) gates nothing: applied to module chains and handlers on BOTH collection paths, so the stored fast path and the walked slow path agree |
-| `openapi_generator/component_schemas/shared_idents.rs` | ~390 | A type name two documented types declare is resolved as its path is written (`Page`, `self::Page`, `m::Page`) through the scope of the module that writes it (signatures, `responses`, struct fields), followed through the `use`s that pass it on (a re-export, a parent module's import; to the end of the chain, a path seen twice ends it) and rewritten to the declaration's crate path; its resolution (per route module, and per stored signature) is part of the storage-verdict key. An import that renames a documented type (`use crate::models::User as UserModel;`, `SharedIdents::with_renames`) makes the new name such an ident: only a rename written in a file of a documented type or in a route file counts (read off `module_scope::renamed_imports`, a field of the `FileLines` facet those files are parsed for anyway), so a crate without one resolves nothing more |
+| `openapi_generator/component_schemas/shared_idents.rs` | ~390 | A type name two documented types declare is resolved as its path is written (`Page`, `self::Page`, `m::Page`) through the scope of the module that writes it (signatures, `responses`, struct fields), followed through the `use`s that pass it on (a re-export, a parent module's import; to the end of the chain, a path seen twice ends it) and rewritten to the declaration's crate path; its resolution (per route module whose file may name it, `collector::may_name`, and per stored signature) is part of the storage-verdict key. An import that renames a documented type (`use crate::models::User as UserModel;`, `SharedIdents::with_renames`) makes the new name such an ident: only a rename written in a file of a documented type or in a route file counts (`collector::renamed_imports`, off the facts the collector reads of those files anyway), so a crate without one resolves nothing more |
 | `parser/schema/type_schema/conversion/recursion.rs` | ~190 | The recursion limit and the per-conversion flatten resolution budget (starts over at depth 0, never per thread), the stops a generation reports (`openapi_generator/limits.rs` prints one warning) |
 | `parser/result_alias/{names,item_index,parse_memo}.rs` | ~280 / ~160 / ~80 | Alias-name gate (`return_type_may_name_alias`), name index of memo-held items, per-resolution parse memo |
 | `parser/schema/item_memo.rs` | ~150 | One parse per stored definition per conversion |
 | `route_impl/signatures.rs` | ~340 | Stored `#[route]` signature strings per file content; `unstored_signatures`: the same expansion for the route files `#[route]` has not stored yet (a `vespera!` written above its `mod routes;`), part of the storage-verdict hash so an alias defined outside the route folder is an input |
 | `openapi_generator/component_schemas/refs.rs` | ~330 | Typed reach / `$ref` walks of the document |
-| `vespera_impl/cron_discovery/{summary,summary_parse,persist}.rs` | ~300 / ~290 / ~240 | Per-file cron summaries, their partial parse, persisted to `target/vespera/cron-<crate tag>.cache` (fingerprint + content hash per file; keyed by the `--cfg` set, `--test`, the crate name and the `--extern` names, not the whole argv) |
+| `vespera_impl/cron_discovery/{summary,persist}.rs` | ~300 / ~240 | Per-file cron summaries (their parse: `collector::job_file`), persisted to `target/vespera/cron-<crate tag>.cache` (fingerprint + content hash per file; keyed by the `--cfg` set, `--test`, the crate name and the `--extern` names, not the whole argv) |
 | `vespera_impl/storage_verdicts.rs` | ~320 | Test-only verdicts, module table, shared-name resolutions and unstored handler signatures of the route-cache key, persisted to `routes-<tag>.verdicts` with every input's fingerprint and content hash; an input compared by value (`derived_cutoff`) is recorded as the file it was derived from (`Deps::plain_by_file`), so the hash of a crate whose `vespera!` is expanded before its route modules is recorded too |
-| `vespera_impl/stamps.rs` | ~210 | Recording / checking the fingerprints of files read with plain `std::fs` (route files, sidecars, `openapi.json`): `recordable_fingerprint` (unknown inside the racy window), `fingerprint_holds`, `FileStamp`, the fallback counter behind a hit's restamp |
+| `vespera_impl/route_hash.rs` | ~70 | Every field of the stored `#[route]` entries, for the route-cache key (named one by one: a new field does not compile until it is hashed) |
+| `vespera_impl/stamps.rs` | ~270 | Recording / checking the fingerprints of files read with plain `std::fs` (route files, sidecars, `openapi.json`): `recordable_fingerprint` (unknown inside the racy window), `fingerprint_holds`, the fallback counter behind a hit's restamp; `FileStamp` of a route file (fingerprint, content hash, `collector::document_hash`): an edit that changes the content hash and not the last one is a hit (`edited_files`) |
 | `vespera_impl/tag_gc.rs` | ~240 | Deletes the build files of invocation tags unseen for 30 days |
 
 `VESPERA_PROFILE=1` prints `vespera!`'s stages and the process-wide counters
@@ -141,6 +144,9 @@ cargo test -p vespera_macro
 cargo insta review
 ```
 
+Never name an rstest case `test`: rstest reads `#[case::test(..)]` as the test
+attribute and adds none, so no case of that function runs, without a warning.
+
 ## GOTCHAS
 
 - `CARGO_MANIFEST_DIR` is user's project, not this crate
@@ -151,6 +157,18 @@ cargo insta review
   that fell back to content rewrites its record so the next one is `stat`-only.
   Tests that want the metadata fast path date their files back
   (`trust::test_support::backdate`).
+- THE ROUTE-CACHE KEY HOLDS NO POSITION AND NO HANDLER BODY: an edit that
+  shows in neither the document nor the router must stay a cache hit that
+  parses nothing (one more line above the types of a file used to re-parse the
+  whole crate and miss). So a cache miss may read nothing off a source file that
+  the key does not cover: a new reader of a fn body needs `document_hash` and
+  `route_file` (which must leave out at least what `document_hash` leaves out)
+  to keep it, a new use of the line or column of a `source_identity` needs
+  `test_scope/stored.rs`, a new input of a stored `#[route]` entry
+  `route_hash.rs`. `vespera_impl/orchestrator/tests_edits.rs` is the oracle:
+  random edits of a small crate, each incremental build against one from
+  scratch; give its `SOURCES` a place for whatever the change can depend on and
+  run its `#[ignore]`d long test once.
 - Schema storage is process-global via LazyLock<Mutex<>>
 - A field-level `#[garde(custom(..))]` rule of a source that derives `Schema`
   is run where it was written: the derive emits a hidden
