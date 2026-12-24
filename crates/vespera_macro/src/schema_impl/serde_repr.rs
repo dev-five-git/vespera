@@ -189,6 +189,32 @@ pub struct Declaration {
 }
 
 impl Declaration {
+    /// The struct (else enum) `ident` whose name stands at `position`, with the derives
+    /// `for_each` hands over.
+    pub fn new(
+        is_struct: bool,
+        ident: &str,
+        position: LineColumn,
+        for_each: impl FnOnce(&mut dyn FnMut(&str)),
+    ) -> Self {
+        let mut listed: Vec<&str> = Vec::new();
+        for_each(&mut |derive| {
+            listed.extend(KNOWN_DERIVES.iter().filter(|known| derive == **known));
+        });
+        let known = KNOWN_DERIVES.into_iter();
+        Self {
+            is_struct,
+            ident: ident.to_owned(),
+            position,
+            derives: known.filter(|known| listed.contains(known)).collect(),
+        }
+    }
+
+    /// The position of its name.
+    pub const fn position(&self) -> LineColumn {
+        self.position
+    }
+
     /// Whether it declares a struct (else an enum) called `ident`.
     fn is(&self, is_struct: bool, ident: &str) -> bool {
         self.is_struct == is_struct && self.ident == ident
@@ -200,34 +226,29 @@ impl Declaration {
     }
 }
 
-/// Every enum / struct declaration of `file` (a parse with proc-macro2's fallback
+/// Every enum / struct declaration of `items` (a parse with proc-macro2's fallback
 /// forced, so its spans carry real positions: compiler spans of re-parsed text all
-/// point at the call site), with its [`KNOWN_DERIVES`], in source order.
+/// point at the call site), at any depth, with its [`KNOWN_DERIVES`]; `place` gives the
+/// position in the file of one in the parsed text.
 ///
-/// They are read off the parse that indexes the file's bindings (`schema_assertions`,
-/// `collector_memo`) and kept with them while the file is unchanged: every enum /
-/// `Multipart` struct derive of a file otherwise re-parsed it.
-pub fn declarations_of(file: &syn::File) -> Vec<Declaration> {
-    #[derive(Default)]
-    struct Finder(Vec<Declaration>);
-    impl Finder {
+/// They are kept with the file's bindings (`schema_assertions`, `collector_memo`) while
+/// the file is unchanged: every enum / `Multipart` struct derive of a file otherwise
+/// read it again.
+pub fn declarations_of(
+    items: &[syn::Item],
+    place: impl Fn(LineColumn) -> LineColumn,
+) -> Vec<Declaration> {
+    struct Finder<F>(Vec<Declaration>, F);
+    impl<F: Fn(LineColumn) -> LineColumn> Finder<F> {
         fn record(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute], is_struct: bool) {
-            let mut listed: Vec<&str> = Vec::new();
-            for_each_derive(attrs, &mut |derive| {
-                listed.extend(KNOWN_DERIVES.iter().filter(|known| derive == **known));
+            let position = (self.1)(ident.span().start());
+            let declaration = Declaration::new(is_struct, &ident.to_string(), position, |visit| {
+                for_each_derive(attrs, visit);
             });
-            self.0.push(Declaration {
-                is_struct,
-                ident: ident.to_string(),
-                position: ident.span().start(),
-                derives: KNOWN_DERIVES
-                    .into_iter()
-                    .filter(|known| listed.contains(known))
-                    .collect(),
-            });
+            self.0.push(declaration);
         }
     }
-    impl<'ast> syn::visit::Visit<'ast> for Finder {
+    impl<'ast, F: Fn(LineColumn) -> LineColumn> syn::visit::Visit<'ast> for Finder<F> {
         fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
             self.record(&item.ident, &item.attrs, false);
             syn::visit::visit_item_enum(self, item);
@@ -237,10 +258,10 @@ pub fn declarations_of(file: &syn::File) -> Vec<Declaration> {
             syn::visit::visit_item_struct(self, item);
         }
     }
-    let mut finder = Finder::default();
-    syn::visit::Visit::visit_file(&mut finder, file);
-    // An item in a `where` clause is visited before what stands left of the clause.
-    finder.0.sort_by_key(|declaration| declaration.position);
+    let mut finder = Finder(Vec::new(), place);
+    for item in items {
+        syn::visit::Visit::visit_item(&mut finder, item);
+    }
     finder.0
 }
 
@@ -254,7 +275,7 @@ fn derives(attrs: &[syn::Attribute], name: &str) -> bool {
 /// Hands `visit` the name of every derive `attrs` list (the last segment of its path),
 /// also inside a `#[cfg_attr(pred, derive(..))]` whose predicate is not known to
 /// be false (M2, round 18: such a derive used to be missed).
-fn for_each_derive(attrs: &[syn::Attribute], visit: &mut dyn FnMut(&str)) {
+pub fn for_each_derive(attrs: &[syn::Attribute], visit: &mut dyn FnMut(&str)) {
     for attr in attrs {
         for_each_meta_derive(&attr.meta, visit);
     }

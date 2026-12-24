@@ -26,10 +26,10 @@ fn what_the_workers_build_is_in_job_order(#[case] cores: usize) {
     let build = |job: &usize| {
         threads.lock().unwrap().push(std::thread::current().id());
         // Every seventh costs a hundred times the others.
-        if job % 7 == 0 {
+        if job.is_multiple_of(7) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        Ok((job % 2 == 0).then_some(*job))
+        Ok(job.is_multiple_of(2).then_some(*job))
     };
 
     let built = parallel_filter_map_on(&jobs, &build, cores).expect("values");
@@ -178,10 +178,10 @@ fn a_worker_nests_as_deep_as_the_thread_of_a_macro(
             nest(level - 1) + used[1] / level
         }
     }
-    let _stack = match asked {
-        Some(bytes) => test_env::set_var("RUST_MIN_STACK", bytes),
-        None => test_env::remove_var("RUST_MIN_STACK"),
-    };
+    let _stack = asked.map_or_else(
+        || test_env::remove_var("RUST_MIN_STACK"),
+        |bytes| test_env::set_var("RUST_MIN_STACK", bytes),
+    );
     assert_eq!(stack_size(), expected);
     // Five of the eight megabytes, where a thread of `std` has two.
     let deep = |_: &usize| Ok(Some(nest(1_280)));

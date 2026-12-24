@@ -91,6 +91,22 @@ pub fn collect_files(folder_path: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// The `.rs` files below `folder`, build folders left out: what a test that reads the sources
+/// of the repository reads.
+#[cfg(test)]
+pub fn rust_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.ends_with("target") {
+            files.extend(rust_files(&path));
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
 /// Recursively collect files together with their mtime fingerprints
 /// (nanoseconds since `UNIX_EPOCH`; `0` when unavailable).
 ///

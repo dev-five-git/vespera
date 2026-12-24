@@ -4,10 +4,11 @@
 
 use super::*;
 
-/// A registration asks each stored entry of another function for its name
-/// alone: the rivals of one scope less are the IDE's.
+/// A registration of a function without an entry looks at no stored one, and any
+/// other asks those of other functions for their name alone: the rivals of one
+/// scope less are the IDE's.
 #[test]
-fn a_registration_looks_at_each_entry_once() {
+fn a_registration_looks_at_no_entry_of_another_function() {
     use std::cell::Cell;
     thread_local! {
         static ASKED: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
@@ -36,8 +37,41 @@ fn a_registration_looks_at_each_entry_once() {
     for name in ["a", "b", "c", "d"] {
         register(&STORAGE, Handler(name));
     }
+    assert_eq!(ASKED.get(), [4, 0]);
+    register(&STORAGE, Handler("c"));
+    assert_eq!(ASKED.get(), [4 + 1 + 2 * 3, 2]);
     assert_eq!(current_crate_items(&STORAGE).len(), 4);
-    assert_eq!(ASKED.get(), [2 * (1 + 2 + 3), 0]);
+}
+
+/// A file is one file however its path is written.
+#[test]
+fn a_path_with_other_separators_is_the_same_source() {
+    #[derive(Clone)]
+    struct Job(&'static str, &'static str);
+    impl SourceIdentified for Job {
+        fn fn_name(&self) -> &'static str {
+            "sweep"
+        }
+        fn file_path(&self) -> Option<&str> {
+            Some(self.0)
+        }
+        fn scope(&self) -> Option<&str> {
+            Some("")
+        }
+    }
+    static STORAGE: CrateStorage<Job> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    for job in [
+        Job("src\\jobs\\a.rs", "first"),
+        Job("src/jobs/b.rs", "other"),
+        Job("src/jobs/a.rs", "again"),
+    ] {
+        register(&STORAGE, job);
+    }
+    let kept = current_crate_items(&STORAGE);
+    assert_eq!(
+        kept.iter().map(|job| job.1).collect::<Vec<_>>(),
+        ["again", "other"]
+    );
 }
 
 /// A doc comment, a block comment, a nested block comment or a string literal

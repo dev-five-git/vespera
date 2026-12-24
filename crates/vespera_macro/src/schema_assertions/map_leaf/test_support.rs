@@ -11,10 +11,45 @@ use super::inherited::InheritedName;
 use super::site::Place;
 use super::use_tree::chain;
 use super::{BareNames, DeriveSite, ItemSite, ScopeFacts, UseCollector};
+use crate::schema_macro::module_scope::FileLines;
 
-/// The bindings of `src` as one file.
+/// The bindings of `src` as one file, read off its text and off a parse of it. What is
+/// kept beside them, the lines of its types and modules, is held against the parse too.
 pub(super) fn collect(src: &str) -> UseCollector {
-    UseCollector::of(&syn::parse_str::<syn::File>(src).expect("the source parses"))
+    let parsed = syn::parse_str::<syn::File>(src).expect("the source parses");
+    let read = read(src).expect("the walk cuts the source");
+    assert_eq!(shown(&read), shown(&UseCollector::of(&parsed)), "{src}");
+    assert_eq!(lines(src), Some(FileLines::of(&parsed)), "{src}");
+    read
+}
+
+/// The lines of `src` read off its outline alone.
+pub(super) fn lines(src: &str) -> Option<FileLines> {
+    FileLines::read(&crate::collector::outline(src)?)
+}
+
+/// The collector of `src` read off its outline alone.
+pub(super) fn read(src: &str) -> Option<UseCollector> {
+    UseCollector::read(&crate::collector::outline(src)?)
+}
+
+/// A collector as text. The number of a block is only its name: they count from one here, in
+/// the order they are met.
+pub(super) fn shown(collector: &UseCollector) -> String {
+    let printed = format!("{collector:#?}");
+    let mut numbers = Vec::new();
+    let mut parts = printed.split("{block ");
+    let mut text = vec![parts.next().unwrap_or_default().to_owned()];
+    text.extend(parts.map(|part| {
+        let (number, rest) = part.split_once('}').expect("a marker");
+        let index = numbers.iter().position(|known| *known == number);
+        let index = index.unwrap_or_else(|| {
+            numbers.push(number);
+            numbers.len() - 1
+        });
+        format!("{{block {}}}{rest}", index + 1)
+    }));
+    text.concat()
 }
 
 impl DeriveSite {

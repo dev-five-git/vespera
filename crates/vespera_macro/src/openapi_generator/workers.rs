@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::ScopedJoinHandle;
 
 use vespera_core::schema::Schema;
 
@@ -173,8 +174,8 @@ fn run<T: Sync, R: Send>(jobs: &[T], f: &Job<'_, T, R>, workers: usize) -> Ran<R
             let Some(batch) = batches.get(index) else {
                 return outcomes;
             };
-            let build = || batch.iter().filter_map(|job| f(job).transpose()).collect();
-            let built = catch_unwind(AssertUnwindSafe(build)).map_or_else(
+            let run_batch = || batch.iter().filter_map(|job| f(job).transpose()).collect();
+            let built = catch_unwind(AssertUnwindSafe(run_batch)).map_or_else(
                 |panic| Err(worker_panic(panic.as_ref())),
                 |built: syn::Result<Vec<R>>| built.map_err(|error| error.to_string()),
             );
@@ -197,10 +198,10 @@ fn run<T: Sync, R: Send>(jobs: &[T], f: &Job<'_, T, R>, workers: usize) -> Ran<R
         let threads: Vec<_> = (0..workers)
             .map_while(|_| {
                 let thread = std::thread::Builder::new().stack_size(stack_size());
-                thread.spawn_scoped(scope, &work).ok()
+                thread.spawn_scoped(scope, work).ok()
             })
             .collect();
-        let outcomes = threads.into_iter().map(|thread| thread.join());
+        let outcomes = threads.into_iter().map(ScopedJoinHandle::join);
         outcomes.flat_map(Result::unwrap_or_default).collect()
     });
 

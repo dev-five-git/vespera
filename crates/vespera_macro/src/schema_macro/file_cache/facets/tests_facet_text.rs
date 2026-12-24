@@ -6,6 +6,7 @@ use rstest::rstest;
 
 use super::Facets;
 use crate::collector::facet_text;
+use crate::file_utils::rust_files;
 use crate::schema_macro::file_cache::with_fallback_parse;
 
 /// Every line of the facets of `content` parsed from `text`, sorted: a map prints its entries in
@@ -146,11 +147,7 @@ fn every_file_of_the_repository_keeps_its_facets() {
 #[test]
 #[ignore = "a measurement"]
 fn time_of_a_facet_parse() {
-    let mut files = Vec::new();
-    rust_files(
-        Path::new(&std::env::var("FACET_BENCH").unwrap()),
-        &mut files,
-    );
+    let files = rust_files(Path::new(&std::env::var("FACET_BENCH").unwrap()));
     if let Ok(folder) = std::env::var("FACET_DUMP") {
         for file in &files {
             let left = facet_text(&std::fs::read_to_string(file).unwrap());
@@ -184,24 +181,10 @@ fn time_of_a_facet_parse() {
 }
 
 fn assert_files(folder: &Path) {
-    let mut files = Vec::new();
-    rust_files(folder, &mut files);
-    for file in files {
+    for file in rust_files(folder) {
         assert_same_facets(
             &std::fs::read_to_string(&file).unwrap(),
             &file.display().to_string(),
         );
-    }
-}
-
-/// The `.rs` files below `folder`, build folders left out.
-fn rust_files(folder: &Path, files: &mut Vec<std::path::PathBuf>) {
-    for entry in std::fs::read_dir(folder).into_iter().flatten() {
-        let path = entry.unwrap().path();
-        if path.is_dir() && !path.ends_with("target") {
-            rust_files(&path, files);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            files.push(path);
-        }
     }
 }

@@ -21,7 +21,7 @@ use std::path::Path;
 use quote::quote;
 
 use super::declared::{ModuleIndex, located};
-use super::{file_cache, file_lines, ident_name};
+use super::{file_cache, file_index, ident_name};
 use crate::schema_macro::cfg_eval;
 
 /// The structs of one module the build keeps, by name (raw prefix stripped).
@@ -149,9 +149,9 @@ pub fn module_struct(module_path: &[String], name: &str) -> Option<String> {
 /// the top level of the file at `path`. `None` when the file cannot be read or
 /// parsed, or defines no such struct.
 pub fn file_struct(path: &Path, name: &str) -> Option<String> {
-    let lines = file_lines(path)?;
+    let index = file_index(path)?;
     let name = name.strip_prefix("r#").unwrap_or(name);
-    definition(path, lines.top.structs.0.get(name)?)
+    definition(path, index.structs.0.get(name)?)
 }
 
 /// The struct `name` defined anywhere in the file at `path` (inline modules
@@ -175,9 +175,9 @@ pub fn unique_nested_struct(path: &Path, name: &str) -> Option<(String, Vec<Stri
             }
         }
     }
-    let lines = file_lines(path)?;
+    let index = file_index(path)?;
     let mut found = Vec::new();
-    walk(&lines.top, name, &mut Vec::new(), &mut found);
+    walk(&index, name, &mut Vec::new(), &mut found);
     let (written, chain) = found.pop().filter(|_| found.is_empty())?;
     let definition = definition(path, Some(written).filter(|written| !written.twins)?)?;
     Some((definition, chain))

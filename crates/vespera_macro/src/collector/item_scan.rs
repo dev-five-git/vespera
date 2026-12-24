@@ -23,12 +23,16 @@ use crate::schema_macro::file_cache;
 
 mod lexer;
 mod names;
+mod outline;
 mod places;
+mod use_trees;
 
 use lexer::{Kind, Lexer, Token};
 pub use names::Import;
 pub(super) use names::Names;
+pub use outline::{Outlined, OutlinedItem, derive_names, outline, placed};
 pub(super) use places::{Place, Places};
+pub use use_trees::{Leaf, leaves};
 
 /// What an item is, as far as its readers tell items apart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,17 +40,37 @@ enum Item {
     /// `mod name;` or `mod name { .. }`.
     Mod,
     /// A `fn`; whether it is an `async` one.
-    Fn { is_async: bool },
-    /// A `struct` or an `enum`.
-    Type,
+    Fn {
+        is_async: bool,
+    },
+    Struct,
+    Enum,
+    Union,
+    /// `type Name = ..;`
+    Alias,
     /// A `use`.
     Use,
-    /// An `impl` or `trait` with its body.
-    Block,
+    /// `extern crate name;`
+    ExternCrate,
+    Impl,
+    /// A `trait` with its body, or a trait alias.
+    Trait,
     /// A macro call.
     Macro,
-    /// Anything else.
+    /// Anything else: a `const`, a `static`, an `extern` block.
     Other,
+}
+
+impl Item {
+    /// Whether it is a type with a schema of its own.
+    const fn is_type(self) -> bool {
+        matches!(self, Self::Struct | Self::Enum)
+    }
+
+    /// Whether its body holds associated items.
+    const fn is_block(self) -> bool {
+        matches!(self, Self::Impl | Self::Trait)
+    }
 }
 
 /// One item, by where its parts stand in the text.
@@ -205,7 +229,7 @@ impl Walk<'_> {
                         return Some((Item::Other, at, None));
                     }
                     match self.word(self.at) {
-                        "crate" => return self.past_semicolon(Item::Other),
+                        "crate" => return self.past_semicolon(Item::ExternCrate),
                         "fn" => {}
                         _ => return None,
                     }
@@ -222,21 +246,30 @@ impl Walk<'_> {
                     let body = self.past_body()?;
                     return Some((Item::Fn { is_async }, at + 1, body));
                 }
-                "struct" | "enum" if self.is_name(at + 1) => {
+                word @ ("struct" | "enum" | "trait") if self.is_name(at + 1) => {
+                    let item = match word {
+                        "struct" => Item::Struct,
+                        "enum" => Item::Enum,
+                        _ => Item::Trait,
+                    };
                     let body = self.past_body()?;
-                    return Some((Item::Type, at + 1, body));
+                    return Some((item, at + 1, body));
                 }
                 // A keyword only before a name: `union! { .. }` is a macro.
                 "union" if self.is_name(at + 1) => {
                     self.past_body()?;
-                    return Some((Item::Other, at + 1, None));
+                    return Some((Item::Union, at + 1, None));
                 }
-                "impl" | "trait" => {
+                "impl" => {
                     let body = self.past_body()?;
-                    return Some((Item::Block, at, body));
+                    return Some((Item::Impl, at, body));
                 }
                 "use" => return self.past_semicolon(Item::Use),
-                "type" | "static" => return self.past_semicolon(Item::Other),
+                "type" if self.is_name(at + 1) => {
+                    self.at += 1;
+                    return self.past_semicolon(Item::Alias);
+                }
+                "static" => return self.past_semicolon(Item::Other),
                 _ => return self.macro_call(),
             }
         }
@@ -303,6 +336,13 @@ impl Walk<'_> {
 fn whole(text: &str) -> Range<usize> {
     let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
     start..text.len()
+}
+
+/// Whether the file `text` may declare a module, which one without the word `mod` does not.
+/// The `#!` line of a script is no tokens: `true` for a file that has one.
+pub fn names_modules(text: &str) -> bool {
+    let range = whole(text);
+    text[range.clone()].starts_with("#!/") || lexer::holds_module(text, range)
 }
 
 /// What the collector reads off one file.
@@ -381,13 +421,13 @@ fn reduce(
             // A `fn` without a body: whether that parses is up to `syn`.
             (Item::Fn { .. }, None) => return None,
             (Item::Use, _) => places.import(text, item.name.end..item.end - 1),
-            (Item::Type, _) => {
+            (Item::Struct | Item::Enum, _) => {
                 places.declares(text.get(item.name.start..item.name.end)?);
                 places.item(attributes, item.name.start..item.name.start, true);
             }
             (Item::Macro, _) => places.item(attributes, item.head..item.end, false),
-            (Item::Other, _) => places.alias(text, &item.name),
-            (Item::Block, _) => {}
+            (Item::Alias, _) => places.alias(text.get(item.name.start..item.name.end)?),
+            (Item::Union | Item::ExternCrate | Item::Impl | Item::Trait | Item::Other, _) => {}
         }
     }
     Some(())
@@ -552,7 +592,7 @@ fn left_out(
                     || has_attribute(text, item, "test");
                 if unread && let Some(inner) = inner_attributes(text, body.clone()) {
                     let mut cut = |part: Range<usize>| {
-                        if !facets || !lexer::holds_item(text, part.clone()) {
+                        if !facets || !lexer::holds_gated_item(text, part.clone()) {
                             cuts.push(part);
                         }
                     };
@@ -571,16 +611,18 @@ fn left_out(
             }
             (Item::Fn { .. } | Item::Mod | Item::Use, _) => {}
             _ if reader == Reader::Jobs => cuts.push(item.start..item.end),
-            (Item::Type | Item::Block, Some(body)) if reader == Reader::Routes => cuts.push(body),
-            // The variants of an enum have names a glob import brings in.
-            (Item::Type, Some(body))
-                if reader == Reader::Facets
-                    && text[..item.name.start].trim_end().ends_with("struct")
-                    && !lexer::holds_item(text, body.clone()) =>
+            (kind, Some(body))
+                if reader == Reader::Routes && (kind.is_type() || kind.is_block()) =>
             {
                 cuts.push(body);
             }
-            (Item::Block, Some(body)) => {
+            // The variants of an enum have names a glob import brings in.
+            (Item::Struct, Some(body))
+                if reader == Reader::Facets && !lexer::holds_gated_item(text, body.clone()) =>
+            {
+                cuts.push(body);
+            }
+            (kind, Some(body)) if kind.is_block() => {
                 let tests = tests || has_attribute(text, item, "cfg(test)");
                 left_out(text, body, tests, reader, cuts);
             }

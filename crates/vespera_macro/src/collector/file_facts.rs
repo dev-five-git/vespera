@@ -139,14 +139,6 @@ impl FileScope {
     pub fn modules_at(&self, line: usize) -> Option<Vec<String>> {
         Some(self.0.places.as_ref()?.modules_at(line))
     }
-
-    /// The inline modules around the type whose name stands at `position` (its
-    /// line and column), or around the `schema_type!` call that names it there,
-    /// outermost first; `None` when only a parse of the file could tell (a type
-    /// in a fn body).
-    pub fn modules_around(&self, position: (usize, usize)) -> Option<Vec<String>> {
-        Some(self.0.places.as_ref()?.at(position)?.modules)
-    }
 }
 
 /// Whether `ident` can mean a type in the module `file` itself is: the text has
@@ -433,16 +425,11 @@ mod tests {
         assert_eq!(modules(5), ["a", "type"]);
         assert_eq!(modules(7), ["a"]);
         assert_eq!(modules(8), Vec::<String>::new());
-        let around = |position| scope.modules_around(position);
-        assert_eq!(around((5, 15)).unwrap(), ["a", "type"]);
-        assert_eq!(around((8, 7)).unwrap(), Vec::<String>::new());
-        assert_eq!(around((8, 1)), None, "no type stands there");
         assert!(FileScope::of(&dir.path().join("missing.rs")).is_none());
         let (_dir, file) = file_with("auto trait A {}\nuse b::C;\nmod a { struct B; }\n");
         let scope = FileScope::of(&file).unwrap();
         assert_eq!(scope.imports().len(), 1);
         assert_eq!(scope.modules_at(3), None);
-        assert_eq!(scope.modules_around((3, 15)), None);
     }
 
     /// A file whose only syntax error is in what no reader asks for has its

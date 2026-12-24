@@ -26,17 +26,16 @@ fn a_files_bindings_are_shared_until_it_is_edited() {
     for index in 1..20 {
         assert_eq!(collector_at(Some(&file(index))).declarations.len(), 1);
     }
-    assert_eq!(facet_parses() - parsed, 19, "one parse per file");
+    assert_eq!(facet_parses(), parsed, "no parse of a whole file");
     let again = || {
         let again = collector_at(Some(&file(0)));
         let facts = again.facts_of(&DeriveSite::named("S0"));
-        (again, facts, facet_parses())
+        (again, facts)
     };
     let elsewhere = std::thread::scope(|scope| scope.spawn(again).join().unwrap());
-    for (bindings, read, _) in [again(), elsewhere.clone()] {
+    for (bindings, read) in [again(), elsewhere] {
         assert!(Arc::ptr_eq(&first, &bindings) && Arc::ptr_eq(&facts, &read));
     }
-    assert_eq!(elsewhere.2, 0, "known to the process");
 
     std::fs::write(file(0), "pub struct Edited; pub struct S0;").unwrap();
     backdate(&file(0));

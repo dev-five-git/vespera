@@ -281,8 +281,8 @@ struct GatedName {
 const GLOB_NAME: &str = "*";
 
 /// Every binding of a file, with the path segments above it and the inline
-/// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top): one of
-/// the file's `file_cache::facet`s.
+/// module it sits in (`["db"]` inside `mod db { .. }`, empty at the top), kept by
+/// `file_cache::bindings`.
 #[derive(Default)]
 #[cfg_attr(test, derive(Debug))]
 pub struct UseCollector {
@@ -290,8 +290,10 @@ pub struct UseCollector {
     /// markers (`{block 3}`) of the fn / const / static bodies it sits in: rustc
     /// scopes a block's items to that block (see [`Self::visit_block`]).
     scope: Vec<String>,
-    /// How many blocks the file has been visited through (the block markers' counter).
+    /// How many blocks have been visited (the block markers' counter).
     blocks: usize,
+    /// Where the parsed text being visited starts in the file, when not where the file does.
+    origin: Option<LineColumn>,
     bindings: Vec<(Vec<String>, Binding, Vec<String>)>,
     /// The type, trait and module items the file declares, at any depth, in source order.
     declared: Vec<Declared>,
@@ -303,8 +305,8 @@ pub struct UseCollector {
     inline_modules: Vec<Vec<String>>,
     /// The answers already worked out for the places of this file (see [`ScopeMemo`]).
     memo: ScopeMemo,
-    /// The file's enum / struct declarations, read off the same parse (none when the
-    /// file was not parsed), see [`ItemSite::declarations`].
+    /// The file's enum / struct declarations (none when the file does not parse), see
+    /// [`ItemSite::declarations`].
     declarations: Vec<crate::schema_impl::serde_repr::Declaration>,
 }
 
@@ -367,14 +369,6 @@ impl UseCollector {
 }
 
 impl<'ast> Visit<'ast> for UseCollector {
-    /// The whole file. Its items are met in source order but for one nested in a `where`
-    /// clause (visited with the generics, before the rest of the header), so they are put
-    /// in order: a derive finds its item by position ([`Self::place_of`]).
-    fn visit_file(&mut self, file: &'ast syn::File) {
-        syn::visit::visit_file(self, file);
-        self.declared.sort_by_key(|item| item.at);
-    }
-
     fn visit_item(&mut self, item: &'ast syn::Item) {
         let (declared, attrs) = match item {
             syn::Item::Struct(item) => (Some(&item.ident), item.attrs.as_slice()),
@@ -389,23 +383,11 @@ impl<'ast> Visit<'ast> for UseCollector {
         if compiled_out(attrs) {
             return;
         }
-        let derives = derives_schema(attrs);
-        if let Some(ident) = declared.filter(|_| undecided_cfg(attrs)) {
-            self.gated.push(GatedName {
-                scope: self.scope.clone(),
-                name: ident.to_string(),
-                external: false,
-                target: String::new(),
-                written: format!("item `{ident}`"),
-                path: Vec::new(),
-            });
+        if let Some(ident) = declared {
+            let at = self.placed(ident.span().start());
+            let (derives, gated) = (derives_schema(attrs), undecided_cfg(attrs));
+            self.declare(&ident.to_string(), at, derives, gated);
         }
-        self.declared.extend(declared.map(|ident| Declared {
-            scope: self.scope.clone(),
-            name: ident.to_string(),
-            at: ident.span().start(),
-            derives,
-        }));
         // An inline module's items are visited inside its own scope: a `use`
         // there binds in that module only.
         let outer = self.scope.len();
@@ -441,23 +423,13 @@ impl<'ast> Visit<'ast> for UseCollector {
         let mut found = Vec::new();
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut found);
         for (path, binding) in found {
-            if gated {
-                self.gate_use(&path, &binding);
-            }
-            self.bindings.push((path, binding, self.scope.clone()));
+            self.bind(path, binding, gated);
         }
     }
 
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
         if let Some((_, alias)) = &item.rename {
-            self.bindings.push((
-                Vec::new(),
-                Binding::Rename {
-                    name: item.ident.to_string(),
-                    alias: alias.to_string(),
-                },
-                self.scope.clone(),
-            ));
+            self.rename_crate(&item.ident.to_string(), &alias.to_string());
         }
     }
 }
@@ -515,6 +487,7 @@ impl UseCollector {
 
 mod collector_memo;
 mod inherited;
+mod read;
 mod rewrite;
 mod scoped;
 mod site;
@@ -542,6 +515,8 @@ mod tests_glob_order;
 mod tests_memo;
 #[cfg(test)]
 mod tests_oracle;
+#[cfg(test)]
+mod tests_read;
 #[cfg(test)]
 mod tests_refusal;
 #[cfg(test)]

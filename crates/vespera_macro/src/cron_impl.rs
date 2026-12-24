@@ -585,9 +585,8 @@ pub fn process_cron_attribute(
     // Unraw: the module-tree scan and the stored-job dedup key on
     // `r#match` as `match` (the generated call path re-adds the `r#`).
     let fn_name = syn::ext::IdentExt::unraw(&item_fn.sig.ident).to_string();
-    let file_path = proc_macro2::Span::call_site()
-        .local_file()
-        .map(|p| p.display().to_string());
+    let file_path =
+        crate::schema_macro::crate_layout::call_site_file().map(|p| p.display().to_string());
     let at = item_fn.sig.ident.span().start();
     check_free_function(file_path.as_deref(), &item_fn, at)?;
     let stored = StoredCronInfo {

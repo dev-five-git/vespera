@@ -391,21 +391,15 @@ fn storage_module_path_follows_inline_modules(
 }
 
 /// The files that load the file of a stored type are parsed for its module, the
-/// file itself only for a type in a fn body.
+/// file itself never.
 #[rstest]
-#[case::at_the_top("pub struct User;", "1:11", "crate::models::user", 2)]
-#[case::in_a_module("mod a { struct User; }", "1:15", "crate::models::user::a", 2)]
-#[case::in_a_body(
-    "mod a { fn f() { struct User; } }",
-    "1:24",
-    "crate::models::user::a",
-    3
-)]
-fn the_file_of_a_stored_type_is_parsed_for_one_in_a_body(
+#[case::at_the_top("pub struct User;", "1:11", "crate::models::user")]
+#[case::in_a_module("mod a { struct User; }", "1:15", "crate::models::user::a")]
+#[case::in_a_body("mod a { fn f() { struct User; } }", "1:24", "crate::models::user::a")]
+fn the_file_of_a_stored_type_is_not_parsed_for_its_module(
     #[case] content: &str,
     #[case] at: &str,
     #[case] expected: &str,
-    #[case] parses: usize,
 ) {
     let (dir, _guard) = temp_crate("lib.rs");
     let file = dir.path().join("src/models/user.rs");
@@ -415,7 +409,7 @@ fn the_file_of_a_stored_type_is_parsed_for_one_in_a_body(
         .with_source_identity(format!("{}::User@{at}", file.display()));
     let parsed = facet_parses();
     assert_eq!(storage_module_path(&stored).unwrap().join("::"), expected);
-    assert_eq!(facet_parses() - parsed, parses);
+    assert_eq!(facet_parses() - parsed, 2);
 }
 
 #[rstest]

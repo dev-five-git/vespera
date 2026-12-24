@@ -15,17 +15,50 @@
 //! - [`register`] - replace-insert one entry into the current crate's bucket
 //! - [`current_crate_items`] - cheap `Arc` snapshot of the current crate's bucket
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use syn::ext::IdentExt;
 
 /// Type of a per-crate metadata storage static.
 ///
-/// Keyed by [`crate::schema_impl::current_crate_key`]; each bucket is an
-/// [`Arc`] so [`current_crate_items`] hands out a snapshot without deep-cloning
-/// every stored entry.
-pub type CrateStorage<T> = LazyLock<Mutex<HashMap<String, Arc<Vec<T>>>>>;
+/// Keyed by [`crate::schema_impl::current_crate_key`].
+pub type CrateStorage<T> = LazyLock<Mutex<HashMap<String, Bucket<T>>>>;
+
+/// The entries of one crate.
+pub struct Bucket<T> {
+    /// In registration order; an [`Arc`] so [`current_crate_items`] hands out a
+    /// snapshot without deep-cloning every stored entry.
+    items: Arc<Vec<T>>,
+    /// The [`source_key`] of every entry: most registrations are of a function
+    /// that has none yet, and looking through all entries to learn that took a
+    /// third of a `#[route]` in a crate of 500.
+    sources: HashSet<String>,
+}
+
+// Not derived: `T` needs no default.
+impl<T> Default for Bucket<T> {
+    fn default() -> Self {
+        Self {
+            items: Arc::default(),
+            sources: HashSet::new(),
+        }
+    }
+}
+
+/// One text for the entries [`same_fn_and_file`] holds for.
+fn source_key<T: SourceIdentified>(info: &T) -> String {
+    let (name, file) = (info.fn_name(), info.file_path().unwrap_or_default());
+    let mut key = String::with_capacity(name.len() + 1 + file.len());
+    key.push_str(name);
+    key.push('\0');
+    if file.contains('\\') {
+        key.push_str(&file.replace('\\', "/"));
+    } else {
+        key.push_str(file);
+    }
+    key
+}
 
 /// Metadata that identifies the source item (function) an entry came from.
 ///
@@ -98,11 +131,14 @@ fn single_declaration<T: SourceIdentified>(info: &T) -> bool {
 /// expansion of the same name is a different function).
 pub fn register<T: Clone + SourceIdentified>(storage: &CrateStorage<T>, info: T) {
     let mut guard = storage.lock().unwrap_or_else(PoisonError::into_inner);
-    let bucket = Arc::make_mut(
-        guard
-            .entry(crate::schema_impl::current_crate_key())
-            .or_insert_with(|| Arc::new(Vec::new())),
-    );
+    let Bucket { items, sources } = guard
+        .entry(crate::schema_impl::current_crate_key())
+        .or_default();
+    let bucket = Arc::make_mut(items);
+    if sources.insert(source_key(&info)) {
+        bucket.push(info);
+        return;
+    }
     if let Some(existing) = bucket
         .iter_mut()
         .find(|existing| same_source(&**existing, &info))
@@ -133,8 +169,8 @@ pub fn current_crate_items<T>(storage: &CrateStorage<T>) -> Arc<Vec<T>> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&crate::schema_impl::current_crate_key())
-        .cloned()
-        .unwrap_or_else(|| Arc::new(Vec::new()))
+        .map(|bucket| Arc::clone(&bucket.items))
+        .unwrap_or_default()
 }
 
 /// The entries whose source file still declares their function.

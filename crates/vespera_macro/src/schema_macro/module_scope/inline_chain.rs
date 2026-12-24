@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{FileLines, file_lines};
+use super::{FileLines, file_cache};
 use crate::collector::FileScope;
 
 /// The inline `mod`s of one file by line, for a caller that asks for many lines
@@ -12,8 +12,8 @@ use crate::collector::FileScope;
 pub enum InlineChains {
     /// Off the collector's walk over the file.
     Walk(FileScope),
-    /// Off the cached line index [`super::inline_chain_at`] uses (one fallback
-    /// parse per content version), for a file only a parse can tell them of.
+    /// Off the cached line index [`super::inline_chain_at`] uses, for a file
+    /// only a parse can tell them of.
     Parse(Arc<FileLines>),
 }
 
@@ -24,7 +24,7 @@ impl InlineChains {
         if walk.modules_at(0).is_some() {
             return Some(Self::Walk(walk));
         }
-        file_lines(file).map(Self::Parse)
+        file_cache::file_lines(file).map(Self::Parse)
     }
 
     /// The names of the inline `mod`s whose braces enclose `line`, outermost
@@ -47,25 +47,22 @@ pub fn inline_chain_in(file: &Path, line: usize) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema_macro::file_cache::{bump_epoch, facet_parses};
+    use crate::schema_macro::file_cache::bump_epoch;
 
-    /// The walk over the text answers, and the parse for a file it gives up on.
+    /// The walk over the text answers, and a parse for a file it gives up on.
     #[test]
     fn a_line_has_the_modules_around_it() {
         let temp = tempfile::TempDir::new().unwrap();
         let file = temp.path().join("a.rs");
         let modules = "mod a {\n    mod b {\n        struct S;\n    }\n}\nstruct T;\n";
-        for (source, parses) in [
-            (modules.to_owned(), 0),
-            (format!("{modules}macro m() {{}}\n"), 1),
-        ] {
-            std::fs::write(&file, source).unwrap();
+        for (rest, walked) in [("", true), ("macro m() {}\n", false)] {
+            std::fs::write(&file, format!("{modules}{rest}")).unwrap();
             bump_epoch();
-            let parsed = facet_parses();
+            let chains = InlineChains::of(&file).unwrap();
+            assert_eq!(matches!(chains, InlineChains::Walk(_)), walked);
             assert_eq!(inline_chain_in(&file, 3).unwrap(), ["a", "b"]);
             assert_eq!(inline_chain_in(&file, 5).unwrap(), ["a"]);
             assert_eq!(inline_chain_in(&file, 6), Some(vec![]));
-            assert_eq!(facet_parses() - parsed, parses);
         }
         std::fs::write(&file, "mod {").unwrap();
         bump_epoch();

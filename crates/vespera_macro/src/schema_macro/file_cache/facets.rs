@@ -1,19 +1,22 @@
-//! Line-accurate plain data of one file, from ONE fallback parse per content
-//! version and process.
+//! Plain data of one file, from ONE fallback parse and one walk over its text
+//! per content version and process.
 //!
 //! Several readers need what only a parse with proc-macro2's fallback forced
 //! reports (inside the compiler every token of re-parsed text carries the call
-//! site's span): the inline `mod` chains of a file and the index of its modules
-//! (`module_scope`: what the module tree, the scopes and the struct lookups
-//! read), its test-gated items (`collector::test_scope`), the handler names
-//! several of its modules declare (`route_impl`) and what it imports and
-//! declares around a derive (`schema_assertions`). A request for any of them
+//! site's span): the index of a file's modules (`module_scope`: what the module
+//! tree, the scopes and the struct lookups read), its test-gated items
+//! (`collector::test_scope`) and the handler names several of its modules
+//! declare (`route_impl`). A request for any of them
 //! builds every facet from one parse and keeps them together: the parse is the
-//! cost, the walks over the parsed file are cheap next to it. A route file is
-//! asked for two to four of them in one compilation (`#[derive(Schema)]`,
-//! `#[route]`, `vespera!`), so one value per facet, each with a parse of its
-//! own, cost a 500-route crate twenty more parses and a third of its expansion
-//! time.
+//! cost, the walks over the parsed file are cheap next to it. One value per
+//! facet, each with a parse of its own, cost a 500-route crate twenty more parses
+//! and a third of its expansion time.
+//!
+//! What a file imports and declares around a derive ([`bindings`]) and on which
+//! lines its types and inline modules stand ([`file_lines`]) is kept here
+//! too, but is no facet: every derive of a file and every stored type ask for
+//! it, in builds where nobody asks for a facet, so both are read off the outline
+//! of the file's text (`collector::outline`) and cost no parse.
 //!
 //! Every facet is a pure function of the parsed file (and of the feature set
 //! its `#[cfg]`s are read with), so it is the value its reader would build from
@@ -43,20 +46,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use crate::collector::test_scope::GatedItems;
+use crate::collector::{outline, test_scope::GatedItems};
 use crate::route_impl::AmbiguousHandlers;
 use crate::schema_assertions::UseCollector;
 use crate::schema_macro::cfg_eval::feature_set;
-use crate::schema_macro::module_scope::FileLines;
+use crate::schema_macro::module_scope::{FileLines, ModuleIndex};
 
 /// Every facet of one parsed file: plain data any thread may read.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
 pub struct Facets {
-    lines: Arc<FileLines>,
+    module: Arc<ModuleIndex>,
     gated: Arc<GatedItems>,
     handlers: Arc<AmbiguousHandlers>,
-    bindings: Arc<UseCollector>,
 }
 
 impl Facets {
@@ -64,10 +66,9 @@ impl Facets {
         #[cfg(test)]
         PARSES.with(|parses| parses.set(parses.get() + 1));
         Self {
-            lines: Arc::new(FileLines::of(file, content)),
+            module: Arc::new(ModuleIndex::of_file(file, content)),
             gated: Arc::new(GatedItems::of(file)),
             handlers: Arc::new(AmbiguousHandlers::of(file)),
-            bindings: Arc::new(UseCollector::of(file)),
         }
     }
 }
@@ -88,9 +89,9 @@ pub trait Facet: Sized + 'static {
     fn of(facets: &Facets) -> &Arc<Self>;
 }
 
-impl Facet for FileLines {
+impl Facet for ModuleIndex {
     fn of(facets: &Facets) -> &Arc<Self> {
-        &facets.lines
+        &facets.module
     }
 }
 
@@ -103,12 +104,6 @@ impl Facet for GatedItems {
 impl Facet for AmbiguousHandlers {
     fn of(facets: &Facets) -> &Arc<Self> {
         &facets.handlers
-    }
-}
-
-impl Facet for UseCollector {
-    fn of(facets: &Facets) -> &Arc<Self> {
-        &facets.bindings
     }
 }
 
@@ -128,17 +123,68 @@ pub fn facet<T: Facet>(path: &Path) -> Option<Arc<T>> {
     parsed.0.as_ref().map(|facets| Arc::clone(T::of(facets)))
 }
 
+/// What the outline of a file's text tells.
+#[derive(Clone)]
+struct Outline {
+    bindings: Arc<UseCollector>,
+    lines: Arc<FileLines>,
+}
+
+impl Outline {
+    /// `None` for a text that does not parse: one the walk cannot cut is parsed.
+    fn of(content: &str) -> Option<Self> {
+        let new = |bindings, lines| Self {
+            bindings: Arc::new(bindings),
+            lines: Arc::new(lines),
+        };
+        let read = || {
+            let items = outline(content)?;
+            Some(new(UseCollector::read(&items)?, FileLines::read(&items)?))
+        };
+        read().or_else(|| {
+            super::with_fallback_parse(content, |file| {
+                new(UseCollector::of(file), FileLines::of(file))
+            })
+        })
+    }
+}
+
+/// The [`Outline`] of one content version, as a thread keeps it.
+struct Outlined(Option<Outline>);
+
+/// The part `of` the [`Outline`] of the file at `path`.
+fn outlined<T>(path: &Path, of: impl Fn(&Outline) -> &Arc<T>) -> Option<Arc<T>> {
+    let read = super::derived::derived_from(path, |content| {
+        let version = versions().version(super::absolute(path), content, feature_set());
+        Outlined(version.outline().cloned())
+    })?;
+    read.0.as_ref().map(|outline| Arc::clone(of(outline)))
+}
+
+/// What the file at `path` imports and declares: `None` when it cannot be read or
+/// does not parse.
+pub fn bindings(path: &Path) -> Option<Arc<UseCollector>> {
+    outlined(path, |outline| &outline.bindings)
+}
+
+/// Where the types and the inline modules of the file at `path` stand: `None` when
+/// it cannot be read or does not parse.
+pub fn file_lines(path: &Path) -> Option<Arc<FileLines>> {
+    outlined(path, |outline| &outline.lines)
+}
+
 /// The source text the table keeps alive before it starts over: about half a
 /// million lines, more than one crate has, so only a server that has seen many
 /// crates gets there.
 const CAP_BYTES: usize = 16 << 20;
 
-/// One content version of a file and what a parse of it gives.
+/// One content version of a file and what was read off it.
 struct Version {
     content: Arc<String>,
     /// The feature set the `#[cfg]`s of the file are read with.
     features: Option<Vec<String>>,
     facets: OnceLock<Option<Facets>>,
+    outline: OnceLock<Option<Outline>>,
 }
 
 impl Version {
@@ -155,6 +201,12 @@ impl Version {
             super::with_fallback_parse(&text, |file| Facets::of(file, &self.content))
         });
         parsed.as_ref()
+    }
+
+    /// The outline, read by the first thread that asks.
+    fn outline(&self) -> Option<&Outline> {
+        let read = || Outline::of(&self.content);
+        self.outline.get_or_init(read).as_ref()
     }
 }
 
@@ -193,6 +245,7 @@ impl Versions {
             content: Arc::clone(content),
             features,
             facets: OnceLock::new(),
+            outline: OnceLock::new(),
         });
         self.bytes += content.len();
         let replaced = self.files.insert(file, Arc::clone(&version));
@@ -220,15 +273,39 @@ mod tests {
         bump_epoch();
         let before = facet_parses();
         assert!(facet::<GatedItems>(&file).is_some());
-        assert!(facet::<FileLines>(&file).is_some());
+        assert!(facet::<ModuleIndex>(&file).is_some());
         assert!(facet::<AmbiguousHandlers>(&file).is_some());
-        assert!(facet::<UseCollector>(&file).is_some());
         assert_eq!(facet_parses() - before, 1, "one parse");
+        assert!(bindings(&file).is_some() && file_lines(&file).is_some());
+        assert_eq!(facet_parses() - before, 1, "none for the outline");
 
         let bad = temp.path().join("bad.rs");
         std::fs::write(&bad, "mod {").unwrap();
         assert!(facet::<GatedItems>(&bad).is_none());
+        assert!(bindings(&bad).is_none());
         assert!(facet::<GatedItems>(&temp.path().join("gone.rs")).is_none());
+        assert!(bindings(&temp.path().join("gone.rs")).is_none());
+        assert!(file_lines(&temp.path().join("gone.rs")).is_none());
+    }
+
+    /// A text the walk cannot cut is parsed, one that does not parse gives nothing.
+    #[rstest::rstest]
+    #[case::by_the_walk("struct A;\nmod b {\n struct C;\n}", true, true)]
+    #[case::by_the_parser("#!/usr/bin/env run\nmod b {\n struct C;\n}", false, true)]
+    #[case::by_neither("struct A {", false, false)]
+    #[case::an_attribute_that_does_not_parse("#[cfg(any())] #[cfg = ] struct A;", true, false)]
+    #[case::an_item_that_does_not_parse("fn a(b c) { struct D; }", true, false)]
+    fn an_outline_only_the_parser_can_give(
+        #[case] source: &str,
+        #[case] cut: bool,
+        #[case] parses: bool,
+    ) {
+        assert_eq!(outline(source).is_some(), cut);
+        let read = Outline::of(source);
+        assert_eq!(read.is_some(), parses);
+        if let Some(read) = read {
+            assert_eq!(read.lines.modules_at(3), ["b"]);
+        }
     }
 
     /// Runs `read` as rust-analyzer runs an expansion: on a fresh thread, whose
@@ -252,7 +329,7 @@ mod tests {
         std::fs::write(&file, "pub mod short {}").unwrap();
         crate::trust::test_support::backdate(&file);
         let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
-        let lines = || facet::<FileLines>(&file).unwrap();
+        let lines = || facet::<ModuleIndex>(&file).unwrap();
 
         let (first, parses) = expansion(lines);
         assert_eq!(parses, 1);
@@ -283,7 +360,7 @@ mod tests {
 
         let bad = temp.path().join("bad.rs");
         std::fs::write(&bad, "mod {").unwrap();
-        let unparsable = || facet::<FileLines>(&bad).is_none();
+        let unparsable = || facet::<ModuleIndex>(&bad).is_none();
         assert_eq!(expansion(unparsable), (true, 0));
         assert_eq!(expansion(unparsable), (true, 0));
     }
@@ -295,8 +372,10 @@ mod tests {
         bump_epoch();
         let relative = Path::new("src/schema_macro/file_cache/facets.rs");
         let absolute = std::env::current_dir().unwrap().join(relative);
-        let lines = facet::<FileLines>(relative).unwrap();
-        assert!(Arc::ptr_eq(&lines, &facet::<FileLines>(&absolute).unwrap()));
+        let index = facet::<ModuleIndex>(relative).unwrap();
+        assert!(Arc::ptr_eq(&index, &facet(&absolute).unwrap()));
+        let lines = file_lines(relative).unwrap();
+        assert!(Arc::ptr_eq(&lines, &file_lines(&absolute).unwrap()));
     }
 
     /// Two crates may read one file with different features (a workspace in one

@@ -138,9 +138,9 @@ mod sweep;
 mod tracked;
 /// The struct lookup by file: a struct's place is one of the file's facets.
 pub use super::module_scope::file_struct as get_struct_definition;
-pub use facets::facet;
 #[cfg(test)]
 pub use facets::facet_parses;
+pub use facets::{bindings, facet, file_lines};
 pub use lookups::{
     get_circular_analysis, get_fk_column, get_module_path_from_schema_path,
     get_struct_from_schema_path,

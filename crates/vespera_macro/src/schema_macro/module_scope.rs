@@ -38,15 +38,14 @@ pub use aliases::{Alias, AliasTarget, SegmentArgs, TypeAlias};
 use attribute_macros::inert_on_module;
 pub(in crate::schema_macro) use attribute_macros::{inert, under_attribute_macro};
 use declared::located;
-pub use declared::{ModuleIndex, declared_module_of, declares_sibling_file, module_index};
+pub use declared::{
+    ModuleIndex, declared_module_of, declares_sibling_file, file_index, module_index,
+};
 #[cfg(test)]
 pub use declared::{module_inputs, module_walks};
-use file_lines::file_lines;
 #[cfg(test)]
 pub use file_lines::item_module_chain;
-pub use file_lines::{
-    FileLines, file_index, inline_chain_at, item_lines_in_chain, item_module_chain_cached,
-};
+pub use file_lines::{FileLines, inline_chain_at, item_lines_in_chain, item_module_chain_cached};
 pub use functions::Found;
 pub use inline_chain::{InlineChains, inline_chain_in};
 use module_items::ModuleNames;
@@ -148,10 +147,10 @@ pub fn fast_path_is_plain<S: AsRef<str>>(src: &Path, roots: &[PathBuf], segments
 
 /// Whether `file` declares `segment` inline or with `#[path]` (or an undecided
 /// `cfg_attr` path), cfg twins included; `false` for a file that does not
-/// parse. Read off the file's cached index ([`FileLines`]).
+/// parse. Read off the file's cached index ([`file_index`]).
 fn redirected(file: &Path, segment: &str) -> bool {
-    file_lines(file).is_some_and(|lines| {
-        lines.top.mods.iter().any(|module| {
+    file_index(file).is_some_and(|index| {
+        index.mods.iter().any(|module| {
             module.name == segment
                 && (module.inline.is_some() || module.path.is_some() || module.undecided)
         })

@@ -62,9 +62,14 @@ fn assert_cut_like_the_parser(source: &str) {
                     is_async: function.sig.asyncness.is_some(),
                 }
             }
-            syn::Item::Struct(_) | syn::Item::Enum(_) => Item::Type,
+            syn::Item::Struct(_) => Item::Struct,
+            syn::Item::Enum(_) => Item::Enum,
+            syn::Item::Union(_) => Item::Union,
+            syn::Item::Type(_) => Item::Alias,
             syn::Item::Use(_) => Item::Use,
-            syn::Item::Impl(_) | syn::Item::Trait(_) => Item::Block,
+            syn::Item::ExternCrate(_) => Item::ExternCrate,
+            syn::Item::Impl(_) => Item::Impl,
+            syn::Item::Trait(_) | syn::Item::TraitAlias(_) => Item::Trait,
             syn::Item::Macro(_) => Item::Macro,
             _ => Item::Other,
         };
@@ -397,5 +402,23 @@ fn inner_attributes_of_a_body_are_kept(
 #[case::an_unfinished_string("a \"b", true)]
 #[case::an_unfinished_comment("a /* b", true)]
 fn items_are_known_by_their_words(#[case] text: &str, #[case] expected: bool) {
-    assert_eq!(lexer::holds_item(text, 0..text.len()), expected);
+    let held = [lexer::holds_item, lexer::holds_gate].map(|holds| holds(text, 0..text.len()));
+    assert_eq!(held.contains(&true), expected);
+    assert_eq!(lexer::holds_gated_item(text, 0..text.len()), expected);
+}
+
+/// A file declares no module without the word that takes: strings, comments and raw names
+/// hold none. A script is not read.
+#[rstest]
+#[case::a_file("mod a;", true)]
+#[case::in_a_body("fn a() { mod b {} }", true)]
+#[case::written_by_a_macro("macro_rules! a { () => { mod b; } }", true)]
+#[case::elsewhere(
+    "// mod\n/* mod */ struct A; const B: &str = \"mod\"; type C = r#mod;",
+    false
+)]
+#[case::after_a_byte_order_mark("\u{feff}struct A;", false)]
+#[case::a_script("#!/usr/bin/env run\nstruct A;", true)]
+fn files_that_may_declare_a_module(#[case] text: &str, #[case] expected: bool) {
+    assert_eq!(names_modules(text), expected);
 }

@@ -303,7 +303,7 @@ pub fn require_component_key(name: &str, span: proc_macro2::Span) -> syn::Result
 /// aliases it (`Json<Dto>` → `$ref: DtoSchema`), and the macro call site is
 /// its source identity.
 pub fn named_type_metadata(name: &str, ident: &syn::Ident, definition: String) -> StructMetadata {
-    let identity = proc_macro2::Span::call_site().local_file().map(|file| {
+    let identity = crate::schema_macro::crate_layout::call_site_file().map(|file| {
         format!(
             "{}::{ident}@{}",
             file.display(),

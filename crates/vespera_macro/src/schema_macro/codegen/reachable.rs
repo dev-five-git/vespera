@@ -236,7 +236,8 @@ fn words<'a>(text: &'a str, initials: &[bool; 256]) -> impl Iterator<Item = (&'a
     };
     let (mut at, mut last) = (0, "");
     std::iter::from_fn(move || {
-        loop {
+        let mut found = None;
+        while found.is_none() && at < bytes.len() {
             // Only a `::` between two words makes the first the second's segment.
             let mut colons = 0;
             while at < bytes.len() && !in_word(at) {
@@ -256,11 +257,11 @@ fn words<'a>(text: &'a str, initials: &[bool; 256]) -> impl Iterator<Item = (&'a
             }
             let word = &text[start..at];
             let segment = std::mem::replace(&mut last, word);
-            if word.is_empty() || initials[usize::from(bytes[start])] {
-                let segment = if colons == 2 { segment } else { "" };
-                return (!word.is_empty()).then_some((segment, word));
+            if !word.is_empty() && initials[usize::from(bytes[start])] {
+                found = Some((if colons == 2 { segment } else { "" }, word));
             }
         }
+        found
     })
 }
 

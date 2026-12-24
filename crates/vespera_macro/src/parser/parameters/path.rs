@@ -194,38 +194,11 @@ fn path_parameters_from(
             .collect();
     }
 
-    // `Path<Ids>` with `struct Ids(u32, Uuid)`: axum fills a tuple struct
-    // positionally, like a tuple (only the positions serde reads count, and a
-    // longer struct is aligned from the end).
-    if let Some(syn::Fields::Unnamed(fields)) = struct_item.as_ref().map(|item| &item.fields) {
-        let read: Vec<&syn::Field> = fields
-            .unnamed
-            .iter()
-            .filter(|field| {
-                let flags = extract_serde_skip_flags(&field.attrs);
-                !(flags.skip || flags.skip_deserializing)
-            })
-            .collect();
-        // Every tuple struct but a syntactic newtype (serde reads that as its
-        // field): one read position next to skipped ones is still a
-        // one-element `deserialize_tuple_struct`.
-        if fields.unnamed.len() > 1 && !read.is_empty() {
-            let offset = read.len().saturating_sub(path_params.len());
-            return path_params
-                .iter()
-                .enumerate()
-                .map(|(idx, name)| {
-                    let field = read.get(offset + idx);
-                    let schema = field.map_or_else(string_path_schema, |field| {
-                        typed_field_schema(field, known_schemas, struct_definitions)
-                    });
-                    Parameter {
-                        description: field.and_then(|field| extract_doc_comment(&field.attrs)),
-                        ..path_parameter(name, schema)
-                    }
-                })
-                .collect();
-        }
+    if let Some(syn::Fields::Unnamed(fields)) = struct_item.as_ref().map(|item| &item.fields)
+        && let Some(parameters) =
+            tuple_struct_parameters(fields, path_params, known_schemas, struct_definitions)
+    {
+        return parameters;
     }
 
     if let [name] = path_params {
@@ -240,6 +213,42 @@ fn path_parameters_from(
         .iter()
         .map(|name| path_parameter(name, string_path_schema()))
         .collect()
+}
+
+/// `Path<Ids>` with `struct Ids(u32, Uuid)`: axum fills a tuple struct
+/// positionally, like a tuple (only the positions serde reads count, and a
+/// longer struct is aligned from the end). `None` for a syntactic newtype,
+/// which serde reads as its field: one read position next to skipped ones is
+/// still a one-element `deserialize_tuple_struct`.
+fn tuple_struct_parameters(
+    fields: &syn::FieldsUnnamed,
+    path_params: &[String],
+    known_schemas: &HashSet<&str>,
+    struct_definitions: &HashMap<&str, &str>,
+) -> Option<Vec<Parameter>> {
+    let read: Vec<&syn::Field> = fields
+        .unnamed
+        .iter()
+        .filter(|field| {
+            let flags = extract_serde_skip_flags(&field.attrs);
+            !(flags.skip || flags.skip_deserializing)
+        })
+        .collect();
+    if fields.unnamed.len() < 2 || read.is_empty() {
+        return None;
+    }
+    let offset = read.len().saturating_sub(path_params.len());
+    let parameters = path_params.iter().enumerate().map(|(idx, name)| {
+        let field = read.get(offset + idx);
+        let schema = field.map_or_else(string_path_schema, |field| {
+            typed_field_schema(field, known_schemas, struct_definitions)
+        });
+        Parameter {
+            description: field.and_then(|field| extract_doc_comment(&field.attrs)),
+            ..path_parameter(name, schema)
+        }
+    });
+    Some(parameters.collect())
 }
 
 /// The type a path segment is read as. serde hands a path segment to an
