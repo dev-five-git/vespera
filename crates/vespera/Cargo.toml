@@ -65,6 +65,11 @@ cron = ["tokio/rt", "tokio/sync", "vespera_core/cron-chrono", "vespera_macro/cro
 # database (~7 MB of generated source, compiled for the proc-macro too), so it
 # is opt-in; without it `tz = ...` is a compile error.
 cron-tz = ["cron", "vespera_core/cron-tz", "vespera_macro/cron-tz"]
+# `#[vespera::route(.., mcp)]` + `vespera::mcp`: the flagged routes are the tools of an
+# MCP (Model Context Protocol) endpoint as well. base64 (already compiled for
+# axum-extra's `typed-header`) encodes the images and audio a tool returns. Without
+# the feature the `mcp` flag is a compile error that names it.
+mcp = ["dep:base64", "vespera_macro/mcp"]
 inprocess = ["dep:vespera_inprocess", "vespera_inprocess/connect-info"]
 jni = ["inprocess", "dep:vespera_jni", "vespera_inprocess/runtime"]
 # Stable C ABI for non-JVM hosts (C/C++, Go, Python ctypes, .NET, Node):
@@ -113,6 +118,7 @@ vespera_macro = { workspace = true }
 # in vespera reads; opt in with the features of the same name.
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 axum-extra = { version = "0.12", default-features = false }
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"], optional = true }
 chrono = { version = "0.4.46", default-features = false, features = ["serde", "now"] }
 tempfile = { version = "3", optional = true }
 # `http_body::Frame`, to name the frame type in the multipart extractor's body

@@ -116,6 +116,37 @@ fn a_deleted_or_edited_output_is_rewritten_on_a_hit(#[case] replacement: Option<
     assert_eq!(fs::read_to_string(&openapi).unwrap(), written);
 }
 
+/// The tools of the flagged routes are part of the expansion, with a document written
+/// or not, and a hit has them from the cache.
+#[cfg(feature = "mcp")]
+#[rstest::rstest]
+#[case::with_a_document(true)]
+#[case::without_a_document(false)]
+fn a_hit_has_the_tools_of_the_miss(#[case] document: bool) {
+    let dir = TempDir::new().unwrap();
+    let _manifest = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", dir.path());
+    let (mut processed, _) = app(&dir);
+    if !document {
+        processed.openapi_file_names.clear();
+    }
+    let users = dir.path().join("users.rs");
+    let source = "#[vespera::route(get, mcp = \"users.list\")]\n\
+                  pub async fn list_users() -> String { \"users\".to_string() }\n";
+    fs::write(users, source).unwrap();
+    let expansion = || {
+        process_vespera_macro(&processed, &HashMap::new(), &[], Span::call_site())
+            .expect("vespera! expands")
+            .to_string()
+    };
+    let first = expansion();
+    assert!(first.contains(r#". mcp (& ["{\"instructions\""#), "{first}");
+    assert!(first.contains(r#"\"name\":\"users.list\""#), "{first}");
+    let cache = mark_cache(dir.path());
+    crate::schema_macro::file_cache::bump_epoch();
+    assert_eq!(expansion(), first);
+    assert!(fs::read_to_string(cache).unwrap().contains("hit_probe"));
+}
+
 /// The key of the cache covers the merged specs, so a hit parses none of them:
 /// what the check of them found on the miss is emitted again.
 #[test]

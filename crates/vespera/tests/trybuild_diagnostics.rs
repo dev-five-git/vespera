@@ -7,6 +7,7 @@
 //! The `.stderr` snapshots are toolchain-sensitive; regenerate with:
 //!   TRYBUILD=overwrite cargo test -p vespera --features cron --test trybuild_diagnostics
 //!   TRYBUILD=overwrite cargo test -p vespera --features cron-tz --test trybuild_diagnostics
+//!   TRYBUILD=overwrite cargo test -p vespera --features mcp --test trybuild_diagnostics
 //!   TRYBUILD=overwrite cargo test -p vespera --no-default-features --test trybuild_diagnostics
 
 #[test]
@@ -37,6 +38,11 @@ fn ui_diagnostics() {
     t.compile_fail("tests/ui/cron_invalid_tz.rs");
     #[cfg(all(feature = "cron", not(feature = "cron-tz")))]
     t.compile_fail("tests/ui/cron_tz_needs_feature.rs");
+    // Without the `mcp` feature nothing serves the tool: the flag names the feature.
+    #[cfg(not(feature = "mcp"))]
+    t.compile_fail("tests/ui/route_mcp_needs_feature.rs");
+    #[cfg(feature = "mcp")]
+    t.compile_fail("tests/ui/route_mcp_invalid_name.rs");
     // A `Validated` payload without `garde::Validate` (rule-less struct, enum)
     // reports `AssertValidate`'s `#[diagnostic::on_unimplemented]` message.
     #[cfg(feature = "validation")]

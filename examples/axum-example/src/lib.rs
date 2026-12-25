@@ -80,9 +80,11 @@ pub struct TestStruct {
 }
 
 /// Create the application router for testing
+///
+/// The routes flagged `mcp` are the tools of an MCP server at `/mcp` as well.
 pub async fn create_app() -> axum::Router {
     let db = Database::connect("sqlite::memory:").await.unwrap();
-    vespera!(
+    let app = vespera!(
         openapi = "openapi.json",
         docs_url = "/docs",
         redoc_url = "/redoc",
@@ -128,7 +130,8 @@ pub async fn create_app() -> axum::Router {
         ],
         merge = [ThirdApp]
     )
-    .with_state(app_state(db))
+    .with_state(app_state(db));
+    vespera::mcp(app, "/mcp")
 }
 
 /// Create the application router with a layer for testing VesperaRouter::layer

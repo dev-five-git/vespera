@@ -13,6 +13,8 @@ mod path_segments;
 mod route_dir;
 mod security_dsl;
 
+#[cfg(feature = "mcp")]
+pub use export::walk_schemas;
 pub use export::{
     ExportAppInput, apply_export_prefix, namespace_export_schemas, rewrite_schema_refs,
     schema_namespace_from_prefix,

@@ -41,6 +41,7 @@ fn route_hash(route: &StoredRouteInfo) -> u64 {
         request_example,
         response_example,
         deprecated,
+        mcp,
         description,
         file_path,
         fn_sig_str,
@@ -58,6 +59,7 @@ fn route_hash(route: &StoredRouteInfo) -> u64 {
         summary,
         description,
         deprecated,
+        mcp,
     )
         .hash(&mut hasher);
     security.hash(&mut hasher);

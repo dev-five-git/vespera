@@ -1,0 +1,7 @@
+---
+source: crates/vespera/src/mcp/tests.rs
+expression: answer
+---
+200 OK
+content-type: application/json
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"Shop","version":"2.1.0"},"instructions":"Orders of a shop."}}

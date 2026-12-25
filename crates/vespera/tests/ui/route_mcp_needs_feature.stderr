@@ -1,0 +1,5 @@
+error: #[route] `mcp` requires the `mcp` feature: vespera = { features = ["mcp"] }.
+ --> tests/ui/route_mcp_needs_feature.rs:4:23
+  |
+4 | #[vespera::route(get, mcp)]
+  |                       ^^^

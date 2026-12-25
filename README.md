@@ -22,6 +22,7 @@ let app = vespera!(openapi = "openapi.json", docs_url = "/docs");
 | Schema extraction | From Rust types (`#[derive(Schema)]`) | Manual JSON Schema |
 | **Request validation** | **`Validated<T>` extractor → auto `422`** | Manual checks in every handler |
 | **Server startup** | **`.serve("0.0.0.0:3000")` one-liner** | `TcpListener::bind` + `axum::serve` |
+| **MCP server for AI clients** | **`mcp` flag on a route** (feature `mcp`) | A second server to write and keep in step |
 | Swagger UI | Built-in | Separate setup |
 | Type safety | Compile-time verified | Runtime errors |
 
@@ -851,6 +852,7 @@ with `/` and they must not share a path (both are compile errors).
 | `request_example` | Operation-level request body example as a JSON string; invalid JSON is emitted as a JSON string value |
 | `response_example` | Operation-level `200` response example as a JSON string; invalid JSON is emitted as a JSON string value |
 | `deprecated` | Bare flag marking the OpenAPI operation as deprecated |
+| `mcp` | The route is a tool of the app's [MCP server](#mcp-server) too, named after its `operation_id`, or as `mcp = "tool_name"` says (needs the `mcp` feature) |
 
 Argument names are matched case-sensitively and must be lowercase
 (`summary = "..."`; `Summary = "..."` is an unknown-argument error). Only HTTP
@@ -1359,6 +1361,91 @@ pub async fn reindex() {}
 
 ---
 
+## MCP Server
+
+The REST API can be an [MCP](https://modelcontextprotocol.io) server as well, so
+that AI clients (Claude, ChatGPT, Cursor, ...) use its routes as tools. Flag the
+routes with `mcp`:
+
+```toml
+vespera = { version = "0.10", features = ["mcp"] }
+```
+
+```rust
+/// Get a user by ID
+#[vespera::route(get, path = "/{id}", mcp)]
+pub async fn get_user(Path(id): Path<u32>) -> Json<User> { ... }
+
+#[vespera::route(post, mcp = "create_user")] // a tool name other than the operationId
+pub async fn create(Validated(Json(req)): Validated<Json<CreateUser>>) -> Json<User> { ... }
+```
+
+and say where the server is, **last**, after `with_state` and `layer`:
+
+```rust
+let app = vespera!(docs_url = "/docs").with_state(state).layer(auth);
+let app = vespera::mcp(app, "/mcp");
+```
+
+A client connects to the URL of that path (transport "Streamable HTTP"):
+
+```bash
+claude mcp add --transport http my-api http://localhost:3000/mcp
+```
+
+### Tools
+
+A tool is made at compile time from the route's part of the OpenAPI document:
+
+| Of a tool | Comes from |
+|-----------|------------|
+| Name | `mcp = "..."`, else the `operation_id` (the function name unless you set one) |
+| Description | The doc comment (`summary` and `description`) |
+| Arguments | The path and query parameters, and the request body as the argument `body`, with the types, limits and descriptions the document has |
+| Hints | The HTTP method: `GET` is read-only, `PUT` and `DELETE` can be repeated |
+| Result | The response body as text; an image or audio as such |
+
+An answer other than a success is a failed call with the status and the body, so a
+model reads the `errors` of a `422` and tries again.
+
+The tools of an app merged with `merge = [...]` are served by the app that merges
+it. Two tools of the same name are a compile error in one app, and a panic at
+startup when they are in two merged apps.
+
+### A Call Is a Request
+
+Calling a tool sends the route the request an HTTP client would send, through the
+whole app you gave to `vespera::mcp`: its state, its layers, the validation. So
+what protects the API protects the tools:
+
+- **Headers** of the MCP request (`Authorization`, `Cookie`, ...) are the headers
+  of the call. That is why a header or cookie parameter is no argument of a tool:
+  the client sets it, not the model.
+- **`401`**, or `403` with a `WWW-Authenticate` header, is answered to the client
+  itself, which can then sign in.
+- **The list of tools** is fetched through the same layers, with a
+  `GET /__vespera/mcp` before each message (your access log shows it). A client
+  that a layer refuses does not see the tools either.
+
+A rule on **paths in front of the app** (nginx, Spring Security) sees only
+`POST /mcp`: a rule for `/admin/**` there does not cover a tool of `/admin/users`.
+Check such rights in the app, or do not flag the route.
+
+### Limits
+
+- Only tools: no resources, prompts or sessions, and answers are plain JSON, not
+  an event stream. The protocol revisions are `2026-07-28`, `2025-11-25`,
+  `2025-06-18` and `2025-03-26`.
+- A route with a multipart or binary request body, or with a `text/event-stream`
+  response, cannot be a tool: the flag is a compile error there. A route that the
+  OpenAPI document leaves out (behind `#[cfg(unix)]`, for example) is none either.
+- A response over 16 MiB is a failed call.
+- A web page cannot use the server (a request with an `Origin` header is refused)
+  unless you name it:
+  `vespera::mcp(app, vespera::McpConfig::new("/mcp").allow_origin("https://app.example.com"))`.
+
+---
+
 ## Advanced Usage
 
 ### Adding State
@@ -1707,7 +1794,7 @@ the generated router, so they double as executable documentation.
 
 | Example | Demonstrates |
 |---------|--------------|
-| [`axum-example`](https://github.com/dev-five-git/vespera/tree/main/examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, and `serve_with_graceful_shutdown` (`main.rs`) |
+| [`axum-example`](https://github.com/dev-five-git/vespera/tree/main/examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, MCP tools (`mcp` in `routes/users.rs`, `vespera::mcp` in `lib.rs`), and `serve_with_graceful_shutdown` (`main.rs`) |
 | [`third`](https://github.com/dev-five-git/vespera/tree/main/examples/third) | A child app exported with `export_app!` and merged by `axum-example` |
 | [`rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) | Embedding in Spring Boot: `jni_apps!` multi-app routing (`_default` + `admin`, one OpenAPI file per app), urlencoded forms, Latin-1 header round-trips, `ConnectInfo` / scheme forwarding, streaming + `text/event-stream` responses, and `.serve(addr)` standalone mode (`main.rs`); the Java side lives in `java/` |
 | [`testkit`](https://github.com/dev-five-git/vespera/tree/main/examples/testkit) | The tiny in-process (`tower::oneshot`) test client the examples' tests use |

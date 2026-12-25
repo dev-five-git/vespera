@@ -49,7 +49,7 @@ pub struct ValidatedUserRequest {
 /// Echo back the validated input.  If the request body fails
 /// validation, this handler never runs — the `Validated` extractor
 /// returns a `422` before it is reached.
-#[vespera::route(post, path = "/users", tags = ["validated"])]
+#[vespera::route(post, path = "/users", tags = ["validated"], mcp = "create_user")]
 pub async fn create_validated_user(
     Validated(Json(req)): Validated<Json<ValidatedUserRequest>>,
 ) -> Json<ValidatedUserRequest> {

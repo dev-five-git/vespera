@@ -96,6 +96,8 @@ pub struct StoredRouteInfo {
     pub response_example: Option<serde_json::Value>,
     /// Whether the operation is deprecated via bare `deprecated`.
     pub deprecated: bool,
+    /// The `mcp` flag, see [`crate::metadata::RouteMetadata::mcp`].
+    pub mcp: Option<String>,
     /// Description from `description = "Get user by ID"`.
     pub description: Option<String>,
     /// The file the handler's name is written in (`Span::local_file()`).
@@ -407,6 +409,7 @@ pub fn process_route_attribute(
             .as_ref()
             .map(parse_example_string),
         deprecated: route_args.deprecated || crate::route::has_deprecated_attr(&item_fn.attrs),
+        mcp: route_args.mcp,
         description,
         fn_sig_str,
         inline_module,

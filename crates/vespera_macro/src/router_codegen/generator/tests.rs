@@ -505,6 +505,7 @@ fn test_generate_router_code_unknown_http_method() {
         cfg_routes: Vec::new(),
         test_only_routes: Vec::new(),
         documented_twins: Vec::new(),
+        mcp_tools: String::new(),
     };
     metadata.routes.push(crate::metadata::RouteMetadata {
         method: "INVALID".to_string(),
@@ -523,6 +524,7 @@ fn test_generate_router_code_unknown_http_method() {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     });
 
@@ -585,6 +587,7 @@ pub fn get_users() -> String {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     });
 

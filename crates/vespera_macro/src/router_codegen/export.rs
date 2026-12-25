@@ -328,38 +328,54 @@ fn rewrite_document_refs(document: &mut serde_json::Value, renames: &BTreeMap<St
     rewrite_refs(document, renames, false);
 }
 
-/// [`rewrite_schema_refs`]; `names` says `value` is a name map (its keys are
-/// names, not keywords). A bare component map passed with `names` set is one
-/// at its root. Otherwise `value` is walked as a schema or document object, and
-/// only the NAME_MAP_KEYS values of such an object are name maps (a document's
-/// root-level `paths` and `webhooks` included).
+/// [`rewrite_schema_refs`]; `names` as for [`walk_schemas`].
 fn rewrite_refs(value: &mut serde_json::Value, renames: &BTreeMap<String, String>, names: bool) {
+    walk_schemas(value, names, &mut |object| {
+        // RFC 6901: the fragment is percent-decoded before it is split into
+        // tokens, so `Pet%2Fx` names `Pet` with the suffix `%2Fx`; the
+        // suffix is kept as written.
+        if let Some(serde_json::Value::String(reference)) = object.get_mut("$ref")
+            && let Some((name, suffix)) = split_schema_ref(reference)
+            && let Some(new_name) = renames.get(&name)
+        {
+            *reference = format!(
+                "#/components/schemas/{}{suffix}",
+                escape_schema_name(new_name)
+            );
+        }
+    });
+}
+
+/// A JSON object of a schema or a document.
+type Object = serde_json::Map<String, serde_json::Value>;
+
+/// Calls `visit` with every object of keywords inside `value` (a schema, or
+/// another object of a document), a parent before its children. `names` says
+/// `value` is a name map (its keys are names, not keywords): a bare component
+/// map is one at its root. Otherwise `value` is walked as a schema or document
+/// object, and only the NAME_MAP_KEYS values of such an object are name maps (a
+/// document's root-level `paths` and `webhooks` included).
+pub fn walk_schemas(
+    value: &mut serde_json::Value,
+    names: bool,
+    visit: &mut dyn FnMut(&mut Object),
+) {
     match value {
         serde_json::Value::Object(object) => {
-            // RFC 6901: the fragment is percent-decoded before it is split into
-            // tokens, so `Pet%2Fx` names `Pet` with the suffix `%2Fx`; the
-            // suffix is kept as written.
-            if !names
-                && let Some(serde_json::Value::String(reference)) = object.get_mut("$ref")
-                && let Some((name, suffix)) = split_schema_ref(reference)
-                && let Some(new_name) = renames.get(&name)
-            {
-                *reference = format!(
-                    "#/components/schemas/{}{suffix}",
-                    escape_schema_name(new_name)
-                );
+            if !names {
+                visit(object);
             }
             for (key, child) in object.iter_mut() {
                 if !names && DATA_KEYS.contains(&key.as_str()) {
                     continue;
                 }
                 let child_names = !names && NAME_MAP_KEYS.contains(&key.as_str());
-                rewrite_refs(child, renames, child_names);
+                walk_schemas(child, child_names, visit);
             }
         }
         serde_json::Value::Array(values) => {
             for child in values {
-                rewrite_refs(child, renames, false);
+                walk_schemas(child, false, visit);
             }
         }
         _ => {}

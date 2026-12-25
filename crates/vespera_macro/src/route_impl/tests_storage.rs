@@ -154,6 +154,7 @@ fn test_register_route_replaces_same_file_and_function() {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
         file_path: file_path.clone(),
         fn_sig_str: "pub async fn __test_replace_route ()".to_string(),

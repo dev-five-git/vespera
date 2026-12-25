@@ -111,6 +111,7 @@ fn apply_stored_route(route: &mut crate::metadata::RouteMetadata, stored: &Store
             typed_responses,
             request_example,
             response_example,
+            mcp,
         ]
     );
 
@@ -146,6 +147,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
             fn_sig_str: String::new(),
             inline_module: None,
@@ -175,6 +177,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
 
@@ -205,6 +208,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
 
@@ -225,6 +229,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: Some("List all users".to_string()),
             fn_sig_str: String::new(),
             inline_module: None,
@@ -260,6 +265,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
 
@@ -280,6 +286,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
             fn_sig_str: String::new(),
             inline_module: None,
@@ -312,6 +319,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
 
@@ -334,6 +342,7 @@ mod tests {
                 request_example: None,
                 response_example: None,
                 deprecated: false,
+                mcp: None,
                 description: None,
                 fn_sig_str: String::new(),
                 inline_module: None,
@@ -356,6 +365,7 @@ mod tests {
                 request_example: None,
                 response_example: None,
                 deprecated: false,
+                mcp: None,
                 description: None,
                 fn_sig_str: String::new(),
                 inline_module: None,
@@ -388,6 +398,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
         metadata.routes.push(RouteMetadata {
@@ -407,6 +418,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
 
@@ -449,6 +461,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         };
         let mut metadata = CollectedMetadata::new();
@@ -495,6 +508,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         };
         let mut metadata = CollectedMetadata::new();
@@ -532,6 +546,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: Some("Existing description".to_string()),
         });
 
@@ -552,6 +567,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: Some("New description".to_string()),
             fn_sig_str: String::new(),
             inline_module: None,
@@ -588,6 +604,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: Some("From doc comment".to_string()),
         });
 
@@ -609,6 +626,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
             fn_sig_str: String::new(),
             inline_module: None,
@@ -647,6 +665,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         };
         let mut stored = stored_route("users", None, &[]);

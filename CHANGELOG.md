@@ -143,6 +143,12 @@ can get other types:
   there used to go into the jar.
   **Migration:** set `vespera.targetDir` to go on using a shared directory.
 
+### MCP server (`vespera`, `vespera_macro`)
+
+- Additive. With the new `mcp` feature a route flagged `#[route(.., mcp)]` is a
+  tool for AI clients as well, and `vespera::mcp(app, "/mcp")` serves the tools
+  (README, *MCP Server*).
+
 ## 0.10.0
 
 Breaking changes (0.x `Minor`) since 0.9.1.

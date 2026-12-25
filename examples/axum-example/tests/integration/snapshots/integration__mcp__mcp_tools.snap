@@ -1,0 +1,128 @@
+---
+source: examples/axum-example/tests/integration/mcp.rs
+expression: "format!(\"{tools:#}\")"
+---
+{
+  "tools": [
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "Get user by ID (full internal view)",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "get_user"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Echo back the validated input.  If the request body fails validation, this handler never runs — the `Validated` extractor returns a `422` before it is reached.",
+      "inputSchema": {
+        "$defs": {
+          "ValidatedUserRequest": {
+            "description": "Validated request body for `POST /validated/users`.",
+            "properties": {
+              "age": {
+                "description": "Display age (0–150).",
+                "format": "uint32",
+                "maximum": 150,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "email": {
+                "description": "Primary contact email — validated at the format level.",
+                "format": "email",
+                "type": "string"
+              },
+              "tags": {
+                "description": "Arbitrary tag list, 1–5 items.",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 5,
+                "minItems": 1,
+                "type": "array"
+              },
+              "username": {
+                "description": "User-chosen handle.",
+                "maxLength": 32,
+                "minLength": 3,
+                "pattern": "^[a-z0-9_]+$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "username",
+              "email",
+              "age",
+              "tags"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/ValidatedUserRequest"
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "type": "object"
+      },
+      "name": "create_user"
+    },
+    {
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "description": "GET /third/map-query",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "age": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "optional_age": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "age"
+        ],
+        "type": "object"
+      },
+      "name": "third_map_query"
+    }
+  ]
+}

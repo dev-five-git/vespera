@@ -39,6 +39,7 @@ pub async fn get_user(Path(id): Path<u32>) -> Json<User> { ... }
 | `request_example` | JSON string | none | Request body example; invalid JSON is emitted as a string value |
 | `response_example` | JSON string | none | `200` response example; invalid JSON is emitted as a string value |
 | `deprecated` | bare flag | off | Marks the operation `deprecated: true` (`#[deprecated]` on the handler does the same) |
+| `mcp` | bare flag or string | off | The route is a tool of the app's MCP server too, named after its `operation_id` or as `mcp = "tool_name"` says. Needs the `mcp` feature; see [Features](/documentation/features) |
 
 ```rust
 #[vespera::route(

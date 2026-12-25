@@ -20,7 +20,7 @@ fn every_stored_field_is_hashed() {
         required,
         description: description.map(str::to_owned),
     };
-    let mutations: [Mutation; 18] = [
+    let mutations: [Mutation; 19] = [
         ("fn_name", |route| route.fn_name.push('s')),
         ("method", |route| route.method = Some("post".to_owned())),
         ("custom_path", |route| {
@@ -44,6 +44,7 @@ fn every_stored_field_is_hashed() {
             route.response_example = Some(serde_json::json!({ "a": 1 }));
         }),
         ("deprecated", |route| route.deprecated = true),
+        ("mcp", |route| route.mcp = Some(String::new())),
         ("description", |route| {
             route.description = Some("x".to_owned());
         }),

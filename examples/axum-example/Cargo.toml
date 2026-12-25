@@ -6,7 +6,7 @@ publish = false
 default-run = "axum-example"
 
 [dependencies]
-vespera = { path = "../../crates/vespera", features = ["cron", "cron-tz"] }
+vespera = { path = "../../crates/vespera", features = ["cron", "cron-tz", "mcp"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

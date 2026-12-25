@@ -256,8 +256,6 @@ pub fn process_vespera_macro(
         stage("collect_metadata");
 
         finalize_metadata(&mut metadata, schema_storage, route_storage, "vespera!")?;
-        // An unserializable one is stored empty, which misses next time.
-        let cache_metadata = json::to_string(&metadata.mounted()).unwrap_or_default();
         stage("metadata merge");
 
         // B2: reject same-file extractor structs that lack `#[derive(Schema)]`
@@ -292,6 +290,9 @@ pub fn process_vespera_macro(
             &mut merge_specs,
             &previous,
         )?;
+        metadata.mcp_tools = openapi.mcp_tools;
+        // An unserializable one is stored empty, which misses next time.
+        let cache_metadata = json::to_string(&metadata.mounted()).unwrap_or_default();
         stage("generate_and_write_openapi");
 
         let pretty = openapi
@@ -582,7 +583,7 @@ pub fn process_export_app(
     });
     stage("read_cache + validate_sidecars");
 
-    let (metadata, spec_hash) = if let (true, Some(cache)) = (cache_hit, cached) {
+    let (mut metadata, spec_hash) = if let (true, Some(cache)) = (cache_hit, cached) {
         let hash = cache.spec_json_hash.unwrap_or_default();
         // A hit verified by content re-records the fingerprints it can trust
         // now (see `restamped_header`).
@@ -598,7 +599,6 @@ pub fn process_export_app(
         let (mut metadata, file_asts) = crate::collector::collect_metadata_from_files(scanned.iter().map(|(path, _)| path.as_path()), &folder_path, folder_name, route_storage).map_err(|e| syn::Error::new(Span::call_site(), format!("export_app! macro: failed to scan route folder '{folder_name}'. Error: {e}. Check that all .rs files have valid Rust syntax.")))?;
         finalize_metadata(&mut metadata, schema_storage, route_storage, "export_app!")?;
         apply_export_prefix(&mut metadata, prefix);
-        let cache_metadata = json::to_string(&metadata.mounted()).unwrap_or_default();
 
         // B2: same-file extractor structs without `#[derive(Schema)]` would be
         // silently dropped from the spec — reject them at compile time.
@@ -619,9 +619,12 @@ pub fn process_export_app(
             Some(file_asts),
             route_storage,
         )?;
+        let mcp_tools = crate::mcp::table(&openapi_doc, &documented, false)?;
         let (spec_json, sidecar_json) =
             namespace_and_serialize_export_openapi(&mut openapi_doc, &documented, prefix)?;
         drop(documented);
+        metadata.mcp_tools = mcp_tools;
+        let cache_metadata = json::to_string(&metadata.mounted()).unwrap_or_default();
 
         // Write spec to temp file for compile-time merging by parent apps
         // (stable name for parents' lookups + content-addressed copy for this
@@ -668,6 +671,8 @@ pub fn process_export_app(
 
     let cron_jobs = current_crate_cron_jobs()?;
     stage("cron_discovery");
+    // Its parent serves the tools: the router of an export mounts none.
+    let mcp_tools = crate::mcp::export(&std::mem::take(&mut metadata.mcp_tools));
     let router_code = generate_router_code(&metadata, None, None, None, None, &[], &cron_jobs);
 
     let result = Ok(quote! {
@@ -682,6 +687,8 @@ pub fn process_export_app(
             /// time by a parent `vespera!(merge = [...])`.
             #[doc(hidden)]
             pub const __VESPERA_EXPORT_KEY: u64 = #export_key;
+
+            #mcp_tools
 
             /// Create the router for this app.
             /// Returns `Router<()>` which can be merged into any other router.

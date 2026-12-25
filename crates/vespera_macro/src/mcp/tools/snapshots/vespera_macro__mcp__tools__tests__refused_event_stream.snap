@@ -1,0 +1,5 @@
+---
+source: crates/vespera_macro/src/mcp/tools/tests.rs
+expression: error.to_string()
+---
+#[route(.., mcp)] on `route0` (`POST /orders`): an MCP tool cannot answer with an event stream; drop `mcp`

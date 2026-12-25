@@ -25,6 +25,7 @@ fn route(method: &str, module_path: &str, function_name: &str) -> RouteMetadata 
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     }
 }

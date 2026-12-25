@@ -44,6 +44,7 @@ A wire-format, limit or dispatch-mode change touches Rust and Java: read the
 | Modify route attribute | `crates/vespera_macro/src/args.rs` | `#[route]` parsing |
 | Modify schema_type! macro | `crates/vespera_macro/src/schema_macro/` | Type derivation & SeaORM support |
 | Add core types | `crates/vespera_core/src/` | OpenAPI spec types |
+| MCP server (`#[route(.., mcp)]`) | `crates/vespera_macro/src/mcp/`, `crates/vespera/src/mcp/` | Tools from the OpenAPI document at compile time; endpoint and calls at runtime |
 | Test new features | `examples/axum-example/` | Add route, run example |
 | In-process dispatch | `crates/vespera_inprocess/src/dispatch.rs` | RequestEnvelope → Router → ResponseEnvelope; wire + direct-write entry points |
 | Wire header parse/serialize | `crates/vespera_inprocess/src/wire/` | Hand-rolled `header_read` (request parse) + `header_write` (response serialize); byte-identical to serde_json, whose twins are kept private (`*_serde`) for the criterion A/B |
@@ -76,7 +77,7 @@ pub fn create_app() -> axum::Router {
 vespera::jni_app!(create_app);
 ```
 
-Feature flags (table with what each adds: `crates/vespera/AGENTS.md`): `inprocess`, `jni`, `ffi`, `mimalloc` (default), `multipart` (default), `validation` (default), `cron`, `tracing`, `cron-tz`, `matched-path`, `original-uri`.
+Feature flags (table with what each adds: `crates/vespera/AGENTS.md`): `inprocess`, `jni`, `ffi`, `mimalloc` (default), `multipart` (default), `validation` (default), `cron`, `tracing`, `cron-tz`, `mcp`, `matched-path`, `original-uri`.
 
 ## REPOSITORY SHAPE
 

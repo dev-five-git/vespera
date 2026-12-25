@@ -98,6 +98,77 @@ pub async fn reindex() {}
 
 ---
 
+## MCP Server
+
+The REST API can be an [MCP](https://modelcontextprotocol.io) server as well, so that AI clients (Claude, ChatGPT, Cursor and others) use its routes as tools. There is no second server to write: flag the routes, and say where the server is.
+
+### Enable the Feature
+
+```toml
+[dependencies]
+vespera = { version = "0.10", features = ["mcp"] }
+```
+
+### Flag Routes
+
+```rust
+/// Get a user by ID
+#[vespera::route(get, path = "/{id}", mcp)]
+pub async fn get_user(Path(id): Path<u32>) -> Json<User> { ... }
+
+// A tool name other than the operationId
+#[vespera::route(post, mcp = "create_user")]
+pub async fn create(Validated(Json(req)): Validated<Json<CreateUser>>) -> Json<User> { ... }
+```
+
+### Serve Them
+
+Call `vespera::mcp` **last**, after `with_state` and `layer`:
+
+```rust
+let app = vespera!(docs_url = "/docs").with_state(state).layer(auth);
+let app = vespera::mcp(app, "/mcp");
+```
+
+A client connects to the URL of that path (transport "Streamable HTTP"):
+
+```bash
+claude mcp add --transport http my-api http://localhost:3000/mcp
+```
+
+### What a Tool Is Made Of
+
+The tools are made at compile time from the OpenAPI document:
+
+| Of a tool | Comes from |
+|-----------|------------|
+| Name | `mcp = "..."`, else the `operation_id` (the function name unless you set one) |
+| Description | The doc comment (`summary` and `description`) |
+| Arguments | The path and query parameters, and the request body as the argument `body`, with the types, limits and descriptions the document has |
+| Hints | The HTTP method: `GET` is read-only, `PUT` and `DELETE` can be repeated |
+| Result | The response body as text; an image or audio as such |
+
+An answer other than a success is a failed call with the status and the body, so a model reads the `errors` of a `422` and tries again. The tools of an app merged with `merge = [...]` are served by the app that merges it.
+
+### A Call Is a Request
+
+Calling a tool sends the route the request an HTTP client would send, through the whole app you gave to `vespera::mcp`: its state, its layers, the validation. So what protects the API protects the tools:
+
+- **Headers** of the MCP request (`Authorization`, `Cookie` and so on) are the headers of the call. That is why a header or cookie parameter is no argument of a tool: the client sets it, not the model.
+- **`401`**, or `403` with a `WWW-Authenticate` header, is answered to the client itself, which can then sign in.
+- **The list of tools** is fetched through the same layers, with a `GET /__vespera/mcp` before each message (your access log shows it). A client that a layer refuses does not see the tools either.
+
+A rule on **paths in front of the app** (nginx, Spring Security) sees only `POST /mcp`: a rule for `/admin/**` there does not cover a tool of `/admin/users`. Check such rights in the app, or do not flag the route.
+
+### Limits
+
+- Only tools: no resources, prompts or sessions, and answers are plain JSON, not an event stream. The protocol revisions are `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`.
+- A route with a multipart or binary request body, or with a `text/event-stream` response, cannot be a tool: the flag is a compile error there. A route that the OpenAPI document leaves out (behind `#[cfg(unix)]`, for example) is none either.
+- A response over 16 MiB is a failed call.
+- A web page cannot use the server (a request with an `Origin` header is refused) unless you name it with `vespera::McpConfig::new("/mcp").allow_origin("https://app.example.com")`.
+
+---
+
 ## Multipart Form Data
 
 Multipart support is the `multipart` feature. It is **on by default**; with `default-features = false`, re-enable it with `features = ["multipart"]`. Without it, `#[derive(Multipart)]` (also emitted by `schema_type!(..., multipart)`) is a compile error that names the feature, and `vespera::multipart` / `vespera::tempfile` do not exist — dropping it removes tempfile and the multer-based multipart parser from the build.

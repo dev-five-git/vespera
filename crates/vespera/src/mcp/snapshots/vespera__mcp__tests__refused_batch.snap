@@ -1,0 +1,7 @@
+---
+source: crates/vespera/src/mcp/tests.rs
+expression: answer
+---
+400 Bad Request
+content-type: application/json
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"the body must be one JSON-RPC message"}}

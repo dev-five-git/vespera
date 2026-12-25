@@ -204,6 +204,7 @@ fn route_metadata(path: &str) -> crate::metadata::RouteMetadata {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     }
 }

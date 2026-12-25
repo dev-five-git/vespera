@@ -1,0 +1,133 @@
+---
+source: crates/vespera_macro/src/mcp/tools/tests.rs
+expression: pretty(&table)
+---
+{
+  "instructions": "Orders of a shop.",
+  "name": "Shop",
+  "tools": [
+    {
+      "body": null,
+      "method": "GET",
+      "path": "/orders/{shop}/{*file}",
+      "query": [
+        "fields",
+        "any"
+      ],
+      "tool": {
+        "annotations": {
+          "readOnlyHint": true
+        },
+        "description": "Get an order\n\nWith its items.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "any": {},
+            "fields": {
+              "description": "What to show",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "file": {
+              "type": "string"
+            },
+            "shop": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "shop",
+            "file",
+            "any"
+          ],
+          "type": "object"
+        },
+        "name": "get_order",
+        "title": "Get an order"
+      }
+    },
+    {
+      "body": "application/json",
+      "method": "POST",
+      "path": "/orders",
+      "query": [],
+      "tool": {
+        "annotations": {
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "readOnlyHint": false
+        },
+        "description": "POST /orders",
+        "inputSchema": {
+          "$defs": {
+            "Bundle": {
+              "examples": [
+                {
+                  "$ref": "#/components/schemas/Unused"
+                }
+              ],
+              "properties": {
+                "first": {
+                  "$ref": "#/$defs/NewOrder/properties/items"
+                },
+                "gone": {
+                  "$ref": "#/$defs/Gone"
+                }
+              },
+              "type": "object"
+            },
+            "Gone": true,
+            "Item": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/Bundle"
+                },
+                {
+                  "properties": {
+                    "sku": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              ]
+            },
+            "NewOrder": {
+              "description": "What is ordered.",
+              "properties": {
+                "discriminator": {
+                  "type": "string"
+                },
+                "items": {
+                  "items": {
+                    "$ref": "#/$defs/Item"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "items"
+              ],
+              "type": "object"
+            }
+          },
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "$ref": "#/$defs/NewOrder",
+              "description": "The order"
+            }
+          },
+          "required": [
+            "body"
+          ],
+          "type": "object"
+        },
+        "name": "order.create"
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

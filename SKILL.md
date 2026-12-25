@@ -243,6 +243,37 @@ pub async fn reindex() {}
 
 ---
 
+## MCP Tools (`#[vespera::route(.., mcp)]`)
+
+Feature `mcp`. A flagged route is a REST endpoint and a tool of an MCP server:
+
+```rust
+/// Get a user by ID
+#[vespera::route(get, path = "/{id}", mcp)]        // tool `get_user`
+pub async fn get_user(Path(id): Path<u32>) -> Json<User> { /* ... */ }
+
+#[vespera::route(post, mcp = "create_user")]       // named (A-Z a-z 0-9 _ - ., up to 128)
+pub async fn create(Validated(Json(req)): Validated<Json<CreateUser>>) -> Json<User> { /* ... */ }
+
+let app = vespera!(title = "My API").with_state(state).layer(auth);
+let app = vespera::mcp(app, "/mcp");               // LAST: after with_state and layer
+```
+
+- **Name** = `mcp = "..."` or the operationId; **description** = the doc comment:
+  write it for the model that picks the tool.
+- **Arguments** = path and query parameters, and the request body as `body`.
+  Header and cookie parameters are none: a call has the headers of the MCP request.
+- **A call is a request** through the whole app: state, layers, extractors and
+  `Validated` apply. A failure is told to the model with its status and body; a
+  `401` (or `403` with `WWW-Authenticate`) is answered to the client.
+- **Compile errors:** the flag without the feature, a multipart / binary request
+  body, a `text/event-stream` response, two tools of one name.
+- A path rule in front of the app (nginx, Spring Security) sees `POST /mcp` only.
+- `vespera::McpConfig::new("/mcp").allow_origin("https://app.example.com")` lets a
+  web page use the server; without it a request with an `Origin` header is refused.
+
+---
+
 ## Type Mapping Reference
 
 | Rust Type | OpenAPI Schema | Notes |

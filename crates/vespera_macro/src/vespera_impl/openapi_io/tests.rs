@@ -936,6 +936,7 @@ fn security_references_are_validated_after_merge(
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     });
     let result = generate_and_write_openapi(
