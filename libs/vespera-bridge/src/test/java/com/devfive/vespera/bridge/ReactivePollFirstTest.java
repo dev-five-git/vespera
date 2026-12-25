@@ -288,10 +288,12 @@ class ReactivePollFirstTest {
             };
             assertEquals(500, client.exchange(get("/a")).status());
             rust.computes = path -> { };
+            // A failure that took the loop its millisecond sends the next request to a worker. Its answer ends that.
             assertEquals("/b", client.exchange(get("/b")).body());
-            assertEquals("polled /b", rust.last());
+            assertEquals("/c", client.exchange(get("/c")).body());
+            assertEquals("polled /c", rust.last());
         }
-        assertEquals(List.of(500, 200), events.stream().map(DispatchEvent::status).toList());
+        assertEquals(List.of(500, 200, 200), events.stream().map(DispatchEvent::status).toList());
     }
 
     /**
