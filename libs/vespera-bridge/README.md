@@ -566,7 +566,7 @@ Behind a reverse proxy that changes `Host`, name the origin of your own pages to
 - **A slow app** makes Tomcat and WebFlux stop reading from the client. Jetty and Undertow have no way to do that on the servlet stack: what the app has not read is kept, up to `max-buffered-request-bytes`, and beyond that the WebSocket is closed with `1013`.
 - **The longest message** is up to the app on the servlet stack (`WebSocketUpgrade::max_message_size`, 64 MiB). WebFlux puts a message together before it hands it on, so there it is also limited: by `max-buffered-request-bytes` on reactor-netty, by the server's own limit on another server (Tomcat 8 KiB, Jetty 64 KiB). A longer one closes the WebSocket with `1009`.
 - **Pings** of the client are answered by the server; the app does not see them. Pings that the app sends, and the pongs to them, pass through.
-- **There is no compression** (`permessage-deflate`), as on the app's own server.
+- **There is no compression** (`permessage-deflate`), as on the app's own server. Only WebFlux on Tomcat or Jetty has it: there the server agrees on it with the client itself.
 - **The end.** A close code of the app reaches the client and the other way round. An app that ends without one, by a panic or because the Rust runtime was shut down, closes the WebSocket with `1011`.
 - **Named apps:** a browser cannot set the `X-Vespera-App` header of a WebSocket, so its handshakes go to the default app unless your `AppNameResolver` / `ReactiveAppNameResolver` goes by the path, for example.
 - WebSockets have not been tested in a GraalVM native image.
