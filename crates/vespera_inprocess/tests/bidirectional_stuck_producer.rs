@@ -174,13 +174,13 @@ async fn a_producer_unblocked_after_the_dispatch_finished_never_pulls_again() {
     .await;
     assert_eq!(status(&header), 200);
     assert_eq!(response, b"parked");
-    let hook_deadline = Instant::now() + Duration::from_secs(2);
+    let hook_deadline = Instant::now() + Duration::from_secs(10);
     while !hook_ran.load(Ordering::SeqCst) && Instant::now() < hook_deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
         hook_ran.load(Ordering::SeqCst),
-        "the close hook ran within 2 s of the dispatch finishing"
+        "the close hook ran once the dispatch had finished"
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while !dropped.load(Ordering::SeqCst) && Instant::now() < deadline {

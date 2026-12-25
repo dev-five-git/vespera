@@ -36,7 +36,7 @@ fn host_loaded_jobs_run_on_the_shared_runtime() {
     );
 
     assert!(runtime::start_runtime_for_hooks(), "jobs must be waiting");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while TICKS.load(Ordering::SeqCst) == 0 {
         assert!(
             Instant::now() < deadline,

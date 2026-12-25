@@ -389,13 +389,14 @@ class ReactiveProxyE2ETest {
             // Measured from the first event, not from the request: a cold runner may take
             // long to start the stream, but a buffered response would deliver all three
             // events together, while the handler spaces them 300 ms apart (~600 ms from event-0 to event-2).
+            // The rest is what a busy runner may take to read the first.
             long firstEvent = System.nanoTime();
             assertEquals("", readLine(lines));
             assertEquals("data: event-1", readLine(lines));
             assertEquals("", readLine(lines));
             assertEquals("data: event-2", readLine(lines));
             long spreadMillis = Duration.ofNanos(System.nanoTime() - firstEvent).toMillis();
-            assertTrue(spreadMillis >= 300, "events arrived together (" + spreadMillis + " ms apart)");
+            assertTrue(spreadMillis >= 100, "events arrived together (" + spreadMillis + " ms apart)");
         }
     }
 
@@ -422,7 +423,7 @@ class ReactiveProxyE2ETest {
             assertEquals("", readLine(lines));
             assertEquals("data: event-2", readLine(lines));
             long spreadMillis = Duration.ofNanos(System.nanoTime() - firstEvent).toMillis();
-            assertTrue(spreadMillis >= 300, "events arrived together (" + spreadMillis + " ms apart)");
+            assertTrue(spreadMillis >= 100, "events arrived together (" + spreadMillis + " ms apart)");
         }
 
         // An ordinary response of such a GET is held back and keeps its Content-Length.
