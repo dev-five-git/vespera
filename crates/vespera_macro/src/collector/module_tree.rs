@@ -31,6 +31,7 @@
 //!
 //! The folder module itself is asked of the module tree too ([`folder_module`]).
 
+use crate::gather::Gather as _;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -191,7 +192,7 @@ impl ModuleTable {
             chain
                 .iter()
                 .map(|step| step.name.as_str())
-                .collect::<Vec<_>>()
+                .into_list()
                 .join("::")
         };
         let first = call_path(chains.first()?);
@@ -257,7 +258,7 @@ impl ModuleTable {
             .iter()
             .find(|chain| ungated(chain))
             .unwrap_or(&chains[0]);
-        let mut names: Vec<String> = chain.iter().map(|step| step.name.clone()).collect();
+        let mut names: Vec<String> = chain.iter().map(|step| step.name.clone()).into_list();
         names.extend_from_slice(&segments[depth..]);
         let per_chain: Vec<Vec<String>> = chains
             .iter()
@@ -265,9 +266,9 @@ impl ModuleTable {
                 chain
                     .iter()
                     .flat_map(|step| step.cfgs.iter().cloned())
-                    .collect()
+                    .into_list()
             })
-            .collect();
+            .into_list();
         (names, declared_cfg(&per_chain))
     }
 }
@@ -296,7 +297,7 @@ const MODULE_VISIT_BUDGET: usize = 4096;
 
 /// Feed `table` to `hasher`, in segment order.
 fn hash_chains(table: &Chains, hasher: &mut DefaultHasher) {
-    let mut entries: Vec<(&Vec<String>, &Vec<Vec<Step>>)> = table.iter().collect();
+    let mut entries: Vec<(&Vec<String>, &Vec<Vec<Step>>)> = table.iter().into_list();
     entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
     for (segments, chains) in entries {
         segments.hash(hasher);
@@ -527,7 +528,7 @@ fn declared_cfg(chains: &[Vec<String>]) -> Vec<String> {
             let twins: Vec<String> = many
                 .iter()
                 .map(|cfgs| format!("all({})", cfgs.join(", ")))
-                .collect();
+                .into_list();
             vec![format!("any({})", twins.join(", "))]
         }
     }
@@ -566,7 +567,7 @@ pub(super) fn declared_items(items: &[syn::Item]) -> Vec<DeclaredMod> {
             _ => None,
         })
         .flatten()
-        .collect()
+        .into_list()
 }
 
 /// The declarations one `mod` item makes. A `#[path]` (direct, or a
@@ -607,7 +608,7 @@ fn declared_variants(module: &syn::ItemMod) -> Vec<DeclaredMod> {
                 [cfgs.clone(), undecided_cfgs(arm.cfgs)].concat(),
             )
         })
-        .collect();
+        .into_list();
     if let Some(own_name) = arms.own_name {
         variants.push(declare(None, [cfgs, undecided_cfgs(own_name)].concat()));
     }

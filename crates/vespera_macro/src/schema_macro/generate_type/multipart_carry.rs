@@ -4,6 +4,7 @@
 //! the container's `#[serde(default)]` / `default = "fn"` and
 //! `deny_unknown_fields`, and `#[try_from_multipart(..)]` (`strict`).
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::punctuated::Punctuated;
@@ -22,7 +23,7 @@ fn serde_metas(attrs: &[syn::Attribute]) -> Vec<syn::Meta> {
                 .ok()
         })
         .flatten()
-        .collect()
+        .into_list()
 }
 
 /// The field's missing-field keys — `default` (bare, or `= "fn"` re-rooted
@@ -46,7 +47,7 @@ pub(super) fn field_attr(
             }
             syn::Meta::List(_) => false,
         })
-        .collect();
+        .into_list();
     if kept.is_empty() {
         TokenStream::new()
     } else {
@@ -139,7 +140,7 @@ fn source_default(
     let mut defaults: Vec<syn::Meta> = serde_metas(source_attrs)
         .into_iter()
         .filter(|meta| meta.path().is_ident("default"))
-        .collect();
+        .into_list();
     reroot_serde_metas(&mut defaults, module_path);
     defaults.into_iter().find_map(|meta| match meta {
         syn::Meta::Path(_) => {

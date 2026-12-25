@@ -2,6 +2,7 @@
 //! before anything its module names: they are locals of the function the
 //! derive writes, which the rule's expression is pasted into.
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenTree;
 use syn::ext::IdentExt;
 
@@ -44,10 +45,10 @@ impl<'a> GardeSource<'a> {
                 && !conditionally_skipped(&field.attrs)
         });
         let checked = checked.filter_map(|field| Some(field.ident.as_ref()?.unraw().to_string()));
-        let container: Vec<String> = context.into_iter().collect();
+        let container: Vec<String> = context.into_iter().into_list();
         Self {
             module,
-            fields: container.iter().cloned().chain(checked).collect(),
+            fields: container.iter().cloned().chain(checked).into_list(),
             container,
         }
     }

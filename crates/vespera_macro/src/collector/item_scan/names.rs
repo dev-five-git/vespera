@@ -5,6 +5,7 @@
 //! files of a crate are read after every edit, and a parse of those tokens costs
 //! more than the walk over the rest of the file.
 
+use crate::gather::Gather as _;
 use std::ops::Range;
 
 use quote::quote;
@@ -103,7 +104,7 @@ impl Names {
                 Leaf::Name(name) => (name, None),
                 Leaf::Rename { name, alias } => (name, Some(alias)),
             };
-            let mut path: Vec<String> = above.iter().copied().map(unraw).collect();
+            let mut path: Vec<String> = above.iter().copied().map(unraw).into_list();
             // `use a::b::{self};` names `b`.
             if last != "self" || path.is_empty() {
                 path.push(unraw(last));

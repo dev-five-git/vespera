@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use super::{SharedIdents, declared_ident, registered, tree_module};
+use crate::gather::Gather as _;
 use crate::metadata::StructMetadata;
 
 impl SharedIdents {
@@ -31,7 +32,7 @@ impl SharedIdents {
                 && self.paths.contains_key(&registered)
             {
                 path.push(declared_ident(&item).to_string());
-                let registered = registered.split("::").map(str::to_string).collect();
+                let registered = registered.split("::").map(str::to_string).into_list();
                 self.alike.insert(path.join("::"), registered);
                 pairs.push((path.join("::"), item, stored));
             }

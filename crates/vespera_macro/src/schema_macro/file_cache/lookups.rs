@@ -11,6 +11,7 @@
 //! parent's `FILE_CACHE` thread-local and read files only through its public
 //! readers, so every input they read is recorded ([`tracked`]).
 
+use crate::gather::Gather as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -352,7 +353,7 @@ pub fn get_module_path_from_schema_path(schema_path: &proc_macro2::TokenStream) 
         .enumerate()
         .filter(|(index, s)| !s.is_empty() || (*index == 0 && leading_colons))
         .map(|(_, s)| s.to_string())
-        .collect();
+        .into_list();
     result.pop();
 
     result

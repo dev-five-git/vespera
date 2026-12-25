@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::{BTreeMap, HashSet};
 
 use syn::{
@@ -5,6 +6,7 @@ use syn::{
     parse::{Parse, ParseStream},
 };
 
+use vespera_core::record::from_text;
 use vespera_core::schema::{escape_schema_name, split_schema_ref};
 
 use crate::metadata::CollectedMetadata;
@@ -148,7 +150,7 @@ pub fn schema_namespace_from_prefix(prefix: &str) -> String {
         .trim_matches('/')
         .split('/')
         .filter(|segment| !segment.is_empty())
-        .collect();
+        .into_list();
     let start = usize::from(segments.len() > 1 && segments[0].eq_ignore_ascii_case("api"));
     let namespace = pascal_namespace(&segments[start..]);
     if namespace.is_empty() {
@@ -219,12 +221,10 @@ pub fn namespace_export_schemas(
         .filter(|schema| schema.explicit_schema_name)
         .map(|schema| schema.name.as_str())
         .collect();
-    // Round-trip through JSON text rather than `to_value`/`from_value`: the
-    // text serializer/reader are already instantiated for the spec, whereas the
-    // `Value` (de)serializer would compile a second copy of every OpenAPI type's
-    // serde impl into the proc-macro.
-    let mut value = crate::vespera_impl::json::to_string(&*openapi)
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text))
+    // Round-trip through JSON text rather than `to_value`/`from_value`: the text
+    // writer and reader are those of the spec.
+    let mut value = crate::vespera_impl::json::to_string(openapi)
+        .and_then(|text| from_text::<serde_json::Value>(&text).map_err(|error| error.to_string()))
         .map_err(|error| {
             syn::Error::new(
                 proc_macro2::Span::call_site(),
@@ -264,13 +264,13 @@ pub fn namespace_export_schemas(
         .filter_map(|(old_name, new_name)| {
             schemas.remove(old_name).map(|schema| (new_name, schema))
         })
-        .collect();
+        .into_list();
     for (new_name, schema) in moved {
         schemas.insert(new_name.clone(), schema);
     }
     rewrite_document_refs(&mut value, &renames);
     *openapi = crate::vespera_impl::json::to_string(&value)
-        .and_then(|text| serde_json::from_str(&text))
+        .and_then(|text| from_text(&text).map_err(|error| error.to_string()))
         .map_err(|error| {
             syn::Error::new(
                 proc_macro2::Span::call_site(),

@@ -1,10 +1,12 @@
 //! Line-accurate plain data of one file ([`FileLines`]): where each struct /
 //! enum and inline `mod` sits, read off the outline of its text.
 
+use crate::gather::Gather as _;
 use std::path::Path;
 
 use super::{file_cache, ident_name};
 use crate::collector::{Outlined, OutlinedItem, placed};
+use crate::tree_walk::{Node, Reader, walk};
 
 /// The inline `mod` chain of the struct / enum `name` in `items`: the one
 /// whose ident starts at `line`, or the only one of that name when
@@ -26,7 +28,7 @@ pub fn item_module_chain(items: &[syn::Item], name: &str, line: usize) -> Vec<St
 pub fn item_module_chain_cached(file: &Path, name: &str, line: usize) -> Option<Vec<String>> {
     let lines = file_cache::file_lines(file)?;
     let named = lines.named(name).iter();
-    let found = named.map(|(_, at, chain)| (*at, chain.clone())).collect();
+    let found = named.map(|(_, at, chain)| (*at, chain.clone())).into_list();
     Some(pick_chain(found, line).unwrap_or_else(|| lines.modules_at(line)))
 }
 
@@ -38,7 +40,7 @@ pub fn item_lines_in_chain(file: &Path, name: &str, chain: &[String]) -> Option<
     let lines = file_cache::file_lines(file)?;
     let named = lines.named(name).iter();
     let in_chain = named.filter(|(.., item_chain)| item_chain == chain);
-    Some(in_chain.map(|(_, at, _)| *at).collect())
+    Some(in_chain.map(|(_, at, _)| *at).into_list())
 }
 
 /// Line-accurate plain data of one file, kept while the file is unchanged
@@ -166,7 +168,7 @@ impl FileLines {
                     }),
                     _ => None,
                 })
-                .collect()
+                .into_list()
         }
         let mut lines = Self::default();
         lines.walk(&parsed.items, &mut Vec::new(), |start| start.line);
@@ -269,7 +271,7 @@ fn walk_body(
     visit: &mut dyn FnMut(&syn::Ident, &[String]),
 ) {
     let mut body = BodyItems(Vec::new());
-    syn::visit::Visit::visit_block(&mut body, block);
+    body.read(Node::Block(block));
     walk_chains(&body.0, chain, visit);
 }
 
@@ -278,8 +280,12 @@ fn walk_body(
 /// items.
 struct BodyItems(Vec<syn::Item>);
 
-impl<'ast> syn::visit::Visit<'ast> for BodyItems {
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        self.0.push(item.clone());
+impl Reader<'_> for BodyItems {
+    fn read(&mut self, node: Node<'_>) {
+        if let Node::Item(item) = node {
+            self.0.push(item.clone());
+        } else {
+            walk(self, node);
+        }
     }
 }

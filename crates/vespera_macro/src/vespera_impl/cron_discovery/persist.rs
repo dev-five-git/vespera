@@ -21,11 +21,14 @@
 //! read, so a file edited mid-expansion is recorded with its older
 //! fingerprint and verified by content next time.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+use vespera_core::record::from_text;
 
 use crate::schema_macro::file_cache::{self, FileFingerprint, Parts};
 
@@ -39,19 +42,17 @@ const FORMAT: u32 = 2;
 /// summary (`None`: nothing for the walk in it).
 type Stored = (Option<Parts>, u64, Option<Rc<FileSummary>>);
 
-#[derive(serde::Deserialize)]
 struct CacheFile {
     format: u32,
     key: u64,
-    entries: HashMap<String, (Option<Parts>, u64, Option<FileSummary>)>,
+    entries: HashMap<String, Stored>,
 }
 
-#[derive(serde::Serialize)]
-struct CacheFileRef<'a> {
-    format: u32,
-    key: u64,
-    entries: HashMap<&'a str, (Option<Parts>, u64, Option<&'a FileSummary>)>,
-}
+vespera_core::record!(CacheFile {
+    format: "format" required,
+    key: "key" required,
+    entries: "entries" required,
+});
 
 /// The summaries of one expansion's walk: those read back, and those it used.
 struct Session {
@@ -117,7 +118,7 @@ fn cache_key() -> u64 {
     }
     let mut externs: Vec<(String, String)> = super::super::merge_lookup::extern_crates()
         .into_iter()
-        .collect();
+        .into_list();
     externs.sort_unstable();
     for (name, krate) in &externs {
         feed_str(&mut hasher, name);
@@ -139,14 +140,9 @@ pub(super) fn begin(src_dir: &Path) {
     let key = cache_key();
     let loaded = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|text| serde_json::from_str::<CacheFile>(&text).ok())
+        .and_then(|text| from_text::<CacheFile>(&text).ok())
         .filter(|file| file.format == FORMAT && file.key == key)
-        .map(|file| {
-            file.entries
-                .into_iter()
-                .map(|(name, (parts, hash, summary))| (name, (parts, hash, summary.map(Rc::new))))
-                .collect()
-        })
+        .map(|file| file.entries)
         .unwrap_or_default();
     SESSION.with(|session| {
         *session.borrow_mut() = Some(Session {
@@ -215,16 +211,10 @@ pub(super) fn finish() {
     if unchanged {
         return;
     }
-    let file = CacheFileRef {
+    let file = CacheFile {
         format: FORMAT,
         key: session.key,
-        entries: session
-            .used
-            .iter()
-            .map(|(name, (parts, hash, summary))| {
-                (name.as_str(), (*parts, *hash, summary.as_deref()))
-            })
-            .collect(),
+        entries: session.used,
     };
     if let Ok(json) = super::super::json::to_string(&file) {
         if let Some(parent) = session.path.parent() {

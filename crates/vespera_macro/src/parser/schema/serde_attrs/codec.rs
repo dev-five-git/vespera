@@ -8,6 +8,7 @@
 //!   `try_from = "T"` (deserialized from `T`).
 
 use super::{SerdeSide, extract::walk_serde_keys};
+use crate::gather::Gather as _;
 use syn::ext::IdentExt;
 
 /// Which directions of a field go through a custom serde function.
@@ -66,7 +67,7 @@ pub fn extract_codec_module(attrs: &[syn::Attribute], side: SerdeSide) -> Vec<St
             .segments
             .iter()
             .map(|segment| segment.ident.unraw().to_string())
-            .collect();
+            .into_list();
         Ok(true)
     });
     module

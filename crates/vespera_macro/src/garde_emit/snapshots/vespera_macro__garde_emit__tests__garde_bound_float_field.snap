@@ -12,20 +12,19 @@ impl ::vespera::__validation::garde::Validate for U {
         ) -> ::vespera::__validation::garde::Path,
         __garde_report: &mut ::vespera::__validation::garde::Report,
     ) {
-        ::vespera::__validation::field(
-            __garde_report,
-            __garde_path,
-            "n",
-            ::vespera::__validation::refused_first(
-                ::vespera::__validation::non_finite(&self.n),
-                ::vespera::__validation::garde::rules::range::apply(
-                    &self.n,
-                    (
-                        ::std::option::Option::Some(0.5f32),
-                        ::std::option::Option::Some(1.5f32),
+        ::vespera::__validation::rules(__garde_report, __garde_path)
+            .checked(
+                "n",
+                ::vespera::__validation::refused_first(
+                    ::vespera::__validation::non_finite(&self.n),
+                    ::vespera::__validation::garde::rules::range::apply(
+                        &self.n,
+                        (
+                            ::std::option::Option::Some(0.5f32),
+                            ::std::option::Option::Some(1.5f32),
+                        ),
                     ),
                 ),
-            ),
-        );
+            );
     }
 }

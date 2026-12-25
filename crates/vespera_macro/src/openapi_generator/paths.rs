@@ -5,6 +5,7 @@
 //! (`workers::parallel_filter_map`); a route read off its file's AST is built on
 //! the calling thread.
 
+use crate::gather::Gather as _;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
@@ -291,7 +292,7 @@ fn shared_names<'a>(
         .chain(route_meta.module_path.split("::"))
         .filter(|segment| !segment.is_empty())
         .map(str::to_string)
-        .collect();
+        .into_list();
     let mut responses = declared;
     for (index, (_, ty)) in route_meta.typed_responses.iter().flatten().enumerate() {
         if let Some(resolved) = shared.qualify_type(ty, &module)?
@@ -467,7 +468,7 @@ fn module_segments(route: &crate::metadata::RouteMetadata) -> Vec<&str> {
         .module_path
         .split("::")
         .filter(|segment| !segment.is_empty())
-        .collect()
+        .into_list()
 }
 
 /// Number of leading module segments shared by EVERY route — normally the

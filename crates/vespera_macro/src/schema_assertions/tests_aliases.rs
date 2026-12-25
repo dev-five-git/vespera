@@ -7,6 +7,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 
 use super::tests::{asserted, checked};
+use super::tests_emission::places;
 use super::*;
 use crate::env_access::{COMPILER_ARGS_KEY, test_env::set_var};
 use crate::schema_macro::crate_layout::test_call_site;
@@ -57,35 +58,48 @@ fn crate_with(text: &str) -> TempDir {
     dir
 }
 
-/// The leaves the derive of `item`, whose name stands at `position` of `file` in the crate at
+/// What the derive of `item`, whose name stands at `position` of `file` in the crate at
 /// `root`, asserts.
-fn leaves_at(
+fn emitted_at(
     root: &Path,
     file: &str,
     item: &syn::DeriveInput,
     position: Option<proc_macro2::LineColumn>,
-) -> Vec<String> {
+) -> TokenStream {
     let file = root.join(file);
     let _manifest = set_var("CARGO_MANIFEST_DIR", root);
     let _args = set_var(COMPILER_ARGS_KEY, "rustc\n--extern\nother=libother.rlib");
     let _site = test_call_site::set(file.clone());
     bump_epoch();
     let site = ItemSite::of(&item.ident.to_string(), position, &file);
-    asserted(emit_field_assertions(item, &checked(item), &site).to_string())
+    emit_field_assertions(item, &checked(item), &site)
+}
+
+/// The leaves it asserts.
+fn leaves_at(
+    root: &Path,
+    file: &str,
+    item: &syn::DeriveInput,
+    position: Option<proc_macro2::LineColumn>,
+) -> Vec<String> {
+    asserted(emitted_at(root, file, item, position).to_string())
 }
 
 /// The struct `S` of `text`, wherever it is declared in it.
 fn derive_in(text: &str) -> syn::DeriveInput {
     struct Finder(Option<syn::DeriveInput>);
-    impl<'ast> Visit<'ast> for Finder {
-        fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-            if item.ident == "S" {
+    impl Reader<'_> for Finder {
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Item(syn::Item::Struct(item)) = node
+                && item.ident == "S"
+            {
                 self.0 = Some(syn::parse_quote!(#item));
             }
+            walk(self, node);
         }
     }
     let mut finder = Finder(None);
-    finder.visit_file(&syn::parse_file(text).unwrap());
+    finder.read(Node::File(&syn::parse_file(text).unwrap()));
     finder.0.unwrap()
 }
 
@@ -160,6 +174,32 @@ fn an_alias_beside_the_item(#[case] text: &str, #[case] expected: &[&str]) {
 #[case::projection("type Id = i64; struct S { a: Id::Out }", &["Id::Out"])]
 fn what_is_asserted_as_written(#[case] text: &str, #[case] expected: &[&str]) {
     assert_eq!(leaves(text), expected);
+}
+
+/// What an alias stands for is written somewhere else: an error about one of its leaves
+/// points at the alias in the field.
+#[test]
+fn a_leaf_of_an_alias_stands_at_the_alias() {
+    let text = "struct S {\n    a: Option<Ids>,\n    b: Item,\n    c: Own,\n}\n\
+        type Ids = Vec<Inner>; type Inner = (Item, Vec<Other>); type Own = Item;";
+    let dir = crate_with(text);
+    let item = derive_in(text);
+    let position = Some(item.ident.span().start());
+    let emitted = emitted_at(dir.path(), "src/models/order.rs", &item, position);
+    assert_eq!(
+        asserted(emitted.to_string()),
+        ["Item", "Other", "Item", "Own"]
+    );
+    let word = |line: usize, from: usize, to: usize| [[(line, from), (line, to)]; 2];
+    assert_eq!(
+        places(emitted),
+        [
+            word(2, 14, 17),
+            word(2, 14, 17),
+            word(3, 7, 11),
+            word(4, 7, 10)
+        ]
+    );
 }
 
 /// More uses of aliases than one type is looked through are asserted as they stand.

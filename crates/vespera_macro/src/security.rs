@@ -13,6 +13,7 @@
 //!   `security = []` is an empty list of alternatives, the explicit no-auth
 //!   marker.
 
+use crate::gather::Gather as _;
 use std::collections::BTreeMap;
 
 use vespera_core::schema::{SecurityRequirement, SecurityScheme, SecuritySchemeType};
@@ -158,7 +159,11 @@ pub fn check_requirements(
             return Err(RequirementError::UnknownScope {
                 scheme: name.clone(),
                 scope: scope.clone(),
-                declared: flows.scope_names().into_iter().map(String::from).collect(),
+                declared: flows
+                    .scope_names()
+                    .into_iter()
+                    .map(String::from)
+                    .into_list(),
             });
         }
     }
@@ -179,7 +184,7 @@ pub fn describe_requirement_error(
             names
                 .into_iter()
                 .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>()
+                .into_list()
                 .join(", ")
         }
     };
@@ -187,7 +192,7 @@ pub fn describe_requirement_error(
         RequirementError::UnknownScheme(name) => format!(
             "{user} references unknown security scheme `{name}`; declared in \
              `vespera!(security_schemes = [...])`: {}",
-            quoted(schemes.keys().map(String::as_str).collect())
+            quoted(schemes.keys().map(String::as_str).into_list())
         ),
         RequirementError::UnknownScope {
             scheme,
@@ -196,7 +201,7 @@ pub fn describe_requirement_error(
         } => format!(
             "{user} requires scope `{scope}`, which no flow of oauth2 security scheme \
              `{scheme}` declares; declared scopes: {}",
-            quoted(declared.iter().map(String::as_str).collect())
+            quoted(declared.iter().map(String::as_str).into_list())
         ),
     }
 }

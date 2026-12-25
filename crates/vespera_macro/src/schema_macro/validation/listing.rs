@@ -5,6 +5,7 @@
 //! another field's JSON name makes ambiguous is marked, not listed plainly
 //! (R33-SM5-V1, R50-SM5-V1).
 
+use crate::gather::Gather as _;
 use std::collections::HashSet;
 
 use crate::schema_macro::field_selection::{SourceField, source_fields};
@@ -28,7 +29,7 @@ pub(super) fn listed_source_field_names(parsed_struct: &syn::ItemStruct) -> Hash
     let serialized: Vec<SourceField> = source_fields(parsed_struct)
         .into_iter()
         .filter(|field| field.serialized)
-        .collect();
+        .into_list();
     serialized
         .iter()
         .flat_map(|field| {

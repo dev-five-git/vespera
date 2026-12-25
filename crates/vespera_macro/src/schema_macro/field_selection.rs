@@ -14,6 +14,7 @@
 //! JSON name shared by fields with different Rust identifiers is ambiguous
 //! (refused).
 
+use crate::gather::Gather as _;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
@@ -75,7 +76,7 @@ pub fn source_fields(struct_item: &syn::ItemStruct) -> Vec<SourceField> {
                 serialized: serialized_field(&field.attrs),
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// Whether serde writes a field with `attrs`: neither `skip` nor
@@ -83,7 +84,7 @@ pub fn source_fields(struct_item: &syn::ItemStruct) -> Vec<SourceField> {
 /// whose predicate is statically active. An undecided predicate keeps the
 /// field, as a plain `#[cfg]` one does (R44-SM1-L2).
 fn serialized_field(attrs: &[syn::Attribute]) -> bool {
-    let active: Vec<syn::Attribute> = attrs.iter().flat_map(active_serde_attrs).collect();
+    let active: Vec<syn::Attribute> = attrs.iter().flat_map(active_serde_attrs).into_list();
     let flags = extract_serde_skip_flags(&active);
     !(flags.skip || flags.skip_serializing)
 }
@@ -101,7 +102,7 @@ fn statically_active_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
                 vec![attr.clone()]
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// The `serde(..)` attribute `attr` is, or the ones a statically active
@@ -134,9 +135,9 @@ fn active_serde_items(predicate: &Predicate, items: &[syn::Meta]) -> Vec<syn::At
                 let combined: Predicate = syn::parse_quote!(all(#predicate, #inner));
                 active_serde_items(&combined, &nested)
             }
-            None => serde_item_attr(item).into_iter().collect(),
+            None => serde_item_attr(item).into_iter().into_list(),
         })
-        .collect()
+        .into_list()
 }
 
 /// The predicate and items of a nested `cfg_attr(..)` item, if `item` is one.
@@ -155,7 +156,7 @@ fn cfg_attr_parts(input: syn::parse::ParseStream) -> syn::Result<(Predicate, Vec
     let predicate: Predicate = input.parse()?;
     input.parse::<syn::Token![,]>()?;
     let items = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?;
-    Ok((predicate, items.into_iter().collect()))
+    Ok((predicate, items.into_iter().into_list()))
 }
 
 /// The `#[serde(..)]` attribute equal to a `serde(..)` item, if it is one.
@@ -174,9 +175,12 @@ fn serde_item_attr(item: &syn::Meta) -> Option<syn::Attribute> {
 /// `type` never selects a field renamed `r#type` (R54-SM5-L1).
 pub fn select<'a>(fields: &'a [SourceField], name: &str) -> Vec<&'a SourceField> {
     let unraw = name.strip_prefix("r#").unwrap_or(name);
-    let by_rust: Vec<&SourceField> = fields.iter().filter(|field| field.rust == unraw).collect();
+    let by_rust: Vec<&SourceField> = fields
+        .iter()
+        .filter(|field| field.rust == unraw)
+        .into_list();
     if by_rust.is_empty() {
-        fields.iter().filter(|field| field.json == name).collect()
+        fields.iter().filter(|field| field.json == name).into_list()
     } else {
         by_rust
     }
@@ -214,7 +218,7 @@ pub fn resolve_name(struct_item: &syn::ItemStruct, name: &str) -> Result<String,
     let owners: BTreeSet<String> = select(&serialized, name)
         .into_iter()
         .map(|field| field.rust.clone())
-        .collect();
+        .into_set();
     match owners.len() {
         1 => Ok(owners.into_iter().next().unwrap_or_default()),
         0 => Err(Refusal::Missing {
@@ -222,7 +226,7 @@ pub fn resolve_name(struct_item: &syn::ItemStruct, name: &str) -> Result<String,
                 .first()
                 .map(|field| field.rust.clone()),
         }),
-        _ => Err(Refusal::Ambiguous(owners.into_iter().collect())),
+        _ => Err(Refusal::Ambiguous(owners.into_iter().into_list())),
     }
 }
 

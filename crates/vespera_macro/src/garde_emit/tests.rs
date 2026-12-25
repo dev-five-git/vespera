@@ -12,43 +12,61 @@ pub(super) fn emit(input: &DeriveInput) -> TokenStream {
     emit_garde_validate(input, &checked)
 }
 
-#[test]
-fn no_constraints_emits_nothing() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            pub name: String,
-            pub age: i32,
-        }
+/// The calls the rules of a struct with `fields` are, one after the other.
+pub(super) fn calls(fields: &str) -> String {
+    let input = syn::parse_str(&format!("struct S {{ {fields} }}")).expect("a struct");
+    let out = emit(&input).to_string();
+    let Some((_, calls)) = out.split_once(":: rules (__garde_report , __garde_path) ") else {
+        return String::new();
     };
-    assert_eq!(emit_to_string(s), "");
+    let calls = calls.strip_suffix(" ; } }").expect("the end of the impl");
+    calls.to_owned()
 }
 
-#[test]
-fn min_length_only_emits_length_chars_apply() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            #[schema(min_length = 3)]
-            pub name: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("impl :: vespera :: __validation :: garde :: Validate for User"));
-    assert!(out.contains("length :: chars :: apply"));
-    assert!(out.contains("3usize") || out.contains("3 usize"));
-}
-
-#[test]
-fn min_and_max_length_combined_in_single_call() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            #[schema(min_length = 3, max_length = 32)]
-            pub name: String,
-        }
-    };
-    let out = emit_to_string(s);
-    // single length::chars::apply call carrying both bounds
-    let occurrences = out.matches("length :: chars :: apply").count();
-    assert_eq!(occurrences, 1);
+/// Each rule is one call, in a fixed order; the value is the field as it is, an `Option`
+/// too (garde's rules pass a `None`).
+#[rstest::rstest]
+#[case::no_rule("f: String", &[])]
+#[case::min_length("#[schema(min_length = 3)] f: String", &[". min_chars (\"f\" , & self . f , 3usize)"])]
+#[case::max_length("#[schema(max_length = 9)] f: String", &[". chars (\"f\" , & self . f , 0usize , 9usize)"])]
+#[case::lengths("#[schema(min_length = 3, max_length = 3)] f: String", &[". chars (\"f\" , & self . f , 3usize , 3usize)"])]
+#[case::min_items("#[schema(min_items = 1)] f: Vec<u8>", &[". min_items (\"f\" , & self . f , 1usize)"])]
+#[case::items("#[schema(min_items = 1, max_items = 5)] f: Vec<u8>", &[". items (\"f\" , & self . f , 1usize , 5usize)"])]
+#[case::range("#[schema(minimum = 0, maximum = 150)] f: u32", &[". range (\"f\" , & self . f , 0u32 , 150u32)"])]
+#[case::minimum("#[schema(minimum = 0)] f: u32", &[". minimum (\"f\" , & self . f , 0u32)"])]
+#[case::maximum("#[schema(maximum = 100)] f: u32", &[". maximum (\"f\" , & self . f , 100u32)"])]
+#[case::email("#[schema(format = \"email\")] f: String", &[". email (\"f\" , & self . f)"])]
+#[case::uri("#[schema(format = \"uri\")] f: String", &[". url (\"f\" , & self . f)"])]
+#[case::url("#[schema(format = \"url\")] f: String", &[". url (\"f\" , & self . f)"])]
+#[case::ipv4("#[schema(format = \"ipv4\")] f: String", &[". ipv4 (\"f\" , & self . f)"])]
+#[case::ipv6("#[schema(format = \"ipv6\")] f: String", &[". ipv6 (\"f\" , & self . f)"])]
+#[case::ip("#[schema(format = \"ip\")] f: String", &[". ip (\"f\" , & self . f)"])]
+#[case::a_format_that_is_only_documented("#[schema(format = \"uuid\")] f: String", &[])]
+#[case::another_beside_a_rule("#[schema(min_length = 3, format = \"custom\")] f: String", &[". min_chars (\"f\" , & self . f , 3usize)"])]
+#[case::dive("#[schema(dive)] f: Vec<Line>", &[". dive (\"f\" , & self . f , __garde_user_ctx)"])]
+#[case::no_dive("#[schema(dive = false)] f: Line", &[])]
+#[case::the_order(
+    "#[schema(dive, format = \"ip\", maximum = 9, max_items = 5, max_length = 4)] f: u8",
+    &[
+        ". chars (\"f\" , & self . f , 0usize , 4usize)",
+        ". items (\"f\" , & self . f , 0usize , 5usize)",
+        ". maximum (\"f\" , & self . f , 9u8)",
+        ". ip (\"f\" , & self . f)",
+        ". dive (\"f\" , & self . f , __garde_user_ctx)",
+    ]
+)]
+#[case::an_option("#[schema(min_length = 3)] f: Option<String>", &[". min_chars (\"f\" , & self . f , 3usize)"])]
+#[case::an_option_of_an_option("#[schema(minimum = 0.5)] f: Option<Option<i32>>", &[". minimum (\"f\" , & self . f , 1i32)"])]
+#[case::an_option_of_a_value("#[schema(dive)] f: Option<Line>", &[". dive (\"f\" , & self . f , __garde_user_ctx)"])]
+#[case::a_tuple("#[schema(min_length = 3)] f: (String,)", &[". min_chars (\"f\" , & self . f , 3usize)"])]
+#[case::an_option_of_nothing("#[schema(min_length = 3)] f: Option", &[". min_chars (\"f\" , & self . f , 3usize)"])]
+#[case::an_option_of_a_lifetime("#[schema(min_length = 3)] f: Option<'static>", &[". min_chars (\"f\" , & self . f , 3usize)"])]
+#[case::fields(
+    "#[schema(min_length = 3)] a: String, b: String, #[schema(maximum = 1)] c: u8",
+    &[". min_chars (\"a\" , & self . a , 3usize)", ". maximum (\"c\" , & self . c , 1u8)"]
+)]
+fn a_rule_is_one_call(#[case] fields: &str, #[case] expected: &[&str]) {
+    assert_eq!(calls(fields), expected.join(" "));
 }
 
 #[test]
@@ -73,53 +91,6 @@ fn invalid_pattern_emits_compile_error_not_a_runtime_failure() {
     );
 }
 
-#[test]
-fn valid_pattern_emits_regex_validator() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            #[schema(pattern = "^[a-z0-9_]+$")]
-            pub name: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(
-        out.contains("static __VESPERA_PATTERN"),
-        "valid pattern should emit a regex validator: {out}"
-    );
-    assert!(out.contains("pattern :: apply"));
-    assert!(!out.contains("compile_error"));
-}
-
-#[test]
-fn range_emit_uses_field_numeric_type() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            #[schema(minimum = 0, maximum = 150)]
-            pub age: u32,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("range :: apply"));
-    assert!(out.contains("0u32") && out.contains("150u32"), "{out}");
-}
-
-#[test]
-fn range_emit_on_float_field_keeps_decimal_point() {
-    let s: DeriveInput = parse_quote! {
-        struct Price {
-            #[schema(minimum = 0.01, maximum = 99.99)]
-            pub amount: f64,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("range :: apply"));
-    assert!(!out.contains("as f64"), "{out}");
-    // A float bound keeps its decimal point: a bare `0` or `99` would
-    // compare against a different (integer-valued) bound.
-    assert!(out.contains("0.01f64"), "{out}");
-    assert!(out.contains("99.99f64"), "{out}");
-}
-
 /// Each pattern has a static of its own in a block of its own, whatever its field is
 /// called: the rule beside it reads it.
 #[test]
@@ -133,80 +104,6 @@ fn every_pattern_has_a_static_in_its_own_block() {
         }
     };
     insta::assert_snapshot!("garde_pattern_statics", emit_pretty(&s));
-}
-
-#[test]
-fn format_email_emits_email_apply() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            #[schema(format = "email")]
-            pub email: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("email :: apply"));
-}
-
-#[test]
-fn format_uri_emits_url_apply() {
-    let s: DeriveInput = parse_quote! {
-        struct Site {
-            #[schema(format = "uri")]
-            pub home: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("url :: apply"));
-}
-
-#[test]
-fn format_ipv4_emits_ip_apply_with_v4_kind() {
-    let s: DeriveInput = parse_quote! {
-        struct Host {
-            #[schema(format = "ipv4")]
-            pub addr: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("ip :: apply"));
-    assert!(out.contains("IpKind :: V4"));
-}
-
-#[test]
-fn format_uuid_is_annotation_only_no_runtime_rule() {
-    let s: DeriveInput = parse_quote! {
-        struct Entity {
-            #[schema(format = "uuid")]
-            pub id: String,
-        }
-    };
-    // uuid alone has no garde rule → no Validate impl emitted.
-    assert_eq!(emit_to_string(s), "");
-}
-
-#[test]
-fn option_field_wraps_rule_block_in_if_let_some() {
-    let s: DeriveInput = parse_quote! {
-        struct User {
-            #[schema(min_length = 3)]
-            pub nickname: Option<String>,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("if let :: std :: option :: Option :: Some"));
-    assert!(out.contains("length :: chars :: apply"));
-}
-
-#[test]
-fn min_max_items_on_vec_emits_length_simple() {
-    let s: DeriveInput = parse_quote! {
-        struct Post {
-            #[schema(min_items = 1, max_items = 5)]
-            pub tags: Vec<String>,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("length :: simple :: apply"));
 }
 
 /// A length window that holds no length (`min` above `max`) is a compile error
@@ -227,7 +124,10 @@ fn inverted_length_window_is_a_compile_error(#[case] s: DeriveInput, #[case] mes
         out.contains("compile_error") && out.contains(message),
         "{out}"
     );
-    assert!(!out.contains("apply"), "no length rule is emitted: {out}");
+    assert!(
+        !out.contains(":: rules"),
+        "no length rule is emitted: {out}"
+    );
 }
 
 #[test]
@@ -242,8 +142,10 @@ fn equal_or_one_sided_length_window_is_accepted() {
     };
     let out = emit_to_string(s);
     assert!(!out.contains("compile_error"), "{out}");
-    // one `length::chars` rule (both ends) and one `length::simple` rule
-    assert_eq!(out.matches("apply").count(), 2, "{out}");
+    assert!(
+        out.contains(". chars (") && out.contains(". min_items ("),
+        "{out}"
+    );
 }
 
 #[test]
@@ -311,265 +213,6 @@ fn generic_struct_with_constraints_produces_compile_error() {
 })]
 fn annotation_only_constraints_emit_nothing(#[case] s: DeriveInput) {
     assert_eq!(emit_to_string(s), "");
-}
-
-// ── nested validation (`#[schema(dive)]`) emission ──────────────
-
-#[test]
-fn dive_on_plain_field_emits_validate_into_call() {
-    let s: DeriveInput = parse_quote! {
-        struct Order {
-            #[schema(dive)]
-            pub address: Address,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("impl :: vespera :: __validation :: garde :: Validate for Order"));
-    assert!(out.contains("Validate :: validate_into"));
-    assert!(out.contains("\"address\""));
-}
-
-#[test]
-fn dive_on_option_wraps_in_if_let_some() {
-    let s: DeriveInput = parse_quote! {
-        struct Order {
-            #[schema(dive)]
-            pub address: Option<Address>,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("if let :: std :: option :: Option :: Some"));
-    assert!(out.contains("Validate :: validate_into"));
-}
-
-#[test]
-fn dive_on_vec_emits_single_validate_into_call() {
-    // garde's runtime `Vec<T>: Validate` impl iterates and pushes
-    // `[idx]` path components automatically — the macro only emits
-    // one `validate_into` call regardless of container kind.
-    let s: DeriveInput = parse_quote! {
-        struct Order {
-            #[schema(dive)]
-            pub items: Vec<LineItem>,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("Validate :: validate_into"));
-    // `validate_into` appears twice: once as the outer fn declaration
-    // (`fn validate_into(...)`) and once as the inner trait dispatch
-    // (`Validate :: validate_into(...)`).  Anything more would mean
-    // the macro is iterating itself, which is what we explicitly
-    // delegate to garde's runtime `Vec<T>: Validate` impl.
-    assert_eq!(
-        out.matches("validate_into").count(),
-        2,
-        "expected outer fn + one inner trait call; iteration is garde-runtime, \
-             so the macro must NOT emit a `for` loop"
-    );
-    // `for` keyword appears in `impl ... for Order` — count only
-    // tokens that look like loop iteration (`for <ident> in `).
-    let loop_count = out.matches("in __garde_binding").count();
-    assert_eq!(loop_count, 0, "macro must not emit explicit iteration");
-}
-
-#[test]
-fn dive_combined_with_length_emits_both_rules() {
-    let s: DeriveInput = parse_quote! {
-        struct Order {
-            #[schema(min_items = 1, max_items = 10, dive)]
-            pub items: Vec<LineItem>,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("length :: simple :: apply"));
-    assert!(out.contains("Validate :: validate_into"));
-}
-
-#[test]
-fn dive_false_disables_emission() {
-    let s: DeriveInput = parse_quote! {
-        struct Order {
-            #[schema(dive = false)]
-            pub address: Address,
-        }
-    };
-    // `dive = false` is the same as no annotation — no rule
-    // produced means no `impl Validate` emitted.
-    assert_eq!(emit_to_string(s), "");
-}
-
-// ── format=ipv6 / format=ip / unknown format ────────────────────
-
-#[test]
-fn format_ipv6_emits_ip_apply_with_v6_kind() {
-    let s: DeriveInput = parse_quote! {
-        struct Host {
-            #[schema(format = "ipv6")]
-            pub addr: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("ip :: apply"));
-    assert!(out.contains("IpKind :: V6"));
-}
-
-#[test]
-fn format_ip_emits_ip_apply_with_any_kind() {
-    let s: DeriveInput = parse_quote! {
-        struct Host {
-            #[schema(format = "ip")]
-            pub addr: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("ip :: apply"));
-    assert!(out.contains("IpKind :: Any"));
-}
-
-#[test]
-fn format_url_alias_emits_url_apply() {
-    // `format = "url"` is the documented alias for `"uri"` —
-    // both must dispatch to garde's `url::apply`.
-    let s: DeriveInput = parse_quote! {
-        struct Site {
-            #[schema(format = "url")]
-            pub home: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("url :: apply"));
-}
-
-#[test]
-fn unknown_format_with_other_rule_skips_format_branch() {
-    // Combining an unsupported `format = "custom"` with a known
-    // runtime rule (`min_length = 3`) forces the emitter to enter
-    // `emit_rule_blocks` AND fall through the unknown-format
-    // branch — exercising the `_ => {}` arm.
-    let s: DeriveInput = parse_quote! {
-        struct Doc {
-            #[schema(min_length = 3, format = "custom-thing")]
-            pub id: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("length :: chars :: apply"));
-    // The unknown format MUST NOT produce any `ip::`/`email::`/
-    // `url::` call — confirms the `_ => {}` arm took effect.
-    assert!(!out.contains("ip :: apply"));
-    assert!(!out.contains("email :: apply"));
-    assert!(!out.contains("url :: apply"));
-}
-
-// ── mixed-field structs exercising the no-runtime-rule early exit
-//    inside emit_field_block ────────────────────────────────────
-
-#[test]
-fn mixed_validated_and_unvalidated_fields_emit_only_validated_blocks() {
-    // `a` has a runtime rule; `b` does not.  emit_field_block must
-    // hit its early `return None` for `b` while still emitting `a`.
-    let s: DeriveInput = parse_quote! {
-        struct Mixed {
-            #[schema(min_length = 3)]
-            pub a: String,
-            pub b: String,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("impl :: vespera :: __validation :: garde :: Validate for Mixed"));
-    assert!(out.contains("\"a\""));
-    // Field `b` has no constraint — no path literal should appear.
-    assert!(!out.contains("\"b\""));
-}
-
-// ── one-sided numeric bounds exercising numeric_some(None, _) ───
-
-#[test]
-fn only_minimum_set_emits_none_for_max_bound() {
-    let s: DeriveInput = parse_quote! {
-        struct N {
-            #[schema(minimum = 0)]
-            pub n: u32,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("range :: apply"));
-    // The missing upper bound must serialize as Option::None.
-    assert!(out.contains("Option :: None"));
-}
-
-#[test]
-fn only_maximum_set_emits_none_for_min_bound() {
-    let s: DeriveInput = parse_quote! {
-        struct N {
-            #[schema(maximum = 100)]
-            pub n: u32,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("range :: apply"));
-    assert!(out.contains("Option :: None"));
-}
-
-// ── numeric_some with unknown numeric_kind (non-primitive field) ─
-
-#[test]
-fn minimum_on_non_primitive_field_falls_back_to_range_bound() {
-    // Field type is a user-defined `Money` newtype — the `Option` peel
-    // (`type_utils::option_inner`) returns None and rust_numeric_kind returns
-    // None.  A fractional bound goes through `RangeBound`, which rounds it
-    // toward the valid range for an integer alias instead of truncating it
-    // with `as _`.
-    let s: DeriveInput = parse_quote! {
-        struct Order {
-            #[schema(minimum = 0.5)]
-            pub price: Money,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("range :: apply"));
-    assert!(
-        out.contains("RangeBound > :: min (0.5f64)") && !out.contains("as _"),
-        "non-primitive field should emit the `RangeBound` fallback, got: {out}"
-    );
-}
-
-#[test]
-fn tuple_typed_field_does_not_trip_option_or_numeric_helpers() {
-    let s: DeriveInput = parse_quote! {
-        struct WithTuple {
-            #[schema(min_length = 3)]
-            pub x: (String,),
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(!out.contains("if let :: std :: option :: Option :: Some"));
-    assert!(out.contains("length :: chars :: apply"));
-}
-
-#[test]
-fn bare_option_without_angle_brackets_falls_through_peel() {
-    let s: DeriveInput = parse_quote! {
-        struct BareOption {
-            #[schema(min_length = 3)]
-            pub x: Option,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(!out.contains("if let :: std :: option :: Option :: Some"));
-    assert!(out.contains("length :: chars :: apply"));
-}
-
-#[test]
-fn option_with_lifetime_only_arg_falls_through_find_map() {
-    let s: DeriveInput = parse_quote! {
-        struct WithLifetime {
-            #[schema(min_length = 3)]
-            pub x: Option<'static>,
-        }
-    };
-    let out = emit_to_string(s);
-    assert!(out.contains("length :: chars :: apply"));
 }
 
 // ── audit fixes: portable usize bounds, checked numeric bounds, serde paths ─
@@ -731,7 +374,8 @@ fn an_exact_copy_stands_for_its_literal(
         assert!(!literals_matter(Some(kind), [Some(copy), None]));
         for bound in [Bound::Min, Bound::Max] {
             let render = |exact| {
-                numeric_some(Some(copy), exact, bound, Some(kind)).map(|tokens| tokens.to_string())
+                numeric_bound(Some(copy), exact, bound, Some(kind))
+                    .map(|bound| bound.map(|tokens| tokens.to_string()))
             };
             assert_eq!(render(None), render(Some(exact)), "{literal}{kind}");
         }

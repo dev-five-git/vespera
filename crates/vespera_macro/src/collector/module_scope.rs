@@ -36,6 +36,7 @@
 //!   (`stored_routes_inline_module`); a gated file there skips the own-cfg
 //!   rejection of its inline modules, as the slow path does (`module_gated`).
 
+use crate::gather::Gather as _;
 use std::path::Path;
 
 use quote::ToTokens;
@@ -324,7 +325,7 @@ fn stored_inline_module(
         .iter()
         .filter(|stored| in_ide || stored.inline_module.is_none())
         .map(|stored| stored.fn_name.as_str())
-        .collect();
+        .into_list();
     if stored_names.is_empty() {
         return None;
     }
@@ -339,7 +340,7 @@ fn stored_inline_module(
                 .is_some_and(|m| !m.is_empty())
         })
         .map(|stored| stored.fn_name.as_str())
-        .collect();
+        .into_list();
     stored_inline_mod_route(file, &stored_names, &inline_stored)
 }
 

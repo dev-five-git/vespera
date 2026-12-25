@@ -28,6 +28,7 @@
 
 use std::path::Path as FsPath;
 
+use crate::tree_walk::nested_meta;
 use quote::ToTokens;
 use syn::Type;
 
@@ -265,7 +266,7 @@ fn field_wire_names(field: &syn::Field, rename_all: Option<&str>) -> Vec<String>
         .iter()
         .filter(|attr| attr.path().is_ident("serde"))
     {
-        let _ = attr.parse_nested_meta(|meta| {
+        let _ = nested_meta(attr, &mut |meta| {
             if meta.path.is_ident("alias") {
                 names.push(meta.value()?.parse::<syn::LitStr>()?.value());
             } else if meta.input.peek(syn::Token![=]) {

@@ -1,6 +1,7 @@
 //! The `From` / container-default initialisers of a `schema_type!` DTO and
 //! the per-field rules they depend on (visibility, `#[cfg]` gating).
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::quote;
 
@@ -34,7 +35,7 @@ pub(super) fn source_field_assignments(
                 quote! { #cfg #new_ident: source.#source_ident }
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// The field's conditions ([`field_cfgs`]). `has_cfg`: whether the source's text

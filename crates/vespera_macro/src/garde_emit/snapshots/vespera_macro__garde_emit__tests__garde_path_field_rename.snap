@@ -12,14 +12,7 @@ impl ::vespera::__validation::garde::Validate for U {
         ) -> ::vespera::__validation::garde::Path,
         __garde_report: &mut ::vespera::__validation::garde::Report,
     ) {
-        ::vespera::__validation::field(
-            __garde_report,
-            __garde_path,
-            "in",
-            ::vespera::__validation::garde::rules::length::chars::apply(
-                &self.user_name,
-                (1usize, ::core::primitive::usize::MAX),
-            ),
-        );
+        ::vespera::__validation::rules(__garde_report, __garde_path)
+            .min_chars("in", &self.user_name, 1usize);
     }
 }

@@ -1,3 +1,4 @@
+use crate::gather::entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use syn::{FnArg, PatType, Type, ext::IdentExt};
@@ -6,6 +7,7 @@ use vespera_core::schema::{Reference, Schema, SchemaRef, SchemaType};
 
 use crate::metadata::HeaderParam;
 use crate::schema_macro::type_utils::option_inner;
+use crate::vespera_impl::json;
 
 use super::{
     extractors::{is_validated_type, request_extractor},
@@ -239,15 +241,13 @@ pub fn build_operation_from_function(
                     description: response_description_for_status(status_code),
                     headers: None,
                     content: media.map(|(content_type, schema)| {
-                        BTreeMap::from([(
-                            content_type.clone(),
-                            MediaType {
-                                schema: schema.clone(),
-                                example: None,
-                                examples: None,
-                                encoding: None,
-                            },
-                        )])
+                        let media = MediaType {
+                            schema: schema.clone(),
+                            example: None,
+                            examples: None,
+                            encoding: None,
+                        };
+                        entry(content_type.clone(), media)
                     }),
                     ..Default::default()
                 });
@@ -548,7 +548,7 @@ fn merge_validation_envelope(response: &mut Response) {
         };
         existing.schema = match (existing.schema.take(), media.schema) {
             (Some(current), Some(envelope))
-                if serde_json::to_value(&current).ok() != serde_json::to_value(&envelope).ok() =>
+                if json::to_value(&current) != json::to_value(&envelope) =>
             {
                 Some(SchemaRef::Inline(Box::new(Schema {
                     any_of: Some(vec![current, envelope]),

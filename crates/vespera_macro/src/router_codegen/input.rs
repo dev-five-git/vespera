@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use proc_macro2::Span;
 use std::collections::{BTreeMap, HashSet};
 use syn::{
@@ -698,7 +699,7 @@ fn parse_merge_values(input: ParseStream) -> syn::Result<Vec<syn::Path>> {
     let _ = bracketed!(content in input);
     let paths: Punctuated<syn::Path, syn::Token![,]> =
         content.parse_terminated(syn::Path::parse, syn::Token![,])?;
-    Ok(paths.into_iter().collect())
+    Ok(paths.into_iter().into_list())
 }
 
 fn parse_openapi_values(input: ParseStream) -> syn::Result<Vec<LitStr>> {
@@ -709,7 +710,7 @@ fn parse_openapi_values(input: ParseStream) -> syn::Result<Vec<LitStr>> {
         let _ = bracketed!(content in input);
         let entries: Punctuated<LitStr, syn::Token![,]> =
             content.parse_terminated(syn::parse::ParseBuffer::parse::<LitStr>, syn::Token![,])?;
-        Ok(entries.into_iter().collect())
+        Ok(entries.into_iter().into_list())
     } else {
         let single: LitStr = input.parse()?;
         Ok(vec![single])
@@ -932,7 +933,7 @@ pub fn process_vespera_input(input: AutoRouterInput) -> ProcessedVesperaInput {
             .unwrap_or_default()
             .into_iter()
             .map(|f| f.value())
-            .collect(),
+            .into_list(),
         title: input.title.map(|t| t.value()),
         version: input.version.map(|v| v.value()),
         docs_url: input.docs_url.map(|u| u.value()),
@@ -945,13 +946,13 @@ pub fn process_vespera_input(input: AutoRouterInput) -> ProcessedVesperaInput {
                     description: s.description,
                     variables: None,
                 })
-                .collect()
+                .into_list()
         }),
         security_schemes: input.security_schemes.and_then(|schemes| {
             let schemes = schemes
                 .into_iter()
                 .map(|scheme| (scheme.name, scheme.scheme))
-                .collect::<BTreeMap<_, _>>();
+                .into_map();
             if schemes.is_empty() {
                 None
             } else {
@@ -962,7 +963,7 @@ pub fn process_vespera_input(input: AutoRouterInput) -> ProcessedVesperaInput {
         tag_descriptions: input.tags.filter(|tags| !tags.is_empty()).map(|tags| {
             tags.into_iter()
                 .map(|tag| (tag.name, tag.description))
-                .collect()
+                .into_list()
         }),
         merge: input.merge.unwrap_or_default(),
         info: input.info,

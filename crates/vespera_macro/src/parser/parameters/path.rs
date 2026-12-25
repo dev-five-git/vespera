@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
 
@@ -22,6 +23,7 @@ use crate::{
         },
     },
     schema_macro::type_utils::{is_map_type as utils_is_map_type, last_path_segment},
+    vespera_impl::json,
 };
 
 /// A required `in: path` parameter.
@@ -91,7 +93,7 @@ pub(in crate::parser) fn path_extractor_parameters(
                     });
                 path_parameter(name, schema)
             })
-            .collect();
+            .into_list();
     }
 
     path_parameters_from(inner_ty, path_params, known_schemas, struct_definitions, 0)
@@ -134,7 +136,7 @@ fn path_parameters_from(
                     segment_schema(element, known_schemas, struct_definitions),
                 )
             })
-            .collect();
+            .into_list();
     }
 
     let struct_item = struct_definition(inner_ty, struct_definitions);
@@ -201,7 +203,7 @@ fn path_parameters_from(
                     ..path_parameter(name, schema)
                 }
             })
-            .collect();
+            .into_list();
     }
 
     if let Some(syn::Fields::Unnamed(fields)) = struct_item.as_ref().map(|item| &item.fields)
@@ -222,7 +224,7 @@ fn path_parameters_from(
     path_params
         .iter()
         .map(|name| path_parameter(name, string_path_schema()))
-        .collect()
+        .into_list()
 }
 
 /// `Path<Ids>` with `struct Ids(u32, Uuid)`: axum fills a tuple struct
@@ -243,7 +245,7 @@ fn tuple_struct_parameters(
             let flags = extract_serde_skip_flags(&field.attrs);
             !(flags.skip || flags.skip_deserializing)
         })
-        .collect();
+        .into_list();
     if fields.unnamed.len() < 2 || read.is_empty() {
         return None;
     }
@@ -258,7 +260,7 @@ fn tuple_struct_parameters(
             ..path_parameter(name, schema)
         }
     });
-    Some(parameters.collect())
+    Some(parameters.into_list())
 }
 
 /// The type a path segment is read as. serde hands a path segment to an
@@ -371,7 +373,7 @@ pub(in crate::parser) fn is_string_schema(schema: &SchemaRef) -> bool {
 /// `{}`: the unconstrained schema an unknown type falls back to (any value).
 /// A path segment is never any value, so callers keep the string placeholder.
 pub(in crate::parser) fn is_any_value_schema(schema: &SchemaRef) -> bool {
-    matches!(schema, SchemaRef::Inline(inline) if serde_json::to_string(inline).is_ok_and(|json| json == "{}"))
+    matches!(schema, SchemaRef::Inline(inline) if json::to_string(&**inline).is_ok_and(|json| json == "{}"))
 }
 
 /// The per-segment type of a `Path<Map<K, V>>` (`V`), `Path<Seq<(K, V)>>`

@@ -1,6 +1,7 @@
 //! Foreign-key lookup for SeaORM HasMany relations.
 
 use super::lookup::{find_struct_in_module, is_extern_crate};
+use crate::gather::Gather as _;
 
 /// Whether a written schema path names a crate the compiler links rather than
 /// this crate's module tree: a leading `::` (`::entities::user`), or a first
@@ -49,7 +50,7 @@ pub fn find_fk_column_from_target_entity(
         .filter(|s| {
             !s.is_empty() && !matches!(*s, "Schema" | "Entity" | "crate" | "self" | "super")
         })
-        .collect();
+        .into_list();
 
     let model_def = find_struct_in_module(src_dir, &module_segments, "Model")?;
     let model = crate::schema_macro::file_cache::parse_struct_cached(&model_def).ok()?;

@@ -22,11 +22,11 @@ help: the trait `vespera::__validation::garde::Validate` is not implemented for 
              (A, B, C, D, E)
            and $N others
    = note: required for `NoRules` to implement `vespera::__validation::AssertValidate`
-note: required by a bound in `_::__vespera_assert_validate`
-  --> tests/ui/validated_payload_without_validate.rs:21:59
+note: required by a bound in `vespera::__validation::Payload`
+  --> src/__validation.rs
    |
-21 | pub async fn create(Validated(Json(body)): Validated<Json<NoRules>>) -> String {
-   |                                                           ^^^^^^^ required by this bound in `__vespera_assert_validate`
+   | pub struct Payload<T: AssertValidate + ?Sized>(pub core::marker::PhantomData<T>);
+   |                       ^^^^^^^^^^^^^^ required by this bound in `vespera::__validation::Payload`
 
 error[E0277]: `Kind` cannot be validated by `Validated` / `ValidatedWith`: it does not implement `garde::Validate`
   --> tests/ui/validated_payload_without_validate.rs:27:94
@@ -52,8 +52,8 @@ help: the trait `vespera::__validation::garde::Validate` is not implemented for 
              (A, B, C, D, E)
            and $N others
    = note: required for `Kind` to implement `vespera::__validation::AssertValidate`
-note: required by a bound in `_::__vespera_assert_validate`
-  --> tests/ui/validated_payload_without_validate.rs:27:94
+note: required by a bound in `vespera::__validation::Payload`
+  --> src/__validation.rs
    |
-27 |     Validated(vespera::axum::extract::Query(_kind)): Validated<vespera::axum::extract::Query<Kind>>,
-   |                                                                                              ^^^^ required by this bound in `__vespera_assert_validate`
+   | pub struct Payload<T: AssertValidate + ?Sized>(pub core::marker::PhantomData<T>);
+   |                       ^^^^^^^^^^^^^^ required by this bound in `vespera::__validation::Payload`

@@ -1,3 +1,5 @@
+use crate::gather::Gather as _;
+use crate::tree_walk::nested_meta;
 use syn::ext::IdentExt;
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
@@ -109,7 +111,7 @@ pub fn derives_serde_repr(attrs: &[syn::Attribute], side: SerdeSide) -> bool {
         .filter(|attr| attr.path().is_ident("derive"))
         .any(|attr| {
             let mut found = false;
-            let _ = attr.parse_nested_meta(|meta| {
+            let _ = nested_meta(attr, &mut |meta| {
                 found |= meta
                     .path
                     .segments
@@ -198,7 +200,7 @@ pub(in crate::parser::schema) fn map_key_names(
     component: impl FnOnce() -> SchemaRef,
 ) -> Option<SchemaRef> {
     if let Some(repr) = parse_serde_repr_enum(enum_item, None) {
-        let names = repr.r#enum?.iter().map(ToString::to_string).collect();
+        let names = repr.r#enum?.iter().map(ToString::to_string).into_list();
         return Some(SchemaRef::Inline(Box::new(tag_value_schema(names))));
     }
     let of_strings = matches!(keys.enum_repr(), SerdeEnumRepr::ExternallyTagged)

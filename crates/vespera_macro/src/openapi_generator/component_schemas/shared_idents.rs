@@ -33,11 +33,10 @@
 //! of them) and the use is refused ([`SharedIdents::refusal`]): the document
 //! never shows one of them picked by its name.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-
-use syn::visit_mut::VisitMut;
 
 use super::rust_scope;
 use crate::metadata::{CollectedMetadata, StructMetadata};
@@ -49,6 +48,7 @@ use crate::schema_macro::module_scope::{
     Alias, MAX_ALIAS_EXPANSIONS, Resolved, TypeAlias, alias, module_scope, resolve_name,
     segment_ident, type_alias,
 };
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 mod aliases;
 mod alike;
@@ -174,7 +174,7 @@ fn declaring_module(meta: &StructMetadata) -> Option<Vec<String>> {
     Some(
         std::iter::once("crate".to_string())
             .chain(modules)
-            .collect(),
+            .into_list(),
     )
 }
 
@@ -201,7 +201,7 @@ fn tree_module(identity: &str) -> Option<Vec<String>> {
     let file = Path::new(base.rsplit_once("::")?.0);
     let module = crate_layout()?.loaded_module_of(file)?;
     let inline = rust_scope::inline_chain(identity)?;
-    Some(module.iter().cloned().chain(inline).collect())
+    Some(module.iter().cloned().chain(inline).into_list())
 }
 
 impl SharedIdents {
@@ -209,7 +209,7 @@ impl SharedIdents {
     /// only for an ident at least two structs were declared with, or whose
     /// name a renamed type took.
     pub fn of<'a>(structs: impl IntoIterator<Item = &'a StructMetadata>) -> Self {
-        let structs: Vec<&StructMetadata> = structs.into_iter().collect();
+        let structs: Vec<&StructMetadata> = structs.into_iter().into_list();
         Self::among(&structs).0
     }
 
@@ -249,7 +249,7 @@ impl SharedIdents {
                 && declarations.len() == 1
                 && let Some(path) = paths.keys().next()
             {
-                let path = path.split("::").map(str::to_string).collect();
+                let path = path.split("::").map(str::to_string).into_list();
                 shared.only.insert(ident.to_string(), path);
             }
             // Declarations sharing one path are `cfg` twins: one type.
@@ -263,8 +263,8 @@ impl SharedIdents {
                 && declarations.iter().all(|meta| meta.name != ident)
                 && declarations.iter().any(|meta| has_position(meta))
             {
-                let names: BTreeSet<&str> = declarations.iter().map(|m| m.name.as_str()).collect();
-                let names = names.into_iter().map(str::to_string).collect();
+                let names: BTreeSet<&str> = declarations.iter().map(|m| m.name.as_str()).into_set();
+                let names = names.into_iter().map(str::to_string).into_list();
                 shared.ambiguous.insert(ident.to_string(), names);
             }
         }
@@ -299,34 +299,43 @@ impl SharedIdents {
         route_files: impl IntoIterator<Item = &'a Path>,
         routes: &'a [StoredRouteInfo],
     ) -> Self {
-        let structs: Vec<&StructMetadata> = structs.into_iter().collect();
+        let structs = structs.into_iter().into_list();
+        Self::of_files(&structs, route_files.into_iter().into_set(), routes)
+    }
+
+    /// [`Self::of_crate`] of the collected `structs` and `scanned` route files:
+    /// compiled once, not once for each kind of iterator.
+    fn of_files<'a>(
+        structs: &[&'a StructMetadata],
+        scanned: BTreeSet<&'a Path>,
+        routes: &'a [StoredRouteInfo],
+    ) -> Self {
         // One spelling of each route file: a stored route's is the compiler's, as
         // a type's is (`src/routes/a.rs`), a scanned file is absolute.
         let stored = routes.iter().filter_map(|route| route.file_path.as_deref());
-        let stored: BTreeSet<&Path> = stored.map(Path::new).collect();
-        let scanned: BTreeSet<&Path> = route_files.into_iter().collect();
+        let stored: BTreeSet<&Path> = stored.map(Path::new).into_set();
         let cwd = crate::schema_macro::file_cache::current_dir();
         let key = |file: &Path| crate::collector::route_file_key(file, &cwd);
         let keys: HashSet<String> = stored.iter().map(|file| key(file)).collect();
         let unstored = scanned
             .into_iter()
             .filter(|file| !keys.contains(&key(file)));
-        let route_files: BTreeSet<&Path> = stored.iter().copied().chain(unstored).collect();
+        let route_files: BTreeSet<&Path> = stored.iter().copied().chain(unstored).into_set();
         let declaring: BTreeSet<&str> = structs
             .iter()
             .filter_map(|meta| source_file(meta))
-            .collect();
+            .into_set();
         let files = declaring
             .into_iter()
             .map(Path::new)
             .chain(route_files.iter().copied());
-        let files: BTreeSet<&Path> = files.collect();
+        let files: BTreeSet<&Path> = files.into_set();
         let scopes = files.into_iter().filter_map(homonyms::Scope::of);
-        let mut scopes: Vec<homonyms::Scope<'_>> = scopes.collect();
+        let mut scopes: Vec<homonyms::Scope<'_>> = scopes.into_list();
 
-        let (shared, names) = Self::among(&structs);
+        let (shared, names) = Self::among(structs);
         let written = homonyms::Written::of(&scopes, &route_files, routes);
-        let aliases = aliases::Aliases::of(&structs, &names, &scopes, &written);
+        let aliases = aliases::Aliases::of(structs, &names, &scopes, &written);
         // The type an alias stands for is written with the names of its own file.
         scopes.extend(aliases.files().into_iter().filter_map(homonyms::Scope::of));
         let mut renamed = Vec::new();
@@ -338,14 +347,14 @@ impl SharedIdents {
                 renamed.push((source.clone(), import.name.clone()));
             }
         }
-        let mut shared = shared.with_renames(&structs, renamed);
-        for (name, documented) in homonyms::homonyms(&structs, names, &scopes, &written, &aliases) {
+        let mut shared = shared.with_renames(structs, renamed);
+        for (name, documented) in homonyms::homonyms(structs, names, &scopes, &written, &aliases) {
             shared.idents.insert(name.to_string());
             shared.paths.extend(registered(documented));
         }
         shared.imported = aliases::imported(&scopes, &aliases.names);
         shared.aliases = aliases.names;
-        shared.find_alike(&structs);
+        shared.find_alike(structs);
         shared
     }
 
@@ -496,7 +505,7 @@ impl SharedIdents {
                     == Some(owner)
         });
         let registered = here.map(|(registered, _)| registered).min()?;
-        Some(registered.split("::").map(str::to_string).collect())
+        Some(registered.split("::").map(str::to_string).into_list())
     }
 
     /// What to write for `written`, which names the undocumented type at `path`:
@@ -513,13 +522,13 @@ impl SharedIdents {
             })
         };
         // `use ::axum::Json as Body;` starts with an empty segment.
-        let path: Vec<String> = path.into_iter().filter(|s| !s.is_empty()).collect();
+        let path: Vec<String> = path.into_iter().filter(|s| !s.is_empty()).into_list();
         let (root, name, ident) = (path.first()?, path.last()?, written.last()?);
         let known = root != "crate" && is_known_type_name(name);
         if known && (is_known_crate(root) || !documented(name)) {
             return (ident != name || documented(name)).then_some(path);
         }
-        documented(ident).then(|| std::iter::once(String::new()).chain(path).collect())
+        documented(ident).then(|| std::iter::once(String::new()).chain(path).into_list())
     }
 
     /// Whether every use of every ident means what the lookup by name finds
@@ -562,7 +571,7 @@ impl SharedIdents {
     /// declarations.
     fn refusal(&self, ident: &str) -> syn::Error {
         let names = self.ambiguous.get(ident).map_or(&[][..], Vec::as_slice);
-        let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+        let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).into_list();
         syn::Error::new(
             proc_macro2::Span::call_site(),
             format!(
@@ -587,7 +596,7 @@ impl SharedIdents {
         }
         let mut qualified = sig.clone();
         let mut rewrite = Qualify::new(self, module, &sig.generics);
-        rewrite.visit_signature_mut(&mut qualified);
+        rewrite.rewrite(NodeMut::Signature(&mut qualified));
         Ok(rewrite.finish()?.then_some(qualified))
     }
 
@@ -602,7 +611,7 @@ impl SharedIdents {
             return Ok(None);
         };
         let mut rewrite = Qualify::new(self, module, &syn::Generics::default());
-        rewrite.visit_type_mut(&mut ty);
+        rewrite.rewrite(NodeMut::Type(&mut ty));
         Ok(rewrite
             .finish()?
             .then(|| quote::ToTokens::to_token_stream(&ty).to_string()))
@@ -646,7 +655,7 @@ impl SharedIdents {
         let mut rewrite = Qualify::new(self, &module, &generics);
         // Its own ident is the type itself, wherever it is declared.
         rewrite.own = Some(declared_ident(meta));
-        rewrite.visit_item_mut(&mut item);
+        rewrite.rewrite(NodeMut::Item(&mut item));
         let changed = rewrite.changed;
         let definition = changed.then(|| quote::ToTokens::to_token_stream(&item).to_string());
         (definition, rewrite.finish().err())
@@ -686,7 +695,7 @@ impl SharedIdents {
             .paths
             .iter()
             .map(|(path, declared)| format!("{path}\u{0}{}", declared.schema))
-            .collect();
+            .into_list();
         material.extend(structs.into_iter().filter_map(|meta| {
             let definition = if resolved {
                 self.qualify_definition(meta)
@@ -712,7 +721,7 @@ pub fn resolutions_in(shared: &SharedIdents, modules: &[(&Path, Vec<String>)]) -
         .idents
         .iter()
         .chain(shared.ambiguous.keys())
-        .collect();
+        .into_set();
     let resolution = |module: &[String], ident: &String| {
         let target = match shared.meaning(std::slice::from_ref(ident), module) {
             Meaning::Declaration(path) => path.join("::"),
@@ -885,31 +894,40 @@ impl<'a> Qualify<'a> {
     }
 }
 
-impl VisitMut for Qualify<'_> {
-    /// The types the document reads off an attribute (`#[schema(value_type =
-    /// Page)]`, `#[serde(into = "Page")]`); any other text of one (`rename =
-    /// "Page"`) names no type.
-    fn visit_attribute_mut(&mut self, attribute: &mut syn::Attribute) {
-        let rewrite = std::cell::RefCell::new(self);
-        rewrite_attribute_types(std::slice::from_mut(attribute), &|ty| {
-            let mut ty = ty.clone();
-            rewrite.borrow_mut().visit_type_mut(&mut ty);
-            ty
-        });
-    }
-
-    /// The type in the place of an alias may be no path.
-    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
-        syn::visit_mut::visit_type_mut(self, ty);
-        if let Some(target) = self.target.take() {
-            *ty = target;
-            self.changed = true;
+impl Rewriter for Qualify<'_> {
+    fn rewrite(&mut self, node: NodeMut<'_>) {
+        match node {
+            // The types the document reads off an attribute (`#[schema(value_type =
+            // Page)]`, `#[serde(into = "Page")]`); any other text of one (`rename =
+            // "Page"`) names no type.
+            NodeMut::Attribute(attribute) => {
+                let rewrite = std::cell::RefCell::new(self);
+                rewrite_attribute_types(std::slice::from_mut(attribute), &|ty| {
+                    let mut ty = ty.clone();
+                    rewrite.borrow_mut().rewrite(NodeMut::Type(&mut ty));
+                    ty
+                });
+            }
+            NodeMut::Type(ty) => {
+                // The generic arguments first: `Page<Item>` may name two shared idents.
+                walk_mut(self, NodeMut::Type(ty));
+                if let syn::Type::Path(path) = ty {
+                    self.type_path(path);
+                }
+                // The type in the place of an alias may be no path.
+                if let Some(target) = self.target.take() {
+                    *ty = target;
+                    self.changed = true;
+                }
+            }
+            node => walk_mut(self, node),
         }
     }
+}
 
-    fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
-        // The generic arguments first: `Page<Item>` may name two shared idents.
-        syn::visit_mut::visit_type_path_mut(self, node);
+impl Qualify<'_> {
+    /// Rewrites the path `node` itself; the types in its arguments are done.
+    fn type_path(&mut self, node: &mut syn::TypePath) {
         let segments = &mut node.path.segments;
         if node.path.leading_colon.is_some()
             && let Some(first) = segments.first_mut()
@@ -937,7 +955,7 @@ impl VisitMut for Qualify<'_> {
         {
             return;
         }
-        let written: Vec<String> = segments.iter().map(|s| ident_text(&s.ident)).collect();
+        let written: Vec<String> = segments.iter().map(|s| ident_text(&s.ident)).into_list();
         let arguments = segments
             .last_mut()
             .map(|tail| std::mem::take(&mut tail.arguments))

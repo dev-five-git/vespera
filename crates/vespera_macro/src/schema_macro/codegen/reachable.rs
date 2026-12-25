@@ -37,6 +37,7 @@
 //! (`tests::reachable_types_answer_as_the_whole_storage` compares the two,
 //! `tests::a_schema_is_the_component_of_the_document` the schema and the document).
 
+use crate::gather::Gather as _;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -139,7 +140,7 @@ pub fn reachable_types<'a>(
     // The storage may hold another module's type of that name.
     reach.found.insert(&requested.name, requested);
     let mut types = CollectedMetadata::new();
-    types.structs = reach.found.into_values().cloned().collect();
+    types.structs = reach.found.into_values().cloned().into_list();
     types
 }
 
@@ -178,7 +179,7 @@ impl<'a> Reach<'a> {
                     module: OnceCell::new(),
                 })
             })
-            .collect();
+            .into_list();
         renamed.sort_unstable_by_key(|renamed| (renamed.ident, renamed.entry.name.as_str()));
         let given = names.renamed.iter().map(|(_, name)| name);
         let passed_on: HashSet<&str> = names.declared.keys().chain(given).map(|n| &**n).collect();

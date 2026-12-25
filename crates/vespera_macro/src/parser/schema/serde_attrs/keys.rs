@@ -25,6 +25,7 @@ use super::{
         multipart_rename_all, skip_payload,
     },
 };
+use crate::tree_walk::nested_meta;
 use syn::meta::ParseNestedMeta;
 
 /// A key whose value may differ per direction (`rename`, `rename_all`,
@@ -131,7 +132,7 @@ impl SerdeKeys {
             if path.is_ident("serde") {
                 #[cfg(test)]
                 super::extract::LIST_WALKS.set(super::extract::LIST_WALKS.get() + 1);
-                plain &= attr.parse_nested_meta(|meta| keys.read(&meta)).is_ok();
+                plain &= nested_meta(attr, &mut |meta| keys.read(&meta)).is_ok();
             } else {
                 multipart |= path.is_ident("form_data") || path.is_ident("try_from_multipart");
             }

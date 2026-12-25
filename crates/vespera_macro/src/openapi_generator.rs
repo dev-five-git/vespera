@@ -1,5 +1,5 @@
 //! `OpenAPI` document generator
-
+use crate::gather::Gather as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vespera_core::{
@@ -157,7 +157,7 @@ pub fn shared_ident_key(
         let modules: Vec<(&std::path::Path, Vec<String>)> = files
             .iter()
             .map(|file| (*file, layout.module_path_of(file)))
-            .collect();
+            .into_list();
         key.extend(resolutions_in(&shared, &modules));
         let module_of = |file: &std::path::Path| layout.module_path_of(file);
         key.extend(stored_resolutions(&shared, routes, module_of));
@@ -393,7 +393,7 @@ fn build_tags(
             description,
             external_docs: None,
         })
-        .collect();
+        .into_list();
     (!tags.is_empty()).then_some(tags)
 }
 

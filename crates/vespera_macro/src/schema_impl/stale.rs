@@ -24,18 +24,21 @@
 //! file only when the invocation naming it at its recorded position is gone
 //! (SM0-L2), and its records are pruned by the same test.
 
+use crate::gather::Gather as _;
 use std::{
     collections::HashMap,
     path::Path,
     sync::{LazyLock, Mutex},
 };
 
+use super::item_count::hidden;
 use crate::metadata::StructMetadata;
 use crate::parser::strip_raw_prefix_owned;
-use crate::schema_macro::cfg_eval::{compiled_out, expr_compiled_out};
+use crate::schema_macro::cfg_eval::compiled_out;
 use crate::schema_macro::file_cache::{
     FileFingerprint, get_file_content, get_file_fingerprint, with_fallback_parse,
 };
+use crate::tree_walk::{Node, Reader, walk};
 
 /// What a registration recorded about its item's file.
 pub(super) struct Recorded {
@@ -117,7 +120,7 @@ fn module_own_items(items: &[syn::Item], chain: &[String]) -> Vec<syn::Item> {
     let own = module.into_iter().flatten();
     own.filter(|item| !matches!(item, syn::Item::Mod(_)))
         .cloned()
-        .collect()
+        .into_list()
 }
 
 /// How many `ident` items `items` declares directly in the inline module
@@ -144,119 +147,28 @@ fn ident_lines(tokens: proc_macro2::TokenStream, ident: &str, lines: &mut Vec<us
     }
 }
 
-/// The lines where a `schema_type!` invocation of `items` names `ident`.
-// One override per item / statement / expression kind that can hold an
-// invocation (R91-SMB0-L1 adds the arm and field values), so the body runs
-// past the line cap; the same shape as `count_named_with`.
-#[allow(clippy::too_many_lines)]
+/// The lines where a `schema_type!` invocation of `items` names `ident`. One that a false
+/// `#[cfg]` hides names no DTO (R58-SMB0-L1), as `count_named_with` counts none.
 fn schema_type_lines(items: &[syn::Item], ident: &str) -> Vec<usize> {
     struct Invocations<'a> {
         ident: &'a str,
         lines: Vec<usize>,
     }
-    impl<'ast> syn::visit::Visit<'ast> for Invocations<'_> {
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            if mac
-                .path
-                .segments
-                .last()
-                .is_some_and(|segment| segment.ident == "schema_type")
+    impl Reader<'_> for Invocations<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            if hidden(node) {
+                return;
+            }
+            if let Node::Macro(mac) = node
+                && mac
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "schema_type")
             {
                 ident_lines(mac.tokens.clone(), self.ident, &mut self.lines);
             }
-            syn::visit::visit_macro(self, mac);
-        }
-        // A `#[cfg]` that is false on an item (or on the fn / impl / trait /
-        // const / static holding it) hides every invocation inside it, as
-        // `count_named_with` does: a disabled `schema_type!` names no DTO
-        // (R58-SMB0-L1).
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_mod(self, item);
-            }
-        }
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_fn(self, item);
-            }
-        }
-        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_impl(self, item);
-            }
-        }
-        fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_trait(self, item);
-            }
-        }
-        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_const(self, item);
-            }
-        }
-        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_static(self, item);
-            }
-        }
-        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_macro(self, item);
-            }
-        }
-        fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
-            if !compiled_out(&stmt.attrs) {
-                syn::visit::visit_stmt_macro(self, stmt);
-            }
-        }
-        // A non-macro expression statement (`#[cfg(any())] { schema_type!(..); }`,
-        // an `if` / `match` / loop) holds its `#[cfg]` on the expression, so a
-        // false one hides the invocations inside it (R80-SMB0-L1).
-        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-            if !expr_compiled_out(expr) {
-                syn::visit::visit_expr(self, expr);
-            }
-        }
-        // A `let` statement's initialiser can hold an invocation (`let _ =
-        // schema_type!(..);`), so a false `#[cfg]` on the `let` hides it too
-        // (R79-SMI-L1).
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if !compiled_out(&local.attrs) {
-                syn::visit::visit_local(self, local);
-            }
-        }
-        // A `match` arm / struct-literal field holds its `#[cfg]` itself, so a
-        // false one hides the invocations in its body (R91-SMB0-L1).
-        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            if !compiled_out(&arm.attrs) {
-                syn::visit::visit_arm(self, arm);
-            }
-        }
-        fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
-            if !compiled_out(&field.attrs) {
-                syn::visit::visit_field_value(self, field);
-            }
-        }
-        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_impl_item_fn(self, item);
-            }
-        }
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_trait_item_fn(self, item);
-            }
-        }
-        fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_impl_item_const(self, item);
-            }
-        }
-        fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_trait_item_const(self, item);
-            }
+            walk(self, node);
         }
     }
     let mut found = Invocations {
@@ -264,7 +176,7 @@ fn schema_type_lines(items: &[syn::Item], ident: &str) -> Vec<usize> {
         lines: Vec::new(),
     };
     for item in items {
-        syn::visit::Visit::visit_item(&mut found, item);
+        found.read(Node::Item(item));
     }
     found.lines
 }

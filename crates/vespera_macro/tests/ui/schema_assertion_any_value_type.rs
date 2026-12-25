@@ -5,6 +5,7 @@ extern crate self as vespera;
 use vespera_macro::Schema;
 
 pub trait Schema {}
+pub struct __FieldType<T: Schema>(core::marker::PhantomData<T>);
 
 struct OpaquePayload;
 

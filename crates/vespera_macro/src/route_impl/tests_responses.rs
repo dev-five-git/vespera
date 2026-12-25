@@ -19,10 +19,7 @@ fn response_type_naming_a_handler_param_is_rejected(
     match process_route_attribute(quote!(get, responses = [(404, T)]), item) {
         Ok(output) => {
             assert!(!rejected, "{output}");
-            assert!(
-                output.to_string().contains("__vespera_assert_schema"),
-                "{output}"
-            );
+            assert!(output.to_string().contains("__ResponseType"), "{output}");
         }
         Err(error) => {
             assert!(rejected, "{error}");
@@ -45,11 +42,11 @@ fn generic_handler_still_asserts_its_concrete_response_types() {
     .unwrap()
     .to_string();
     assert!(
-        output.contains("__vespera_assert_schema :: < NotFound >"),
+        output.contains("__ResponseType :: < NotFound >"),
         "{output}"
     );
     assert!(
-        output.contains("__vespera_assert_schema :: < Conflict >"),
+        output.contains("__ResponseType :: < Conflict >"),
         "{output}"
     );
 }
@@ -65,7 +62,7 @@ fn generic_handler_asserts_a_qualified_response_type_named_like_its_param() {
         .unwrap()
         .to_string();
     assert!(
-        output.contains("__vespera_assert_schema :: < api :: Error >"),
+        output.contains("__ResponseType :: < api :: Error >"),
         "{output}"
     );
 }
@@ -115,7 +112,7 @@ fn lifetime_named_like_a_module_does_not_reject_a_responses_path() {
         .unwrap()
         .to_string();
     assert!(
-        output.contains("__vespera_assert_schema :: < a :: NotFound >"),
+        output.contains("__ResponseType :: < a :: NotFound >"),
         "{output}"
     );
 }

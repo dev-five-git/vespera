@@ -11,6 +11,7 @@
 //! (`file_cache::bindings`). A name this does not find (in a module a `#[path]` moves, in
 //! another crate, written by a macro) is asserted as it stands.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -53,7 +54,7 @@ impl ItemSite {
         }
         let segments = path.segments.iter();
         let names = segments.map(|segment| segment.ident.to_string());
-        follow(self.rooted(&facts.unwrap_or_default(), names.collect())?)
+        follow(self.rooted(&facts.unwrap_or_default(), names.into_list())?)
     }
 
     /// What is known of the scopes the names of the item are looked up in. An item a macro
@@ -101,7 +102,7 @@ impl ItemSite {
             let globs =
                 globs.filter(|(_, binding, at)| matches!(binding, Binding::Glob) && at == scope);
             for (glob, ..) in globs {
-                let path = glob.iter().cloned().chain([name.to_owned()]).collect();
+                let path = glob.iter().cloned().chain([name.to_owned()]).into_list();
                 let path = self.rooted(facts, path);
                 if let Some(found) = path.and_then(&mut *follow) {
                     return (!hidden(at)).then_some(found);
@@ -122,7 +123,7 @@ impl ItemSite {
                 Binding::Rename { name, alias } => (alias, Some(name)),
                 Binding::Glob => return None,
             };
-            let import = || path.iter().chain(source).cloned().collect();
+            let import = || path.iter().chain(source).cloned().into_list();
             (bound == name && at == scope).then(import)
         })
     }
@@ -169,7 +170,7 @@ impl ItemSite {
             InCrate::At(file) => {
                 let module = crate_layout()?.disk_module_of(file);
                 let inline = module_of(facts.scopes.as_deref()?.last()?);
-                Some(module.iter().skip(1).chain(inline).cloned().collect())
+                Some(module.iter().skip(1).chain(inline).cloned().into_list())
             }
         }
     }

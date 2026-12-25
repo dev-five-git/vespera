@@ -15,6 +15,7 @@
 //! Both macros read the same struct and must agree on which rule has a
 //! function and on its name, so both go through [`walk_field`].
 
+use crate::gather::Gather as _;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -22,11 +23,11 @@ use std::rc::Rc;
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
-use syn::visit::Visit;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
 use super::super::file_cache::{Tracked, TrackedMemo};
 use super::{Rule, Rules, meta_rules, parse_context};
+use crate::tree_walk::{Node, Reader, walk};
 
 mod captures;
 mod derived;
@@ -139,7 +140,7 @@ impl Bound {
         let fields = fields.iter().filter_map(|field| field.ident.as_ref());
         names.extend(fields.map(|ident| ident.unraw().to_string()));
         let split = names.iter().filter(|name| !name.chars().all(word_char));
-        let split = split.cloned().collect();
+        let split = split.cloned().into_list();
         Some(Self {
             context,
             names,
@@ -265,7 +266,7 @@ fn list_rules(tokens: TokenStream) -> Option<Vec<Rule>> {
     }
     plain(tokens.clone()).or_else(|| {
         let rules = syn::parse::Parser::parse2(Rules::parse_terminated, tokens).ok()?;
-        Some(rules.into_iter().collect())
+        Some(rules.into_iter().into_list())
     })
 }
 
@@ -379,7 +380,7 @@ fn walk_field(
     let lists: Vec<TokenStream> = lists
         .into_iter()
         .map(|rules| walk.rules(rules, 0))
-        .collect();
+        .into_list();
     (!walk.failed && !walk.taken.is_empty()).then_some((walk.taken, lists))
 }
 
@@ -491,7 +492,7 @@ fn parsed(
 
 /// Whether `args` is, token for token, a closure of two parameters in which
 /// no identifier is a name garde binds (nor `Context`, see
-/// [`Captures::visit_path`]) and no macro could read one out of a literal:
+/// `captures::Captures`) and no macro could read one out of a literal:
 /// what [`signature`] answers from the field's type without parsing the rule
 /// (the parse of a closure's body is most of what the derive spends on a
 /// rule, and nearly every rule is such a closure). `false` sends the rule to
@@ -600,19 +601,20 @@ impl Quiet<'_> {
 /// can take it as written (`_` and `impl Trait` are a closure's alone).
 fn annotation(param: &syn::Pat) -> Option<TokenStream> {
     struct Inferred(bool);
-    impl Visit<'_> for Inferred {
-        fn visit_type_infer(&mut self, _: &syn::TypeInfer) {
-            self.0 = true;
-        }
-        fn visit_type_impl_trait(&mut self, _: &syn::TypeImplTrait) {
-            self.0 = true;
+    impl Reader<'_> for Inferred {
+        fn read(&mut self, node: Node<'_>) {
+            self.0 |= matches!(
+                node,
+                Node::Type(syn::Type::Infer(_) | syn::Type::ImplTrait(_))
+            );
+            walk(self, node);
         }
     }
     let syn::Pat::Type(typed) = param else {
         return None;
     };
     let mut inferred = Inferred(false);
-    inferred.visit_type(&typed.ty);
+    inferred.read(Node::Type(&typed.ty));
     (!inferred.0).then(|| typed.ty.to_token_stream())
 }
 
@@ -639,7 +641,7 @@ pub fn rule_fns(attrs: &[syn::Attribute], fields: &syn::Fields) -> Vec<RuleFn> {
     let fields = fields
         .iter()
         .filter_map(|field| walk_field(field, &bound, &|_| true, false));
-    fields.flat_map(|(taken, _)| taken).collect()
+    fields.flat_map(|(taken, _)| taken).into_list()
 }
 
 /// What [`mark_rule_fns`] writes into one field: the rule list of each of
@@ -675,7 +677,7 @@ impl FieldMarks {
                 let list: TokenStream = list.parse().unwrap_or_default();
                 calling(list, &self.annotated).to_string()
             });
-            lists.collect()
+            lists.into_list()
         })
     }
 }
@@ -739,12 +741,12 @@ fn marks(item: &syn::ItemStruct, recorded: &[String], module_path: &[String]) ->
             .filter(|rule| rule.annotated && !names_any(rule.value.clone(), &own))
             .map(|rule| (rule.name.clone(), rule.value.to_string()));
         Some(FieldMarks {
-            named: lists.iter().map(ToString::to_string).collect(),
-            annotated: annotated.collect(),
+            named: lists.iter().map(ToString::to_string).into_list(),
+            annotated: annotated.into_list(),
             calling: OnceCell::new(),
         })
     };
-    item.fields.iter().map(field).collect()
+    item.fields.iter().map(field).into_list()
 }
 
 /// Replaces, in the field attributes of `item`, the expression of every

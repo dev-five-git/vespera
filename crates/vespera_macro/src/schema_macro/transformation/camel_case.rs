@@ -1,5 +1,6 @@
 //! Names serde's `camelCase` cannot take.
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 
@@ -22,7 +23,7 @@ pub fn camel_case_pin(
     }
     let is_serde = |path: &syn::Path| path.is_ident("serde");
     let serde = attrs.iter().filter(|attr| is_serde(attr.path()));
-    let serde: Vec<syn::Attribute> = serde.cloned().collect();
+    let serde: Vec<syn::Attribute> = serde.cloned().into_list();
     // The DTO repeats a conditional name: one more would be a duplicate.
     let conditional = cfg_attr_metas(attrs).iter().any(|(_, meta)| {
         is_serde(meta.path()) && meta.to_token_stream().to_string().contains("rename")
@@ -38,7 +39,7 @@ pub fn camel_case_pin(
     let sides = written
         .into_iter()
         .chain(read.map(|key| quote!(deserialize = #key)));
-    let sides: Vec<TokenStream> = sides.collect();
+    let sides: Vec<TokenStream> = sides.into_list();
     (!sides.is_empty()).then(|| quote! { #[serde(rename(#(#sides),*))] })
 }
 

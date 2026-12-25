@@ -42,6 +42,7 @@
 //! ([`take_materialized`] / [`merge_materialized`]), and the document
 //! generator drains them into `components.schemas` at the end.
 
+use crate::gather::Gather as _;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -137,7 +138,7 @@ fn sorted_words(name: &str) -> Vec<&str> {
     let mut words: Vec<&str> = name
         .split('_')
         .map(|word| &word[..uncounted(word)])
-        .collect();
+        .into_list();
     words.sort_unstable();
     words
 }
@@ -157,7 +158,7 @@ pub fn instance_name_with<'a>(
     component: &dyn Fn(&syn::Path) -> Option<String>,
 ) -> String {
     let mut name = escape_name(base);
-    let args: Vec<&Type> = args.into_iter().collect();
+    let args: Vec<&Type> = args.into_iter().into_list();
     let in_list = args.len() >= 2;
     for arg in args {
         push_type_segments(&mut name, arg, component, in_list);
@@ -304,7 +305,7 @@ fn path_spelling(path: &syn::Path, component: &dyn Fn(&syn::Path) -> Option<Stri
         .iter()
         .skip(skip)
         .map(|segment| escape_name(&ident_text(&segment.ident)))
-        .collect::<Vec<_>>()
+        .into_list()
         .join(".p")
 }
 
@@ -463,7 +464,7 @@ pub fn undone_unless_some<R>(attempt: impl FnOnce() -> Option<R>) -> Option<R> {
     }
     let cyclic = CYCLIC.with_borrow(Clone::clone);
     let materialized: BTreeSet<String> =
-        MATERIALIZED.with_borrow(|components| components.keys().cloned().collect());
+        MATERIALIZED.with_borrow(|components| components.keys().cloned().into_set());
     let built = attempt();
     if built.is_none() {
         CYCLIC.set(cyclic);
@@ -524,13 +525,13 @@ pub fn with_definition<R>(
     let params: Vec<Type> = generics
         .type_params()
         .map(|param| ident_type(&param.ident))
-        .collect();
+        .into_list();
     // A const parameter is spelled by its argument expression (`N`), as a
     // const argument of an instantiation is ([`push_const_segments`]).
     let consts: Vec<syn::Expr> = generics
         .const_params()
         .map(|param| ident_expr(&param.ident))
-        .collect();
+        .into_list();
     let component =
         crate::schema_impl::extract_schema_name_attr(attrs).unwrap_or_else(|| ident_text(ident));
     // A self-reference may omit a defaulted parameter (`Tree<T>` inside
@@ -574,12 +575,12 @@ fn default_filled_params(generics: &syn::Generics, params: &[Type]) -> Vec<Type>
     let names: Vec<String> = generics
         .type_params()
         .map(|param| ident_text(&param.ident))
-        .collect();
+        .into_list();
     let mut filled: Vec<Type> = Vec::with_capacity(params.len());
     for (index, (param, own)) in generics.type_params().zip(params).enumerate() {
         let ty = match &param.default {
             Some((_, default)) => {
-                let earlier: Vec<&Type> = filled.iter().collect();
+                let earlier: Vec<&Type> = filled.iter().into_list();
                 substitute_type(default, &names[..index], &earlier)
             }
             None => own.clone(),
@@ -633,7 +634,7 @@ pub fn argument_identifiers(types: &[&Type], consts: &[(String, syn::Expr)]) -> 
         .iter()
         .flat_map(|ty| identifiers_of(*ty))
         .chain(consts.iter().flat_map(|(_, expr)| identifiers_of(expr)))
-        .collect()
+        .into_set()
 }
 
 /// Every identifier `item` (a type or a const expression) spells.
@@ -667,7 +668,7 @@ fn default_filled_consts(generics: &syn::Generics) -> Vec<syn::Expr> {
             }
             ident_expr(&param.ident)
         })
-        .collect()
+        .into_list()
 }
 
 /// The type path `ident` (what `parse_quote!(#ident)` builds, without a parse).

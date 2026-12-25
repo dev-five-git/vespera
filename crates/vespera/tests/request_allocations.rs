@@ -131,11 +131,20 @@ fn app() -> Router {
         .route("/upload", post(upload))
 }
 
-/// Status, allocations and their bytes of one request: the cheapest of a few.
-/// The first one fills what is built once (compiled patterns, thread-locals),
-/// and any may find no idle thread in the blocking pool and start one.
+/// Status, allocations and their bytes of one request to [`app`].
 async fn cost(uri: &str, content: &'static str, body: &Bytes) -> (u16, usize, usize) {
-    let app = app();
+    cost_to(&app(), uri, content, body).await
+}
+
+/// [`cost`] of a request to `app`: the cheapest of a few. The first one fills
+/// what is built once (compiled patterns, thread-locals), and any may find no
+/// idle thread in the blocking pool and start one.
+async fn cost_to(
+    app: &Router,
+    uri: &str,
+    content: &'static str,
+    body: &Bytes,
+) -> (u16, usize, usize) {
     let request = || {
         let mut request = Request::new(Body::from(body.clone()));
         *request.uri_mut() = uri.parse().expect("uri");
@@ -199,6 +208,54 @@ async fn validated_allocates_no_more_than_the_plain_extractor(
     } else {
         assert!(validated.1 <= plain.1, "more allocations than axum");
     }
+}
+
+/// The same three routes mounted on axum's router and on the one `vespera!` builds.
+fn mounted<S: Clone + Send + Sync + 'static>(state: S) -> [Router; 2] {
+    let axum = Router::new()
+        .route("/json", post(json))
+        .route("/query", get(query))
+        .route("/path/{name}/{n}", get(path));
+    let vespera = vespera::__router::routes()
+        .post("/json", json)
+        .get("/query", query)
+        .get("/path/{name}/{n}", path)
+        .into_router();
+    [axum, vespera].map(|router| router.with_state(state.clone()))
+}
+
+/// A route of `vespera!` costs a request what axum's own mounting costs. With a state
+/// the service axum clones for each request also holds the pointer to the handler. Without
+/// one an unoptimised build pays an allocation for that pointer; an optimised one mounts the
+/// handler as axum does.
+#[rstest]
+#[case::json(
+    "/json",
+    JSON,
+    r#"{"username":"alice","email":"a@example.com","age":30,"tag":"abc","list":["x"]}"#
+)]
+#[case::query("/query?name=alice&n=3", "", "")]
+#[case::path("/path/alice/3", "", "")]
+#[tokio::test]
+async fn a_route_allocates_what_axums_own_does(
+    #[case] uri: &str,
+    #[case] content: &'static str,
+    #[case] body: &'static str,
+) {
+    let body = Bytes::from_static(body.as_bytes());
+    let pointer = size_of::<&dyn Fn()>();
+    let [axum, vespera] = mounted(std::sync::Arc::new(7));
+    let axum = cost_to(&axum, uri, content, &body).await;
+    let vespera = cost_to(&vespera, uri, content, &body).await;
+    eprintln!("{uri} with a state: axum {axum:?}, vespera {vespera:?}");
+    assert_eq!(vespera, (200, axum.1, axum.2 + pointer));
+
+    let [axum, vespera] = mounted(());
+    let axum = cost_to(&axum, uri, content, &body).await;
+    let vespera = cost_to(&vespera, uri, content, &body).await;
+    eprintln!("{uri} without: axum {axum:?}, vespera {vespera:?}");
+    let more = usize::from(cfg!(debug_assertions));
+    assert_eq!(vespera, (200, axum.1 + more, axum.2 + more * pointer));
 }
 
 fn part(name: &str, value: &str) -> String {

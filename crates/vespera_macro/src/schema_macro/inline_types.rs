@@ -3,6 +3,7 @@
 //! When schemas have circular references, we generate inline types that
 //! exclude the circular fields to prevent infinite recursion.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -66,15 +67,15 @@ impl InlineRelationType {
     /// ```
     pub fn construction(&self) -> TokenStream {
         let type_name = &self.type_name;
-        let names: Vec<&syn::Ident> = self.fields.iter().map(|field| &field.name).collect();
+        let names: Vec<&syn::Ident> = self.fields.iter().map(|field| &field.name).into_list();
         let cfgs: Vec<Vec<&syn::Attribute>> = self
             .fields
             .iter()
             .map(|field| {
                 let cfg = |attr: &&syn::Attribute| attr.path().is_ident("cfg");
-                field.attrs.iter().filter(cfg).collect()
+                field.attrs.iter().filter(cfg).into_list()
             })
-            .collect();
+            .into_list();
         quote! { #type_name { #(#(#cfgs)* #names: r.#names),* } }
     }
 }
@@ -564,7 +565,7 @@ pub fn generate_inline_type_definition(inline_type: &InlineRelationType) -> Toke
                 pub #name: #ty
             }
         })
-        .collect();
+        .into_list();
 
     // The derived `Deserialize` fills a `skip_deserializing` / `default` field
     // with `Default::default()` (R58-SM3-L1).
@@ -572,7 +573,7 @@ pub fn generate_inline_type_definition(inline_type: &InlineRelationType) -> Toke
         .fields
         .iter()
         .filter_map(|f| default_check(type_name, &f.name, &f.attrs, &f.ty, false))
-        .collect();
+        .into_list();
 
     quote! {
         #[derive(Clone, serde::Serialize, serde::Deserialize, vespera::Schema)]

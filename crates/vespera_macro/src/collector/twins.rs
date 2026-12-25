@@ -1,6 +1,7 @@
 //! The stored handlers only a test build has, and the production handlers the
 //! document lists in their place.
 
+use crate::gather::Gather as _;
 use syn::Item;
 
 use super::file_facts::{self, FnDefinition};
@@ -35,7 +36,7 @@ pub(super) fn stored_test_only_routes(
                 .unwrap_or("get")
                 .to_ascii_lowercase(),
         })
-        .collect()
+        .into_list()
 }
 
 /// The test-only side of the stored routes of the file at `place`: compiled
@@ -64,7 +65,7 @@ pub(super) fn record_stored_test_only_routes(
         }
         let defs = test_scope::fn_definitions(place.file);
         let verdict = |stored: &&StoredRouteInfo| stored_is_test_only(&defs, stored);
-        let verdicts: Vec<bool> = stored_routes.iter().map(verdict).collect();
+        let verdicts: Vec<bool> = stored_routes.iter().map(verdict).into_list();
         let twins = production_twin_routes(place, &defs, stored_routes, &verdicts);
         metadata.documented_twins.extend(twins);
         verdicts
@@ -93,7 +94,7 @@ fn production_twin_routes(
         .iter()
         .copied()
         .filter(|stored| stored.own_test_only && has_production_twin(defs, stored))
-        .collect();
+        .into_list();
     if twins.is_empty() {
         return Vec::new();
     }
@@ -104,12 +105,12 @@ fn production_twin_routes(
         .zip(verdicts)
         .filter(|(_, test_only)| !**test_only)
         .map(|(stored, _)| stored)
-        .collect();
+        .into_list();
     route_file(place.file).map_or_else(Vec::new, |file_ast| {
         twins
             .into_iter()
             .filter_map(|stored| production_route(&file_ast, place, stored, &compiled))
-            .collect()
+            .into_list()
     })
 }
 
@@ -176,7 +177,7 @@ fn production_route(
             }
             _ => None,
         })
-        .collect();
+        .into_list();
     let index = candidates
         .iter()
         .position(|(_, _, exact)| *exact)

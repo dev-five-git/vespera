@@ -2,6 +2,7 @@
 //! file no `#[route]` stored or a production `#[cfg(..)]` gates, and those the
 //! stored entries of any other file do not name.
 
+use crate::gather::Gather as _;
 use std::collections::HashSet;
 
 use super::file_facts::{self, RouteFn};
@@ -118,7 +119,7 @@ pub(super) fn push_unwritten_routes(
             && !written.contains(name)
             && !crate::cron_impl::writes_nested_route(place.file, name)
     });
-    let unwritten: Vec<&StoredRouteInfo> = unwritten.collect();
+    let unwritten: Vec<&StoredRouteInfo> = unwritten.into_list();
     // Not asked for none: what tells their twins may take a parse of the file.
     if !unwritten.is_empty() && place.gates.is_empty() {
         twins::record_stored_test_only_routes(metadata, place, false, &unwritten);

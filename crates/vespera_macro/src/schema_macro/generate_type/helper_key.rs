@@ -2,6 +2,7 @@
 //! the key a `#[cfg]` twin's helpers get (R44-SM2-L1), and the path another
 //! module names a DTO's helper by.
 
+use crate::gather::Gather as _;
 use std::collections::HashSet;
 
 use crate::parser::strip_raw_prefix_owned;
@@ -46,7 +47,7 @@ pub(in crate::schema_macro) fn generated_beside(
     let generated = name.starts_with("__vespera_")
         || column_default().is_some_and(|rest| rest.starts_with('_'));
     let in_crate = module_path.first().is_some_and(|root| root == "crate");
-    (generated && in_crate).then(|| module_path.iter().chain([name]).cloned().collect())
+    (generated && in_crate).then(|| module_path.iter().chain([name]).cloned().into_list())
 }
 
 #[cfg(test)]

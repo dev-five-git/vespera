@@ -9,14 +9,8 @@ pub async fn search(
     String::new()
 }
 const _: () = {
-    const fn __vespera_assert_validate<
-        T: ::vespera::__validation::AssertValidate + ?Sized,
-    >() {}
-    let _ = __vespera_assert_validate::<Filter>;
+    let _ = ::vespera::__validation::Payload::<Filter>;
 };
 const _: () = {
-    const fn __vespera_assert_validate<
-        T: ::vespera::__validation::AssertValidate + ?Sized,
-    >() {}
-    let _ = __vespera_assert_validate::<Login>;
+    let _ = ::vespera::__validation::Payload::<Login>;
 };

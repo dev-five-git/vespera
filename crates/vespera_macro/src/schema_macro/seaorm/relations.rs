@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Type;
@@ -177,7 +178,7 @@ fn entity_segments(path: &syn::Path) -> Vec<String> {
                 .iter()
                 .map(|s| crate::parser::strip_raw_prefix_owned(s.ident.to_string())),
         )
-        .collect()
+        .into_list()
 }
 
 /// The absolute schema path of a relation's entity path written in the
@@ -197,7 +198,7 @@ fn absolute_schema_segments(segments: &[String], source_module_path: &[String]) 
         Some((target, alias_module)) => absolute_entity_path(&target, &alias_module),
         None => resolved,
     };
-    path.iter().map(entity_to_schema).collect()
+    path.iter().map(entity_to_schema).into_list()
 }
 
 /// [`absolute_schema_segments`] without the alias step.
@@ -211,7 +212,7 @@ fn absolute_entity_path(segments: &[String], source_module_path: &[String]) -> V
                 .iter()
                 .chain(&segments[super_count..])
                 .cloned()
-                .collect()
+                .into_list()
         }
         Some("crate") => segments.to_vec(),
         // `self::user::Entity` names the source module's own scope (an import
@@ -246,7 +247,7 @@ fn absolute_entity_path(segments: &[String], source_module_path: &[String]) -> V
 }
 
 fn in_module(module: &[String], rest: &[String]) -> Vec<String> {
-    module.iter().chain(rest).cloned().collect()
+    module.iter().chain(rest).cloned().into_list()
 }
 
 /// The entity path a local `type Alias = a::b::Entity;` names, with the module
@@ -261,7 +262,7 @@ fn local_alias_target(path: &[String]) -> Option<(Vec<String>, Vec<String>)> {
     }
     let target = crate::schema_macro::module_scope::type_alias(module, name)?;
     let root = target.rooted.then(String::new);
-    let segments: Vec<String> = root.into_iter().chain(target.segments).collect();
+    let segments: Vec<String> = root.into_iter().chain(target.segments).into_list();
     (segments.len() > 1).then(|| (segments, module.to_vec()))
 }
 

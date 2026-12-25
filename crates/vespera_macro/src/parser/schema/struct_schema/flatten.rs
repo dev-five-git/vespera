@@ -73,6 +73,7 @@
 //! instance (its materialised component) are merged like the struct or
 //! flattened like the enum they name.
 
+use crate::gather::{Gather as _, entry};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
@@ -95,6 +96,7 @@ use super::super::{
     },
 };
 use crate::schema_macro::type_utils::option_inner;
+use crate::vespera_impl::json;
 
 mod combinators;
 mod leaving;
@@ -447,7 +449,7 @@ fn variant_keys(schema: &SchemaRef) -> Vec<(String, SchemaRef)> {
 fn lenient_keys(keys: Vec<(String, SchemaRef)>, optional: bool) -> Vec<(String, SchemaRef)> {
     keys.into_iter()
         .map(|(key, schema)| (key, if optional { lenient(schema) } else { schema }))
-        .collect()
+        .into_list()
 }
 
 /// Lists `keys` as properties of the object a deny-closed request view builds.
@@ -470,7 +472,7 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
         .iter()
         .flatten()
         .filter_map(null_key_branch)
-        .collect();
+        .into_list();
     let unit_keys = |schema: &Schema| {
         (schema.schema_type == Some(SchemaType::String) && schema.not.is_none())
             .then_some(schema.r#enum.as_ref())
@@ -482,10 +484,10 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
                     .map(|key| {
                         SchemaRef::Inline(Box::new(Schema {
                             description: schema.description.clone(),
-                            properties: Some(BTreeMap::from([(
+                            properties: Some(entry(
                                 key.to_string(),
                                 SchemaRef::Inline(Box::new(Schema::new(SchemaType::Null))),
-                            )])),
+                            )),
                             required: Some(vec![key.to_string()]),
                             // That one key, like the request view's map form
                             // (an embedding context lifts or drops the bound).
@@ -493,7 +495,7 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
                             ..Schema::object()
                         }))
                     })
-                    .collect::<Vec<_>>()
+                    .into_list()
             })
     };
     let Some(branches) = &schema.one_of else {
@@ -516,7 +518,7 @@ pub(in crate::parser::schema) fn flattened_unit_variants(schema: &Schema) -> Opt
             ),
             SchemaRef::Ref(_) => vec![branch.clone()],
         })
-        .collect();
+        .into_list();
     changed.then(|| Schema {
         one_of: Some(one_of),
         ..schema.clone()
@@ -739,7 +741,7 @@ fn merge(
             .iter()
             .filter(|key| pinned.contains(*key))
             .cloned()
-            .collect()
+            .into_list()
     } else {
         Vec::new()
     };
@@ -795,7 +797,7 @@ fn merge(
 /// Whether two schemas document the same JSON (a key both members declare with
 /// one schema keeps it, instead of repeating it in an `allOf`).
 fn same_schema(first: &SchemaRef, second: &SchemaRef) -> bool {
-    serde_json::to_value(first).ok() == serde_json::to_value(second).ok()
+    json::to_value(first) == json::to_value(second)
 }
 
 /// The object of `own` fields with the `flattened` members merged in.
@@ -828,7 +830,7 @@ pub(super) fn assemble(
     let pinned: BTreeSet<String> = if flattened.is_empty() {
         BTreeSet::new()
     } else {
-        own.properties.keys().cloned().collect()
+        own.properties.keys().cloned().into_set()
     };
     let mut open = false;
     let mut earlier_maps: Option<SchemaRef> = None;
@@ -865,7 +867,7 @@ pub(super) fn assemble(
                 // this enum reads it (R85-P3-1), so they shadow its variants like
                 // an own field's keys do.
                 let shadowed: BTreeSet<String> = if request {
-                    pinned.union(&taken_before).cloned().collect()
+                    pinned.union(&taken_before).cloned().into_set()
                 } else {
                     pinned.clone()
                 };

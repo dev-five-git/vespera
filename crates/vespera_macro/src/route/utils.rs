@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use crate::{
     args::RouteArgs,
     metadata::HeaderParam,
@@ -36,7 +37,7 @@ pub fn doc_summary_and_description(
         return (summary, Some(doc));
     }
     let (first, rest) = doc.split_once("\n\n").unwrap_or((doc.as_str(), ""));
-    let summary = first.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+    let summary = first.lines().map(str::trim).into_list().join(" ");
     let rest = rest.trim_start_matches('\n');
     (Some(summary), (!rest.is_empty()).then(|| rest.to_string()))
 }
@@ -163,7 +164,7 @@ pub fn response_type_path(path: &syn::Path) -> Option<String> {
         .segments
         .iter()
         .map(|segment| crate::source_tokens::text_of(&segment.ident))
-        .collect();
+        .into_list();
     (!segments.is_empty()).then(|| segments.join("::"))
 }
 

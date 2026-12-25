@@ -3,6 +3,48 @@
 //! entry whose item left its file (`stale`).
 
 use super::macro_items::{generator_names, macro_counts};
+use crate::schema_macro::cfg_eval::{compiled_out, expr_compiled_out};
+use crate::tree_walk::{Node, Reader, walk};
+
+/// Whether a `#[cfg]` known to be false stands on `node`, which hides all that is
+/// written in it.
+///
+/// - The items whose bodies can declare more items (S20-0-2, round 20), and the
+///   associated ones of an impl / trait block (R21-SM0-1, round 21): a method or an
+///   associated const hides what its body declares, like a free fn does.
+/// - A `let`: its initialiser is read as an expression (R79-SMI-L1).
+/// - A `match` arm and a struct-literal field, which hold their `#[cfg]` themselves
+///   (R91-SMB0-L1).
+/// - A non-macro expression statement (`#[cfg(any())] { struct X; }`, an `if` / `match` /
+///   loop), which holds it on the expression (R80-SMB0-L1).
+pub(super) fn hidden(node: Node<'_>) -> bool {
+    let (Node::Item(
+        syn::Item::Mod(syn::ItemMod { attrs, .. })
+        | syn::Item::Fn(syn::ItemFn { attrs, .. })
+        | syn::Item::Impl(syn::ItemImpl { attrs, .. })
+        | syn::Item::Trait(syn::ItemTrait { attrs, .. })
+        | syn::Item::Const(syn::ItemConst { attrs, .. })
+        | syn::Item::Static(syn::ItemStatic { attrs, .. })
+        | syn::Item::Macro(syn::ItemMacro { attrs, .. }),
+    )
+    | Node::ImplItem(
+        syn::ImplItem::Fn(syn::ImplItemFn { attrs, .. })
+        | syn::ImplItem::Const(syn::ImplItemConst { attrs, .. }),
+    )
+    | Node::TraitItem(
+        syn::TraitItem::Fn(syn::TraitItemFn { attrs, .. })
+        | syn::TraitItem::Const(syn::TraitItemConst { attrs, .. }),
+    )
+    | Node::Stmt(
+        syn::Stmt::Macro(syn::StmtMacro { attrs, .. }) | syn::Stmt::Local(syn::Local { attrs, .. }),
+    )
+    | Node::Arm(syn::Arm { attrs, .. })
+    | Node::FieldValue(syn::FieldValue { attrs, .. })) = node
+    else {
+        return matches!(node, Node::Expr(expr) if expr_compiled_out(expr));
+    };
+    compiled_out(attrs)
+}
 
 /// Count struct/enum items named `ident` ANYWHERE in `items`: inline modules,
 /// fn bodies, impl / trait blocks, const / static initializers, and any other
@@ -26,138 +68,46 @@ pub(super) fn count_named(items: &[syn::Item], ident: &str) -> (usize, usize) {
 /// may name a generator defined outside the module (a top-level `macro_rules!`
 /// is textually visible inside `mod first`, R52-SM0-L1), so the caller passes
 /// the generators of the whole file.
-// The visitor below is one override per item kind (the `let` case included,
-// R79-SMI-L1), so the body runs past the line cap.
-#[allow(clippy::too_many_lines)]
 pub(super) fn count_named_with(
     items: &[syn::Item],
     ident: &str,
     generators: &[String],
 ) -> (usize, usize) {
-    use crate::schema_macro::cfg_eval::{compiled_out, expr_compiled_out};
     struct Counter<'a> {
         ident: &'a str,
         count: usize,
         macros: usize,
         generators: &'a [String],
     }
-    impl<'ast> syn::visit::Visit<'ast> for Counter<'_> {
-        fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-            if !compiled_out(&item.attrs) {
-                self.count += usize::from(item.ident == self.ident);
-                syn::visit::visit_item_struct(self, item);
+    impl Reader<'_> for Counter<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            if hidden(node) {
+                return;
             }
-        }
-        fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-            if !compiled_out(&item.attrs) {
-                self.count += usize::from(item.ident == self.ident);
-                syn::visit::visit_item_enum(self, item);
-            }
-        }
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_mod(self, item);
-            }
-        }
-        // Items whose bodies can declare more items (S20-0-2, round 20): a
-        // `#[cfg]` that is false on the fn / impl / trait / const / static
-        // hides everything inside it too.
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_fn(self, item);
-            }
-        }
-        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_impl(self, item);
-            }
-        }
-        fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_trait(self, item);
-            }
-        }
-        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_const(self, item);
-            }
-        }
-        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_item_static(self, item);
-            }
-        }
-        // A macro item (an item-position invocation or a `macro_rules!`
-        // definition) may declare a same-named item the literal scan cannot
-        // see: counted apart (R43-SM-L1), see [`count_named`]. Statement-
-        // position invocations inside fn bodies count the same way (R44-SM0-L1).
-        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-            if !compiled_out(&item.attrs) {
-                self.macros += usize::from(macro_counts(&item.mac, self.ident, self.generators));
-            }
-        }
-        fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
-            if !compiled_out(&stmt.attrs) {
-                self.macros += usize::from(macro_counts(&stmt.mac, self.ident, self.generators));
-            }
-        }
-        // Expression-position invocations (a block tail `{ gen!(struct X) }`
-        // without `;`, or `let _ = gen!(..);`) declare the same way (R72-SM-L1).
-        // Not recursed into: the macro's tokens are not parsed as expressions.
-        fn visit_expr_macro(&mut self, expr: &'ast syn::ExprMacro) {
-            if !compiled_out(&expr.attrs) {
-                self.macros += usize::from(macro_counts(&expr.mac, self.ident, self.generators));
-            }
-        }
-        // A `let` statement's initialiser is visited as an expression, so a
-        // false `#[cfg]` on the `let` hides what it declares (R79-SMI-L1).
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if !compiled_out(&local.attrs) {
-                syn::visit::visit_local(self, local);
-            }
-        }
-        // A `match` arm and a struct-literal field carry their `#[cfg]` on the
-        // arm / field, so a false one hides the items in its body (R91-SMB0-L1).
-        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            if !compiled_out(&arm.attrs) {
-                syn::visit::visit_arm(self, arm);
-            }
-        }
-        fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
-            if !compiled_out(&field.attrs) {
-                syn::visit::visit_field_value(self, field);
-            }
-        }
-        // A non-macro expression statement (`#[cfg(any())] { struct X; }`, an
-        // `if` / `match` / loop) carries its `#[cfg]` on the expression, so a
-        // false one hides what it contains (R80-SMB0-L1).
-        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-            if !expr_compiled_out(expr) {
-                syn::visit::visit_expr(self, expr);
-            }
-        }
-        // The associated items of an impl / trait block (R21-SM0-1, round 21):
-        // a false `#[cfg]` on a method or associated const hides what its body
-        // declares, like a free fn does.
-        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_impl_item_fn(self, item);
-            }
-        }
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_trait_item_fn(self, item);
-            }
-        }
-        fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_impl_item_const(self, item);
-            }
-        }
-        fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
-            if !compiled_out(&item.attrs) {
-                syn::visit::visit_trait_item_const(self, item);
-            }
+            let mac = match node {
+                Node::Item(
+                    syn::Item::Struct(syn::ItemStruct { attrs, ident, .. })
+                    | syn::Item::Enum(syn::ItemEnum { attrs, ident, .. }),
+                ) => {
+                    if !compiled_out(attrs) {
+                        self.count += usize::from(ident == self.ident);
+                        walk(self, node);
+                    }
+                    return;
+                }
+                // A macro item (an item-position invocation or a `macro_rules!`
+                // definition) may declare a same-named item the literal scan cannot
+                // see: counted apart (R43-SM-L1), see [`count_named`]. Statement-
+                // position invocations inside fn bodies count the same way (R44-SM0-L1).
+                Node::Item(syn::Item::Macro(item)) => &item.mac,
+                Node::Stmt(syn::Stmt::Macro(stmt)) => &stmt.mac,
+                // Expression-position invocations (a block tail `{ gen!(struct X) }`
+                // without `;`, or `let _ = gen!(..);`) declare the same way (R72-SM-L1).
+                Node::ExprMacro(expr) => &expr.mac,
+                _ => return walk(self, node),
+            };
+            // Not gone into: the macro's tokens are not parsed as items or expressions.
+            self.macros += usize::from(macro_counts(mac, self.ident, self.generators));
         }
     }
     let mut counter = Counter {
@@ -167,7 +117,7 @@ pub(super) fn count_named_with(
         generators,
     };
     for item in items {
-        syn::visit::Visit::visit_item(&mut counter, item);
+        counter.read(Node::Item(item));
     }
     (counter.count, counter.macros)
 }

@@ -2,8 +2,9 @@
 //!
 //! When the `validation` feature is enabled, `#[derive(vespera::Schema)]`
 //! emits an `impl ::vespera::__validation::garde::Validate` block.  The
-//! impl body calls `::vespera::__validation::garde::rules::*::apply` and
-//! hands each result to `field`, which reports it at the field's path.
+//! impl body is a chain on [`Rules`](crate::__validation::Rules) with a call
+//! per rule: it applies garde's rule to the field and reports what it says at
+//! the field's path.
 //!
 //! Going through this `__validation` facade keeps two guarantees:
 //!
@@ -41,6 +42,10 @@ pub use crate::validated::validation_error_body;
 pub trait AssertValidate {}
 
 impl<T: garde::Validate + ?Sized> AssertValidate for T {}
+
+/// The payload of a `Validated<E<T>>` argument. To name it is to assert its
+/// [`AssertValidate`] impl.
+pub struct Payload<T: AssertValidate + ?Sized>(pub core::marker::PhantomData<T>);
 
 /// Conversion of a fractional `#[schema(minimum / maximum)]` bound to a field
 /// type the macro cannot see through (`type Count = u32`).
@@ -80,33 +85,125 @@ pub trait RangeBound: Sized + PartialOrd {
     fn admits_max(bound: f64) -> bool;
 }
 
-/// Reports what a rule says about the field `name` of the value at `parent`: the
-/// call each rule of a `#[derive(Schema)]` `Validate` impl is.
+/// The body of a `#[derive(Schema)]` `Validate` impl: a chain with a call per rule, each
+/// of which reports a failure at the path of its field.
 ///
-/// Passing is one test here; failing is out of line and cold (`append`), so the
-/// generated `validate_into` holds neither a path nor a report of its own.
-#[inline]
-pub fn field(
-    report: &mut garde::Report,
-    parent: &mut dyn FnMut() -> garde::Path,
-    name: &'static str,
-    checked: garde::Result,
-) {
-    if let Err(error) = checked {
-        append(report, parent, Some(name), error);
+/// rustc checks that body for every type that has a rule, in every build and whether a
+/// handler takes the type or not, so a call says no more than it has to: the rule, the
+/// field and the bounds. The calls hand the chain on by value: it is what rustc keeps the
+/// least about (a `&mut self` is reborrowed by each of them).
+pub struct Rules<'a> {
+    report: &'a mut garde::Report,
+    parent: &'a mut dyn FnMut() -> garde::Path,
+    /// See [`Rules::flattened`].
+    flattened: bool,
+}
+
+/// The [`Rules`] of the value at `parent`.
+pub fn rules<'a>(
+    report: &'a mut garde::Report,
+    parent: &'a mut dyn FnMut() -> garde::Path,
+) -> Rules<'a> {
+    Rules {
+        report,
+        parent,
+        flattened: false,
     }
 }
 
-/// [`field`] for a flattened field and the field of a transparent struct, whose errors
-/// keep the parent's path.
-#[inline]
-pub fn flattened(
-    report: &mut garde::Report,
-    parent: &mut dyn FnMut() -> garde::Path,
-    checked: garde::Result,
-) {
-    if let Err(error) = checked {
-        append(report, parent, None, error);
+/// The methods of [`Rules`] that apply the garde rule of their field to its arguments.
+macro_rules! rules_of_garde {
+    ($($(#[$doc:meta])* $name:ident: $bound:ident of $($module:ident)::+ ($($arg:ident: $ty:ty),*) => $args:expr;)*) => {
+        // The value of the last call is dropped: `must_use` would warn in the user's crate.
+        #[allow(clippy::return_self_not_must_use)]
+        impl Rules<'_> {$(
+            $(#[$doc])*
+            #[inline]
+            pub fn $name<T: garde::rules::$($module)::+::$bound>(
+                self,
+                name: &'static str,
+                value: &T,
+                $($arg: $ty),*
+            ) -> Self {
+                self.checked(name, garde::rules::$($module)::+::apply(value, $args))
+            }
+        )*}
+    };
+}
+
+rules_of_garde! {
+    /// `min_length` / `max_length`.
+    chars: Chars of length::chars (min: usize, max: usize) => (min, max);
+    /// `min_length` alone.
+    min_chars: Chars of length::chars (min: usize) => (min, usize::MAX);
+    /// `min_items` / `max_items`.
+    items: Simple of length::simple (min: usize, max: usize) => (min, max);
+    /// `min_items` alone.
+    min_items: Simple of length::simple (min: usize) => (min, usize::MAX);
+    /// `minimum` and `maximum` of an integer.
+    range: Bounds of range (min: T::Size, max: T::Size) => (Some(min), Some(max));
+    /// The `minimum` of an integer.
+    minimum: Bounds of range (min: T::Size) => (Some(min), None);
+    /// The `maximum` of an integer.
+    maximum: Bounds of range (max: T::Size) => (None, Some(max));
+    /// `pattern`.
+    pattern: Pattern of pattern (pattern: &'static Pattern) => (pattern,);
+    /// `format = "email"`.
+    email: Email of email () => ();
+    /// `format = "uri"` / `"url"`.
+    url: Url of url () => ();
+    /// `format = "ipv4"`.
+    ipv4: Ip of ip () => (garde::rules::ip::IpKind::V4,);
+    /// `format = "ipv6"`.
+    ipv6: Ip of ip () => (garde::rules::ip::IpKind::V6,);
+    /// `format = "ip"`.
+    ip: Ip of ip () => (garde::rules::ip::IpKind::Any,);
+}
+
+#[allow(clippy::return_self_not_must_use)] // see `rules_of_garde`
+impl Rules<'_> {
+    /// Whether the rules that follow report at the parent's own path: those of a flattened
+    /// field, and of the field of a transparent struct.
+    #[inline]
+    pub fn flattened(self, flattened: bool) -> Self {
+        Self { flattened, ..self }
+    }
+
+    /// Reports what a rule says about the field `name`: passing is one test here, failing
+    /// is out of line and cold (`append`). That takes the parts, not `self`: nothing
+    /// takes the address of the chain, so it stays in registers.
+    #[inline]
+    pub fn checked(self, name: &'static str, checked: garde::Result) -> Self {
+        if let Err(error) = checked {
+            let name = (!self.flattened).then_some(name);
+            append(self.report, self.parent, name, error);
+        }
+        self
+    }
+
+    /// `dive`: the rules of the value itself, whose errors stand below the field.
+    ///
+    /// garde implements `Validate` for `Option`, `Vec` and the maps of such a value, and
+    /// adds what leads to it (`[0]`, `["key"]`) to the path.
+    #[inline]
+    pub fn dive<T: garde::Validate>(
+        self,
+        name: &'static str,
+        value: &T,
+        context: &T::Context,
+    ) -> Self {
+        if self.flattened {
+            value.validate_into(context, self.parent, self.report);
+        } else {
+            // Built by the first error below the field, then kept for the others.
+            let mut path = None;
+            let mut path = || {
+                path.get_or_insert_with(|| (self.parent)().join(name))
+                    .clone()
+            };
+            value.validate_into(context, &mut path, self.report);
+        }
+        self
     }
 }
 
@@ -125,16 +222,6 @@ fn append(
         path = path.join(name);
     }
     report.append(path, error);
-}
-
-/// The path of the field `name` of the value at `parent`, for a `dive` into it: built by
-/// the first error below it, then kept for the others.
-pub fn nested<'a>(
-    parent: &'a mut dyn FnMut() -> garde::Path,
-    name: &'static str,
-) -> impl FnMut() -> garde::Path + 'a {
-    let mut path = None;
-    move || path.get_or_insert_with(|| parent().join(name)).clone()
 }
 
 /// `refusal` when a check that comes before a rule has one, else what the rule says.
@@ -394,25 +481,36 @@ mod tests {
     #[test]
     fn a_failed_rule_is_reported_at_its_path() {
         use garde::{Error, Path, Report};
+        struct Line(&'static str);
+        impl garde::Validate for Line {
+            type Context = ();
+            fn validate_into(&self, (): &(), path: &mut dyn FnMut() -> Path, to: &mut Report) {
+                super::rules(to, path).chars("sku", &self.0, 1, 9);
+            }
+        }
         let mut report = Report::new();
         let mut asked = 0;
-        let parent = &mut || {
+        let mut parent = || {
             asked += 1;
             Path::new("order")
         };
-        super::field(&mut report, parent, "id", Ok(()));
-        super::flattened(&mut report, parent, Ok(()));
-        super::field(&mut report, parent, "id", Err(Error::new("one")));
-        super::flattened(&mut report, parent, Err(Error::new("two")));
-        // The path below a field is built once, by the first error that asks.
-        let mut below = super::nested(parent, "lines");
-        assert_eq!(below().to_string(), "order.lines");
-        report.append(below().join(3), Error::new("three"));
-        drop(below);
-        assert_eq!(asked, 3, "a passing rule builds no path");
+        super::rules(&mut report, &mut parent)
+            .checked("id", Ok(()))
+            .checked("id", Err(Error::new("one")))
+            .flattened(true)
+            .checked("rest", Ok(()))
+            .checked("rest", Err(Error::new("two")))
+            .dive("rest", &Line(""), &())
+            .flattened(false)
+            .dive("lines", &vec![Line("a"), Line("")], &())
+            .dive("last", &Some(Line("")), &());
+        assert_eq!(asked, 5, "a passing rule builds no path");
+        let sku = "length is lower than 1";
         assert_eq!(
             report.to_string(),
-            "order.id: one\norder: two\norder.lines[3]: three\n"
+            format!(
+                "order.id: one\norder: two\norder.sku: {sku}\norder.lines[1].sku: {sku}\norder.last.sku: {sku}\n"
+            )
         );
     }
 

@@ -42,8 +42,11 @@
 //! input `file_cache` cannot express as plain data at all (a group) still
 //! leaves the hash unrecorded.
 
+use crate::gather::Gather as _;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+
+use vespera_core::record::from_text;
 
 use crate::metadata::StructMetadata;
 use crate::route_impl::StoredRouteInfo;
@@ -62,7 +65,6 @@ type FileStamp = (Option<Parts>, Option<u64>);
 /// A file input: its path and stamp (`None`: missing).
 type FileInput = (PathBuf, Option<FileStamp>);
 
-#[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
     format: u32,
     key: u64,
@@ -71,6 +73,15 @@ struct Record {
     dirs: Vec<(PathBuf, u64)>,
     canonical: Vec<(PathBuf, Option<PathBuf>)>,
 }
+
+vespera_core::record!(Record {
+    format: "format" required,
+    key: "key" required,
+    value: "value" required,
+    files: "files" required,
+    dirs: "dirs" required,
+    canonical: "canonical" required,
+});
 
 /// How a record's inputs read now.
 #[derive(Debug, PartialEq, Eq)]
@@ -127,7 +138,7 @@ impl Record {
                     .iter()
                     .map(|(path, canonical)| PlainDep::Canonical(path.clone(), canonical.clone())),
             )
-            .collect();
+            .into_list();
         if !file_cache::plain_still_valid(&others) {
             return Inputs::Changed;
         }
@@ -164,13 +175,13 @@ pub(super) fn storage_verdicts(
     folder_path: &Path,
     scanned: &[(PathBuf, u64)],
 ) -> u64 {
-    let route_files: Vec<&Path> = scanned.iter().map(|(file, _)| file.as_path()).collect();
+    let route_files: Vec<&Path> = scanned.iter().map(|(file, _)| file.as_path()).into_list();
     let key = record_key(schema_storage, route_storage, folder_path, &route_files);
     // One parse: a record of this key is the usual case (every cache hit), and
     // a check of the key before it would read the text twice for it.
     let stored = std::fs::read_to_string(record_path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Record>(&text).ok())
+        .and_then(|text| from_text::<Record>(&text).ok())
         .filter(|record| record.format == FORMAT && record.key == key);
     if let Some(mut record) = stored {
         let inputs = record.inputs();
@@ -205,7 +216,7 @@ fn compute(
     crate::collector::module_table_hash(folder_path, route_files).hash(&mut hasher);
     // A type name several documented types share is resolved through the
     // imports of the file that writes it, which no stored definition shows.
-    let structs: Vec<&StructMetadata> = schema_storage.values().collect();
+    let structs: Vec<&StructMetadata> = schema_storage.values().into_list();
     crate::openapi_generator::shared_ident_key(&structs, Some((route_files, route_storage)))
         .hash(&mut hasher);
     // The handlers no `#[route]` stored are documented off their files, their
@@ -317,7 +328,7 @@ fn record_key(
     hasher.write_u64(handlers);
     // The types sharing a Rust name and the definitions naming one (none in
     // the usual crate): which of them a bare use means is part of the hash.
-    let structs: Vec<&StructMetadata> = schema_storage.values().collect();
+    let structs: Vec<&StructMetadata> = schema_storage.values().into_list();
     for item in crate::openapi_generator::shared_ident_key(&structs, None) {
         feed_str(&mut hasher, &item);
     }

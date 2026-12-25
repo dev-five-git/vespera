@@ -1,5 +1,6 @@
 //! What the `[..]` arguments and the examples of a `#[route]` hold.
 
+use crate::gather::Gather as _;
 /// An HTTP status code literal of `#[route]` (`error_status` / `responses`):
 /// an integer inside `range` (`100..=599` for `responses`, the range an
 /// OpenAPI response key can name; `400..=599` for `error_status`, the range
@@ -88,7 +89,7 @@ pub(super) fn collect_string_literal_values(arr: &syn::ExprArray) -> Vec<String>
                 None
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// Extract `String` tags from a `syn::ExprArray`, erroring on any non-string

@@ -2,6 +2,7 @@
 //! Rust-ident aliases → input component names, and the reverse owner map. A
 //! sidecar of `request_view`.
 
+use crate::gather::Gather as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Deref,
@@ -43,13 +44,13 @@ impl InputMap {
                 .iter()
                 .filter(|(_, input)| !drop(input))
                 .map(|(component, input)| (component.clone(), input.clone()))
-                .collect(),
+                .into_map(),
             owners: self
                 .owners
                 .iter()
                 .filter(|(input, _)| !drop(input))
                 .map(|(input, component)| (input.clone(), component.clone()))
-                .collect(),
+                .into_map(),
             registered: self.registered.clone(),
         }
     }

@@ -1,5 +1,6 @@
 //! The JSON array schema of a Rust tuple.
 
+use crate::gather::Gather as _;
 use std::{borrow::Borrow, collections::HashMap, collections::HashSet, hash::Hash};
 
 use syn::Type;
@@ -17,7 +18,7 @@ pub(super) fn tuple_array_schema<'t>(
     let len = elems.len();
     let prefix_items: Vec<SchemaRef> = elems
         .map(|ty| parse_type_to_schema_ref(ty, known_schemas, struct_definitions))
-        .collect();
+        .into_list();
     Schema {
         prefix_items: Some(prefix_items),
         min_items: Some(len),

@@ -6,10 +6,8 @@ pub async fn handler() -> String {
     "ok".to_string()
 }
 const _: () = {
-    const fn __vespera_assert_schema<T: ::vespera::Schema + ?Sized>() {}
-    let _ = __vespera_assert_schema::<NotFound>;
+    let _ = ::vespera::__ResponseType::<NotFound>;
 };
 const _: () = {
-    const fn __vespera_assert_schema<T: ::vespera::Schema + ?Sized>() {}
-    let _ = __vespera_assert_schema::<errors::Conflict>;
+    let _ = ::vespera::__ResponseType::<errors::Conflict>;
 };

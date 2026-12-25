@@ -2,6 +2,7 @@
 //! write: `schema_type!` names the functions of a struct read from its file
 //! before that derive has run.
 
+use crate::gather::Gather as _;
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 
@@ -91,7 +92,7 @@ fn item_path(path: &syn::Path, module_path: &[String]) -> Option<Vec<String>> {
         .segments
         .iter()
         .map(|segment| segment.ident.unraw().to_string())
-        .collect();
+        .into_list();
     if path.leading_colon.is_none() {
         match resolve_name(&segments, module_path) {
             Resolved::Path(resolved) => segments = resolved,

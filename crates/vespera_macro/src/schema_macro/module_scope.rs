@@ -16,6 +16,7 @@
 //!   module path: `E0603`), locally defined items, child modules and glob
 //!   imports.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -139,7 +140,7 @@ pub fn fast_path_is_plain<S: AsRef<str>>(src: &Path, roots: &[PathBuf], segments
         let parents: Vec<PathBuf> = if level == 0 {
             roots.to_vec()
         } else {
-            let joined: Vec<&str> = segments[..level].iter().map(AsRef::as_ref).collect();
+            let joined: Vec<&str> = segments[..level].iter().map(AsRef::as_ref).into_list();
             let joined = joined.join("/");
             vec![
                 src.join(format!("{joined}.rs")),
@@ -249,7 +250,9 @@ impl ModuleScope {
         let mut scope = Self {
             path: module_path.to_vec(),
             imports,
-            globs: globs.map(|glob| glob.path_in(module_path, names)).collect(),
+            globs: globs
+                .map(|glob| glob.path_in(module_path, names))
+                .into_list(),
             index: Arc::clone(index),
         };
         scope.reroot_chained_imports();
@@ -298,7 +301,7 @@ impl ModuleScope {
                 .iter()
                 .cloned()
                 .chain([name.to_string()])
-                .collect()
+                .into_list()
         })
     }
 
@@ -441,7 +444,7 @@ fn from_crate_root(module_path: &[String]) -> Option<std::borrow::Cow<'_, [Strin
         module_path.into()
     } else {
         let root = std::iter::once("crate".to_string());
-        root.chain(segments.iter().cloned()).collect()
+        std::borrow::Cow::Owned(root.chain(segments.iter().cloned()).into_list())
     })
 }
 
@@ -538,14 +541,14 @@ fn resolve_name_in(segments: &[String], module_path: &[String], ns: Namespace) -
             && !scope.defines(head, Namespace::Type)
             && let Some(base) = glob_lookup(&scope, head, module_path, head_ns)
         {
-            path = base.into_iter().chain(path.into_iter().skip(1)).collect();
+            path = base.into_iter().chain(path.into_iter().skip(1)).into_list();
         }
-        return Resolved::Path(path.into_iter().chain(rest).collect());
+        return Resolved::Path(path.into_iter().chain(rest).into_list());
     }
     // Crate-internal glob imports: the first glob module naming `first`
     // (`kinds::Kind` through `use super::*;` too).
     glob_lookup(&scope, first, module_path, first_ns).map_or(Resolved::Unknown, |path| {
-        Resolved::Path(path.into_iter().chain(rest).collect())
+        Resolved::Path(path.into_iter().chain(rest).into_list())
     })
 }
 
@@ -570,10 +573,10 @@ fn relative_path(segments: &[String], module_path: &[String], ns: Namespace) -> 
                 .lookup(name, target, name_ns)
                 .or_else(|| glob_lookup(&scope, name, target, name_ns))
         })
-        .unwrap_or_else(|| target.iter().chain([name]).cloned().collect())
+        .unwrap_or_else(|| target.iter().chain([name]).cloned().into_list())
         .into_iter()
         .chain(tail.iter().cloned())
-        .collect()
+        .into_list()
 }
 
 /// A path root that never names an import.

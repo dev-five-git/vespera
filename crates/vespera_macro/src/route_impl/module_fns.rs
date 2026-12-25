@@ -15,6 +15,7 @@ use proc_macro2::{LineColumn, TokenStream};
 
 use crate::collector::FileScope;
 use crate::cron_impl;
+use crate::gather::Gather as _;
 use crate::macro_storage::CrateStorage;
 use crate::schema_macro::crate_layout::{
     call_site_file, item_position, place_at, place_of_call, tell_the_call, written_elsewhere,
@@ -156,7 +157,7 @@ pub(super) fn in_a_module(scanned: &[(PathBuf, u64)]) -> Option<String> {
         let module = handler.inline_module.as_deref()?;
         Some(format!("`{}` (`mod {module}` of {file})", handler.fn_name))
     });
-    let names: Vec<String> = names.collect();
+    let names: Vec<String> = names.into_list();
     (!names.is_empty()).then(|| {
         format!(
             "warning: vespera: not served by this app: {}. Only what stands at the top level of a route \

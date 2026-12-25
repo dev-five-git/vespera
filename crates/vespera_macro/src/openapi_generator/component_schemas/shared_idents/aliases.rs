@@ -13,11 +13,10 @@
 //! (`collector::alias_names`). The name of a type the parser knows (`Uuid`, `Result`)
 //! stays that type.
 
+use crate::gather::Gather as _;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-use syn::visit_mut::VisitMut as _;
 
 use super::homonyms::{Scope, Written, next_path};
 use super::{Qualify, in_scope, source_file};
@@ -29,6 +28,7 @@ use crate::schema_macro::crate_layout::crate_layout;
 use crate::schema_macro::module_scope::{
     Alias, MAX_ALIAS_DEPTH, TypeAlias, alias, file_module, type_arguments,
 };
+use crate::tree_walk::{NodeMut, Rewriter as _};
 
 /// The aliases the texts of the document name.
 #[derive(Default)]
@@ -176,7 +176,7 @@ impl Aliases {
         let written = named(structs, documented, scopes, written, &names);
 
         let mut aliases = Self::default();
-        let mut pending: Vec<&str> = written.into_iter().collect();
+        let mut pending: Vec<&str> = written.into_iter().into_list();
         while let Some(name) = pending.pop() {
             if aliases.names.contains_key(name) {
                 continue;
@@ -184,7 +184,8 @@ impl Aliases {
             let sources = renamed
                 .iter()
                 .filter(|(source, renamed)| *renamed == name && names.contains(source));
-            let mut texts: Vec<String> = sources.map(|(source, _)| (*source).to_owned()).collect();
+            let mut texts: Vec<String> =
+                sources.map(|(source, _)| (*source).to_owned()).into_list();
             let mut modules = BTreeSet::new();
             for &(file, chain) in places.get(name).into_iter().flatten() {
                 let Some(mut module) = file_module(file) else {
@@ -195,7 +196,7 @@ impl Aliases {
                     && modules.insert(module)
                 {
                     let defaults = alias.parameters.into_iter().filter_map(|(_, text)| text);
-                    let written: Vec<String> = defaults.chain([alias.target]).collect();
+                    let written: Vec<String> = defaults.chain([alias.target]).into_list();
                     texts.extend(written.iter().cloned());
                     aliases.declared.push(Declared {
                         file: file.to_path_buf(),
@@ -214,7 +215,7 @@ impl Aliases {
     /// The files of the aliases.
     pub(super) fn files(&self) -> BTreeSet<&Path> {
         let declared = self.declared.iter();
-        declared.map(|alias| alias.file.as_path()).collect()
+        declared.map(|alias| alias.file.as_path()).into_set()
     }
 }
 
@@ -236,13 +237,13 @@ fn named<'a>(
     // A glob may bring any of them into a file.
     let known_to = |scope: &'a Scope<'_>| -> Vec<&'a str> {
         if scope.names.globs() {
-            return names.iter().copied().collect();
+            return names.iter().copied().into_list();
         }
         let imports = scope.imports().iter();
         let known: BTreeSet<&str> = imports
             .filter_map(|import| names.get(import.name.as_str()).copied())
-            .collect();
-        known.into_iter().collect()
+            .into_set();
+        known.into_iter().into_list()
     };
     let files: HashMap<&Path, Vec<&str>> = scopes
         .iter()
@@ -268,7 +269,7 @@ fn named<'a>(
     uses.hidden = hidden;
     for (_, content) in &written.off_file {
         let shown = names.iter().filter(|name| uses.shows(content, name));
-        let shown: Vec<&str> = shown.copied().collect();
+        let shown: Vec<&str> = shown.copied().into_list();
         uses.found.extend(shown);
     }
     uses.found
@@ -334,7 +335,9 @@ impl Qualify<'_> {
             depth: self.depth + 1,
             expansions: self.expansions - 1,
         };
-        let ty = alias.given(type_arguments(arguments), |ty| inner.visit_type_mut(ty))?;
+        let ty = alias.given(type_arguments(arguments), |ty| {
+            inner.rewrite(NodeMut::Type(ty));
+        })?;
         self.expansions = inner.expansions;
         (!inner.open && inner.unresolved.is_none()).then_some(ty)
     }

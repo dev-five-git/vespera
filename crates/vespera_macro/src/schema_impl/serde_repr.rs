@@ -15,10 +15,12 @@
 //! defaults are not seen: the stored schema then documents the variant names
 //! and a required part. Write such a declaration out in the source file.
 
+use crate::gather::Gather as _;
 use proc_macro2::{LineColumn, Span, TokenTree};
 
 use super::checked::SerdeKeys;
 use crate::schema_assertions::ItemSite;
+use crate::tree_walk::{Node, Reader, walk};
 
 const SERDE_REPR_DERIVES: [&str; 2] = ["Serialize_repr", "Deserialize_repr"];
 
@@ -206,7 +208,7 @@ impl Declaration {
             is_struct,
             ident: ident.to_owned(),
             position,
-            derives: known.filter(|known| listed.contains(known)).collect(),
+            derives: known.filter(|known| listed.contains(known)).into_list(),
         }
     }
 
@@ -236,19 +238,19 @@ impl Declaration {
 /// read it again.
 pub fn declarations_of(
     items: &[syn::Item],
-    place: impl Fn(LineColumn) -> LineColumn,
+    place: &dyn Fn(LineColumn) -> LineColumn,
 ) -> Vec<Declaration> {
     let mut finder = Finder(Vec::new(), place);
     for item in items {
-        syn::visit::Visit::visit_item(&mut finder, item);
+        finder.read(Node::Item(item));
     }
     finder.0
 }
 
 /// The declarations [`declarations_of`] has found, and its `place`.
-struct Finder<F>(Vec<Declaration>, F);
+struct Finder<'a>(Vec<Declaration>, &'a dyn Fn(LineColumn) -> LineColumn);
 
-impl<F: Fn(LineColumn) -> LineColumn> Finder<F> {
+impl Finder<'_> {
     fn record(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute], is_struct: bool) {
         let position = (self.1)(ident.span().start());
         let declaration = Declaration::new(is_struct, &ident.to_string(), position, |visit| {
@@ -258,14 +260,14 @@ impl<F: Fn(LineColumn) -> LineColumn> Finder<F> {
     }
 }
 
-impl<'ast, F: Fn(LineColumn) -> LineColumn> syn::visit::Visit<'ast> for Finder<F> {
-    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-        self.record(&item.ident, &item.attrs, false);
-        syn::visit::visit_item_enum(self, item);
-    }
-    fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
-        self.record(&item.ident, &item.attrs, true);
-        syn::visit::visit_item_struct(self, item);
+impl Reader<'_> for Finder<'_> {
+    fn read(&mut self, node: Node<'_>) {
+        if let Node::Item(syn::Item::Enum(item)) = node {
+            self.record(&item.ident, &item.attrs, false);
+        } else if let Node::Item(syn::Item::Struct(item)) = node {
+            self.record(&item.ident, &item.attrs, true);
+        }
+        walk(self, node);
     }
 }
 
@@ -471,13 +473,16 @@ mod tests {
     /// ident keeps its source position.
     fn enum_at(source: &str, nth: usize) -> syn::DeriveInput {
         struct Collect(Vec<syn::ItemEnum>);
-        impl<'ast> syn::visit::Visit<'ast> for Collect {
-            fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
-                self.0.push(item.clone());
+        impl Reader<'_> for Collect {
+            fn read(&mut self, node: Node<'_>) {
+                if let Node::Item(syn::Item::Enum(item)) = node {
+                    self.0.push(item.clone());
+                }
+                walk(self, node);
             }
         }
         let mut collect = Collect(Vec::new());
-        syn::visit::Visit::visit_file(&mut collect, &syn::parse_file(source).unwrap());
+        collect.read(Node::File(&syn::parse_file(source).unwrap()));
         let mut item = collect.0.swap_remove(nth);
         // rustc hands the derive its item without the invoking `#[derive]`.
         item.attrs.retain(|attr| !attr.path().is_ident("derive"));

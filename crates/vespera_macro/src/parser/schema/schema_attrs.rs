@@ -29,14 +29,15 @@
 //!    field schemas.
 //! 2. **`garde::Validate` emission** (`schema_impl::derive_schema`,
 //!    behind the `validation` feature): the same constraints are translated
-//!    into `garde::rules::*::apply` calls inside the generated `validate_into`
-//!    method body.
+//!    into calls of garde's rules inside the generated `validate_into` method
+//!    body.
 //!
 //! Keys that have no garde counterpart (`example`, `read_only`, `write_only`,
 //! `unique_items`) are still parsed — they only affect OpenAPI output.
 //! `value_type = T` swaps the documented schema for `T`'s (see
 //! [`SchemaConstraints::value_type`] and `super::wire_override`).
 
+use crate::tree_walk::nested_meta;
 use std::cmp::Ordering;
 
 use syn::{Attribute, Expr, ExprLit, Lit};
@@ -235,7 +236,7 @@ pub fn try_extract_schema_constraints(attrs: &[Attribute]) -> syn::Result<Schema
         if !attr.path().is_ident("schema") {
             continue;
         }
-        attr.parse_nested_meta(|meta| {
+        nested_meta(attr, &mut |meta| {
             // ── string / array length ────────────────────────────────
             if meta.path.is_ident("min_length") {
                 out.min_length = Some(parse_usize(&meta)?);

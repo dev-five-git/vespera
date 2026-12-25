@@ -4,11 +4,11 @@
 //! of them is a compile error rather than a schema that silently differs from the
 //! one the module means (sidecar of `map_leaf`; R100 owner decision, rule 2).
 
+use crate::gather::Gather as _;
 use std::collections::HashSet;
 
 use syn::Type;
 use syn::ext::IdentExt;
-use syn::visit::Visit;
 
 use super::scoped::{
     exempt_target, explicit_names, is_json_value_import, is_serde_map, json_external,
@@ -16,6 +16,7 @@ use super::scoped::{
 };
 use super::use_tree::{alias_target, crate_rooted, glob_target, is_ancestor_glob, module_of};
 use super::{Binding, Declared, GLOB_NAME, GatedName, UseCollector};
+use crate::tree_walk::{Node, Reader, walk};
 
 /// One binding or item of a name a `#[cfg]` pair is read from (see
 /// [`UseCollector::undecided_pair`]).
@@ -65,7 +66,7 @@ pub(super) fn scopes_inherited(
             .inherited_aliases(module_of(deepest))
             .into_iter()
             .chain(collector.undecided_glob_names(scopes))
-            .collect()
+            .into_list()
     })
 }
 
@@ -123,13 +124,13 @@ impl UseCollector {
         let map = self.undecided_name(
             scopes,
             "Map",
-            |path, binding| is_serde_map(path, binding, &serde),
-            serde_json_glob,
+            &|path, binding| is_serde_map(path, binding, &serde),
+            &serde_json_glob,
         );
         let json_value =
-            self.undecided_name(scopes, "JsonValue", is_json_value_import, sea_orm_glob);
+            self.undecided_name(scopes, "JsonValue", &is_json_value_import, &sea_orm_glob);
         let aliases = self.undecided_alias_pairs(scopes);
-        map.into_iter().chain(json_value).chain(aliases).collect()
+        map.into_iter().chain(json_value).chain(aliases).into_list()
     }
 
     /// The renamed exempt spellings (`use serde_json::Map as M;`, see
@@ -147,13 +148,13 @@ impl UseCollector {
                 self.undecided_name(
                     scopes,
                     name,
-                    |path, binding| exempt_target(path, binding, &serde).is_some(),
-                    json_external,
+                    &|path, binding| exempt_target(path, binding, &serde).is_some(),
+                    &json_external,
                 )
                 .is_some()
             })
             .map(str::to_owned)
-            .collect()
+            .into_list()
     }
 
     /// The renamed names (`use std::collections::BTreeMap as M;`) that a `#[cfg]` pair
@@ -178,14 +179,14 @@ impl UseCollector {
                         && gated.name != "JsonValue"
                         && reach.contains(&gated.scope)
                 })
-                .collect()
+                .into_list()
         };
         // The exempt readings: the gated external renames, and the ungated ones of the
         // scopes the derive reads (a block's gated std alias over a module's serde rename).
         let mut externals: Vec<(String, String)> = gated_renames(true)
             .into_iter()
             .map(|gated| (gated.name.clone(), gated.target.clone()))
-            .collect();
+            .into_list();
         externals.extend(
             self.bindings
                 .iter()
@@ -236,8 +237,8 @@ impl UseCollector {
         &self,
         scopes: &[Vec<String>],
         name: &str,
-        explicit: impl Fn(&[String], &Binding) -> bool,
-        glob: impl Fn(&[String]) -> bool,
+        explicit: &dyn Fn(&[String], &Binding) -> bool,
+        glob: &dyn Fn(&[String]) -> bool,
     ) -> Option<InheritedName> {
         let glob_path =
             self.visible_bindings(Some(scopes))
@@ -260,11 +261,11 @@ impl UseCollector {
         } else if let Some((import, target)) = self.undecided_pair(scopes, name) {
             (import, target, true, false)
         } else if let Some((import, target)) =
-            self.undecided_gated_glob(scopes, name, &explicit, &glob)
+            self.undecided_gated_glob(scopes, name, explicit, glob)
         {
             (import, target, false, true)
         } else {
-            let (import, target) = self.undecided_decider(scopes, name, &explicit, &glob)?;
+            let (import, target) = self.undecided_decider(scopes, name, explicit, glob)?;
             (import, target, false, true)
         };
         Some(InheritedName {
@@ -290,8 +291,8 @@ impl UseCollector {
         &self,
         scopes: &[Vec<String>],
         name: &str,
-        explicit: &impl Fn(&[String], &Binding) -> bool,
-        glob: &impl Fn(&[String]) -> bool,
+        explicit: &dyn Fn(&[String], &Binding) -> bool,
+        glob: &dyn Fn(&[String]) -> bool,
     ) -> Option<(String, String)> {
         let reached = self.reached_ancestors(scopes);
         let visible = |scope: &[String]| {
@@ -348,8 +349,8 @@ impl UseCollector {
         &self,
         scopes: &[Vec<String>],
         name: &str,
-        explicit: &impl Fn(&[String], &Binding) -> bool,
-        glob: &impl Fn(&[String]) -> bool,
+        explicit: &dyn Fn(&[String], &Binding) -> bool,
+        glob: &dyn Fn(&[String]) -> bool,
     ) -> Option<(String, String)> {
         for scope in scopes.iter().rev() {
             let Some(member) = self.name_members(scope, name).into_iter().next() else {
@@ -395,8 +396,8 @@ impl UseCollector {
         name: &str,
         exempt: bool,
         nearest: &[String],
-        explicit: &impl Fn(&[String], &Binding) -> bool,
-        glob: &impl Fn(&[String]) -> bool,
+        explicit: &dyn Fn(&[String], &Binding) -> bool,
+        glob: &dyn Fn(&[String]) -> bool,
     ) -> bool {
         let reached = self.reached_ancestors(scopes);
         let visible = |scope: &[String]| {
@@ -416,12 +417,12 @@ impl UseCollector {
                 visible(scope.as_slice())
                     && explicit_names(binding).is_some_and(|(bound, _)| bound == name)
             })
-            .collect();
+            .into_list();
         let items: Vec<&Declared> = self
             .declared
             .iter()
             .filter(|item| visible(item.scope.as_slice()) && item.name == name)
-            .collect();
+            .into_list();
         let ungated_shadow = bound.iter().any(|(path, binding, scope)| {
             inside(scope) && !self.is_gated(scope, name, &binding_target(path, binding))
         }) || items
@@ -442,7 +443,7 @@ impl UseCollector {
                         && !is_ancestor_glob(scope, path)
                 })
                 .map(|(path, _, _)| glob(path))
-                .collect()
+                .into_list()
         };
         explicit_exempt
             .chain(item_exempt)
@@ -460,7 +461,7 @@ impl UseCollector {
             .last()
             .map(|innermost| module_of(innermost).to_vec())
             .into_iter()
-            .collect();
+            .into_list();
         while let Some(current) = pending.pop() {
             for (path, binding, glob_scope) in &self.bindings {
                 let in_reach = glob_scope == &current || scopes.iter().any(|own| own == glob_scope);
@@ -528,7 +529,7 @@ impl UseCollector {
                     .iter()
                     .cloned()
                     .chain([original])
-                    .collect::<Vec<_>>()
+                    .into_list()
                     .join("::");
                 Some(Member {
                     external: !crate_rooted(path)
@@ -538,11 +539,7 @@ impl UseCollector {
                     gated: self.is_gated(scope, name, &target),
                     written: format!(
                         "`use {}`",
-                        path.iter()
-                            .cloned()
-                            .chain([leaf])
-                            .collect::<Vec<_>>()
-                            .join("::")
+                        path.iter().cloned().chain([leaf]).into_list().join("::")
                     ),
                     target,
                 })
@@ -557,7 +554,7 @@ impl UseCollector {
                 written: format!("item `{name}`"),
                 target: String::new(),
             });
-        bindings.chain(items).collect()
+        bindings.chain(items).into_list()
     }
 
     /// Whether the `#[cfg]`-gated binding or item `name` of the module `scope` (its
@@ -640,7 +637,7 @@ fn binding_target(path: &[String], binding: &Binding) -> String {
     path.iter()
         .map(String::as_str)
         .chain(std::iter::once(original))
-        .collect::<Vec<_>>()
+        .into_list()
         .join("::")
 }
 
@@ -656,7 +653,7 @@ pub(in crate::schema_assertions) fn inherited_errors(
         inherited,
         errors: Vec::new(),
     };
-    roots.visit_type(ty);
+    roots.read(Node::Type(ty));
     roots.errors
 }
 
@@ -667,9 +664,10 @@ struct InheritedRoots<'a> {
     errors: Vec<syn::Error>,
 }
 
-impl<'ast> Visit<'ast> for InheritedRoots<'_> {
-    fn visit_type_path(&mut self, type_path: &'ast syn::TypePath) {
-        if type_path.qself.is_none()
+impl Reader<'_> for InheritedRoots<'_> {
+    fn read(&mut self, node: Node<'_>) {
+        if let Node::Type(Type::Path(type_path)) = node
+            && type_path.qself.is_none()
             && type_path.path.leading_colon.is_none()
             && let Some(root) = type_path.path.segments.first()
         {
@@ -707,6 +705,6 @@ impl<'ast> Visit<'ast> for InheritedRoots<'_> {
                     .push(syn::Error::new(root.ident.span(), message));
             }
         }
-        syn::visit::visit_type_path(self, type_path);
+        walk(self, node);
     }
 }

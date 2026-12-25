@@ -19,9 +19,9 @@ help: the following other types implement trait `vespera::Schema`
 ...
 21 |     #[derive(Schema)]
    |              ^^^^^^ `Page`
-note: required by a bound in `__vespera_assert_schema`
-  --> tests/ui/schema_bare_map_user_module.rs:23:9
+note: required by a bound in `vespera::__FieldType`
+  --> src/lib.rs
    |
-23 |         pub m: Map,
-   |         ^^^ required by this bound in `__vespera_assert_schema`
+   | pub struct __FieldType<T: Schema>(core::marker::PhantomData<T>);
+   |                           ^^^^^^ required by this bound in `__FieldType`
    = note: this error originates in the derive macro `Schema` (in Nightly builds, run with -Z macro-backtrace for more info)

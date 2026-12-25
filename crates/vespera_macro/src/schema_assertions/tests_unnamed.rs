@@ -16,7 +16,7 @@ fn refusals(src: &str) -> usize {
     let checked = Checked::read(&input).unwrap();
     let emitted = emit_field_assertions(&input, &checked, &site_with(facts)).to_string();
     // Its one item is the refusal: no leaf of these fields is asserted.
-    assert!(!emitted.contains("__vespera_assert_schema"), "{emitted}");
+    assert!(!emitted.contains("__FieldType"), "{emitted}");
     emitted.matches("compile_error").count()
 }
 

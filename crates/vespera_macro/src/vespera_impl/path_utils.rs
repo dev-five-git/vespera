@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -62,7 +63,7 @@ fn build_discriminator(args: &[String]) -> String {
         .windows(2)
         .filter(|pair| pair[0] == "--cfg" && pair[1].starts_with("feature="))
         .map(|pair| pair[1].as_str())
-        .collect();
+        .into_list();
     if features.is_empty() {
         return profile;
     }

@@ -3,6 +3,7 @@
 //! which `use` path a serde_json / `--extern` alias names. Pure functions over
 //! the collected path segments; the collector itself lives in `map_leaf`.
 
+use crate::gather::Gather as _;
 use syn::Token;
 use syn::punctuated::Punctuated;
 
@@ -34,13 +35,13 @@ pub(super) fn crate_rooted(path: &[String]) -> bool {
 /// The scopes a derive in `scope` sees, outermost first: its innermost named module,
 /// then each block nested in it up to the derive's own (`[["db"], ["db", "{block 3}"]]`
 /// for a derive in a fn body of `mod db`). A block's items are visible only inside
-/// that block (see `UseCollector::visit_block`), and the module's own are visible in
+/// that block (see `UseCollector`'s walk), and the module's own are visible in
 /// it too. A named `mod` is a boundary: the scopes it sits in are not in its chain.
 /// A module-level derive sees its module alone.
 pub(super) fn chain(scope: &[String]) -> Vec<Vec<String>> {
     (module_of(scope).len()..=scope.len())
         .map(|len| scope[..len].to_vec())
-        .collect()
+        .into_list()
 }
 
 /// Whether a scope segment is a block marker (`{block N}`, which no identifier can be).
@@ -114,7 +115,7 @@ pub(super) fn alias_target(path: &[String], name: &str) -> Option<String> {
             .iter()
             .map(String::as_str)
             .chain(std::iter::once(name))
-            .collect();
+            .into_list();
         Some(segments.join("::"))
     } else {
         None

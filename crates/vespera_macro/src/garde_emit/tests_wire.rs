@@ -4,6 +4,7 @@
 use rstest::rstest;
 
 use super::range_unsatisfiable::f32_bound;
+use super::tests::calls;
 use super::*;
 
 fn emit(src: &str) -> String {
@@ -14,32 +15,17 @@ fn emit(src: &str) -> String {
 /// keeps the parent's path (no segment of its own).
 #[test]
 fn skipped_fields_are_not_validated_and_flatten_keeps_the_path() {
-    let out = emit(
-        "struct S { #[serde(skip)] #[schema(min_length = 1)] a: String, \
+    let calls = calls(
+        "#[serde(skip)] #[schema(min_length = 1)] a: String, \
          #[serde(skip_deserializing)] #[schema(minimum = 1)] b: u32, \
          #[serde(flatten)] #[schema(dive)] c: Page, \
-         #[schema(min_length = 1)] d: String, #[schema(dive)] e: Page }",
+         #[schema(min_length = 1)] d: String, #[schema(dive)] e: Page",
     );
-    assert_eq!(out.matches("apply").count(), 1, "{out}");
-    assert!(
-        out.contains("__validation :: field (__garde_report , __garde_path , \"d\" ,"),
-        "{out}"
-    );
-    assert!(
-        !out.contains("\"a\"") && !out.contains("\"b\"") && !out.contains("\"c\""),
-        "{out}"
-    );
-    assert!(
-        out.contains(
-            "validate_into (& self . c , __garde_user_ctx , __garde_path , __garde_report"
-        ),
-        "{out}"
-    );
-    assert!(
-        out.contains(
-            "validate_into (& self . e , __garde_user_ctx , & mut :: vespera :: __validation :: nested (__garde_path , \"e\") , __garde_report"
-        ),
-        "{out}"
+    assert_eq!(
+        calls,
+        ". flattened (true) . dive (\"\" , & self . c , __garde_user_ctx) . flattened (false) \
+         . min_chars (\"d\" , & self . d , 1usize) \
+         . dive (\"e\" , & self . e , __garde_user_ctx)"
     );
 }
 
@@ -203,9 +189,9 @@ fn float_bound_at_the_integer_edge_is_max_only(
     #[case] kind: &str,
     #[case] accepted: bool,
 ) {
-    let out = numeric_some(Some(value), None, bound, Some(kind));
+    let out = numeric_bound(Some(value), None, bound, Some(kind));
     assert_eq!(out.is_ok(), accepted, "{out:?}");
-    if let Ok(tokens) = out {
+    if let Ok(Some(tokens)) = out {
         assert!(tokens.to_string().contains(kind), "{tokens}");
     }
 }
@@ -225,7 +211,7 @@ fn f32_bound_beyond_its_range_does_not_fit(
     #[case] bound: Bound,
     #[case] key: &str,
 ) {
-    let err = numeric_some(Some(value), None, bound, Some("f32")).unwrap_err();
+    let err = numeric_bound(Some(value), None, bound, Some("f32")).unwrap_err();
     assert!(err.starts_with(&format!("`{key} = ")), "{err}");
     assert!(
         err.ends_with(&format!(
@@ -240,8 +226,9 @@ fn f32_bound_beyond_its_range_does_not_fit(
 /// The largest finite `f32` bound still emits (only the overflow is refused).
 #[test]
 fn f32_bound_at_f32_max_still_emits() {
-    let tokens = numeric_some(Some(f64::from(f32::MAX)), None, Bound::Max, Some("f32"))
-        .expect("f32::MAX fits the field type");
+    let tokens = numeric_bound(Some(f64::from(f32::MAX)), None, Bound::Max, Some("f32"))
+        .expect("f32::MAX fits the field type")
+        .expect("a bound");
     assert!(tokens.to_string().contains("f32"), "{tokens}");
 }
 
@@ -265,36 +252,19 @@ fn struct_without_runtime_rules_emits_no_impl() {
     assert!(out.is_empty(), "{out}");
 }
 
-/// Every `Option` layer is peeled before its rule runs: `Option<Option<i32>>`
-/// is checked on the inner `i32`, so the rule never sees an `Option`.
-#[test]
-fn nested_option_peels_every_layer_before_the_rule() {
-    let out = emit("struct S { #[schema(minimum = 0.5)] f: Option<Option<i32>> }");
-    assert_eq!(out.matches("= & self . f {").count(), 1, "{out}");
-    assert_eq!(out.matches("= __garde_value {").count(), 1, "{out}");
-    assert!(
-        out.contains("apply (__garde_value , (:: std :: option :: Option :: Some (1i32)"),
-        "{out}"
-    );
-}
-
 /// A `#[serde(transparent)]` struct's field is the struct itself on the
 /// wire: its rules keep the parent's path.
 #[test]
 fn transparent_struct_field_keeps_the_parent_path() {
     let out =
         emit("#[serde(transparent)] struct Email { #[schema(format = \"email\")] value: String }");
-    assert_eq!(
-        out.matches("__validation :: flattened (").count(),
-        1,
-        "{out}"
-    );
-    assert!(!out.contains("\"value\""), "{out}");
+    let call = ". flattened (true) . email (\"\" , & self . value) . flattened (false) ;";
+    assert!(out.contains(call), "{out}");
 }
 
 /// The rendered `(min, max)` range bounds of one field.
 #[rstest]
-#[case::nested_option("#[schema(minimum = 0.5)] f: Option<Option<i32>>", "Some (1i32)")]
+#[case::nested_option("#[schema(minimum = 0.5)] f: Option<Option<i32>>", ", 1i32)")]
 #[case::alias_exact(
     "#[schema(maximum = 3)] f: Count",
     "Some (< _ as :: vespera :: __validation :: RangeBound > :: exact_within (3 , 3f64 , false))"
@@ -317,56 +287,53 @@ fn transparent_struct_field_keeps_the_parent_path() {
 )]
 #[case::past_2_pow_53(
     "#[schema(minimum = 9007199254740993)] f: i64",
-    "Some (9007199254740992i64)"
+    ", 9007199254740992i64)"
 )]
 #[case::negative_min_is_the_documented_outward_bound(
     "#[schema(minimum = -9007199254740993)] f: i64",
-    "Some (- 9007199254740994i64)"
+    ", - 9007199254740994i64)"
 )]
 #[case::max_past_2_pow_53_is_the_documented_outward_bound(
     "#[schema(maximum = 9007199254740993)] f: i64",
-    "Some (9007199254740994i64)"
+    ", 9007199254740994i64)"
 )]
 #[case::min_past_2_pow_53_is_the_documented_outward_bound(
     "#[schema(minimum = 9007199254740995)] f: i64",
-    "Some (9007199254740994i64)"
+    ", 9007199254740994i64)"
 )]
 #[case::negative_max_loosens(
     "#[schema(maximum = -9007199254740993)] f: i64",
-    "Some (- 9007199254740992i64)"
+    ", - 9007199254740992i64)"
 )]
 #[case::i64_max_clamped(
     "#[schema(maximum = 9223372036854775807)] f: i64",
-    "Some (9223372036854775807i64)"
+    ", 9223372036854775807i64)"
 )]
 #[case::i64_min(
     "#[schema(minimum = -9223372036854775808)] f: i64",
-    "Some (- 9223372036854775808i64)"
+    ", - 9223372036854775808i64)"
 )]
 #[case::u64_max_clamped(
     "#[schema(maximum = 18446744073709551615)] f: u64",
-    "Some (18446744073709551615u64)"
+    ", 18446744073709551615u64)"
 )]
 #[case::u64_float_max_is_the_integer_max(
     "#[schema(maximum = 18446744073709551615.0)] f: u64",
-    "Some (18446744073709551615u64)"
+    ", 18446744073709551615u64)"
 )]
 #[case::i64_float_max_is_the_integer_max(
     "#[schema(maximum = 9223372036854775807.0)] f: i64",
-    "Some (9223372036854775807i64)"
+    ", 9223372036854775807i64)"
 )]
 #[case::value_type_attr_not_stale(
     "#[schema(minimum = 9007199254740993)] #[schema(value_type = Vec<u8>, minimum = 3)] f: i64",
-    "Some (3i64)"
+    ", 3i64)"
 )]
 #[case::last_attr_wins(
     "#[schema(minimum = 9007199254740993)] #[schema(minimum = 2.5)] f: i64",
-    "Some (3i64)"
+    ", 3i64)"
 )]
-#[case::group_and_flag(
-    "#[schema(dive, foo(bar), name = \"x\", minimum = 7)] f: u8",
-    "Some (7u8)"
-)]
+#[case::group_and_flag("#[schema(dive, foo(bar), name = \"x\", minimum = 7)] f: u8", ", 7u8)")]
 fn range_bounds_follow_the_document(#[case] field: &str, #[case] expected: &str) {
     let out = emit(&format!("struct S {{ {field} }}"));
     assert!(out.contains(expected), "{out}");
@@ -446,7 +413,7 @@ fn inverted_guard_only_for_an_aliased_pair(#[case] field: &str, #[case] checks: 
 #[rstest]
 #[case::alias("Count", &["non_finite", "range_unsatisfiable", "range_inverted", "range :: apply"])]
 #[case::float("f64", &["non_finite", "range :: apply"])]
-#[case::integer("i32", &["range :: apply"])]
+#[case::integer("i32", &[". range ("])]
 fn what_is_refused_before_the_range_rule(#[case] ty: &str, #[case] order: &[&str]) {
     let out = emit(&format!(
         "struct S {{ #[schema(minimum = 2.5, maximum = 3.5)] f: {ty} }}"
@@ -456,6 +423,7 @@ fn what_is_refused_before_the_range_rule(#[case] ty: &str, #[case] order: &[&str
         "range_unsatisfiable",
         "range_inverted",
         "range :: apply",
+        ". range (",
     ]
     .into_iter()
     .filter_map(|check| Some((out.find(check)?, check)))
@@ -468,7 +436,7 @@ fn what_is_refused_before_the_range_rule(#[case] ty: &str, #[case] order: &[&str
         order.len() - 1,
         "{out}"
     );
-    assert_eq!(out.matches("__validation :: field (").count(), 1, "{out}");
+    assert_eq!(out.matches("(\"f\" ,").count(), 1, "{out}");
 }
 
 /// A field without a check is borrowed once, so the impl reads the whole value (no

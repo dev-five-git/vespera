@@ -23,6 +23,7 @@
 //! single shared entry instead of a copy of every input, and the group's own
 //! check runs once per epoch however many results hold it.
 
+use crate::gather::Gather as _;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
@@ -136,7 +137,7 @@ impl Deps {
     /// of its probe and of its resolution together). Both were read in the
     /// same epoch, so a path both hold has one fingerprint: kept once.
     pub(super) fn extend(&mut self, other: &Self) {
-        let mut all: Vec<Dep> = self.0.iter().chain(other.0.iter()).cloned().collect();
+        let mut all: Vec<Dep> = self.0.iter().chain(other.0.iter()).cloned().into_list();
         normalize(&mut all);
         self.0 = all.into();
     }
@@ -225,7 +226,7 @@ impl Deps {
             let found = !matches!(dep, Dep::File(_, None, _));
             format!("{kind} {id} {} {found}", path.display())
         };
-        self.0.iter().map(line).collect()
+        self.0.iter().map(line).into_list()
     }
 }
 
@@ -391,19 +392,32 @@ impl Drop for Frame {
     }
 }
 
+impl Frame {
+    fn open() -> Self {
+        FRAMES.with(|frames| frames.borrow_mut().push(Recording::default()));
+        Self
+    }
+
+    /// The sorted, deduplicated inputs recorded since it was opened.
+    fn close(self) -> Vec<Dep> {
+        // Popped here instead of by the guard (which only covers a panic).
+        std::mem::forget(self);
+        let mut deps = FRAMES
+            .with(|frames| frames.borrow_mut().pop())
+            .unwrap_or_default()
+            .deps;
+        normalize(&mut deps);
+        deps
+    }
+}
+
 /// Run `compute` in a fresh frame and return its sorted, deduplicated inputs.
+/// (Compiled once per computation, as [`tracked`] is: what does not depend on
+/// it is in functions of its own.)
 fn in_frame<T>(compute: impl FnOnce() -> T) -> (T, Vec<Dep>) {
-    FRAMES.with(|frames| frames.borrow_mut().push(Recording::default()));
-    let frame = Frame;
+    let frame = Frame::open();
     let value = compute();
-    // Popped here instead of by the guard (which only covers a panic).
-    std::mem::forget(frame);
-    let mut deps = FRAMES
-        .with(|frames| frames.borrow_mut().pop())
-        .unwrap_or_default()
-        .deps;
-    normalize(&mut deps);
-    (value, deps)
+    (value, frame.close())
 }
 
 /// Run `compute` with its file-cache reads recorded nowhere (the caller
@@ -412,21 +426,21 @@ pub(super) fn untracked<T>(compute: impl FnOnce() -> T) -> T {
     in_frame(compute).0
 }
 
-/// Add `deps` to the enclosing computation (it depends on them too).
-fn extend_parent(deps: &Deps) {
+/// `deps` as the inputs of a value, which the enclosing computation depends on
+/// too.
+fn passed_on(deps: Rc<[Dep]>) -> Deps {
     FRAMES.with(|frames| {
         if let Some(parent) = frames.borrow_mut().last_mut() {
-            parent.deps.extend(deps.0.iter().cloned());
+            parent.deps.extend(deps.iter().cloned());
         }
     });
+    Deps(deps)
 }
 
 /// Run `compute`, returning its result with every file-cache input it read.
 pub fn tracked<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
     let (value, deps) = in_frame(compute);
-    let deps = Deps(deps.into());
-    extend_parent(&deps);
-    (value, deps)
+    (value, passed_on(deps.into()))
 }
 
 /// [`tracked`], with the inputs kept as ONE shared group (validated once per
@@ -438,9 +452,7 @@ pub fn tracked_group<T>(compute: impl FnOnce() -> T) -> (T, Deps) {
         deps: Deps(deps.into()),
         checked: Cell::new((super::current_epoch(), true)),
     };
-    let deps = Deps(Rc::from([Dep::Group(Rc::new(group))]));
-    extend_parent(&deps);
-    (value, deps)
+    (value, passed_on(Rc::from([Dep::Group(Rc::new(group))])))
 }
 
 /// A map of [`Tracked`] entries that stays bounded in a long-lived server:

@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+use crate::gather::Gather as _;
 use crate::metadata::StructMetadata;
 use crate::schema_macro::storage_module_path;
 
@@ -140,7 +141,7 @@ pub fn all() -> Vec<StructMetadata> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let names = variants.get(&super::current_crate_key());
     let items = names.into_iter().flat_map(HashMap::values).flatten();
-    let mut items: Vec<StructMetadata> = items.map(|(_, metadata)| metadata.clone()).collect();
+    let mut items: Vec<StructMetadata> = items.map(|(_, metadata)| metadata.clone()).into_list();
     drop(variants);
     items.retain(|item| !super::stale::left_its_module(item));
     items.sort_by(|a, b| a.source_identity.cmp(&b.source_identity));

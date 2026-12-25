@@ -37,6 +37,7 @@ use crate::schema_macro::crate_layout::{
     call_site_file, item_position, place_at, place_of_call, tell_the_call,
 };
 use crate::schema_macro::file_cache;
+use crate::tree_walk::{Node, Reader, walk};
 
 /// Metadata stored by `#[cron]` for later consumption by `vespera!()`.
 ///
@@ -339,8 +340,6 @@ pub fn check_free_function(
 /// and `async` blocks) or a `const` / `static` initialiser
 /// (`const _: () = { .. };`).
 fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> NestedFns {
-    use syn::visit::Visit;
-
     /// Walks every item and expression; `depth` counts the enclosing scopes
     /// that are not modules.
     #[derive(Default)]
@@ -359,62 +358,48 @@ fn nested_fns(items: &mut dyn Iterator<Item = &syn::Item>) -> NestedFns {
             }
             self.found.all.insert((name, sig.ident.span().start()));
         }
-        fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
-            self.depth += 1;
-            visit(self);
-            self.depth -= 1;
-        }
     }
-    impl<'ast> Visit<'ast> for Finder {
-        fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
-            if self.depth > 0 {
-                self.record(&function.attrs, &function.sig);
+    impl Reader<'_> for Finder {
+        fn read(&mut self, node: Node<'_>) {
+            match node {
+                Node::Item(syn::Item::Fn(function)) => {
+                    if self.depth > 0 {
+                        self.record(&function.attrs, &function.sig);
+                    }
+                }
+                Node::ImplItem(syn::ImplItem::Fn(function)) => {
+                    self.record(&function.attrs, &function.sig);
+                }
+                Node::TraitItem(syn::TraitItem::Fn(function)) => {
+                    self.record(&function.attrs, &function.sig);
+                }
+                // An `impl` / `trait` item macro (`impl S { job!(tick); }`) generates
+                // associated items: its identifiers are nested like a fn body's.
+                Node::ImplItem(syn::ImplItem::Macro(_) | syn::ImplItem::Const(_))
+                | Node::TraitItem(syn::TraitItem::Macro(_) | syn::TraitItem::Const(_))
+                | Node::Item(syn::Item::Const(_) | syn::Item::Static(_)) => {}
+                // A macro invocation in a function body may generate a fn
+                // (`fn main() { job!(sweep); }`): its identifiers are nested too.
+                Node::Macro(mac) => {
+                    if self.depth > 0 && !mac.path.is_ident("macro_rules") {
+                        let mut idents = Vec::new();
+                        push_ident_tokens(mac.tokens.clone(), "", &mut idents);
+                        let names = idents.into_iter().map(|(name, at, _)| (name, at));
+                        self.found.all.extend(names);
+                    }
+                    return;
+                }
+                _ => return walk(self, node),
             }
-            self.nested(|this| syn::visit::visit_item_fn(this, function));
-        }
-        fn visit_impl_item_fn(&mut self, function: &'ast syn::ImplItemFn) {
-            self.record(&function.attrs, &function.sig);
-            self.nested(|this| syn::visit::visit_impl_item_fn(this, function));
-        }
-        fn visit_trait_item_fn(&mut self, function: &'ast syn::TraitItemFn) {
-            self.record(&function.attrs, &function.sig);
-            self.nested(|this| syn::visit::visit_trait_item_fn(this, function));
-        }
-        // An `impl` / `trait` item macro (`impl S { job!(tick); }`) generates
-        // associated items: its identifiers are nested like a fn body's.
-        fn visit_impl_item_macro(&mut self, item: &'ast syn::ImplItemMacro) {
-            self.nested(|this| syn::visit::visit_impl_item_macro(this, item));
-        }
-        fn visit_trait_item_macro(&mut self, item: &'ast syn::TraitItemMacro) {
-            self.nested(|this| syn::visit::visit_trait_item_macro(this, item));
-        }
-        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-            self.nested(|this| syn::visit::visit_item_const(this, item));
-        }
-        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-            self.nested(|this| syn::visit::visit_item_static(this, item));
-        }
-        fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-            self.nested(|this| syn::visit::visit_impl_item_const(this, item));
-        }
-        fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
-            self.nested(|this| syn::visit::visit_trait_item_const(this, item));
-        }
-        // A macro invocation in a function body may generate a fn
-        // (`fn main() { job!(sweep); }`): its identifiers are nested too.
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            if self.depth > 0 && !mac.path.is_ident("macro_rules") {
-                let mut idents = Vec::new();
-                push_ident_tokens(mac.tokens.clone(), "", &mut idents);
-                let names = idents.into_iter().map(|(name, at, _)| (name, at));
-                self.found.all.extend(names);
-            }
+            self.depth += 1;
+            walk(self, node);
+            self.depth -= 1;
         }
     }
 
     let mut finder = Finder::default();
     for item in items {
-        finder.visit_item(item);
+        finder.read(Node::Item(item));
     }
     finder.found
 }

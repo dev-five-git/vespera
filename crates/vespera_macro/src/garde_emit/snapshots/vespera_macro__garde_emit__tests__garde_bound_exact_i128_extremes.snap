@@ -12,21 +12,12 @@ impl ::vespera::__validation::garde::Validate for U {
         ) -> ::vespera::__validation::garde::Path,
         __garde_report: &mut ::vespera::__validation::garde::Report,
     ) {
-        ::vespera::__validation::field(
-            __garde_report,
-            __garde_path,
-            "n",
-            ::vespera::__validation::garde::rules::range::apply(
+        ::vespera::__validation::rules(__garde_report, __garde_path)
+            .range(
+                "n",
                 &self.n,
-                (
-                    ::std::option::Option::Some(
-                        -170141183460469231731687303715884105728i128,
-                    ),
-                    ::std::option::Option::Some(
-                        170141183460469231731687303715884105727i128,
-                    ),
-                ),
-            ),
-        );
+                -170141183460469231731687303715884105728i128,
+                170141183460469231731687303715884105727i128,
+            );
     }
 }

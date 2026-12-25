@@ -12,6 +12,7 @@ use super::super::{
 use super::facts::{FieldFacts, ItemFacts, Members};
 use crate::parser::type_groups::strip_type_groups;
 use crate::schema_macro::type_utils::option_inner;
+use crate::tree_walk::{Node, Reader, walk};
 
 /// Every type ident named by the item's fields (generic arguments included),
 /// their `#[schema(value_type = ..)]` types, the entity components of their
@@ -45,22 +46,23 @@ pub(super) fn referenced_idents(
 
 pub(super) fn collect_idents(ty: &syn::Type, idents: &mut BTreeSet<String>) {
     struct Visitor<'a>(&'a mut BTreeSet<String>);
-    impl<'ast> syn::visit::Visit<'ast> for Visitor<'_> {
+    impl Reader<'_> for Visitor<'_> {
         /// Every path's type ident: a module-qualified type (`b::Foo`) as its
         /// registry key instead of the bare ident, so it resolves to the
         /// declaration its path names. Its module segments (`b`, `crate`) name
         /// no type and are not inserted, nor is another crate's type (`::b::Foo`).
-        fn visit_path(&mut self, path: &'ast syn::Path) {
-            if path.leading_colon.is_none()
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Path(path) = node
+                && path.leading_colon.is_none()
                 && let Some(last) = path.segments.last()
             {
                 self.0
                     .insert(lookup_key(path).unwrap_or_else(|| ident_text(&last.ident)));
             }
-            syn::visit::visit_path(self, path);
+            walk(self, node);
         }
     }
-    syn::visit::Visit::visit_type(&mut Visitor(idents), ty);
+    Visitor(idents).read(Node::Type(ty));
 }
 
 /// The component a `HasOne` / `BelongsTo` / `HasMany` field documents its

@@ -4,6 +4,7 @@
 //! (`schema_macro::garde_paths::rule_fns` decides which rules and their
 //! names; `schema_type!` reads the same decision).
 
+use crate::gather::Gather as _;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 
@@ -46,7 +47,7 @@ pub fn emit(input: &syn::DeriveInput) -> (TokenStream, Vec<String>) {
             }
         };
     };
-    (tokens, fns.into_iter().map(|rule| rule.name).collect())
+    (tokens, fns.into_iter().map(|rule| rule.name).into_list())
 }
 
 /// One hidden function: the rule called the way garde's derive calls it

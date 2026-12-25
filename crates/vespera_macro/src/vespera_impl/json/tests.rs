@@ -2,100 +2,59 @@
 
 use std::collections::BTreeMap;
 
-use serde::ser::SerializeStruct as _;
-use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
+use vespera_core::record::Field;
+use vespera_core::schema::Schema;
 
-use super::*;
+use super::{same as same_text, to_string, to_value};
 
-/// The text both write for `value`, or `None` when both refuse it.
-fn same<T: Serialize + ?Sized>(value: &T) -> Option<String> {
-    let ours = to_string(value).ok();
-    assert_eq!(ours, serde_json::to_string(value).ok());
-    ours
+/// The text both write for `value`, or `None` when both refuse it, for the
+/// same reason.
+fn same(value: &dyn Field) -> Option<String> {
+    let ours = to_string(value);
+    let theirs = serde_json::to_string(&value.view()).map_err(|error| error.to_string());
+    assert_eq!(ours, theirs);
+    ours.ok()
 }
 
-#[derive(Serialize)]
-struct Unit;
-
-#[derive(Serialize)]
-struct Newtype<T>(T);
-
-#[derive(Serialize)]
-struct Tuple(u8, &'static str);
-
-#[derive(Serialize)]
-struct Named {
-    #[serde(rename = "a \"quoted\" name")]
-    first: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    second: Option<u8>,
-    third: (),
+struct Every {
+    text: String,
+    flags: Vec<bool>,
+    count: (u16, u64),
+    nothing: Option<String>,
+    path: std::path::PathBuf,
+    entries: BTreeMap<String, Value>,
 }
 
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
-enum Variant {
-    #[serde(rename = "a\\b")]
-    Unit,
-    Newtype(Vec<u8>),
-    Tuple(u8, char),
-    EmptyTuple(),
-    Named {
-        a: Option<char>,
-        b: u8,
-    },
-    EmptyNamed {},
-}
+vespera_core::record!(Every {
+    text: "a \"quoted\" name" required,
+    flags: "flags" required,
+    count: "count" required,
+    nothing: "nothing" always,
+    path: "path" required,
+    entries: "entries" required,
+});
 
-const NAMED: Named = Named {
-    first: Some(true),
-    second: None,
-    third: (),
-};
-
-struct Bytes;
-impl Serialize for Bytes {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(b"\0a")
-    }
-}
-
-struct Displayed;
-impl Serialize for Displayed {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("{}\n", 1))
-    }
-}
-
-/// Every kind of value serde has.
+/// Every kind of value there is.
 #[test]
 fn every_shape() {
-    same(&(Unit, Newtype(1), Tuple(2, "b"), NAMED));
-    same(&[
-        Some(Named {
-            second: Some(1),
-            ..NAMED
-        }),
-        None,
+    let mut every = Every::blank();
+    assert_eq!(
+        same(&every).unwrap(),
+        r#"{"a \"quoted\" name":"","flags":[],"count":[0,0],"nothing":null,"path":"","entries":{}}"#
+    );
+    every.flags = vec![true, false];
+    every.count = (u16::MAX, u64::MAX);
+    every.path = "a/b".into();
+    every.entries = BTreeMap::from([
+        ("é\n".to_owned(), json!([null, { "a": -1 }, 1.5])),
+        ("b".to_owned(), json!({ "c": [], "d": {} })),
     ]);
-    same(&[
-        Variant::Unit,
-        Variant::Newtype(vec![1, 2]),
-        Variant::Tuple(3, 'c'),
-        Variant::EmptyTuple(),
-        Variant::Named { a: None, b: 4 },
-        Variant::EmptyNamed {},
-    ]);
-    same(&((), [0_u8; 0], BTreeMap::<String, u8>::new()));
-
-    assert_eq!(same(&Bytes).unwrap(), "[0,97]");
-    assert_eq!(same(&Displayed).unwrap(), "\"1\\n\"");
+    assert!(same(&every).is_some());
 }
 
 #[test]
 fn every_number() {
-    same(&(i8::MIN, i16::MIN, i32::MIN, i64::MIN, i128::MIN));
-    same(&(u8::MAX, u16::MAX, u32::MAX, u64::MAX, u128::MAX));
     for float in [
         0.0,
         -0.0,
@@ -107,77 +66,44 @@ fn every_number() {
         f64::MAX,
         f64::MIN_POSITIVE,
     ] {
-        #[allow(clippy::cast_possible_truncation)]
-        same(&(float, float as f32));
-    }
-    assert_eq!(same(&(f64::NAN, f32::INFINITY)).unwrap(), "[null,null]");
-}
-
-/// A key that is a number or a bool is written as a string; what has no text
-/// is refused, by both.
-#[test]
-fn every_key() {
-    struct Keyed<K>(K);
-    impl<K: Serialize> Serialize for Keyed<K> {
-        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            serializer.collect_map([(&self.0, 1), (&self.0, 2)])
-        }
-    }
-    assert_eq!(same(&Keyed("a\"")).unwrap(), r#"{"a\"":1,"a\"":2}"#);
-    assert_eq!(same(&Keyed(-7)).unwrap(), r#"{"-7":1,"-7":2}"#);
-    for written in [
-        same(&Keyed(true)),
-        same(&Keyed(false)),
-        same(&Keyed(1.5_f64)),
-        same(&Keyed('c')),
-        same(&Keyed(Some(u128::MAX))),
-        same(&Keyed(Newtype("inner"))),
-        same(&Keyed(Variant::Unit)),
-        same(&BTreeMap::from([(Variant::Unit, 1)])),
-    ] {
-        assert!(written.is_some());
-    }
-    for refused in [
-        same(&Keyed(())),
-        same(&Keyed(None::<u8>)),
-        same(&Keyed(f64::NAN)),
-        same(&Keyed([1])),
-        same(&Keyed(NAMED)),
-        same(&Keyed(Variant::EmptyNamed {})),
-        same(&Keyed(Variant::Newtype(Vec::new()))),
-    ] {
-        assert_eq!(refused, None);
+        assert!(same(&float).is_some());
+        assert!(same(&json!([float, i64::MIN, u64::MAX])).is_some());
     }
 }
 
-/// What serde_json hands over as finished text is copied, and only that.
+/// What has no text is refused for serde_json's reason.
 #[test]
-fn finished_text_is_copied() {
-    struct Private(&'static str, &'static str);
-    impl Serialize for Private {
-        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            let mut fields = serializer.serialize_struct(self.0, 1)?;
-            fields.serialize_field(self.0, self.1)?;
-            fields.end()
-        }
+fn what_cannot_be_written() {
+    for number in [f64::NAN, f64::INFINITY] {
+        assert_eq!(same(&number), None);
+        assert_eq!(same(&vec![1.0, number, 2.0]), None);
     }
-    for name in [
-        "$serde_json::private::Number",
-        "$serde_json::private::RawValue",
-    ] {
-        let list = (
-            Private(name, "1.50"),
-            "1.50",
-            Private(name, "{\"a\": 1}"),
-            NAMED,
-        );
-        assert_eq!(
-            to_string(&list).unwrap(),
-            r#"[1.50,"1.50",{"a": 1},{"a \"quoted\" name":true,"third":null}]"#
-        );
-    }
-    let other = Private("$serde_json::private", "1.50");
-    assert_eq!(same(&other).unwrap(), r#"{"$serde_json::private":"1.50"}"#);
+    let mixed = Schema {
+        any_of: Some(Vec::new()),
+        ..Schema::nullable_reference("#/components/schemas/A".to_owned())
+    };
+    assert_eq!(same(&mixed), None);
+    assert!(same_text(&mixed, &f64::NAN), "neither has a text");
+    assert!(!same_text(&mixed, &true));
+    assert!(same_text(&1_u16, &1_u64));
+    assert_eq!(to_value(&mixed), None);
+    assert_eq!(to_value(&vec![1_u16, 2]), Some(json!([1, 2])));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_no_text() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0xff]));
+    assert_eq!(same(&path), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_path_that_is_no_text() {
+    use std::os::windows::ffi::OsStringExt as _;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&[0xd800]));
+    assert_eq!(same(&path), None);
 }
 
 /// Every character JSON escapes, and its neighbours, in every place of a text.

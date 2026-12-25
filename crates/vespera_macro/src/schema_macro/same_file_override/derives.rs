@@ -3,6 +3,7 @@
 //! `cfg_attr`-gated derive is taken as active, the conservative side for the
 //! refusal of an adapter that does not derive `Schema`.
 
+use crate::gather::Gather as _;
 use syn::punctuated::Punctuated;
 
 use crate::schema_macro::cfg_eval::{cfg_attr_metas, statically_false};
@@ -33,13 +34,13 @@ fn derive_paths(attrs: &[syn::Attribute]) -> Vec<syn::Path> {
                 |list| paths(list.parse_args_with(DerivePaths::parse_terminated)),
             )
         });
-    plain.chain(under_cfg_attr).collect()
+    plain.chain(under_cfg_attr).into_list()
 }
 
 /// The paths of a parsed derive list (an unparseable one derives nothing).
 fn paths(parsed: syn::Result<DerivePaths>) -> Vec<syn::Path> {
     parsed
-        .map(|list| list.into_iter().collect())
+        .map(|list| list.into_iter().into_list())
         .unwrap_or_default()
 }
 

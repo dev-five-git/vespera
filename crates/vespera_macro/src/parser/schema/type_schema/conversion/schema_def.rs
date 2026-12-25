@@ -1,6 +1,7 @@
 //! A known schema's parsed definition, and the generic substitution applied
 //! to it before a concrete instantiation (`Page<User>`) is inlined.
 
+use crate::gather::Gather as _;
 use std::collections::BTreeSet;
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -10,6 +11,7 @@ use super::super::super::{
     generics::{parameter_bounds, substitute_checked, substitute_type},
     ident_text::ident_text,
 };
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// Parse a known schema's definition (a struct or an enum) into a `syn::Item`.
 ///
@@ -163,7 +165,7 @@ pub(in crate::parser) fn const_argument_exprs(
             };
             Some((param.ident.unraw().to_string(), expr))
         })
-        .collect()
+        .into_list()
 }
 
 /// The type arguments of `args` (`Buf<u8, LEN>`: `u8`). An argument paired
@@ -187,7 +189,7 @@ fn type_argument_types(
             };
             (!matches!(param, Some(syn::GenericParam::Const(_)))).then(|| ty.clone())
         })
-        .collect()
+        .into_list()
 }
 
 /// What stands for the parameters of a generic definition where it is used.
@@ -215,12 +217,12 @@ impl Arguments {
         let names: Vec<String> = generics
             .type_params()
             .map(|parameter| ident_text(&parameter.ident))
-            .collect();
+            .into_list();
         for parameter in generics.type_params().skip(types.len()) {
             let Some((_, default)) = &parameter.default else {
                 break;
             };
-            let earlier: Vec<&Type> = types.iter().collect();
+            let earlier: Vec<&Type> = types.iter().into_list();
             // Consts first (see `SchemaDef::instantiate`).
             let sized = substitute_const_type(default, &consts);
             types.push(substitute_type(&sized, &names[..earlier.len()], &earlier));
@@ -287,37 +289,45 @@ struct ConstArgs<'a> {
     consts: &'a [(String, syn::Expr)],
 }
 
-impl syn::visit_mut::VisitMut for ConstArgs<'_> {
-    fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
-        if let syn::Expr::Path(path) = expr
-            && path.qself.is_none()
-            && let Some((_, value)) = self.consts.iter().find(|(name, _)| {
-                path.path
-                    .get_ident()
-                    .is_some_and(|ident| ident.unraw() == name.as_str())
-            })
-        {
-            *expr = value.clone();
-        } else {
-            syn::visit_mut::visit_expr_mut(self, expr);
-        }
+impl ConstArgs<'_> {
+    /// The expression given to the const parameter that `path` alone names.
+    fn given(&self, path: &syn::Path) -> Option<syn::Expr> {
+        let ident = path.get_ident()?.unraw();
+        let given = self.consts.iter().find(|(name, _)| ident == name.as_str());
+        given.map(|(_, value)| value.clone())
     }
+}
 
-    /// A const parameter written as a generic argument (`Buf<T, N>`, parsed as
-    /// a type) becomes the const argument it stands for.
-    fn visit_generic_argument_mut(&mut self, arg: &mut syn::GenericArgument) {
-        if let syn::GenericArgument::Type(syn::Type::Path(syn::TypePath {
-            qself: None, path, ..
-        })) = arg
-            && let Some((_, value)) = self.consts.iter().find(|(name, _)| {
-                path.get_ident()
-                    .is_some_and(|ident| ident.unraw() == name.as_str())
-            })
-        {
-            *arg = syn::GenericArgument::Const(value.clone());
-        } else {
-            syn::visit_mut::visit_generic_argument_mut(self, arg);
+impl Rewriter for ConstArgs<'_> {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        match &mut node {
+            NodeMut::Expr(expr) => {
+                if let syn::Expr::Path(syn::ExprPath {
+                    qself: None, path, ..
+                }) = &**expr
+                    && let Some(value) = self.given(path)
+                {
+                    **expr = value;
+                    return;
+                }
+            }
+            // A const parameter written as a generic argument (`Buf<T, N>`, parsed as
+            // a type) becomes the const argument it stands for.
+            NodeMut::GenericArgument(arg) => {
+                if let syn::GenericArgument::Type(syn::Type::Path(syn::TypePath {
+                    qself: None,
+                    path,
+                    ..
+                })) = &**arg
+                    && let Some(value) = self.given(path)
+                {
+                    **arg = syn::GenericArgument::Const(value);
+                    return;
+                }
+            }
+            _ => {}
         }
+        walk_mut(self, node);
     }
 }
 
@@ -354,12 +364,12 @@ impl SchemaDef {
     /// before any substitution.
     pub(super) fn field_types(&self) -> Vec<&syn::Type> {
         match self {
-            Self::Struct(item) => item.fields.iter().map(|field| &field.ty).collect(),
+            Self::Struct(item) => item.fields.iter().map(|field| &field.ty).into_list(),
             Self::Enum(item) => item
                 .variants
                 .iter()
                 .flat_map(|variant| variant.fields.iter().map(|field| &field.ty))
-                .collect(),
+                .into_list(),
         }
     }
 
@@ -384,7 +394,7 @@ impl SchemaDef {
     pub(super) fn instantiate(&mut self, arguments: &Arguments) {
         self.substitute_consts(&arguments.consts);
         let bounds = parameter_bounds(self.generics_mut());
-        let types: Vec<&Type> = arguments.types.iter().collect();
+        let types: Vec<&Type> = arguments.types.iter().into_list();
         self.substitute(&arguments.names, &types, &bounds);
     }
 
@@ -452,7 +462,7 @@ impl SchemaDef {
 /// expressions (see [`SchemaDef::substitute_consts`]).
 pub(in crate::parser) fn substitute_const_type(ty: &Type, consts: &[(String, syn::Expr)]) -> Type {
     let mut ty = ty.clone();
-    syn::visit_mut::VisitMut::visit_type_mut(&mut ConstArgs { consts }, &mut ty);
+    ConstArgs { consts }.rewrite(NodeMut::Type(&mut ty));
     ty
 }
 
@@ -475,7 +485,7 @@ pub fn attribute_types(attrs: &[syn::Attribute]) -> Vec<Type> {
 /// (the same walk, read only: no token stream is rebuilt, and only the values
 /// of the typed keys are collected and parsed).
 fn collect_tokens(tokens: TokenStream, found: &mut Vec<Type>) {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let trees: Vec<TokenTree> = tokens.into_iter().into_list();
     let mut index = 0;
     while index < trees.len() {
         let key = match &trees[index] {
@@ -529,7 +539,7 @@ pub fn rewrite_attribute_types(attrs: &mut [syn::Attribute], rewrite: &dyn Fn(&T
 /// `value_type =` and to the type string after `into =` / `from =` /
 /// `try_from =` (other keys, `rename = "T"` included, are left alone).
 fn substitute_tokens(tokens: TokenStream, rewrite: &dyn Fn(&Type) -> Type) -> TokenStream {
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let trees: Vec<TokenTree> = tokens.into_iter().into_list();
     let mut out = TokenStream::new();
     let mut index = 0;
     while index < trees.len() {

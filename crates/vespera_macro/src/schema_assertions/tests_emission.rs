@@ -1,91 +1,81 @@
-//! The shape of the leaf assertions: one item per type, a function per field, a bound per
-//! leaf, and the source position each of its tokens carries.
+//! The shape of the leaf assertions: one constant per type, a `let` per leaf, and the source
+//! position each of its tokens carries.
 
-use super::tests::{asserted, assertions, checked};
+use super::tests::{asserted, assertions, checked, named_types};
 use super::*;
 
-/// The leaves of one type are asserted in one `const _` item, each field's by one function
-/// with a bound per leaf; a type with no asserted leaf emits no item. What a container
-/// attribute names comes before the fields.
+/// The leaves of the types an attribute of the container names come first, then those of each
+/// field in turn; a type with no asserted leaf emits no item.
 #[rstest::rstest]
-#[case::fields("struct S { a: Wire, b: Vec<Other>, c: String }", 2, &["Wire", "Other"])]
-#[case::a_leaf_named_twice("struct S { a: Wire, b: Wire }", 2, &["Wire", "Wire"])]
-#[case::a_tuple("struct S { a: (Wire, Other) }", 1, &["Wire", "Other"])]
+#[case::fields("struct S { a: Wire, b: Vec<Other>, c: String }", &["Wire", "Other"])]
+#[case::a_leaf_named_twice("struct S { a: Wire, b: Wire }", &["Wire", "Wire"])]
+#[case::a_tuple("struct S { a: (Wire, Other) }", &["Wire", "Other"])]
 #[case::a_tuple_among_fields(
     "struct S { a: Third, b: (Wire, Other), c: u8, d: Third }",
-    3,
     &["Third", "Wire", "Other", "Third"]
 )]
-#[case::builtins("struct S { c: String }", 0, &[])]
+#[case::builtins("struct S { c: String }", &[])]
 #[case::a_container_type_and_the_fields(
     r#"#[serde(into = "Out")] struct S { a: Wire, b: Other }"#,
-    3,
     &["Out", "Wire", "Other"]
 )]
-fn a_field_has_one_function_and_a_type_one_item(
-    #[case] src: &str,
-    #[case] functions: usize,
-    #[case] leaves: &[&str],
-) {
+#[case::a_type_an_attribute_of_a_field_names(
+    "struct S { a: Wire, #[schema(value_type = (Out, Vec<Third>))] b: Other }",
+    &["Wire", "Out", "Third"]
+)]
+#[case::only_types_attributes_name(
+    r#"#[serde(into = "Out", from = "In")] struct S { a: Wire }"#,
+    &["Out", "In"]
+)]
+#[case::a_generic_type(
+    "struct Page<'a, T: Clone, const N: usize = 3> where T: Send { items: &'a [T; N], total: Wire, by: Other<'static, 2> }",
+    &["Wire", "Other<'static,2>"]
+)]
+fn a_type_has_one_constant_with_a_let_per_leaf(#[case] src: &str, #[case] leaves: &[&str]) {
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
     let out = assertions(&input);
-    let items = usize::from(functions > 0);
-    assert_eq!(out.matches("const _ : () =").count(), items, "{out}");
-    assert_eq!(out.matches("const fn").count(), functions, "{out}");
+    assert_eq!(out.is_empty(), leaves.is_empty(), "{out}");
     assert_eq!(asserted(&out), leaves, "{out}");
 }
 
-/// Where each token of an assertion comes from: a bound and the function's name carry the
-/// field's span (a note about the bound prints the line of the name too) and a leaf its own,
-/// so an error about one shows the field and no other line; the rest is the derive's.
+/// Where the compiler finds the type of a `let`, which is what an error about it points at:
+/// from the first token of the leaf to its last. The names in it are the derive's, so no lint
+/// takes the path for one of the user's.
 #[test]
-fn an_assertion_points_at_the_field_of_its_leaf() {
-    let src = "struct S {\n    #[serde(default)]\n    pub a: Wire,\n    pub(crate) b: Other,\n    c: Third,\n    pub d: Fourth,\n}";
+fn an_assertion_stands_at_its_leaf() {
+    let src = "struct S {\n    a: Vec<Wire>,\n    b: api::Page<u8, Other>,\n    #[serde(default)]\n    pub c: ::api::Item,\n}";
     let input: syn::DeriveInput = syn::parse_str(src).unwrap();
     let emitted = emit_field_assertions(&input, &checked(&input), &ItemSite::default());
-    let mut spans = Vec::new();
-    collect_spans(emitted, &mut spans);
-    let at = |name: &str| -> Vec<((usize, usize), (usize, usize))> {
-        let mut found: Vec<_> = spans
-            .iter()
-            .filter(|(text, ..)| text == name)
-            .map(|(_, start, end)| (*start, *end))
-            .collect();
-        found.dedup();
-        found
-    };
-    let fields = [
-        ((2, 4), (3, 15)),
-        ((4, 4), (4, 23)),
-        ((5, 4), (5, 12)),
-        ((6, 4), (6, 17)),
-    ];
-    assert_eq!(at("Schema"), fields);
-    assert_eq!(at("__vespera_assert_schema"), fields);
-    assert_eq!(at("Wire"), [((3, 11), (3, 15))]);
-    let unlocated = ((1, 0), (1, 0));
-    for token in ["const", "fn", "T0", "where", "let", "_"] {
-        assert_eq!(at(token), [unlocated], "{token}");
-    }
+    let word = |line: usize, from: usize, to: usize| [(line, from), (line, to)];
+    assert_eq!(
+        places(emitted),
+        [
+            [word(2, 11, 15), word(2, 11, 15)],
+            [word(3, 7, 10), word(3, 26, 27)],
+            [word(5, 11, 12), word(5, 18, 22)],
+        ]
+    );
 }
 
-/// An identifier with the (line, column) its span starts and ends at.
-type Spanned = (String, (usize, usize), (usize, usize));
+/// The (line, column) a token starts and ends at.
+type Token = [(usize, usize); 2];
 
-/// Every identifier of `tokens`.
-fn collect_spans(tokens: TokenStream, spans: &mut Vec<Spanned>) {
-    for token in tokens {
-        match token {
-            proc_macro2::TokenTree::Group(group) => collect_spans(group.stream(), spans),
-            proc_macro2::TokenTree::Ident(ident) => {
-                let (start, end) = (ident.span().start(), ident.span().end());
-                spans.push((
-                    ident.to_string(),
-                    (start.line, start.column),
-                    (end.line, end.column),
-                ));
-            }
-            _ => {}
-        }
-    }
+/// The first and the last token of the type each `let` of `emitted` names.
+pub(super) fn places(emitted: TokenStream) -> Vec<[Token; 2]> {
+    let at = |span: Span| {
+        let (start, end) = (span.start(), span.end());
+        [(start.line, start.column), (end.line, end.column)]
+    };
+    let place = |path: syn::Path| {
+        let segment = &path.segments[1];
+        let PathArguments::AngleBracketed(leaf) = &segment.arguments else {
+            panic!("a leaf")
+        };
+        let derive = at(Span::call_site());
+        assert_eq!(at(path.segments[0].ident.span()), derive);
+        assert_eq!(at(segment.ident.span()), derive);
+        let first = path.leading_colon.unwrap().spans[0];
+        [at(first), at(leaf.gt_token.span)]
+    };
+    named_types(emitted).into_iter().map(place).collect()
 }

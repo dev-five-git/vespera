@@ -4,6 +4,8 @@ use std::fs;
 use super::*;
 use crate::schema_macro::file_cache::bump_epoch;
 
+vespera_core::record_serde!(Record);
+
 /// A crate with one route file, its storage and the record path.
 struct Crate {
     _temp: tempfile::TempDir,

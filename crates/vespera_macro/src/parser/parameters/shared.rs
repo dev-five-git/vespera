@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use syn::ext::IdentExt;
 
@@ -71,7 +72,7 @@ pub(super) fn struct_definition_keyed(
         .generics
         .type_params()
         .map(|param| param.ident.unraw().to_string())
-        .collect();
+        .into_list();
     if names.is_empty() {
         return Some((key, struct_item));
     }
@@ -88,7 +89,7 @@ pub(super) fn struct_definition_keyed(
                         syn::parse_quote!(#ident)
                     },
                     |(_, default)| {
-                        let earlier: Vec<&Type> = concrete.iter().collect();
+                        let earlier: Vec<&Type> = concrete.iter().into_list();
                         substitute_type(default, &names[..index], &earlier)
                     },
                 )
@@ -97,7 +98,7 @@ pub(super) fn struct_definition_keyed(
         );
         concrete.push(ty);
     }
-    let concrete: Vec<&Type> = concrete.iter().collect();
+    let concrete: Vec<&Type> = concrete.iter().into_list();
     let substitute = |ty: &Type| substitute_type(ty, &names, &concrete);
     for field in &mut struct_item.fields {
         field.ty = substitute(&field.ty);
@@ -129,7 +130,7 @@ fn substitute_attr_tokens(
 ) -> proc_macro2::TokenStream {
     use proc_macro2::{Literal, TokenTree};
     use quote::ToTokens;
-    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let trees: Vec<TokenTree> = tokens.into_iter().into_list();
     let mut out = proc_macro2::TokenStream::new();
     let mut index = 0;
     while index < trees.len() {
@@ -206,7 +207,7 @@ fn type_param_arguments<'a>(
             .args
             .iter()
             .filter(|arg| !matches!(arg, syn::GenericArgument::Lifetime(_)))
-            .collect(),
+            .into_list(),
         _ => Vec::new(),
     };
     let mut given = given.into_iter();
@@ -235,7 +236,7 @@ pub(super) fn newtype_source(struct_item: &syn::ItemStruct) -> Option<Type> {
     let syn::Fields::Unnamed(fields) = &struct_item.fields else {
         return None;
     };
-    let [field] = fields.unnamed.iter().collect::<Vec<_>>()[..] else {
+    let [field] = fields.unnamed.iter().into_list()[..] else {
         return None;
     };
     let flags = extract_serde_skip_flags(&field.attrs);

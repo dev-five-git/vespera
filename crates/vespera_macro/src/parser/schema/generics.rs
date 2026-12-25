@@ -3,6 +3,7 @@
 //! This module handles the substitution of generic type parameters with concrete types
 //! when generating schemas for generic structs like `Wrapper<T>`.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::cell::RefCell;
 
@@ -135,9 +136,9 @@ pub fn parameter_bounds(generics: &syn::Generics) -> Vec<Vec<syn::Path>> {
                     }
                     _ => None,
                 })
-                .collect()
+                .into_list()
         })
-        .collect()
+        .into_list()
 }
 
 /// The associated type names of the std traits a projection of a type
@@ -326,7 +327,7 @@ fn bound_of_projection<'a>(
     let declarers: Vec<&'a syn::Path> = bounds
         .iter()
         .filter(|bound| declares_projection(bound, projection) && !has_subtrait_in(bounds, bound))
-        .collect();
+        .into_list();
     match declarers.as_slice() {
         [only] => return Ok(qualifier_of(only)),
         [first, rest @ ..] if rest.iter().all(|bound| same_projection_root(first, bound)) => {
@@ -343,7 +344,7 @@ fn bound_of_projection<'a>(
     let unknown: Vec<&'a syn::Path> = bounds
         .iter()
         .filter(|bound| !is_known_trait(bound))
-        .collect();
+        .into_list();
     match unknown.as_slice() {
         [only] => Ok(Pick::Bound(only)),
         [] => Err(projection_error(bounds, param, projection, false)),
@@ -386,7 +387,7 @@ fn projection_error(
     let traits = bounds
         .iter()
         .map(|bound| bound.to_token_stream().to_string())
-        .collect::<Vec<_>>()
+        .into_list()
         .join(" + ");
     let problem = if declared {
         format!("`{param}::{projection}` is ambiguous")

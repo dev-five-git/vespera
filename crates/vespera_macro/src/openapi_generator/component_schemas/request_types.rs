@@ -18,6 +18,7 @@
 //! `#[schema(ref = "..")]` names is referenced as it is, never as its request
 //! view: it needs none for that ([`names_a_view`] is the exception).
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -104,7 +105,7 @@ pub(in crate::openapi_generator) fn handler_parameters<'a>(
     let stored = route_storage.iter();
     let mut parameters: Vec<Cow<'a, str>> = stored
         .map(|route| Cow::Borrowed(before_return(&route.fn_sig_str)))
-        .collect();
+        .into_list();
     if !file_cache.is_empty() {
         let routes = metadata.routes.iter();
         let handlers: HashSet<&str> = routes.map(|route| route.function_name.as_str()).collect();
@@ -163,7 +164,7 @@ pub(in crate::openapi_generator) fn request_types(
         return vec![true; metadata.structs.len()];
     }
     let mut reached = vec![false; metadata.structs.len()];
-    let mut pending: Vec<&str> = parameters.iter().map(AsRef::as_ref).collect();
+    let mut pending: Vec<&str> = parameters.iter().map(AsRef::as_ref).into_list();
     // A shared or renamed ident stands for one of these declarations.
     pending.extend(shared.declarations());
     let mut aliases = HashSet::new();

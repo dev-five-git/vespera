@@ -1,5 +1,6 @@
 //! Enum to JSON Schema conversion for OpenAPI generation.
 
+use crate::gather::Gather as _;
 use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
@@ -100,7 +101,7 @@ fn parse_enum_body(
             has_untagged |= keys.untagged;
             WireVariant::new(variant, keys)
         })
-        .collect();
+        .into_list();
     if variants.is_empty() {
         return Schema {
             description: enum_description,

@@ -4,6 +4,7 @@
 //! on source fields into `#[serde(default = "...")]` + `#[schema(default = "...")]`
 //! attributes (plus companion default functions) on the generated struct.
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::quote;
 
@@ -246,7 +247,7 @@ fn names_float(path: &syn::Path) -> bool {
         .segments
         .iter()
         .map(|s| syn::ext::IdentExt::unraw(&s.ident).to_string())
-        .collect();
+        .into_list();
     let is_float = names
         .last()
         .is_some_and(|last| matches!(last.as_str(), "f32" | "f64"));
@@ -373,7 +374,7 @@ pub(super) fn allow_unused_default_fns(
     functions
         .into_iter()
         .map(|function| quote! { #[allow(dead_code)] #function })
-        .collect()
+        .into_list()
 }
 
 /// Gates the SeaORM-derived `(serde, schema)` defaults on the field's
@@ -469,7 +470,7 @@ pub(super) fn default_alias_is_external(type_path: &syn::TypePath, module: &[Str
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .collect();
+        .into_list();
     let name = segments.last().cloned().unwrap_or_default();
     if !ECOSYSTEM_DEFAULT_NAMES.contains(&name.as_str()) {
         return true;
