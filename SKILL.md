@@ -339,6 +339,7 @@ pub async fn echo(ws: WebSocketUpgrade) -> Response {
 | `chrono::Duration` / `chrono::TimeDelta` (qualified) | `array` `[secs: int64, nanos: int32]` | chrono's serde tuple, `0 <= nanos < 1e9` |
 | `()` | empty response | `200` without `content` (use `status = 204` for No Content) |
 | Custom struct | `$ref` | Must derive Schema |
+| `type` alias of the crate | The type it stands for | An alias of another crate is a compile error in a field: write the type out |
 
 ## Extractor Mapping Reference
 

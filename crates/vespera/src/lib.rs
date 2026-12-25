@@ -190,12 +190,15 @@ pub use vespera_macro::MultipartFeatureDisabled as Multipart;
 // the derive asserts (R111-A): a `serde_json::Map` / `serde_json::Value` / SeaORM
 // `JsonValue` is documented as a JSON object or value only when it is written by its
 // name (`serde_json::Map<String, T>`, `sea_orm::JsonValue`) or imported under that
-// name, so a renamed import or a glob vespera cannot read is asserted instead.
+// name, so a renamed import or a glob vespera cannot read is asserted instead. The last
+// one names the fix for a `type` alias: the derive reads those of its own crate, and the
+// compiler names what the alias stands for, not the alias.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not implement `vespera::Schema`",
     label = "this type has no `Schema` impl",
     note = "`#[derive(Schema)]` on a struct or enum gives it one",
-    note = "a `serde_json::Map` / `serde_json::Value` / SeaORM `JsonValue` is a JSON object or value only when written by its full path (`serde_json::Map<String, T>`, `serde_json::Value`, `sea_orm::JsonValue`) or imported under its own name; a renamed import (`use serde_json::Map as M;`) or a glob of a module vespera cannot read is asserted, so write the full path instead"
+    note = "a `serde_json::Map` / `serde_json::Value` / SeaORM `JsonValue` is a JSON object or value only when written by its full path (`serde_json::Map<String, T>`, `serde_json::Value`, `sea_orm::JsonValue`) or imported under its own name; a renamed import (`use serde_json::Map as M;`) or a glob of a module vespera cannot read is asserted, so write the full path instead",
+    note = "a `type` alias of another crate, or one that a macro writes, is not read: write the type it stands for in the field (`BTreeMap<String, String>`, not `other::Names`)"
 )]
 pub trait Schema {}
 
