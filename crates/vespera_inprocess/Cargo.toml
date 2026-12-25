@@ -72,7 +72,7 @@ bytes = "1.12"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1.4", default-features = false, features = ["http1", "server"], optional = true }
+hyper = { version = "1.5", default-features = false, features = ["http1", "server"], optional = true }
 tower = { version = "0.5.3", features = ["util"] }
 # The pinned field of the `cancellable` future (`cancel.rs`) without `unsafe`;
 # tokio and http-body-util are built with it anyway.
