@@ -50,12 +50,15 @@ runs:
       #   auto-detection does not scan: point it at the env vars setup-java
       #   exports (whichever arch exists on this runner).
       # - Gradle's own per-request retry of a remote repository (429 / 5xx /
-      #   timeouts): more attempts and a longer initial backoff than the
-      #   3 x 1 s default, so a rate-limited Maven Central request recovers.
+      #   timeouts): 7 requests over two minutes instead of 3 over three
+      #   seconds, so a rate-limited Maven Central request recovers. The name
+      #   is `max.tentatives`: `max.retries`, which stood here, is a name
+      #   Gradle does not read, so three requests were all there was. Check a
+      #   new Gradle against a local server that answers 429.
       run: |
         mkdir -p "$HOME/.gradle"
         {
           echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64,JAVA_HOME_17_ARM64'
-          echo 'systemProp.org.gradle.internal.repository.max.retries=6'
+          echo 'systemProp.org.gradle.internal.repository.max.tentatives=7'
           echo 'systemProp.org.gradle.internal.repository.initial.backoff=2000'
         } >> "$HOME/.gradle/gradle.properties"

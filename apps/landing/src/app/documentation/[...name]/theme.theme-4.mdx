@@ -255,6 +255,7 @@ A JVM loads a native library through one class loader only and never unloads it,
 | `-Dvespera.native.versionCheck=warn\|off` | fail | `init` fails when the native library's `major.minor` differs from the bridge's |
 | `-Dvespera.native.cleanupLegacy=false` | `true` | Turn every cleanup off: the `vespera-<random>` copies older bridges left in `java.io.tmpdir`, and unused extraction directories |
 | `-Dvespera.native.unusedDays` | 30 | Days after which the extraction directory of another library build is removed; `0` keeps them |
+| `-Dvespera.native.verifyExtractedDigest=true` | `false` | Read a newly extracted file back and compare its SHA-256 before it is loaded. The bytes are always hashed while they are written; this also checks what the file system kept |
 | `-Dvespera.direct.maxBufferBytes` | 4 MiB | Cap of the per-thread pooled `DIRECT` buffers |
 | `-Dvespera.direct.maxRetainedBytes` | 2 MiB | What a thread keeps of a grown `DIRECT` buffer once large responses stop |
 | `-Dvespera.direct.idleReleaseMillis` | 60000 | Idle time after which a thread's grown `DIRECT` buffers are released; `0` = never |
