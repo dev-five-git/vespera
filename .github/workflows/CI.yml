@@ -1141,7 +1141,10 @@ jobs:
           min-wrapper-count: 3
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: 'temurin'
+          # The ARM runners hold no JDK 17, so theirs is downloaded. Temurin's
+          # needs Adoptium's API, closed since the break-in there on 2026-12-24;
+          # the versions and the key of Microsoft's are part of the action.
+          distribution: ${{ runner.arch == 'ARM64' && 'microsoft' || 'temurin' }}
           # JDK 17 is always installed for the bridge/plugin Gradle
           # toolchains (languageVersion 17); the LAST entry becomes JAVA_HOME
           # and therefore the JVM Gradle and demo-app's tests run on.
