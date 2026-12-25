@@ -267,10 +267,44 @@ let app = vespera::mcp(app, "/mcp");               // LAST: after with_state and
   `Validated` apply. A failure is told to the model with its status and body; a
   `401` (or `403` with `WWW-Authenticate`) is answered to the client.
 - **Compile errors:** the flag without the feature, a multipart / binary request
-  body, a `text/event-stream` response, two tools of one name.
+  body, a `text/event-stream` response, a WebSocket, two tools of one name.
 - A path rule in front of the app (nginx, Spring Security) sees `POST /mcp` only.
 - `vespera::McpConfig::new("/mcp").allow_origin("https://app.example.com")` lets a
   web page use the server; without it a request with an `Origin` header is refused.
+
+---
+
+## WebSockets (`WebSocketUpgrade`)
+
+Feature `ws` turns on `vespera::axum::extract::ws`:
+
+```rust
+use vespera::axum::{extract::ws::{Message, WebSocketUpgrade}, response::Response};
+
+/// Send every text message back
+#[vespera::route(get, path = "/echo")]             // a WebSocket is always a `get` route
+pub async fn echo(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(|mut socket| async move {
+        while let Some(Ok(message)) = socket.recv().await {
+            let Message::Text(text) = message else { continue };
+            if socket.send(Message::Text(text)).await.is_err() { break; }
+        }
+    })
+}
+```
+
+- Documented as a `GET` with a `101` response. Describe the messages in the doc
+  comment: OpenAPI has no place for them.
+- Other extractors and layers work as on any route. Refuse a client by returning a
+  response (`401`) instead of `ws.on_upgrade(..)`.
+- **Compare the `Origin` header** before trusting a cookie: CORS does not apply.
+- A graceful shutdown does not wait for open WebSockets.
+- Test over a real listener with a client (`tokio-tungstenite`): a request without a
+  connection (`oneshot`, the C ABI) gets a `426`.
+- Spring Boot passes WebSockets on with `features = ["jni", "ws"]`; no Java code.
+  Pages of another origin get a `403` there unless
+  `vespera.bridge.websocket.allowed-origins` names them.
+- **Compile errors:** any method but `get`, a `status = N`, the `mcp` flag.
 
 ---
 
@@ -323,6 +357,7 @@ let app = vespera::mcp(app, "/mcp");               // LAST: after with_state and
 | `Extension<T>` | **ignored** | Internal, not API |
 | `TypedHeader<T>` | header parameter | Named after `T`, never the binding: known `headers::*` wire name (`UserAgent` → `User-Agent`), else `T` in kebab-case (`XRequestId` → `x-request-id`); `Authorization` / `Accept` / `Content-Type` omitted |
 | `Result<E, Rejection>` | same as `E` | still required; handler gets the rejection |
+| `WebSocketUpgrade` | `101` response instead of the `200` | feature `ws`; behind a `Result` the `200` stays beside it |
 | `HeaderMap` | **ignored** | Too dynamic |
 
 `TypedMultipart<T>`, `#[derive(Multipart)]` and `schema_type!(..., multipart)` need

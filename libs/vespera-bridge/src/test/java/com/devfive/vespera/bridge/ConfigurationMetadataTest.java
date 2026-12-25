@@ -46,7 +46,7 @@ class ConfigurationMetadataTest {
     private static final Set<Class<?>> NESTED = Set.of(
             VesperaBridgeProperties.Native.class, VesperaBridgeProperties.RequestId.class,
             VesperaBridgeProperties.ReactiveStreaming.class,
-            VesperaSpringdocProperties.class);
+            VesperaSpringdocProperties.class, VesperaWebSocketProperties.class);
 
     /** Every class whose {@code @ConditionalOnProperty} reads a property. */
     private static final List<Class<?>> AUTO_CONFIGURATIONS = List.of(

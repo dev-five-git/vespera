@@ -451,6 +451,11 @@ pub use direct::stash as direct_stash;
 // and the exactly-once `AsyncCompletion` the poll-first path reuses.
 #[path = "jni_impl_async.rs"]
 mod async_dispatch;
+
+// WebSockets: the natives of `WebSocketTunnel`.
+#[cfg(feature = "ws")]
+#[path = "jni_impl_ws.rs"]
+mod ws;
 pub use async_dispatch::ASYNC_CANCELLED_MSG;
 use async_dispatch::AsyncCompletion;
 

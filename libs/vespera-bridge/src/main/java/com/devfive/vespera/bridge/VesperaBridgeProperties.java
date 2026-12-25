@@ -41,6 +41,8 @@ import java.util.function.UnaryOperator;
  *     request-id:
  *       enabled: true             # read / generate, forward, echo and MDC the request id
  *       header: X-Request-Id
+ *     websocket:                  # needs the feature `ws` of vespera
+ *       allowed-origins: []       # pages that may open one besides the server's own; "*" for all
  *     reactive-streaming:         # WebFlux only: pool of streamed (SSE / NDJSON) responses
  *       max-threads: 0            # 0 = 10 x CPUs
  *       max-queued: 100           # beyond threads + queue: 503 for explicit stream Accept
@@ -59,11 +61,10 @@ import java.util.function.UnaryOperator;
 public class VesperaBridgeProperties {
 
     /**
-     * HTTP request header inspected by the default
-     * {@link HeaderAppNameResolver} (WebFlux: {@link ReactiveHeaderAppNameResolver})
-     * to pick the target app for multi-app routing.  Default: {@code X-Vespera-App}.  When the
-     * header is absent on a given request, that request is routed
-     * to the default app registered via {@code register_app}.
+     * HTTP request header inspected by the default {@link HeaderAppNameResolver} (WebFlux:
+     * {@link ReactiveHeaderAppNameResolver}) to pick the target app for multi-app routing.
+     * Default: {@code X-Vespera-App}.  When the header is absent on a given request, that
+     * request is routed to the default app registered via {@code register_app}.
      */
     private String appHeader = "X-Vespera-App";
 
@@ -85,12 +86,10 @@ public class VesperaBridgeProperties {
     private List<String> exposedApps;
 
     /**
-     * When {@code true} (default), Spring Boot autoconfigures
-     * {@link VesperaProxyController} (servlet) or
-     * {@link VesperaReactiveProxyHandler} (WebFlux) as a catch-all proxy.  Set to
-     * {@code false} when you want to provide your own controller —
-     * the {@link VesperaBridge} native methods remain available
-     * for direct use either way.
+     * When {@code true} (default), Spring Boot autoconfigures {@link VesperaProxyController}
+     * (servlet) or {@link VesperaReactiveProxyHandler} (WebFlux) as a catch-all proxy.  Set to
+     * {@code false} when you want to provide your own controller — the {@link VesperaBridge}
+     * native methods remain available for direct use either way.
      */
     private boolean controllerEnabled = true;
 
@@ -218,9 +217,8 @@ public class VesperaBridgeProperties {
      * Maximum request-body bytes the Spring proxy may buffer for
      * SYNC/ASYNC/DIRECT/STREAMING dispatch modes, and the WebFlux proxy, which
      * always aggregates the request body ({@code 413} when exceeded).  The
-     * conservative default is
-     * 64 MiB so a custom resolver cannot accidentally route an unknown-length
-     * upload into a heap-buffered mode and grow toward the JVM array ceiling.
+     * conservative default is 64 MiB so a custom resolver cannot accidentally route an
+     * unknown-length upload into a heap-buffered mode and grow toward the JVM array ceiling.
      * Set {@code 0} explicitly to remove the configured cap. Even then the
      * proxy keeps a built-in bound (64 MiB) on a body whose length is unknown
      * (chunked, no {@code Content-Length}), and refuses a declared length
@@ -310,6 +308,10 @@ public class VesperaBridgeProperties {
      */
     @NestedConfigurationProperty
     private final VesperaSpringdocProperties springdoc = new VesperaSpringdocProperties();
+
+    /** WebSocket routes of the Rust app ({@code vespera.bridge.websocket.*}). */
+    @NestedConfigurationProperty
+    private final VesperaWebSocketProperties websocket = new VesperaWebSocketProperties();
 
     /**
      * Path patterns (Spring {@code PathPattern} syntax, matched against the
@@ -502,6 +504,10 @@ public class VesperaBridgeProperties {
 
     public VesperaSpringdocProperties getSpringdoc() {
         return springdoc;
+    }
+
+    public VesperaWebSocketProperties getWebsocket() {
+        return websocket;
     }
 
     public List<String> getIncludePatterns() {

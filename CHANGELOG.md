@@ -11,6 +11,22 @@ marked *Additive* need none); see the
 [migration guide](https://vespera.devfive.kr/documentation/migration) for
 details.
 
+## 0.11.1
+
+### WebSockets (`vespera`, `vespera_macro`)
+
+- Additive. The new `ws` feature turns on axum's `WebSocketUpgrade` extractor, and
+  a route that takes it is documented with a `101` response (README,
+  *WebSockets*).
+
+### WebSockets behind Spring Boot (`vespera-bridge`, `vespera_jni`, `vespera_inprocess`)
+
+- Additive. A native library built with `features = ["jni", "ws"]` serves its
+  WebSocket routes through the servlet and the WebFlux proxy as well (bridge
+  README, *WebSockets*). Pages of another origin are refused until
+  `vespera.bridge.websocket.allowed-origins` names them.
+  `vespera.bridge.websocket.enabled=false` switches them off.
+
 ## 0.11.0
 
 Breaking changes (0.x `Minor`) since 0.10.1. Most applications need no change

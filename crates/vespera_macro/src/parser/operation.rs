@@ -17,8 +17,9 @@ use super::{
     },
     path::extract_path_parameters,
     request_body::parse_request_body,
-    response::{inferred_success_key, parse_return_type},
+    response::{Shadows, inferred_success_key, parse_return_type},
     schema::request_view::with_request_view,
+    websocket::{SWITCHING_PROTOCOLS, Upgrade},
 };
 
 #[derive(Clone, Copy, Default)]
@@ -186,6 +187,13 @@ pub fn build_operation_from_function(
 
     // Parse return type - may return multiple responses (for Result types)
     let mut responses = parse_return_type(&sig.output, known_schemas, struct_definitions);
+    let shadows = Shadows {
+        known_schemas,
+        struct_definitions,
+    };
+    if let Some((upgrade, _)) = Upgrade::of(sig, shadows) {
+        upgrade.document(&mut responses);
+    }
 
     // Feature 2: re-key the inferred success response under the declared
     // non-200 status (`status = <u16>`, validated 2xx) BEFORE any declared
@@ -354,9 +362,10 @@ pub fn build_operation_from_function(
 }
 
 /// Refuses a declared `status = N` the success response cannot carry. axum
-/// answers a `NoContent` with `204` and a `Redirect` with a `3XX` whatever the
-/// handler declares, so documenting `N` would describe a status the route never
-/// returns. When the inferred success key is `200` (the default, which `N`
+/// answers a `NoContent` with `204`, a `Redirect` with a `3XX` and the handshake of
+/// a WebSocket with `101` whatever the handler declares, so documenting `N` would
+/// describe a status the route never returns. When the inferred success key is
+/// `200` (the default, which `N`
 /// re-keys) any `N` is allowed; otherwise only `N` equal to the inferred key
 /// is (`status = 204` for `NoContent`), so `status = 200` on `NoContent` is
 /// refused.
@@ -369,16 +378,23 @@ pub fn check_declared_success_status(
     let Some(declared) = success_status else {
         return Ok(());
     };
-    let inferred = inferred_success_key(&sig.output, known_schemas, struct_definitions);
+    let shadows = Shadows {
+        known_schemas,
+        struct_definitions,
+    };
+    let inferred = match Upgrade::of(sig, shadows) {
+        Some((Upgrade::Always, _)) => SWITCHING_PROTOCOLS,
+        _ => inferred_success_key(&sig.output, known_schemas, struct_definitions),
+    };
     if inferred == "200" || inferred == declared.to_string() {
         return Ok(());
     }
     Err(syn::Error::new_spanned(
         &sig.output,
         format!(
-            "`status = {declared}` cannot be documented for this return type: its success \
-             response is always `{inferred}` (`NoContent` answers 204, `Redirect` a 3xx). \
-             Remove `status`, or return a type whose status it describes."
+            "`status = {declared}` cannot be documented for this handler: its success \
+             response is always `{inferred}` (`NoContent` answers 204, `Redirect` a 3xx, a \
+             WebSocket 101). Remove `status`, or return a type whose status it describes."
         ),
     ))
 }

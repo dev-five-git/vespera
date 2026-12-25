@@ -24,7 +24,7 @@ dependencies {
 
 ### Dependencies — Spring is provided by your app
 
-`vespera-bridge` declares **no transitive dependencies** (its POM is empty): Spring Boot, Spring MVC, the servlet API, Spring WebFlux / Reactor and SLF4J are compile-only and must come from the application. Every Spring Boot web app already has them through `spring-boot-starter-web` (Boot 3) / `spring-boot-starter-webmvc` (Boot 4), so nothing changes there. The proxy autoconfiguration only activates in a servlet web application with Spring MVC on the classpath (`@ConditionalOnClass` + `@ConditionalOnWebApplication(type = SERVLET)`); the core configuration (`VesperaClient`, `vespera.bridge.native.*`, `library-name`, `shutdown-on-close`) applies in every Spring Boot app, including `web-application-type=none`; the WebFlux proxy counterpart only in a reactive web application with WebFlux on the classpath (see [WebFlux](#webflux)), and the non-Spring API (`VesperaBridge` dispatch / `encodeRequest` / `decodeResponse`) runs with no Spring jars at all.
+`vespera-bridge` declares **no transitive dependencies** (its POM is empty): Spring Boot, Spring MVC, the servlet and WebSocket APIs, Spring WebFlux / Reactor and SLF4J are compile-only and must come from the application. Every Spring Boot web app already has them through `spring-boot-starter-web` (Boot 3) / `spring-boot-starter-webmvc` (Boot 4), so nothing changes there. The proxy autoconfiguration only activates in a servlet web application with Spring MVC on the classpath (`@ConditionalOnClass` + `@ConditionalOnWebApplication(type = SERVLET)`); the core configuration (`VesperaClient`, `vespera.bridge.native.*`, `library-name`, `shutdown-on-close`) applies in every Spring Boot app, including `web-application-type=none`; the WebFlux proxy counterpart only in a reactive web application with WebFlux on the classpath (see [WebFlux](#webflux)), and the non-Spring API (`VesperaBridge` dispatch / `encodeRequest` / `decodeResponse`) runs with no Spring jars at all.
 
 Kotlin is optional too: the [Kotlin extensions](#kotlin) ship inside the same JAR, but `kotlin-stdlib` and `kotlinx-coroutines-core` are compile-only — Java applications never load a Kotlin class.
 
@@ -142,6 +142,7 @@ Out of the box the autoconfigure module wires up:
 | **Dispatch mode** | [`SmartDispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/SmartDispatchModeResolver.java) since 0.2.0 — picks per request: a request whose `Accept` asks for an event stream / NDJSON streams (`STREAMING` when it is bodyless or fits the SYNC gate, else `BIDIRECTIONAL_STREAMING`); otherwise [`DIRECT`](src/main/java/com/devfive/vespera/bridge/DispatchMode.java) (pooled direct buffers, no JNI array copies) for small/bodyless safe requests (GET/HEAD/OPTIONS with Content-Length ≤ 1 MiB, or provably bodyless — a chunked or still-open HTTP/2 GET streams) ~2.2 µs (response-only `STREAMING` on a virtual thread); `DIRECT` too for small unsafe requests (POST/PUT/PATCH/DELETE ≤ 256 KiB) since 0.10.0 — the pooled path runs the handler exactly once for any method (an overflow is fetched or streamed from the native stash; `SYNC`, heap-buffered ~3.2 µs, on a virtual thread); `BIDIRECTIONAL_STREAMING` for the rest ~24.1 µs | Property `vespera.bridge.dispatch-mode: bidirectional-streaming` (opt out, restore pre-0.2.0 default), or custom [`DispatchModeResolver`](src/main/java/com/devfive/vespera/bridge/DispatchModeResolver.java) bean |
 | **URL pattern** | Single `@RequestMapping("/**")` catch-all — every vespera router URL exactly mirrors the published OpenAPI path | Properties `vespera.bridge.include-patterns` / `vespera.bridge.exclude-patterns` (see [Proxied paths](#proxied-paths-include--exclude-patterns)), or `vespera.bridge.controller-enabled: false` and your own controller |
 | **Body handling** | Servlet `InputStream` straight through to Rust (no buffering) for `BIDIRECTIONAL_STREAMING`; read fully (capped by `max-buffered-request-bytes`) for `SYNC` / `ASYNC` / `DIRECT` / response-only `STREAMING` | (encoded by the chosen `DispatchMode`) |
+| **WebSockets** | The WebSocket routes of the Rust app, for a library built with the `ws` feature; only pages of the server itself may open one (see [WebSockets](#websockets)) | Properties `vespera.bridge.websocket.allowed-origins` / `vespera.bridge.websocket.enabled` |
 | **Programmatic client** | A [`VesperaClient`](src/main/java/com/devfive/vespera/bridge/VesperaClient.java) bean for the default app (see [Programmatic client](#programmatic-client-vesperaclient)), also with `controller-enabled: false` and in non-web applications (`spring.main.web-application-type=none`) | Your own `VesperaClient` bean (e.g. `VesperaClient.create().forApp("admin")`) |
 
 Why `smart` as the default mode (since 0.2.0)? Measured on a small `GET /health` round-trip through the real JNI boundary the cheapest safe path per request is 7–11× cheaper than unconditional streaming:
@@ -189,6 +190,9 @@ vespera:
     fast-handler-adapter: true   # call the proxy method without RequestMappingHandlerAdapter where provably equivalent (exact controller, built-in resolver, no @ModelAttribute advice, default adapter settings)
     # container-compression: true # unset = follows server.compression.enabled; set true when the container compresses on its own (WAR): large DIRECT bodies then skip the direct-ByteBuffer write, which Tomcat's gzip filter would copy chunk by chunk into fresh arrays
     clear-threadlocals-after-request: false # clear per-thread direct buffers after every request (a filter; WAR redeploys)
+    websocket:
+      enabled: true              # serve the app's WebSocket routes, see "WebSockets"
+      allowed-origins: []        # pages of other origins that may open one ("*" = all)
     reactive-poll-first: false   # WebFlux: the event loop answers a handler that never waits itself; read "WebFlux" before you turn it on
     max-buffered-request-bytes: 67108864 # default 64 MiB; 0 = no configured cap (unknown-length bodies still bounded at 64 MiB, see below)
     max-buffered-response-bytes: 67108864 # SYNC/ASYNC response cap → 500 (default 64 MiB; 0 = unlimited)
@@ -481,6 +485,7 @@ SpringApplication.run(ReactiveApplication.class, args);     // spring-boot-start
 - `remote_addr` and `scheme`
 - CORS ownership (`cors=spring|rust`)
 - `DispatchObserver` beans, `MicrometerDispatchObserver` and the health indicator
+- WebSockets (see [WebSockets](#websockets))
 - `vespera.bridge.native.*`, `library-name` and `shutdown-on-close`
 - the `VesperaClient` bean
 
@@ -529,6 +534,42 @@ It applies to buffered requests of up to 128 KiB (wire header and body) on react
 - A path that a user `@Controller` owns for another HTTP method answers `405` from Spring rather than falling through to Rust.
 - The springdoc document integration (`/v3/api-docs` documents, `group` / `merge` modes) is servlet-only; the Swagger UI path excludes also apply on WebFlux (see *springdoc-openapi (Swagger UI)* below).
 - `VesperaClient.send()` blocks. From reactive code, use `sendAsync()` (`Mono.fromFuture(...)`).
+
+## WebSockets
+
+Both proxies serve the [WebSocket routes](https://github.com/dev-five-git/vespera#websockets) of the Rust app. Build the library with the `ws` feature; there is nothing to write in Java:
+
+```toml
+vespera = { version = "0.11", features = ["jni", "ws"] }
+```
+
+The app answers the handshake like any other request, after Spring Security and your filters. After a `101` the server takes the connection over: it speaks the protocol with the client, and the messages go to the app and back. An open WebSocket holds no thread. `DispatchObserver`s hear of the handshake (status `101`), not of the messages.
+
+The server needs WebSocket support. The Tomcat, Jetty and Undertow starters of Spring Boot have it, and so has reactor-netty. On a server without it the app refuses the handshake (`426`), and the proxy logs the reason once.
+
+**Origins.** A browser lets any page open a WebSocket to any server, sends the cookies along and does not apply CORS. So only the pages of the server itself (the host and port of the request) may open one, and others are answered `403`. Name those that may:
+
+```yaml
+vespera:
+  bridge:
+    websocket:
+      allowed-origins:       # default: none; "*" = all
+        - https://app.example.com
+      enabled: true          # default; false = every handshake is an ordinary request
+```
+
+Behind a reverse proxy that changes `Host`, name the origin of your own pages too, or set `server.forward-headers-strategy`. A client that is not a browser sends no `Origin` and is let in.
+
+**What else to know:**
+
+- **A slow client** makes the app's `send` wait.
+- **A slow app** makes Tomcat and WebFlux stop reading from the client. Jetty and Undertow have no way to do that on the servlet stack: what the app has not read is kept, up to `max-buffered-request-bytes`, and beyond that the WebSocket is closed with `1013`.
+- **The longest message** is up to the app on the servlet stack (`WebSocketUpgrade::max_message_size`, 64 MiB). WebFlux puts a message together before it hands it on, so there it is also limited: by `max-buffered-request-bytes` on reactor-netty, by the server's own limit on another server (Tomcat 8 KiB, Jetty 64 KiB). A longer one closes the WebSocket with `1009`.
+- **Pings** of the client are answered by the server; the app does not see them. Pings that the app sends, and the pongs to them, pass through.
+- **There is no compression** (`permessage-deflate`), as on the app's own server. Only WebFlux on Tomcat or Jetty has it: there the server agrees on it with the client itself.
+- **The end.** A close code of the app reaches the client and the other way round. An app that ends without one, by a panic or because the Rust runtime was shut down, closes the WebSocket with `1011`.
+- **Named apps:** a browser cannot set the `X-Vespera-App` header of a WebSocket, so its handshakes go to the default app unless your `AppNameResolver` / `ReactiveAppNameResolver` goes by the path, for example.
+- WebSockets have not been tested in a GraalVM native image.
 
 ## Multi-app routing
 
@@ -1574,7 +1615,7 @@ The JAR ships GraalVM reachability metadata under `META-INF/native-image/kr.devf
 
 | File | Registers |
 |---|---|
-| `jni-config.json` | Everything the Rust side looks up through JNI: `InputStream.read(byte[])` / `close()`, `OutputStream.write(byte[],int,int)` / `flush()`, `Consumer.accept`, `CompletableFuture.complete` (streaming and async callbacks), the `(String)` constructors of the exceptions it throws (`IOException`, `IllegalArgumentException`, `RuntimeException`, `VesperaStreamAbortedException`), and every JDK class the `jni` crate binds internally (`Throwable`, `Thread`, `Class`, `ClassLoader`, its exception types, ...) with all public members — its bindings resolve every member on first use, and a single missing one recurses inside its own error handling until the request thread overflows its stack. |
+| `jni-config.json` | Everything the Rust side looks up through JNI: `InputStream.read(byte[])` / `close()`, `OutputStream.write(byte[],int,int)` / `flush()`, `Consumer.accept`, `CompletableFuture.complete` (streaming and async callbacks), the methods of `WebSocketTunnel`, the `(String)` constructors of the exceptions it throws (`IOException`, `IllegalArgumentException`, `RuntimeException`, `VesperaStreamAbortedException`), and every JDK class the `jni` crate binds internally (`Throwable`, `Thread`, `Class`, `ClassLoader`, its exception types, ...) with all public members — its bindings resolve every member on first use, and a single missing one recurses inside its own error handling until the request thread overflows its stack. |
 | `resource-config.json` | Bundled libraries `native/<platform>/<lib>` and `vespera-bridge.properties`. |
 | `reflect-config.json` | `Thread.isVirtual()` (looked up reflectively; the bridge targets Java 17). |
 

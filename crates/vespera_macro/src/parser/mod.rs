@@ -10,6 +10,7 @@ mod response;
 mod result_alias;
 pub mod schema;
 mod type_groups;
+mod websocket;
 pub use extractor_validation::validate_schema_backed_extractors_with_cache;
 pub use extractors::request_extractor;
 #[cfg(feature = "validation")]
@@ -31,6 +32,7 @@ pub use schema::{
 #[cfg(test)]
 pub use type_groups::test_support;
 pub use type_groups::{parse_type, parse_value, parse_values, strip_type_groups};
+pub use websocket::check_websocket_method;
 
 // One `to_string` per ident (raw prefix stripped), shared with the schema
 // converter; see `schema::ident_text`.

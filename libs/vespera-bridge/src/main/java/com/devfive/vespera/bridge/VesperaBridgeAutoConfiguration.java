@@ -320,6 +320,9 @@ public class VesperaBridgeAutoConfiguration {
         Boolean compression = props.getContainerCompression();
         controller.containerMayCompress(compression != null ? compression
                 : env.getProperty("server.compression.enabled", Boolean.class, Boolean.FALSE));
+        controller.webSockets = props.getWebsocket().isEnabled()
+                ? new ServletWebSockets(props.getWebsocket().getAllowedOrigins(), props.getMaxBufferedRequestBytes())
+                : null;
         return controller;
     }
 

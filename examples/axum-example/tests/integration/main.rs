@@ -18,6 +18,7 @@ pub mod trailing_slash;
 pub mod typed_form;
 pub mod typed_header;
 pub mod validated;
+pub mod ws;
 
 /// A file that is not declared above is not compiled, let alone run.
 #[test]

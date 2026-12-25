@@ -14,7 +14,7 @@ use super::schema::{is_builtin_openapi_type, is_external_crate_root};
 /// The names no list of the parser's holds: request extractors, what wraps
 /// one, and types told by more than their name (`serde_json::Map`,
 /// `chrono::TimeDelta`, an `Infallible` error).
-const OTHER_NAMES: [&str; 11] = [
+const OTHER_NAMES: [&str; 12] = [
     "Cached",
     "Infallible",
     "Map",
@@ -25,6 +25,7 @@ const OTHER_NAMES: [&str; 11] = [
     "TypedMultipartWithLimits",
     "Validated",
     "ValidatedWith",
+    "WebSocketUpgrade",
     "WithRejection",
 ];
 

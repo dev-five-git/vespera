@@ -6,3 +6,4 @@ pub mod headers;
 pub mod health;
 pub mod stream;
 pub mod upload;
+pub mod ws;

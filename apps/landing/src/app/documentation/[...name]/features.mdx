@@ -98,6 +98,45 @@ pub async fn reindex() {}
 
 ---
 
+## WebSockets
+
+The `ws` feature turns on axum's WebSocket extractor:
+
+```toml
+[dependencies]
+vespera = { version = "0.11", features = ["ws"] }
+```
+
+```rust
+use vespera::axum::{
+    extract::ws::{Message, WebSocketUpgrade},
+    response::Response,
+};
+
+/// Send every text message back
+#[vespera::route(get, path = "/echo")]
+pub async fn echo(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(|mut socket| async move {
+        while let Some(Ok(message)) = socket.recv().await {
+            if let Message::Text(text) = message
+                && socket.send(Message::Text(text)).await.is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+```
+
+A WebSocket starts as a `GET` request, so this is a route like any other: `State`, `Path`, `Query` and `TypedHeader` work beside `WebSocketUpgrade`, layers run first, and a handler that answers `401` instead of `on_upgrade` opens nothing. The document lists it as a `GET` with a `101` response. OpenAPI cannot describe the messages: write them in the doc comment.
+
+- **Check the `Origin` header** before you trust a cookie. A browser opens a WebSocket from any page and sends your site's cookies along, and CORS does not apply to it.
+- **A graceful shutdown** does not wait for open WebSockets. To say goodbye to the clients first, tell the handlers yourself, with a `tokio::sync::watch` in the state for example.
+- **Behind Spring Boot** WebSockets work too, with `features = ["jni", "ws"]` and nothing to write in Java ([Spring Configuration](/documentation/theme/theme-4)). Any other request without a connection of its own (the C ABI, `oneshot` in a test) is answered `426`.
+- It is a compile error to give the route another method than `get`, the `mcp` flag or a `status`.
+
+---
+
 ## MCP Server
 
 The REST API can be an [MCP](https://modelcontextprotocol.io) server as well, so that AI clients (Claude, ChatGPT, Cursor and others) use its routes as tools. There is no second server to write: flag the routes, and say where the server is.
@@ -163,7 +202,7 @@ A rule on **paths in front of the app** (nginx, Spring Security) sees only `POST
 ### Limits
 
 - Only tools: no resources, prompts or sessions, and answers are plain JSON, not an event stream. The protocol revisions are `2026-07-28`, `2025-11-25`, `2025-06-18` and `2025-03-26`.
-- A route with a multipart or binary request body, or with a `text/event-stream` response, cannot be a tool: the flag is a compile error there. A route that the OpenAPI document leaves out (behind `#[cfg(unix)]`, for example) is none either.
+- A route with a multipart or binary request body, or with a `text/event-stream` response, and a WebSocket cannot be a tool: the flag is a compile error there. A route that the OpenAPI document leaves out (behind `#[cfg(unix)]`, for example) is none either.
 - A response over 16 MiB is a failed call.
 - A web page cannot use the server (a request with an `Origin` header is refused) unless you name it with `vespera::McpConfig::new("/mcp").allow_origin("https://app.example.com")`.
 

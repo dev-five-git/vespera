@@ -6,7 +6,7 @@ publish = false
 default-run = "axum-example"
 
 [dependencies]
-vespera = { path = "../../crates/vespera", features = ["cron", "cron-tz", "mcp"] }
+vespera = { path = "../../crates/vespera", features = ["cron", "cron-tz", "mcp", "ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,6 +31,8 @@ rstest = "0.29"
 # Checks the documented `pattern` values of `openapi.json` against samples
 # (`regex` is already in the lock file through garde).
 regex = "1.13"
+# The client of the WebSocket tests (axum's own version of it).
+tokio-tungstenite = "0.29"
 # Inflates the gzip docs responses (`tests/integration/docs.rs`).
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 

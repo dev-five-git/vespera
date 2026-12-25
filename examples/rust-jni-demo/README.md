@@ -129,14 +129,14 @@ libs/
 └── vespera-bridge/         # Java JAR (com.devfive.vespera.bridge)
 
 examples/rust-jni-demo/
-├── Cargo.toml              # vespera (features = ["jni", "ffi"]) + serde, serde_json,
+├── Cargo.toml              # vespera (features = ["jni", "ffi", "ws"]) + serde, serde_json,
 │                           # futures-util, tokio; no axum / vespera_jni / vespera_inprocess
 ├── src/
 │   ├── lib.rs              # create_app() + admin_app(), registered by
 │   │                       # vespera::jni_apps! { .. } and vespera::ffi_apps! { .. }
 │   ├── main.rs             # Mode A: create_app().serve(..) (vespera::Serve) on :3000
 │   ├── routes/             # default app: documents, health, echo, form,
-│   │                       # headers, stream, upload, diag
+│   │                       # headers, stream, upload, diag, ws (a WebSocket)
 │   └── admin_routes/       # "admin" app (X-Vespera-App: admin)
 ├── ffi/                    # C ABI demo (ctypes_demo.py, header_check.c)
 └── java/
@@ -151,7 +151,7 @@ examples/rust-jni-demo/
 
 ```rust
 // Cargo.toml — single dependency
-// vespera = { features = ["jni", "ffi"] }
+// vespera = { features = ["jni", "ffi", "ws"] }
 
 // lib.rs — the entire JNI (and C ABI) integration:
 pub fn create_app() -> axum::Router {

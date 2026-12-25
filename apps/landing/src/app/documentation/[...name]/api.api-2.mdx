@@ -112,6 +112,11 @@ Vespera reads your handler's extractor types and maps them to OpenAPI parameters
       <TableCell>Still required — the handler receives the rejection</TableCell>
     </TableRow>
     <TableRow>
+      <TableCell>`WebSocketUpgrade`</TableCell>
+      <TableCell>Response `101` instead of `200`</TableCell>
+      <TableCell>A WebSocket; needs the `ws` feature</TableCell>
+    </TableRow>
+    <TableRow>
       <TableCell>`State<T>`</TableCell>
       <TableCell>Ignored</TableCell>
       <TableCell>Internal — not part of the API</TableCell>

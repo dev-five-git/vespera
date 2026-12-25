@@ -96,6 +96,8 @@ public class VesperaProxyController {
     private volatile boolean contextClosing;
     /** {@code Access-Control-*} de-duplication mode, or {@code null} (none). */
     private final CorsHandling cors;
+    /** The autoconfiguration sets its own before the first request; {@code null}: no WebSockets. */
+    ServletWebSockets webSockets;
     /** Whether {@link VesperaAsyncResponseBodyAdvice} runs in the context of the last ASYNC request. */
     private volatile VesperaAsyncResponseBodyAdvice.Registration asyncAdvice;
 
@@ -263,6 +265,7 @@ public class VesperaProxyController {
         this.asyncAdmission = AsyncAdmission.of(asyncResponseExecutor);
         this.direct = direct;
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
+        this.webSockets = new ServletWebSockets(List.of(), maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
         direct.maxBufferedResponseBytes = this.maxBufferedResponseBytes;
         direct.natives = natives;
@@ -495,6 +498,11 @@ public class VesperaProxyController {
         if (effectiveMode != DispatchMode.ASYNC) {
             // ASYNC answers with a ResponseEntity; its builder adds the id.
             response.applyDefaultRequestId();
+        }
+        if (webSockets != null && webSockets.asked(request, shape) && webSockets.serve(request, response, exchange,
+                VesperaBridge.encodeRequestHeader(appName, method, path, query,
+                        forwardedHeaders(request, null, exchange)))) {
+            return null;
         }
 
         // For bidirectional streaming, pass the servlet InputStream

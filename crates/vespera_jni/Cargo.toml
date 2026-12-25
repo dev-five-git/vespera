@@ -44,7 +44,7 @@ mimalloc = { version = "0.1.52", optional = true, features = ["local_dynamic_tls
 
 [dev-dependencies]
 # Shared-runtime regression test routes (test-only, never in the cdylib).
-axum = { version = "0.8.9", default-features = false, features = ["tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "ws"] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "sync", "time"] }
 rstest = "0.29"
 
@@ -54,6 +54,9 @@ rstest = "0.29"
 # slower on the allocation-heavy dispatch paths (input Vec, response
 # collect, wire response, streaming chunks).
 mimalloc = ["dep:mimalloc"]
+# WebSockets behind the Spring proxies: the natives of the bridge's `WebSocketTunnel`.
+# Turned on by the `ws` feature of `vespera`.
+ws = ["vespera_inprocess/ws"]
 
 [lints]
 workspace = true

@@ -123,6 +123,15 @@ fn detach_header(header_bytes: Bytes, body_bytes: &Bytes) -> Bytes {
 /// The response future is 272 bytes: poll it where it is returned, inside the
 /// `Result` (taking it out copies it twice).
 pub fn route_owned_request(input: Vec<u8>) -> Result<Split, Vec<u8>> {
+    route_owned_request_with(input, |_| {})
+}
+
+/// [`route_owned_request`], with a last word on the request before it is routed.
+#[inline]
+pub fn route_owned_request_with(
+    input: Vec<u8>,
+    amend: impl FnOnce(&mut Request<Body>),
+) -> Result<Split, Vec<u8>> {
     // Ingress cap (defense-in-depth, 413) then wire split (400).  Malformed
     // input must report parse errors regardless of whether an app is
     // registered, so the split happens first and the shared
@@ -145,6 +154,7 @@ pub fn route_owned_request(input: Vec<u8>) -> Result<Split, Vec<u8>> {
         connection,
     )
     .map_err(|(status, msg)| error_wire(status, &msg))?;
+    amend(&mut request);
     Ok(oneshot_and_split(router, request))
 }
 

@@ -127,6 +127,8 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     long declared;
     boolean streaming;
     boolean implicitStreaming;
+    /** {@code null} unless the request is the handshake of a WebSocket. */
+    WebSocketTunnel webSocket;
 
     private CoreSubscriber<? super Void> actual;
     private volatile int state;
@@ -497,7 +499,8 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     Mono<Void> buffered(byte[] wire) {
         px.reachedRust = true;
         boolean polls = pollsHere(wire);
-        CompletableFuture<byte[]> result = polls ? polled(wire) : handler.transport.dispatchAsync(wire);
+        CompletableFuture<byte[]> result = polls ? polled(wire)
+                : webSocket != null ? handshake(wire) : handler.transport.dispatchAsync(wire);
         if (!polls && result.isDone() && !result.isCompletedExceptionally()) {
             answer = result.join();
             return ProxyExchange.withMdc(px.requestId, this);
@@ -527,6 +530,17 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         return null;
     }
 
+    /** {@link #buffered} for the handshake of a WebSocket. */
+    private CompletableFuture<byte[]> handshake(byte[] wire) {
+        try {
+            return webSocket.open(wire);
+        } catch (UnsatisfiedLinkError withoutTheFeature) {
+            handler.webSockets.without("the native library was built without the feature `ws` of vespera");
+            webSocket = null;
+            return handler.transport.dispatchAsync(wire);
+        }
+    }
+
     /** Largest wire request a handler is polled with on the event loop. */
     static final int POLLED_WIRE_BYTES = 128 * 1024;
 
@@ -543,7 +557,7 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
      * connection at once, and the other connections wait for all of them.
      */
     private boolean pollsHere(byte[] wire) {
-        if (!handler.pollFirst || implicitStreaming || wire.length > POLLED_WIRE_BYTES) {
+        if (!handler.pollFirst || implicitStreaming || webSocket != null || wire.length > POLLED_WIRE_BYTES) {
             return false;
         }
         Executor loop = ReactorNettyRequest.eventLoop(exchange.getRequest());
@@ -620,6 +634,9 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
     public Mono<Void> get() {
         byte[] wire = answer;
         answer = null;
+        if (webSocket != null && WebSocketTunnel.accepted(wire)) {
+            return handler.openWebSocket(this, wire);
+        }
         return VesperaReactiveProxyHandler.writeBuffered(wire, out, px,
                 VesperaReactiveProxyHandler.javaResponseCap(handler.maxBufferedResponseBytes));
     }
@@ -764,6 +781,9 @@ final class ReactiveProxyCall extends Mono<Void> implements CoreSubscriber<Void>
         ReactiveStreamBody streamed = stream;
         if (streamed != null) {
             streamed.ended();
+        }
+        if (webSocket != null) {
+            webSocket.hangUp();
         }
     }
 

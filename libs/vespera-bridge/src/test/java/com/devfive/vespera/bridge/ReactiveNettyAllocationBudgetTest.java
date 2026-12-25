@@ -44,6 +44,9 @@ import reactor.netty.resources.LoopResources;
  * <p>Each budget is <em>net</em> of the server: the same request answered with
  * the same response by a plain WebFlux handler behind the same kind of
  * mapping, on the same event loop, is measured the same way and subtracted.
+ * Both allocate about 10 KB, and the JIT takes hundreds of bytes off either
+ * while the test runs, so they are measured in turns, the proxy last: a JIT
+ * that is slow must not look like a proxy that allocates more.
  */
 class ReactiveNettyAllocationBudgetTest {
 
@@ -296,8 +299,12 @@ class ReactiveNettyAllocationBudgetTest {
     }
 
     private static void net(String name, long measuredWhenWritten, String request, byte[] body) throws IOException {
-        long gross = proxy.bytesPerRequest(request, body, 4_000, 500);
-        long server = plain.bytesPerRequest(request, body, 4_000, 500);
+        long gross = Long.MAX_VALUE;
+        long server = Long.MAX_VALUE;
+        for (int turn = 0; turn < 4; turn++) {
+            server = Math.min(server, plain.bytesPerRequest(request, body, 1_000, 100));
+            gross = Math.min(gross, proxy.bytesPerRequest(request, body, 1_000, 100));
+        }
         AllocationBudget.assertWithin(name + " (net of a plain WebFlux handler)", measuredWhenWritten, gross - server);
     }
 

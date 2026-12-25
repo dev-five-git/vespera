@@ -21,7 +21,7 @@ use crate::{
     metadata::CollectedMetadata,
     parser::{
         OperationRouteConfig, build_operation_from_function, check_declared_success_status,
-        openapi_path_template, schema::generic_instances,
+        check_websocket_method, openapi_path_template, schema::generic_instances,
     },
     route_impl::StoredRouteInfo,
 };
@@ -196,6 +196,7 @@ pub(super) fn build_path_items(
         };
         let (fn_sig, typed_responses) = &shared_names(shared, route_meta, fn_sig)?;
         check_route_status(route_meta, fn_sig, known_schema_names, struct_definitions)?;
+        check_websocket_method(fn_sig, method, known_schema_names, struct_definitions)?;
         let mut operation = build_operation_from_function(
             fn_sig,
             &route_meta.path,
