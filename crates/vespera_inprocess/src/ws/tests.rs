@@ -48,6 +48,8 @@ impl WebSocketHost for Host {
 /// Repeats texts in capitals, answers the length of anything binary, and says goodbye
 /// after `bye`.
 async fn echo(headers: HeaderMap, ws: WebSocketUpgrade) -> axum::response::Response {
+    // Not at once: the client can leave in the meantime.
+    tokio::task::yield_now().await;
     if headers.contains_key("x-refuse") {
         return (StatusCode::FORBIDDEN, "not you").into_response();
     }
@@ -282,6 +284,69 @@ async fn a_client_that_leaves_in_order_is_no_error(#[case] in_order: bool, #[cas
     connection.hang_up();
     assert_eq!(ended.iter().take(read.len()).collect::<Vec<_>>(), read);
     assert_eq!(next(&called), Call::Closed);
+}
+
+/// A client that leaves during the handshake never had a WebSocket. One that had left before
+/// is like one that leaves right after.
+#[rstest]
+#[case::before(true, r#""status":101,"#, Some(Call::Closed))]
+#[case::during(false, r#""status":500,"#, None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_can_leave_early(
+    #[case] before: bool,
+    #[case] status: &str,
+    #[case] call: Option<Call>,
+) {
+    let (calls, called) = mpsc::channel();
+    let connection = Arc::new(Connection::default());
+    let host = Host {
+        calls,
+        answer: Flow::Continue,
+    };
+    if before {
+        connection.hang_up();
+    }
+    let input = wire("ws-echo", "/ws", "");
+    let dispatch = dispatch_websocket(input, Arc::clone(&connection), host);
+    let (response, ()) = tokio::join!(dispatch, async { connection.hang_up() });
+    let response = String::from_utf8_lossy(&response[4..]).into_owned();
+    assert!(response.contains(status), "{response}");
+    // Until the app's end is dropped, and the host with it.
+    assert_eq!(called.iter().collect::<Vec<_>>(), Vec::from_iter(call));
+    assert_eq!(connection.message(Kind::Text, true, b"x"), Flow::Gone);
+}
+
+/// What hyper writes before the connection is the app's is not for the client, wherever it
+/// is cut. What follows is.
+#[rstest]
+fn the_head_of_hyper_is_skipped(#[values(1, 2, 7, 28, usize::MAX)] size: usize) {
+    let (calls, called) = mpsc::channel();
+    let mut side = AppSide {
+        host: Host {
+            calls,
+            answer: Flow::Continue,
+        },
+        connection: Arc::default(),
+        head_end: 0,
+        frames: frames::Reader::new(),
+    };
+    side.connection.resume();
+    let mut cx = Context::from_waker(Waker::noop());
+    for mut piece in b"HTTP/1.1 101 \r\nx: \r\r\n\r\n\x81\x02hi".chunks(size) {
+        while !piece.is_empty() {
+            let written = Pin::new(&mut side).poll_write(&mut cx, piece);
+            let Poll::Ready(Ok(len @ 1..)) = written else {
+                panic!("{written:?}");
+            };
+            piece = &piece[len..];
+        }
+    }
+    assert!(Pin::new(&mut side).poll_shutdown(&mut cx).is_ready());
+    drop(side);
+    assert_eq!(
+        called.iter().collect::<Vec<_>>(),
+        [text("hi"), Call::Closed]
+    );
 }
 
 /// Any other answer than `101` is an ordinary response, and there is no WebSocket.
