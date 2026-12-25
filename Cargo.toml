@@ -8,7 +8,7 @@ members = ["crates/*", "examples/*", "benches/*"]
 default-members = ["crates/*", "examples/*"]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 # MSRV of the published crates (crates/*). 1.88 is the floor set by
 # let-chains (`if a && let Some(..)`), stabilised in Rust 1.88 for edition
@@ -66,10 +66,10 @@ codegen-units = 1
 # Exact: the macro writes code against the hidden API of the `vespera` it was
 # released with, and a caret would let `cargo update -p vespera_macro` (or a
 # pinned `vespera`) pair two releases. changepacks rewrites the pins.
-vespera_core = { path = "crates/vespera_core", version = "=0.10.1" }
-vespera_macro = { path = "crates/vespera_macro", version = "=0.10.1" }
-vespera_inprocess = { path = "crates/vespera_inprocess", version = "=0.10.1" }
-vespera_jni = { path = "crates/vespera_jni", version = "=0.10.1" }
+vespera_core = { path = "crates/vespera_core", version = "=0.11.0" }
+vespera_macro = { path = "crates/vespera_macro", version = "=0.11.0" }
+vespera_inprocess = { path = "crates/vespera_inprocess", version = "=0.11.0" }
+vespera_jni = { path = "crates/vespera_jni", version = "=0.11.0" }
 # Runtime validator backend.  Held behind the `validation` feature on
 # the `vespera` crate; users never name it directly — the proc-macro
 # emits paths via `::vespera::__validation::garde::...`.
