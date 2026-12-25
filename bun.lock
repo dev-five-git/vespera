@@ -50,7 +50,7 @@
     "e2e/devup-api": {
       "name": "devup-api-e2e",
       "devDependencies": {
-        "@devup-api/fetch": "0.1.28",
+        "@devup-api/fetch": "0.1.30",
         "@devup-api/generator": "0.1.30",
         "typescript": "7.1.2",
       },
@@ -99,7 +99,7 @@
 
     "@devup-api/core": ["@devup-api/core@0.1.21", "", {}, "sha512-18UCjJeaprRGmrX0+Hss07+1xw7vPO6OQYQhIgf3OEAKFhTzAodwa/omJqMLcC+cP4UyS8HzV3pOTXDTePUSag=="],
 
-    "@devup-api/fetch": ["@devup-api/fetch@0.1.28", "", { "dependencies": { "@devup-api/core": "^0.1.21" } }, "sha512-kojAGSuvhFm+1qcccbi4CTqXaTuIKMIm/6hwbVaTn2zpbfvKWe/jTuz096beIPF3ezVtJwtWUrn8yt4LetDCLg=="],
+    "@devup-api/fetch": ["@devup-api/fetch@0.1.30", "", { "dependencies": { "@devup-api/core": "^0.1.21" } }, "sha512-tn+mHsoPy+O/LvGneubd+pJq1RHuhsAsB1p2BLQInIK64Z2QUXBXYSdBBNaIButMco1vt4UEcRrXzX1nAvZrWg=="],
 
     "@devup-api/generator": ["@devup-api/generator@0.1.30", "", { "dependencies": { "@devup-api/core": "^0.1.21", "@devup-api/utils": "^0.1.15" } }, "sha512-+OCrrvBpZ2zTAJHxWJJ6QaZoYqWiqYLxTz0RHT7H+AjlQnyx6nk38zyck2b5qZMoH6Qu1DoSABeZ0ZNcRZpRdQ=="],
 

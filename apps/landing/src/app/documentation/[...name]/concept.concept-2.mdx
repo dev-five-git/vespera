@@ -216,6 +216,10 @@ No `Input` component is emitted when both views are identical or no request body
       <TableCell>Custom struct</TableCell>
       <TableCell>`$ref` to `components/schemas`</TableCell>
     </TableRow>
+    <TableRow>
+      <TableCell>`type` alias of the crate</TableCell>
+      <TableCell>the type it stands for (one of another crate cannot be read and is a compile error in a field: write the type out)</TableCell>
+    </TableRow>
   </TableBody>
 </Table>
 
