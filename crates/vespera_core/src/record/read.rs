@@ -61,9 +61,7 @@ impl<'de> DeserializeSeed<'de> for Fill<'_> {
             Slot::Flag(flag) => *flag = bool::deserialize(input)?,
             Slot::Number(number) => *number = f64::deserialize(input)?,
             Slot::Integer(integer) => input.deserialize_u64(IntegerVisitor(integer))?,
-            Slot::Name(name) => {
-                input.deserialize_enum(name.type_name(), name.names(), NameVisitor(name))?;
-            }
+            Slot::Name(name) => NameVisitor(name).read(input)?,
             Slot::Json(value) if rule == Rule::Strict => {
                 *value = StrictValue::deserialize(input)?.0;
             }
@@ -129,6 +127,13 @@ impl Visitor<'_> for IntegerVisitor<'_> {
 }
 
 struct NameVisitor<'a>(&'a mut dyn Named);
+
+impl NameVisitor<'_> {
+    fn read<'de, D: Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+        let (name, names) = (self.0.type_name(), self.0.names());
+        input.deserialize_enum(name, names, self)
+    }
+}
 
 impl<'de> Visitor<'de> for NameVisitor<'_> {
     type Value = ();
@@ -221,19 +226,14 @@ impl<'de> Visitor<'de> for ListVisitor<'_> {
             Rule::StrictItems => Rule::Strict,
             rule => rule,
         };
-        let mut failed = Ok(());
+        let mut last = Ok(None);
         let mut read = |_: &str, slot: Slot<'_>| {
             let strict = self.strict;
-            match seq.next_element_seed(Fill { slot, rule, strict }) {
-                Ok(item) => item.is_some(),
-                Err(error) => {
-                    failed = Err(error);
-                    false
-                }
-            }
+            last = seq.next_element_seed(Fill { slot, rule, strict });
+            matches!(last, Ok(Some(())))
         };
         while self.items.add(String::new(), false, &mut read) == Ok(true) {}
-        failed
+        last.map(drop)
     }
 }
 
@@ -311,6 +311,41 @@ impl RecordVisitor<'_> {
             input.deserialize_struct(shape.name, shape.keys, self)
         }
     }
+
+    /// Reads the value of field number `index`; `seen` has one bit per field
+    /// already read.
+    fn field<'de, A: MapAccess<'de>>(
+        &mut self,
+        index: usize,
+        seen: &mut u64,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        let (shape, bit) = (self.record.shape(), 1 << index);
+        if *seen & bit != 0 {
+            return Err(duplicate(shape.keys[index]));
+        }
+        *seen |= bit;
+        if let Some(slot) = self.record.slot(index) {
+            let (rule, strict) = (shape.fields[index].1, self.strict);
+            map.next_value_seed(Fill { slot, rule, strict })?;
+        }
+        Ok(())
+    }
+
+    /// Reads the value of the `x-*` key `key`.
+    fn extension<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: String,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        let StrictValue(value) = map.next_value()?;
+        if let Some(kept) = self.record.extensions()
+            && let Some(repeated) = keep(kept, key, value)
+        {
+            return Err(duplicate(&repeated));
+        }
+        Ok(())
+    }
 }
 
 impl<'de> Visitor<'de> for RecordVisitor<'_> {
@@ -338,32 +373,13 @@ impl<'de> Visitor<'de> for RecordVisitor<'_> {
         Ok(())
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let Self { record, strict } = self;
-        let shape = record.shape();
-        // One bit per key already read.
-        let mut seen = 0_u64;
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+        let shape = self.record.shape();
+        let mut seen = 0;
         while let Some(key) = map.next_key_seed(Keys(shape))? {
             match key {
-                Key::Field(index) => {
-                    let bit = 1 << index;
-                    if seen & bit != 0 {
-                        return Err(duplicate(shape.keys[index]));
-                    }
-                    seen |= bit;
-                    if let Some(slot) = record.slot(index) {
-                        let rule = shape.fields[index].1;
-                        map.next_value_seed(Fill { slot, rule, strict })?;
-                    }
-                }
-                Key::Extension(key) => {
-                    let StrictValue(value) = map.next_value()?;
-                    if let Some(kept) = record.extensions()
-                        && let Some(repeated) = keep(kept, key, value)
-                    {
-                        return Err(duplicate(&repeated));
-                    }
-                }
+                Key::Field(index) => self.field(index, &mut seen, &mut map)?,
+                Key::Extension(key) => self.extension(key, &mut map)?,
                 Key::Reference => {
                     let name = shape.name;
                     return Err(A::Error::custom(format_args!(

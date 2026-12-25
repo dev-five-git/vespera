@@ -91,11 +91,11 @@ where
     S: Clone + Send + Sync + 'static,
 {
     // The condition is a constant, so what is not taken is not compiled either.
-    #[cfg(not(debug_assertions))]
-    if const { size_of::<S>() == 0 } {
-        return on(filter, handler);
+    if const { cfg!(debug_assertions) || size_of::<S>() != 0 } {
+        on(filter, Erased::new(handler))
+    } else {
+        on(filter, handler)
     }
-    on(filter, Erased::new(handler))
 }
 
 /// A handler whose type is gone: one type for every route of a state.

@@ -29,22 +29,23 @@ impl SchemaSlot<'_> {
         // `true` / `false`, which a map-only request would reject.
         match self {
             Self::Any(schema) => *schema = input.deserialize_any(SchemaRefVisitor)?,
-            Self::Object(schema) => {
-                *schema = match input.deserialize_any(SchemaRefVisitor)? {
-                    SchemaRef::Inline(inline) => *inline,
-                    SchemaRef::Ref(reference) => Schema {
-                        ref_path: Some(reference.ref_path),
-                        ..Schema::default()
-                    },
-                }
-            }
-            Self::Additional(value) => {
-                *value = input.deserialize_any(AdditionalPropertiesVisitor)?;
-            }
+            Self::Object(schema) => *schema = as_schema(input.deserialize_any(SchemaRefVisitor)?),
+            Self::Additional(kept) => *kept = input.deserialize_any(AdditionalPropertiesVisitor)?,
             Self::Type(keyword) => *keyword = Option::deserialize(input)?,
             Self::Bound(bound) => *bound = Option::deserialize(input)?,
         }
         Ok(())
+    }
+}
+
+/// A reference as a schema that holds only its `ref_path`.
+fn as_schema(read: SchemaRef) -> Schema {
+    match read {
+        SchemaRef::Inline(schema) => *schema,
+        SchemaRef::Ref(reference) => Schema {
+            ref_path: Some(reference.ref_path),
+            ..Schema::default()
+        },
     }
 }
 

@@ -3,7 +3,7 @@
 use serde_core::Serialize;
 use serde_core::ser::{Error as _, SerializeMap, SerializeSeq, Serializer};
 
-use super::View;
+use super::{Parts, View};
 
 /// A bound of a schema as it is written: a whole number without a fraction.
 pub enum Bound {
@@ -37,32 +37,34 @@ impl Serialize for View<'_> {
             View::Text(text) => output.serialize_str(text),
             View::Path(path) => path.serialize(output),
             View::Json(value) => value.serialize(output),
-            View::Array(parts) => {
-                let mut array = output.serialize_seq(None)?;
-                let mut written = Ok(());
-                parts.each(&mut |_, view| {
-                    written = array.serialize_element(&view);
-                    written.is_ok()
-                });
-                written?;
-                array.end()
-            }
-            View::Object(parts) => {
-                let mut object = output.serialize_map(None)?;
-                let mut written = Ok(());
-                parts.each(&mut |key, view| {
-                    written = object.serialize_entry(key, &view);
-                    written.is_ok()
-                });
-                written?;
-                object.end()
-            }
-            View::Schema(schema, nullable) => {
-                View::Object(&schema.written(nullable)).serialize(output)
-            }
+            View::Array(parts) => array(parts, output),
+            View::Object(parts) => object(parts, output),
+            View::Schema(schema, nullable) => object(&schema.written(nullable), output),
             View::Invalid(reason) => Err(S::Error::custom(reason)),
         }
     }
+}
+
+fn array<S: Serializer>(parts: &dyn Parts, output: S) -> Result<S::Ok, S::Error> {
+    let mut array = output.serialize_seq(None)?;
+    let mut written = Ok(());
+    parts.each(&mut |_, view| {
+        written = array.serialize_element(&view);
+        written.is_ok()
+    });
+    written?;
+    array.end()
+}
+
+fn object<S: Serializer>(parts: &dyn Parts, output: S) -> Result<S::Ok, S::Error> {
+    let mut object = output.serialize_map(None)?;
+    let mut written = Ok(());
+    parts.each(&mut |key, view| {
+        written = object.serialize_entry(key, &view);
+        written.is_ok()
+    });
+    written?;
+    object.end()
 }
 
 /// The `i64` rendering of `value`, or `None` when `value` is not a whole number
