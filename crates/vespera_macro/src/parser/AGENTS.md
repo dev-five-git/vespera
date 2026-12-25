@@ -133,6 +133,7 @@ not from their defining submodule.
 | `TypedMultipart<T>` / `TypedMultipartWithLimits<T, ..>` / `Multipart` | requestBody `multipart/form-data` |
 | `Validated<E>` / `ValidatedWith<C, E>` (last generic argument) / `Result<E, R>` / `WithRejection<E, R>` / `Cached<E>` | documented as the wrapped extractor `E` |
 | `State<T>` | ignored |
+| `WebSocketUpgrade` | a `101` response in the place of the `200`; behind a `Result`, beside it (`websocket.rs`, which also refuses a route that is no `get`) |
 | `TypedHeader<T>` | header parameter (reserved names `Accept` / `Content-Type` / `Authorization` are dropped; route-level `headers = [...]` keeps them as written) |
 
 ## ANTI-PATTERNS

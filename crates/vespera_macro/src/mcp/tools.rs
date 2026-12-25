@@ -151,6 +151,9 @@ impl<'a> Tool<'a> {
 
     /// What the runtime reads of this tool.
     fn entry(&self, name: &str) -> MacroResult<Value> {
+        if self.operation.responses.contains_key("101") {
+            return Err(self.refused("an MCP tool cannot be a WebSocket; drop `mcp`"));
+        }
         let mut media_types = self.operation.responses.values();
         if media_types.any(|response| {
             let content = response.content.as_ref();

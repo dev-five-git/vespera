@@ -16,6 +16,7 @@ use crate::{
 mod tests_collision;
 mod tests_parallel;
 mod tests_twins;
+mod tests_websocket;
 
 fn create_temp_file(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
     let file_path = dir.path().join(filename);

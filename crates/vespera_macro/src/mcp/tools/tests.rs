@@ -170,6 +170,11 @@ fn only_a_flagged_route_the_document_describes_is_a_tool() {
     json!({ "responses": { "200": { "description": "Ok", "content": { "text/event-stream": {} } } } }),
 )]
 #[case(
+    "websocket",
+    "chat",
+    json!({ "responses": { "101": { "description": "Switching Protocols" } } }),
+)]
+#[case(
     "two_parameters",
     "find",
     json!({ "responses": {}, "parameters": [

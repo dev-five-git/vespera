@@ -622,6 +622,7 @@ with `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`.
 | `Multipart` | Request body (multipart/form-data) — untyped, generic object |
 | `TypedHeader<T>` | Header parameter named after `T` (never the argument binding): the wire name for known `headers::*` types (`UserAgent` → `User-Agent`), otherwise `T` in kebab-case (`XRequestId` → `x-request-id`); `Authorization` / `Accept` / `Content-Type` are omitted (OpenAPI forbids them as header parameters) |
 | `Result<E, Rejection>` | Same as `E` (still required) — the handler receives the rejection |
+| `WebSocketUpgrade` | No parameter: the response is `101` instead of `200` ([WebSockets](#websockets), feature `ws`) |
 | `State<T>` | Ignored (internal) |
 
 ### Multipart Form Data
@@ -1361,6 +1362,54 @@ pub async fn reindex() {}
 
 ---
 
+## WebSockets
+
+The `ws` feature turns on axum's WebSocket extractor:
+
+```toml
+vespera = { version = "0.10", features = ["ws"] }
+```
+
+```rust
+use vespera::axum::{
+    extract::ws::{Message, WebSocketUpgrade},
+    response::Response,
+};
+
+/// Send every text message back
+#[vespera::route(get, path = "/echo")]
+pub async fn echo(ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(|mut socket| async move {
+        while let Some(Ok(message)) = socket.recv().await {
+            if let Message::Text(text) = message
+                && socket.send(Message::Text(text)).await.is_err()
+            {
+                break;
+            }
+        }
+    })
+}
+```
+
+A WebSocket starts as a `GET` request, so this is a route like any other: `State`,
+`Path`, `Query` and `TypedHeader` work beside `WebSocketUpgrade`, layers run first,
+and a handler that answers `401` instead of `on_upgrade` opens nothing. The
+document lists it as a `GET` with a `101` response. OpenAPI cannot describe the
+messages: write them in the doc comment.
+
+- **Check the `Origin` header** before you trust a cookie. A browser opens a
+  WebSocket from any page and sends your site's cookies along, and CORS does not
+  apply to it.
+- **A graceful shutdown** does not wait for open WebSockets. To say goodbye to the
+  clients first, tell the handlers yourself, with a `tokio::sync::watch` in the
+  state for example.
+- **A WebSocket needs the connection itself.** Requests that arrive through the
+  in-process dispatch (Spring Boot, the C ABI) have none and are answered `426`.
+- It is a compile error to give the route another method than `get`, the `mcp` flag
+  or a `status`.
+
+---
+
 ## MCP Server
 
 The REST API can be an [MCP](https://modelcontextprotocol.io) server as well, so
@@ -1437,8 +1486,9 @@ Check such rights in the app, or do not flag the route.
   an event stream. The protocol revisions are `2026-07-28`, `2025-11-25`,
   `2025-06-18` and `2025-03-26`.
 - A route with a multipart or binary request body, or with a `text/event-stream`
-  response, cannot be a tool: the flag is a compile error there. A route that the
-  OpenAPI document leaves out (behind `#[cfg(unix)]`, for example) is none either.
+  response, and a WebSocket cannot be a tool: the flag is a compile error there. A
+  route that the OpenAPI document leaves out (behind `#[cfg(unix)]`, for example) is
+  none either.
 - A response over 16 MiB is a failed call.
 - A web page cannot use the server (a request with an `Origin` header is refused)
   unless you name it:
@@ -1794,7 +1844,7 @@ the generated router, so they double as executable documentation.
 
 | Example | Demonstrates |
 |---------|--------------|
-| [`axum-example`](https://github.com/dev-five-git/vespera/tree/main/examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, MCP tools (`mcp` in `routes/users.rs`, `vespera::mcp` in `lib.rs`), and `serve_with_graceful_shutdown` (`main.rs`) |
+| [`axum-example`](https://github.com/dev-five-git/vespera/tree/main/examples/axum-example) | File-based routing (`routes/foo`, `routes/path`), `#[derive(Schema)]` (generics, enums, `#[serde(flatten)]`, std/`url` string types), `schema_type!` (`pick` / `omit` / `rename` / `add` / `partial` / `multipart` / `omit_default`, SeaORM relations in `models/`), `Json` / `Form` / `Query` / `Path` / `TypedHeader` / `TypedMultipart` / raw `Multipart` extractors, binary / HTML / text bodies, typed error responses (`responses`, `error_status`, `status = 204`), `Validated<Json \| Query \| Form \| Path>` and `ValidatedWith` (`routes/validated.rs`), security schemes + `security = [...]` and operation metadata (`operation_id`, `summary`, `description`, `response_example`, `deprecated` — `routes/secured.rs`), top-level tag descriptions, `Sse<S>` (`routes/events.rs`), a WebSocket (`routes/ws.rs`), `docs_url` / `redoc_url` / `spec_url`, `merge = [ThirdApp]`, layers + state, `#[vespera::cron]` jobs, MCP tools (`mcp` in `routes/users.rs`, `vespera::mcp` in `lib.rs`), and `serve_with_graceful_shutdown` (`main.rs`) |
 | [`third`](https://github.com/dev-five-git/vespera/tree/main/examples/third) | A child app exported with `export_app!` and merged by `axum-example` |
 | [`rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) | Embedding in Spring Boot: `jni_apps!` multi-app routing (`_default` + `admin`, one OpenAPI file per app), urlencoded forms, Latin-1 header round-trips, `ConnectInfo` / scheme forwarding, streaming + `text/event-stream` responses, and `.serve(addr)` standalone mode (`main.rs`); the Java side lives in `java/` |
 | [`testkit`](https://github.com/dev-five-git/vespera/tree/main/examples/testkit) | The tiny in-process (`tower::oneshot`) test client the examples' tests use |

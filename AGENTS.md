@@ -77,7 +77,7 @@ pub fn create_app() -> axum::Router {
 vespera::jni_app!(create_app);
 ```
 
-Feature flags (table with what each adds: `crates/vespera/AGENTS.md`): `inprocess`, `jni`, `ffi`, `mimalloc` (default), `multipart` (default), `validation` (default), `cron`, `tracing`, `cron-tz`, `mcp`, `matched-path`, `original-uri`.
+Feature flags (table with what each adds: `crates/vespera/AGENTS.md`): `inprocess`, `jni`, `ffi`, `mimalloc` (default), `multipart` (default), `validation` (default), `cron`, `tracing`, `cron-tz`, `mcp`, `ws`, `matched-path`, `original-uri`.
 
 ## REPOSITORY SHAPE
 

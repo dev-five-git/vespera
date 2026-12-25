@@ -42,6 +42,7 @@ pub mod written;
 pub mod written_cats;
 #[cfg(test)]
 pub mod written_dogs;
+pub mod ws;
 
 /// Root endpoint.
 #[vespera::route(get)]
