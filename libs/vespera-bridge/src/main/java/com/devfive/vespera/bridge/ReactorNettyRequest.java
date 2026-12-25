@@ -12,6 +12,8 @@ import java.lang.reflect.Method;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The raw header entries of a request served by reactor-netty, and its connection.
@@ -101,12 +103,24 @@ final class ReactorNettyRequest {
     }
 
     /**
-     * Whether the connection (the stream, on HTTP/2) of {@code request} is closed; {@code false}
-     * when its server does not tell. The native request of reactor-netty is the exchange's
-     * {@link Disposable} connection.
+     * Whether the connection (the stream, on HTTP/2) of {@code request} is closed, or the server has
+     * answered the request itself; {@code false} when its server does not tell. The native request of
+     * reactor-netty is the exchange's {@link Disposable} connection.
      */
     static boolean connectionClosed(ServerHttpRequest request) {
         return nativeRequest(request) instanceof Disposable netty && netty.isDisposed();
+    }
+
+    /**
+     * Whether {@code failure} ended a body because its client took longer to send it than the server
+     * waits ({@code HttpServer.readTimeout}, {@code requestTimeout}).
+     */
+    static boolean timedOut(Throwable failure) {
+        return switch (failure.getClass().getName()) {
+            case "io.netty.handler.timeout.ReadTimeoutException",
+                    "reactor.netty.http.server.RequestTimeoutException" -> true;
+            default -> false;
+        };
     }
 
     /** The class of a request that refused to show a native one: it is asked once, each refusal is an exception. */
@@ -156,6 +170,19 @@ final class ReactorNettyRequest {
         } catch (Throwable failure) {
             throw unchecked(failure);
         }
+    }
+
+    /**
+     * Run {@code task} on {@code eventLoop} (one of {@link #eventLoop}), whose thread this is, but not
+     * before the loop has looked at its connections again. While it reads input that is right after it. In a
+     * task it is later than {@code execute}: a loop goes on with its tasks, and with those they add, for up
+     * to a second (Netty 4.2) before it reads again, so a client that pipelines requests, each one answered
+     * by a task that starts the next, would keep every other connection waiting that long. A scheduled task
+     * is only taken up when such a run of tasks begins.
+     */
+    static void executeAfterInput(Executor eventLoop, Runnable task) {
+        // Netty's EventLoop is one.
+        ((ScheduledExecutorService) eventLoop).schedule(task, 0, TimeUnit.NANOSECONDS);
     }
 
     /** The way from a native request to the event loop of its connection. */

@@ -64,10 +64,8 @@ fn meta_test_only(meta: &syn::Meta) -> bool {
                 .unwrap_or_default();
             if list.path.is_ident("all") {
                 nested.iter().any(meta_test_only)
-            } else if list.path.is_ident("any") {
-                !nested.is_empty() && nested.iter().all(meta_test_only)
             } else {
-                false
+                list.path.is_ident("any") && !nested.is_empty() && nested.iter().all(meta_test_only)
             }
         }
         syn::Meta::NameValue(_) => false,

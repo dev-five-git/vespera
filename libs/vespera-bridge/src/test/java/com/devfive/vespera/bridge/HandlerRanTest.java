@@ -68,12 +68,11 @@ class HandlerRanTest {
 
     @Test
     void clientResponseExposesHandlerRan() {
-        VesperaResponse response = new VesperaResponse(
-                VesperaBridge.decodeResponse(wire(HANDLER_RAN_HEADER, "lost")));
+        VesperaResponse response = VesperaRequest.decode(wire(HANDLER_RAN_HEADER, "lost"));
         assertTrue(response.handlerRan());
         assertFalse(response.panicked());
-        VesperaResponse plain = new VesperaResponse(VesperaBridge.decodeResponse(
-                wire("{\"v\":1,\"status\":200,\"headers\":{},\"metadata\":{}}", "ok")));
+        VesperaResponse plain = VesperaRequest.decode(
+                wire("{\"v\":1,\"status\":200,\"headers\":{},\"metadata\":{}}", "ok"));
         assertFalse(plain.handlerRan());
     }
 

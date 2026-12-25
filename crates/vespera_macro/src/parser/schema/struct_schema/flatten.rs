@@ -85,6 +85,7 @@ use vespera_core::schema::{AdditionalProperties, Schema, SchemaRef, SchemaType};
 use super::super::{
     embedded::{open_embedded, unwrap_wrappers, without_unlisted_bounds},
     enum_schema::{without_other_map, without_single_key_bounds},
+    garde_rules::refuses_none,
     request_view::{self, FlatRead},
     schema_attrs::{SchemaValueType, extract_schema_constraints},
     serde_attrs::{FieldCodec, SerdeEnumRepr, SerdeSide, extract_enum_repr, extract_untagged},
@@ -119,11 +120,28 @@ pub(super) struct ObjectParts {
     pub any_values: bool,
     /// `allOf` members constraining listed keys only (alias groups).
     pub constraints: Vec<SchemaRef>,
-    /// Members whose keys are unknown (flattened enums, unresolved types).
+    /// Members whose keys are unknown (flattened enums, unresolved types),
+    /// each `$ref` once ([`Self::push_opaque`]).
     pub opaque: Vec<SchemaRef>,
     /// The source object was closed (`additionalProperties: false`), so its
     /// `$ref` cannot be composed with other keys.
     pub closed: bool,
+}
+
+impl ObjectParts {
+    /// Adds a member whose keys are unknown. Two members may bring one `$ref`
+    /// (both flatten the same type), which says no more the second time, and
+    /// whoever merges this object looks into each: a type that flattens two
+    /// members of its own kind had twice as many of them with every level.
+    fn push_opaque(&mut self, member: SchemaRef) {
+        let known = |known: &SchemaRef| match (known, &member) {
+            (SchemaRef::Ref(known), SchemaRef::Ref(new)) => known.ref_path == new.ref_path,
+            _ => false,
+        };
+        if !self.opaque.iter().any(known) {
+            self.opaque.push(member);
+        }
+    }
 }
 
 /// One `#[serde(flatten)]` field. `leaves`: serde leaves its keys in the
@@ -155,7 +173,9 @@ pub(super) fn flatten_part(
     let constraints = extract_schema_constraints(&field.attrs);
     // serde sees through `Box` / `Arc` / ... to a flattened `Option` too.
     let (ty, optional) = flattened_member(field, constraints.value_type.as_ref());
-    let optional = optional || omittable;
+    // (A member that fails is a `None`, which garde may refuse in a request.)
+    let refused = || side == SerdeSide::Deserialize && refuses_none(field);
+    let optional = optional && !refused() || omittable;
     // `#[schema(value_type = T)]` documents a custom codec's wire shape,
     // exactly as on a field that is not flattened.
     let custom =
@@ -644,7 +664,7 @@ fn decompose(
                     Some(member_parts) => {
                         merge(&mut parts, member_parts, false, &BTreeSet::new());
                     }
-                    None => parts.opaque.push(member.clone()),
+                    None => parts.push_opaque(member.clone()),
                 }
             }
             Some(parts)
@@ -755,7 +775,9 @@ fn merge(
             }
         }
         target.constraints.extend(parts.constraints);
-        target.opaque.extend(parts.opaque);
+        for member in parts.opaque {
+            target.push_opaque(member);
+        }
     }
     target.closed |= parts.closed;
     target.any_values |= parts.any_values;
@@ -860,7 +882,7 @@ pub(super) fn assemble(
                 reference: Some(reference),
                 optional: false,
                 ..
-            } if !merge_all && !shares_taken => own.opaque.push(reference),
+            } if !merge_all && !shares_taken => own.push_opaque(reference),
             FlatPart::Known {
                 mut parts,
                 optional,

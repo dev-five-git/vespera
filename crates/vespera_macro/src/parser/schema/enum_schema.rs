@@ -20,7 +20,7 @@ mod validate;
 mod variant;
 
 pub(super) use representations::{single_entry_enum, without_other_map, without_single_key_bounds};
-pub(super) use unit::derives_serde_repr;
+pub(super) use unit::{derives_serde_repr, map_key_names};
 pub use validate::{internally_tagged_non_object_message, validate_enum_for_schema};
 #[cfg(test)]
 use validate::{is_unambiguous_non_object, validate_enum_with_file};

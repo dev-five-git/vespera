@@ -20,17 +20,17 @@ pub(super) fn declares_schema(attrs: &[syn::Attribute]) -> bool {
         };
         if list.path.is_ident("derive") {
             derive_names_schema(list)
-        } else if list.path.is_ident("cfg_attr") {
-            list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                .is_ok_and(|parts| {
-                    parts.iter().any(|part| {
-                        part.require_list().is_ok_and(|inner| {
-                            inner.path.is_ident("derive") && derive_names_schema(inner)
+        } else {
+            list.path.is_ident("cfg_attr")
+                && list
+                    .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                    .is_ok_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.require_list().is_ok_and(|inner| {
+                                inner.path.is_ident("derive") && derive_names_schema(inner)
+                            })
                         })
                     })
-                })
-        } else {
-            false
         }
     })
 }

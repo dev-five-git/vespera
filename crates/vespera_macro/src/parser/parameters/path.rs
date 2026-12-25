@@ -370,7 +370,7 @@ pub(in crate::parser) fn is_string_schema(schema: &SchemaRef) -> bool {
 
 /// `{}`: the unconstrained schema an unknown type falls back to (any value).
 /// A path segment is never any value, so callers keep the string placeholder.
-fn is_any_value_schema(schema: &SchemaRef) -> bool {
+pub(in crate::parser) fn is_any_value_schema(schema: &SchemaRef) -> bool {
     matches!(schema, SchemaRef::Inline(inline) if serde_json::to_string(inline).is_ok_and(|json| json == "{}"))
 }
 

@@ -14,7 +14,7 @@ use syn::Fields;
 use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 
 use super::{
-    garde_rules::{apply_garde_rules, extract_garde_rules},
+    garde_rules::{apply_garde_rules, extract_garde_rules, refuses_none},
     schema_attrs::{SchemaConstraints, SchemaValueType, extract_schema_constraints},
     serde_attrs::{
         FieldCodec, SerdeKeys, SerdeSide, derives_serialize, extract_default, extract_doc_comment,
@@ -36,7 +36,7 @@ pub(super) use flatten::{
     flattened_unit_variants, forget_resolutions, resolve_reference, resolve_type, resolved_apart,
     written_into_parent,
 };
-pub(in crate::parser) use missing_key::absent_is_none;
+pub(in crate::parser) use missing_key::{absent_is_none, may_be_missing};
 pub(super) use missing_key::{read_in_place, reads_missing_as_none};
 
 /// Parses a Rust struct into an `OpenAPI` Schema.
@@ -46,8 +46,9 @@ pub(super) use missing_key::{read_in_place, reads_missing_as_none};
 /// - Required fields: every field serde always writes. An `Option` is written
 ///   as `null`, so it is required in the response view. In the request view
 ///   (`request_view::with_request_view`, the `{Name}Input` view) a
-///   `#[serde(default)]` field, an `Option` field, or a field with
-///   `skip_serializing_if` (response only) is optional
+///   `#[serde(default)]` field, an `Option` field garde does not ask for
+///   (`#[garde(required)]`), or a field with `skip_serializing_if` (response
+///   only) is optional
 /// - Doc comments as descriptions
 /// - Serde attributes (rename, `rename_all`, skip, default, alias, flatten)
 ///
@@ -119,22 +120,9 @@ fn parse_struct_body(
         return with_description(schema_ref, struct_description);
     }
 
-    // Transparent wrappers (serde requires exactly one non-skipped field) and
-    // newtype tuple structs (serde decides "newtype" by the DECLARED field
-    // count) serialize as their inner value, so they use the inner schema.
-    let inner_field = match &struct_item.fields {
-        Fields::Named(fields_named) if keys.transparent => {
-            single_emitted_field(fields_named.named.iter(), side)
-        }
-        Fields::Unnamed(fields_unnamed) if keys.transparent => {
-            single_emitted_field(fields_unnamed.unnamed.iter(), side)
-        }
-        Fields::Unnamed(fields_unnamed) if fields_unnamed.unnamed.len() == 1 => {
-            fields_unnamed.unnamed.first()
-        }
-        _ => None,
-    };
-    if let Some(field) = inner_field {
+    // Transparent wrappers and newtype tuple structs serialize as their inner
+    // value, so they use the inner schema.
+    if let Some(field) = wrapped_field(struct_item, &keys, side) {
         let schema_ref = positional_field_schema(field, side, known_schemas, struct_definitions);
         return with_description(schema_ref, struct_description);
     }
@@ -245,21 +233,11 @@ pub(super) fn tuple_fields_schema(
     let schemas: Vec<SchemaRef> = emitted
         .into_iter()
         .map(|(field, keys)| {
-            let constraints = extract_schema_constraints(&field.attrs);
-            // The response view of an `Option` serde skips when `None` only
-            // ever writes its `Some` value (see `collect_named_fields`).
-            let some_only = (side == SerdeSide::Serialize && keys.skips_none)
-                .then(|| some_value(field, &constraints))
-                .flatten();
-            let (documented, constraints) = some_only
-                .as_ref()
-                .map_or((field, &constraints), |(field, constraints)| {
-                    (&**field, constraints)
-                });
             let schema_ref = positional_schema_with(
-                documented,
+                field,
                 keys.codec,
-                constraints,
+                &extract_schema_constraints(&field.attrs),
+                is_some_only(field, keys.skips_none, keys.codec, side),
                 side,
                 known_schemas,
                 struct_definitions,
@@ -310,6 +288,22 @@ fn omittable_prefix_items(schemas: &[SchemaRef], omittable: &[bool]) -> Vec<Sche
             }
         })
         .collect()
+}
+
+/// The field a struct with the serde `keys` is written and read as on `side`:
+/// the one of a `transparent` wrapper (serde requires exactly one non-skipped
+/// field), or of a newtype tuple struct (serde decides "newtype" by the DECLARED
+/// field count). `None` for any other struct.
+pub(super) fn wrapped_field<'a>(
+    struct_item: &'a syn::ItemStruct,
+    keys: &SerdeKeys,
+    side: SerdeSide,
+) -> Option<&'a syn::Field> {
+    match &struct_item.fields {
+        fields if keys.transparent => single_emitted_field(fields.iter(), side),
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => fields.unnamed.first(),
+        _ => None,
+    }
 }
 
 /// serde's transparent field on `side` (serde_derive `check_transparent` /
@@ -535,9 +529,10 @@ fn at_most_one(names: &[String]) -> SchemaRef {
 /// `#[serde(flatten)]`, `#[serde(rename)]` / `rename_all` / `alias`, doc
 /// comments, `#[schema(...)]` constraints (incl. `any`), and `required`
 /// inference (`skip_serializing_if` fields are not required in the response
-/// view; `Option<T>` and `default` fields in the request view). A field one
-/// side never touches is absent from that view (`skip_serializing` from the
-/// response view, `skip_deserializing` from the request view).
+/// view; `Option<T>` and `default` fields in the request view, unless garde
+/// refuses the `None` they are filled with). A field one side never touches is
+/// absent from that view (`skip_serializing` from the response view,
+/// `skip_deserializing` from the request view).
 pub(super) fn collect_named_fields(
     fields_named: &syn::FieldsNamed,
     rename_all: Option<&str>,
@@ -596,20 +591,11 @@ pub(super) fn collect_named_fields(
         // `#[schema(any)]` / `#[schema(value_type = T)]` / serde `with`
         // replace the Rust type's schema (see `wire_override`).
         let constraints = extract_schema_constraints(&field.attrs);
-        // Response view of an `Option` serde skips when `None`: only a
-        // `Some` is ever written, so its value is documented (no `null`).
-        let some_only = (!request && keys.skips_none)
-            .then(|| some_value(field, &constraints))
-            .flatten();
-        let (field, constraints) = some_only
-            .as_ref()
-            .map_or((field, &constraints), |(field, constraints)| {
-                (&**field, constraints)
-            });
-        let mut schema_ref = codec_field_schema_ref(
+        let mut schema_ref = documented_schema(
             field,
             keys.codec,
-            constraints,
+            &constraints,
+            is_some_only(field, keys.skips_none, keys.codec, side),
             side,
             known_schemas,
             struct_definitions,
@@ -623,7 +609,7 @@ pub(super) fn collect_named_fields(
         let read_only = !request && skip_flags.skip_deserializing;
         schema_ref = annotate_field(schema_ref, field, read_only);
 
-        apply_field_rules(&mut schema_ref, field, constraints);
+        apply_field_rules(&mut schema_ref, field, &constraints);
 
         // Required in the response view unless a `skip_serializing_if`
         // predicate may leave the key out: serde always writes the rest, an
@@ -631,12 +617,12 @@ pub(super) fn collect_named_fields(
         // field is optional with `#[serde(default)]` (field or container),
         // since serde fills a missing defaulted field in (the Multipart
         // derive's `#[form_data(default)]` likewise), and an `Option`, which
-        // serde fills with `None` — unless a custom `deserialize_with` reads
-        // it, which makes it mandatory.
-        let optional = if request {
+        // serde fills with `None` (see [`may_be_missing`]).
+        let may_be_absent = if request {
             container_default
-                || keys.default.is_some()
-                || crate::multipart_impl::has_form_data_default(&field.attrs)
+                || may_be_missing(field, &keys, known_schemas, struct_definitions)
+                || (crate::multipart_impl::has_form_data_default(&field.attrs)
+                    && !refuses_none(field))
         } else {
             skip_flags.skip_serializing_if
         };
@@ -662,10 +648,6 @@ pub(super) fn collect_named_fields(
                 .entry(alias.clone())
                 .or_insert_with(|| schema_ref.clone());
         }
-        let may_be_absent = optional
-            || (request
-                && !keys.codec.deserialize
-                && absent_is_none(&field.ty, known_schemas, struct_definitions));
         let required = !may_be_absent;
         // Two fields of one wire name: serde writes both entries, of which a
         // reader keeps the last, and reads the key into the first field.
@@ -687,9 +669,47 @@ pub(super) fn collect_named_fields(
     out
 }
 
+/// Whether an `Option` `field` with the `codec` is always a `Some` on `side`:
+/// serde leaves a `None` out of a response (`skips_none`), and garde refuses one
+/// in a request ([`refuses_none`]), where `null` is one unless a function of
+/// the field's own reads it.
+fn is_some_only(field: &syn::Field, skips_none: bool, codec: FieldCodec, side: SerdeSide) -> bool {
+    match side {
+        SerdeSide::Serialize => skips_none,
+        SerdeSide::Deserialize => !codec.deserialize && refuses_none(field),
+    }
+}
+
+/// [`codec_field_schema_ref`], of the `Some` value of an `Option` when the view
+/// has no other (`some_only`).
+fn documented_schema(
+    field: &syn::Field,
+    codec: FieldCodec,
+    constraints: &SchemaConstraints,
+    some_only: bool,
+    side: SerdeSide,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> SchemaRef {
+    let some = some_only.then(|| some_value(field, constraints)).flatten();
+    let (field, constraints) = some
+        .as_ref()
+        .map_or((field, constraints), |(field, constraints)| {
+            (&**field, constraints)
+        });
+    codec_field_schema_ref(
+        field,
+        codec,
+        constraints,
+        side,
+        known_schemas,
+        struct_definitions,
+    )
+}
+
 /// `field` documented as the `T` of its `Option<T>` (or of a
 /// `#[schema(value_type = Option<T>)]`), or `None` when it is no `Option`.
-fn some_value<'a>(
+pub(in crate::parser) fn some_value<'a>(
     field: &'a syn::Field,
     constraints: &SchemaConstraints,
 ) -> Option<(std::borrow::Cow<'a, syn::Field>, SchemaConstraints)> {
@@ -757,6 +777,8 @@ pub(super) fn positional_field_schema(
         field,
         codec,
         &constraints,
+        // (serde writes the one field of a newtype whatever its predicate says.)
+        is_some_only(field, false, codec, side),
         side,
         known_schemas,
         struct_definitions,
@@ -764,19 +786,21 @@ pub(super) fn positional_field_schema(
 }
 
 /// [`positional_field_schema`] with the field's `codec` and `constraints` given
-/// (a response view may document the `Some` value of a skipped `Option`).
+/// and whether the view documents the `Some` of an `Option` alone.
 fn positional_schema_with(
     field: &syn::Field,
     codec: FieldCodec,
     constraints: &SchemaConstraints,
+    some_only: bool,
     side: SerdeSide,
     known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
     struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
 ) -> SchemaRef {
-    let mut schema_ref = codec_field_schema_ref(
+    let mut schema_ref = documented_schema(
         field,
         codec,
         constraints,
+        some_only,
         side,
         known_schemas,
         struct_definitions,

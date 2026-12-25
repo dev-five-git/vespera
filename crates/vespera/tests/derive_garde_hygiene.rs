@@ -6,6 +6,8 @@
 #![cfg(feature = "validation")]
 #![forbid(unused_variables, unused_mut, unused_parens)]
 #![deny(warnings)]
+// Every spelling of the attribute is meant; the lint is new in Rust 1.101.
+#![allow(unknown_lints, clippy::deprecated_attributes_without_since)]
 
 use vespera::__validation::garde::Validate;
 

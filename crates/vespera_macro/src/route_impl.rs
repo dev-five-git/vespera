@@ -114,7 +114,7 @@ pub struct StoredRouteInfo {
     pub inline_module: Option<String>,
     /// Whether only a test build has the handler, by a `#[cfg(..)]` of its OWN
     /// (`cfg(test)`, `all(test, ..)`, ...) or of the macro call that writes it
-    /// (`module_fns::is_test_only`). This tells the collector which twin of an
+    /// (`module_fns::Handler::test_only`). This tells the collector which twin of an
     /// identical-signature `#[cfg(test)]` / `#[cfg(not(test))]` pair this
     /// build stored, with no dependence on the compiler's argv (see
     /// `collector::test_scope`).
@@ -335,7 +335,7 @@ pub fn process_route_attribute(
         let path = quote::ToTokens::to_token_stream(&route_args.path);
         path.into_iter().chain(item.clone()).collect()
     };
-    let handler = module_fns::Handler::of(&item_fn.sig.ident, rest);
+    let handler = module_fns::Handler::of(&item_fn.sig, rest);
     let source_file = handler.file.as_deref();
     let inline_module = handler.inline_module;
     let custom_path = route_args.path.as_ref().map(syn::LitStr::value);
@@ -345,9 +345,11 @@ pub fn process_route_attribute(
         source_file,
         inline_module.as_deref(),
     )?;
+    // The aliases it names are those of the file the handler stands in: of one nothing
+    // has told the place of yet `module_fns::place_the_rest` reads them.
     let fn_sig_str = ambiguous_handlers::stored_signature_for_handler(
         &item_fn.sig,
-        source_file,
+        source_file.filter(|_| handler.macro_call.is_none()),
         inline_module.as_deref(),
     );
 
@@ -413,7 +415,9 @@ pub fn process_route_attribute(
         macro_call: handler.macro_call,
         file_path: source_file.map(|p| p.display().to_string()),
     };
-    if !handler.out_of_reach {
+    if handler.out_of_reach {
+        module_fns::keep_apart(stored);
+    } else {
         register_route(stored);
     }
 

@@ -42,7 +42,7 @@ impl HttpMethod {
     /// Every supported HTTP method, in `PathItem` field order.
     ///
     /// This array plus [`HttpMethod::as_str`] are the **single source of
-    /// truth** for the supported-method set: `Display`, `TryFrom<&str>` and
+    /// truth** for the supported-method set: `Display`, `FromStr` and
     /// `vespera_macro`'s `is_http_method` all read the spellings from here, so
     /// adding a variant cannot leave one stage of the pipeline behind.
     pub const ALL: [Self; 8] = [
@@ -78,7 +78,7 @@ impl std::fmt::Display for HttpMethod {
     }
 }
 
-/// Deserializes through [`TryFrom<&str>`], so serde accepts the same
+/// Deserializes through [`FromStr`](std::str::FromStr), so serde accepts the same
 /// ASCII-case-insensitive spellings as the rest of the crate (`"get"`,
 /// `"Get"`). Serialization stays uppercase.
 impl<'de> Deserialize<'de> for HttpMethod {
@@ -87,14 +87,14 @@ impl<'de> Deserialize<'de> for HttpMethod {
         D: serde::Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        Self::try_from(value.as_str()).map_err(serde::de::Error::custom)
+        value.parse().map_err(serde::de::Error::custom)
     }
 }
 
-impl TryFrom<&str> for HttpMethod {
-    type Error = String;
+impl std::str::FromStr for HttpMethod {
+    type Err = String;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         // Match case-insensitively without allocating an upper-cased copy
         // on the success path (HTTP method names are ASCII per RFC 9110);
         // the cold error path still reports the ASCII-uppercased value so the
@@ -104,6 +104,15 @@ impl TryFrom<&str> for HttpMethod {
             .copied()
             .find(|method| value.eq_ignore_ascii_case(method.as_str()))
             .ok_or_else(|| format!("unknown HTTP method: {}", value.to_ascii_uppercase()))
+    }
+}
+
+/// The same as `value.parse()`.
+impl TryFrom<&str> for HttpMethod {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 

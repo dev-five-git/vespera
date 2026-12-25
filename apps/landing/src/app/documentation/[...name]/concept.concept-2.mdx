@@ -154,7 +154,7 @@ No `Input` component is emitted when both views are identical or no request body
     </TableRow>
     <TableRow>
       <TableCell>`HashMap<K, V>`</TableCell>
-      <TableCell>`object` with `additionalProperties`</TableCell>
+      <TableCell>`object` with `additionalProperties`, and `propertyNames` when `K` is not just any string (an integer, `bool`, `char`, `Uuid`, a date, a unit enum, or a newtype of one of these)</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`BTreeSet<T>`, `HashSet<T>`</TableCell>
@@ -186,15 +186,19 @@ No `Input` component is emitted when both views are identical or no request body
     </TableRow>
     <TableRow>
       <TableCell>`FieldData<NamedTempFile>`</TableCell>
-      <TableCell>`string` with `format: binary`</TableCell>
+      <TableCell>`string` with `format: binary` (any other `FieldData<T>`: as its `T`)</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`Ipv4Addr`, `Ipv6Addr`</TableCell>
       <TableCell>`string` with `format: ipv4` / `ipv6`</TableCell>
     </TableRow>
     <TableRow>
-      <TableCell>`IpAddr`, `SocketAddr`, `PathBuf`</TableCell>
+      <TableCell>`IpAddr`, `SocketAddr`, `PathBuf`, `Box<Path>`</TableCell>
       <TableCell>`string`</TableCell>
+    </TableRow>
+    <TableRow>
+      <TableCell>`PhantomData<T>`</TableCell>
+      <TableCell>`null`</TableCell>
     </TableRow>
     <TableRow>
       <TableCell>`url::Url`</TableCell>
@@ -227,6 +231,8 @@ struct Paginated<T: Schema> {
     page: u32,
 }
 ```
+
+A type named without arguments has the defaults of its parameters: with `struct Reply<T = User> { data: T }`, the component `Reply` documents `data` as a `User`.
 
 ## SeaORM Integration
 
@@ -296,7 +302,7 @@ Fields with SeaORM database defaults get `default` values in the generated schem
 | `default_value = "gen_random_uuid()"` | `"00000000-0000-0000-0000-000000000000"` |
 | `default_value = "true"` | `true` |
 
-> (Since 0.9: see [Migrating to 0.9](/documentation/migration).) In responses every field serde writes is `required` — defaulted fields, and `Option<T>` too (written as `null`, its type is nullable); only `skip_serializing_if` fields are optional — with `Option::is_none` (or serde_with's `#[skip_serializing_none]`) also not nullable, since `null` is never written — and `skip_serializing` fields are absent. In request bodies (`{Name}Input`, or `{Name}` for a request-only type) `#[serde(default)]` and `Option<T>` fields are optional.
+> (Since 0.9: see [Migrating to 0.9](/documentation/migration).) In responses every field serde writes is `required` — defaulted fields, and `Option<T>` too (written as `null`, its type is nullable); only `skip_serializing_if` fields are optional — with `Option::is_none` (or serde_with's `#[skip_serializing_none]`) also not nullable, since `null` is never written — and `skip_serializing` fields are absent. In request bodies (`{Name}Input`, or `{Name}` for a request-only type) `#[serde(default)]` and `Option<T>` fields are optional (an `Option<T>` with `#[garde(required)]` is not).
 
 ## Configuring the OpenAPI Output
 

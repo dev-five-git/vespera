@@ -349,6 +349,31 @@ fn doc_comment(bytes: &[u8], at: usize) -> Option<bool> {
     }
 }
 
+/// Where each `macro_rules!` among the tokens of `text` in `range` starts and ends, in
+/// order: at any depth, but for those another one writes. `None` as for [`Lexer::trees`].
+pub(super) fn macro_definitions(text: &str, range: Range<usize>) -> Option<Vec<Range<usize>>> {
+    const WORD: &str = "macro_rules";
+    let mut found = Vec::new();
+    // Few macro calls have the word.
+    let may_hold_one = text.get(range.clone())?.contains(WORD);
+    let mut open = Vec::from_iter(may_hold_one.then_some(range));
+    while let Some(range) = open.pop() {
+        let trees = Lexer::new(text, range).trees()?;
+        for (at, tree) in trees.iter().enumerate() {
+            if matches!(tree.kind, Kind::Group(_)) {
+                // `macro_rules`, `!`, the name, the rules.
+                let word = at.checked_sub(3).map(|at| trees[at]);
+                match word.filter(|word| text.get(word.start..word.end) == Some(WORD)) {
+                    Some(word) => found.push(word.start..tree.end),
+                    None => open.push(tree.inside()),
+                }
+            }
+        }
+    }
+    found.sort_unstable_by_key(|definition| definition.start);
+    Some(found)
+}
+
 /// Whether an item is written among the tokens of `text` in `range`, at any depth:
 /// whether one of the words that takes is there. A macro call, a `const` and a `static`
 /// need none: they declare no type, and an item inside one has its own word. `true` where

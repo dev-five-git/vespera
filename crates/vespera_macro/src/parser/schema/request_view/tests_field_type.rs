@@ -25,3 +25,24 @@ fn field_documented_type_decides_the_view(#[case] src: &str, #[case] expected: b
     let flat = flat_kinds(&[]);
     assert_eq!(item_differs(&item, &flat), expected, "{src}");
 }
+
+/// One type serde converts a container from and into is what both views document,
+/// and it may read more than it writes itself (a `Decimal` out of a number).
+#[rstest]
+#[case::decimal(
+    r#"#[serde(from = "Decimal", into = "Decimal")] struct A { cents: i64 }"#,
+    true
+)]
+#[case::nested(
+    r#"#[serde(try_from = "Vec<HashSet<u8>>", into = "Vec<HashSet<u8>>")] enum A { B }"#,
+    true
+)]
+#[case::value_type("#[schema(value_type = Decimal)] struct A { cents: i64 }", true)]
+#[case::text(
+    r#"#[serde(from = "String", into = "String")] struct A { cents: i64 }"#,
+    false
+)]
+fn a_conversion_reads_what_its_type_reads(#[case] src: &str, #[case] expected: bool) {
+    let item: syn::Item = syn::parse_str(src).unwrap();
+    assert_eq!(item_differs(&item, &flat_kinds(&[])), expected, "{src}");
+}

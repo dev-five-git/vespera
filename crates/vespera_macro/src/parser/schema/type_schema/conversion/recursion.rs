@@ -1,5 +1,6 @@
-//! The two bounds of one type-to-schema conversion (a sidecar of `conversion`):
-//! how deep it may nest, and how many stored definitions it may resolve.
+//! The bounds of one type-to-schema conversion (a sidecar of `conversion`): how
+//! deep it may nest, and how many stored definitions it may resolve. (Those of the
+//! generic instances: `generic_instances`.)
 //!
 //! Neither is reached by a schema a person writes. A definition reached again
 //! in one conversion is not resolved again (`struct_schema::flatten::resolve`),
@@ -20,6 +21,10 @@ use std::fmt;
 
 use vespera_core::schema::Schema;
 
+use crate::parser::schema::type_schema::generic_instances::{
+    MAX_GROWING_INSTANCES, MAX_INSTANCES_PER_ROOT,
+};
+
 /// Maximum recursion depth for type-to-schema conversion.
 /// Prevents stack overflow from deeply nested or circular type references.
 pub const MAX_SCHEMA_RECURSION_DEPTH: usize = 32;
@@ -33,9 +38,18 @@ pub const MAX_SCHEMA_RECURSION_DEPTH: usize = 32;
 /// answers the documented fallback instead.
 pub const MAX_DEFINITION_RESOLUTIONS: usize = 1_024;
 
-/// Both bounds, for the warning that names them: the recursion depth and the
-/// resolution budget.
-pub const LIMITS: (usize, usize) = (MAX_SCHEMA_RECURSION_DEPTH, MAX_DEFINITION_RESOLUTIONS);
+/// The bounds the warning names by their numbers.
+pub struct Limits {
+    pub depth: usize,
+    pub resolutions: usize,
+    pub instances: usize,
+}
+
+pub const LIMITS: Limits = Limits {
+    depth: MAX_SCHEMA_RECURSION_DEPTH,
+    resolutions: MAX_DEFINITION_RESOLUTIONS,
+    instances: MAX_INSTANCES_PER_ROOT,
+};
 
 /// The bound a conversion stopped at, as the description of what it left out
 /// names it.
@@ -45,6 +59,10 @@ pub enum Bound {
     Depth,
     /// So many definitions resolved for flattened members and tagged payloads.
     Resolutions(usize),
+    /// [`MAX_GROWING_INSTANCES`].
+    Growth,
+    /// [`MAX_INSTANCES_PER_ROOT`].
+    Instances,
 }
 
 impl fmt::Display for Bound {
@@ -52,6 +70,8 @@ impl fmt::Display for Bound {
         match self {
             Self::Depth => write!(f, "recursion depth limit ({MAX_SCHEMA_RECURSION_DEPTH})"),
             Self::Resolutions(limit) => write!(f, "flatten resolution limit ({limit})"),
+            Self::Growth => write!(f, "nested instance limit ({MAX_GROWING_INSTANCES})"),
+            Self::Instances => write!(f, "generic instance limit ({MAX_INSTANCES_PER_ROOT})"),
         }
     }
 }
@@ -267,9 +287,5 @@ mod tests {
             MAX_DEFINITION_RESOLUTIONS
         );
         assert_eq!(nest(3), 3, "a new conversion has the whole budget again");
-        assert_eq!(
-            LIMITS,
-            (MAX_SCHEMA_RECURSION_DEPTH, MAX_DEFINITION_RESOLUTIONS)
-        );
     }
 }

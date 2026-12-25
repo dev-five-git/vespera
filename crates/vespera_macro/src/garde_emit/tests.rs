@@ -419,3 +419,17 @@ fn exact_bounds_read_only_integer_literals() {
     let not_a_literal: syn::Expr = parse_quote!(-x);
     assert_eq!(ExactInt::from_expr(&not_a_literal), None);
 }
+
+/// A bound that is a fragment of a macro is as exact as its literal.
+#[test]
+fn exact_bounds_are_read_out_of_fragments() {
+    let list = quote::quote!(minimum = -9007199254740993, maximum = 18446744073709551615);
+    let read =
+        |list: proc_macro2::TokenStream| ExactBounds::from_attrs(&[parse_quote!(#[schema(#list)])]);
+    let written = read(list.clone());
+    assert_eq!(written.maximum.unwrap().magnitude, u128::from(u64::MAX));
+    for signed in [false, true] {
+        let fragments = crate::parser::test_support::literals_in_groups(list.clone(), signed);
+        assert_eq!(read(fragments), written);
+    }
+}

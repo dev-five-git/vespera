@@ -28,7 +28,7 @@ parser/
 ├── tests_raw_sweep.rs              # Raw-identifier spellings of extractor and keyword names (tests only)
 ├── known_names.rs                  # Every name the parser gives a meaning (extractors, wrappers, response and builtin types): what a renamed import of one is resolved to
 ├── is_keyword_type.rs              # Response keyword types (HeaderMap / StatusCode / CookieJar / Result; used by response.rs)
-├── type_groups.rs                  # Looks through Type::Group / Type::Paren (strip_type_groups, unwrap_option, ungroup_return)
+├── type_groups.rs                  # Looks through Type::Group / Type::Paren (strip_type_groups, unwrap_option, ungroup_return); reads values without the groups of a macro's fragments (parse_value, parse_values, parse_type)
 └── snapshots/                      # insta test snapshots
 ```
 
@@ -38,9 +38,11 @@ parser/schema/
 ├── item_memo.rs                    # One parse per stored definition per conversion (and around both views of a documented type)
 ├── ident_text.rs                   # One `to_string` per ident (raw prefix stripped), shared with `parser`
 ├── type_schema.rs + type_schema/   # Type → SchemaRef
-│                                   #   type_schema/{conversion.rs + conversion/{json_paths,schema_def,tests,tests_arms,tests_const,
-│                                   #   tests_groups,tests_instances,tests_path_keyword,tests_projection,tests_raw_idents,time_schemas,
-│                                   #   tuple_schema,unsigned_int,builtin_names}.rs, generic_instances.rs, nullable.rs}
+│                                   #   type_schema/{conversion.rs + conversion/{json_paths,map_keys,schema_def,tests,tests_arms,
+│                                   #   tests_const,tests_groups,tests_instances,tests_map_keys,tests_path_keyword,tests_projection,
+│                                   #   tests_raw_idents,time_schemas,tuple_schema,unsigned_int,builtin_names}.rs, generic_instances.rs,
+│                                   #   nullable.rs}; map_keys = what a map's key is written as (`propertyNames`), each form held
+│                                   #   against serde_json by crates/vespera/tests/schema_map_keys.rs
 ├── struct_schema.rs + struct_schema/ # Struct → JSON Schema
 │                                   #   struct_schema/{flatten.rs + flatten/{combinators,keyed,leaving,opaque,resolve,shadow,tests,
 │                                   #   tests_leaving}.rs, missing_key (which types serde reads as `None` when the key is missing),
@@ -74,7 +76,7 @@ parser/schema/
 | Add schema type support | `schema/type_schema/conversion.rs` | `parse_type_to_schema_ref()` |
 | Add struct/enum schema shape | `schema/struct_schema.rs`, `schema/enum_schema.rs` | Re-exported via `schema/mod.rs` |
 | Change serde attribute handling | `schema/serde_attrs/` | `extract.rs`, `enum_repr.rs`, `rename_case.rs` |
-| Decide whether a key may be left out | `schema/struct_schema/missing_key.rs` | `absent_is_none()`: the fields of a struct and the query parameters (`parameters/query.rs`) both ask it; `flattened_member()` / `peel()` (`flatten.rs`) say what a flattened field or a boxed extractor type is read as |
+| Decide whether a key may be left out | `schema/struct_schema/missing_key.rs` | `may_be_missing()` (serde fills the key in, and garde takes what it fills in): the fields of a struct and the query parameters (`parameters/query.rs`) both ask it. A `None` garde refuses (`#[garde(required)]`, `garde_rules::refuses_none`) is no value of a request in any place: field, position, flattened member, payload, default; `flattened_member()` / `peel()` (`flatten.rs`) say what a flattened field or a boxed extractor type is read as |
 | Handle new extractor | `parameters.rs` | `parse_function_parameter()`, dispatching into `parameters/`; add its name to `known_names.rs` when no list there holds it, or `use .. as ..` of it is not documented |
 | Unwrap `Validated<T>` / `ValidatedWith<C, T>` (last generic argument) / `Result<T, Rejection>` / `WithRejection<T, R>` / `Cached<T>` | `extractors.rs` | `request_extractor()` |
 | Reject non-`Schema` extractor types | `extractor_validation.rs` | Compile-time diagnostic |
@@ -105,6 +107,7 @@ not from their defining submodule.
 - **BTreeMap**: Always use for deterministic output
 - **SchemaRef**: Inline or $ref - prefer $ref for complex types
 - **known_schemas**: Pass around to resolve cross-references
+- **Component of a generic type**: the type as a use without arguments means it, its parameters' defaults put in (`with_default_arguments`, through `item_memo::{parse_own_item, named_alone}`). A use WITH arguments starts from the definition as written (`parse_schema_def`, `FlatKinds::param_of`)
 
 ## TYPE MAPPING
 
@@ -116,7 +119,7 @@ not from their defining submodule.
 | `bool` | `{ type: "boolean" }` |
 | `Vec<T>` | `{ type: "array", items: T }` |
 | `Option<T>` | T schema made nullable: `type: [T, "null"]`; a `$ref` (or a composition) becomes `anyOf: [<schema>, { type: "null" }]` |
-| `HashMap<K,V>` | `{ type: "object", additionalProperties: V }` |
+| `HashMap<K,V>` | `{ type: "object", additionalProperties: V }`, with `propertyNames` for a `K` that is not just any string |
 | Custom struct | `{ $ref: "#/components/schemas/Name" }` |
 
 ## EXTRACTOR HANDLING
@@ -137,4 +140,5 @@ not from their defining submodule.
 - **NEVER** hardcode schema names - use `known_schemas` lookup
 - **NEVER** look a path with a leading `::` up by its last segment: it is a type nothing documents (`definition_key` / `lookup_key` answer `None` for it)
 - **NEVER** panic on unknown types - return sensible default
+- **NEVER** read the value of an attribute or macro argument with a bare `parse::<Expr>()` / `parse::<Type>()` - use `parse_value` / `parse_values` / `parse_type` (`type_groups.rs`): a `$n:literal` of a user's macro is a group around the literal. (`LitStr`, `LitInt`, `Ident` and `Path` read through such a group themselves.) `crates/vespera/tests/macro_fragments.rs` writes every argument both ways
 - Serde attributes **MUST** be respected (rename, rename_all, default)

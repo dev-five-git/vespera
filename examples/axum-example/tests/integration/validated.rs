@@ -221,6 +221,44 @@ async fn documented_garde_bounds_match_422_boundary(
     assert_eq!(response.json::<Value>()["errors"][0]["path"], field);
 }
 
+/// `#[garde(required)]` on an `Option`: what the component of the request refuses,
+/// the server refuses, and what it takes, the server takes. The component of the
+/// response keeps the `null` a request may not have.
+#[rstest]
+#[case::given(json!({"terms_version": 2}), true)]
+#[case::given_beside_null(json!({"terms_version": 2, "remark": null}), true)]
+#[case::missing(json!({"remark": "ok"}), false)]
+#[case::null(json!({"terms_version": null}), false)]
+#[tokio::test]
+async fn a_required_option_is_documented_as_it_is_read(#[case] body: Value, #[case] taken: bool) {
+    let spec: Value =
+        serde_json::from_str(&std::fs::read_to_string("openapi.json").unwrap()).unwrap();
+    let schemas = &spec["components"]["schemas"];
+    let request = &schemas["ConsentInput"];
+    let given = &body["terms_version"];
+    let fits = request["required"].as_array().unwrap().iter().all(|key| {
+        let types = &request["properties"][key.as_str().unwrap()]["type"];
+        types == "integer" && given.is_u64()
+    });
+    assert_eq!(fits, taken, "{request}");
+    let types = &schemas["Consent"]["properties"]["terms_version"]["type"];
+    assert_eq!(*types, json!(["integer", "null"]));
+
+    let server = TestServer::new(create_app().await);
+    let response = server.post("/validated/consents").json(&body).await;
+    if taken {
+        response.assert_status_ok();
+        let answer = json!({"terms_version": 2, "remark": null});
+        assert_eq!(response.json::<Value>(), answer);
+    } else {
+        response.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response.json::<Value>()["errors"][0]["path"],
+            "terms_version"
+        );
+    }
+}
+
 /// Pattern / format rules: the documented `pattern` (or `items.pattern`)
 /// accepts the valid sample and rejects the invalid one. A `format` is not a
 /// regex, so the document is checked to name it, and the runtime accepts the

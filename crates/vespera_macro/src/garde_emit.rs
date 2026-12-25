@@ -564,7 +564,7 @@ impl ExactBounds {
                     }
                     return Ok(());
                 };
-                *slot = ExactInt::from_expr(&meta.value()?.parse()?);
+                *slot = ExactInt::from_expr(&crate::parser::parse_value(meta.value()?)?);
                 Ok(())
             });
         }

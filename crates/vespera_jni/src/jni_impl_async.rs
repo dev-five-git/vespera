@@ -280,17 +280,14 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             let (cancel_token, dispatch) = vespera_inprocess::cancellable(
                 std::panic::AssertUnwindSafe(dispatch_for_array(input)).catch_unwind(),
             );
-            let wire = |dispatched: Option<std::thread::Result<WireResponse>>| {
-                dispatched.map_or_else(
-                    // Cancelled: the handler was dropped; the Java future
-                    // is already done, so this completion is a no-op that
-                    // only keeps the always-complete contract.
-                    || vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG).into(),
-                    |response| response.unwrap_or_else(|panic| caught_panic_wire(panic).into()),
-                )
-            };
             let handle = runtime.handle();
-            handle.spawn(deliver(dispatch, wire, permit, runtime, completion));
+            handle.spawn(deliver(
+                dispatch,
+                cancellable_wire,
+                permit,
+                runtime,
+                completion,
+            ));
             token = cancel_token;
             true
         }));
@@ -310,6 +307,19 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
 /// Body of the `503` wire a cancelled `dispatchAsync` task completes its
 /// (already cancelled, so unaffected) future with.
 pub const ASYNC_CANCELLED_MSG: &str = "dispatch cancelled by the caller";
+
+/// The wire a [`vespera_inprocess::cancellable`] dispatch ends with.
+pub(super) fn cancellable_wire(
+    dispatched: Option<std::thread::Result<WireResponse>>,
+) -> WireResponse {
+    dispatched.map_or_else(
+        // Cancelled: the handler was dropped; the Java future is already
+        // done, so this completion is a no-op that only keeps the
+        // always-complete contract.
+        || vespera_inprocess::error_wire(503, ASYNC_CANCELLED_MSG).into(),
+        |response| response.unwrap_or_else(|panic| caught_panic_wire(panic).into()),
+    )
+}
 
 /// `com.devfive.vespera.bridge.AsyncDispatch.cancel0(long) -> boolean`
 ///

@@ -12,7 +12,9 @@ use serde_json::{Value, json};
 use super::tests::{Crate, krate};
 use crate::env_access::{COMPILER_ARGS_KEY, test_env};
 use crate::metadata::{CollectedMetadata, StructMetadata};
-use crate::openapi_generator::{shared_ident_key, try_generate_openapi_doc_with_metadata};
+use crate::openapi_generator::{
+    SharedIdents, shared_ident_key, try_generate_openapi_doc_with_metadata,
+};
 use crate::route_impl::StoredRouteInfo;
 use crate::schema_macro::file_cache::bump_epoch;
 
@@ -514,6 +516,68 @@ fn a_type_a_macro_writes_in_the_module_is_meant(#[case] ty: &str, #[case] expect
     );
     let page = &document["components"]["schemas"]["Page"];
     assert_eq!(page["properties"]["items"]["items"], reference("Written"));
+}
+
+/// A crate whose module `crate::team` loads each of `files` from `src/odd/place`.
+fn moved<const N: usize>(files: [(&str, &str); N]) -> Crate {
+    let krate = krate();
+    let source = krate.temp.path().join("src");
+    fs::create_dir_all(source.join("odd/place")).unwrap();
+    let team = files.map(|(name, text)| {
+        fs::write(source.join(format!("odd/place/{name}.rs")), text).unwrap();
+        format!("#[path = \"odd/place/{name}.rs\"]\npub mod {name};\n")
+    });
+    fs::write(source.join("team.rs"), team.concat()).unwrap();
+    bump_epoch();
+    krate
+}
+
+/// The types a type names are those its module means, wherever its file is: `super` is
+/// another module there than above the file.
+#[test]
+fn a_type_of_a_moved_module_names_the_types_of_the_module() {
+    let krate = moved([(
+        "one",
+        "use super::super::a::Item as Mine;\npub struct Page;",
+    )]);
+    let page = krate.schema(
+        "src/odd/place/one.rs",
+        "Page",
+        "Page",
+        "pub struct Page { pub mine : Mine }",
+    );
+    let structs = items(&krate, vec![page]);
+    let shared = SharedIdents::of_crate(&structs, [], &[]);
+    let definition = shared.qualify_definition(&structs[2]).unwrap();
+    let expected = "pub struct Page { pub mine : crate :: a :: Item }";
+    assert_eq!(definition.as_deref(), Some(expected));
+}
+
+/// So it is in a module a `#[path]` loads from another place on disk, by which the type is
+/// registered. Two types of the name in one module tell nothing.
+#[test]
+fn a_type_a_macro_writes_in_a_moved_module_is_meant() {
+    let krate = moved([("one", "rows!(1);"), ("two", "rows!(2);")]);
+    let row = |file: &str, schema: &str| {
+        let definition = format!("# [schema (name = \"{schema}\")] pub struct Row {{ a : u8 }}");
+        krate.schema(file, "Row", schema, &definition)
+    };
+    let mut structs = vec![
+        row("src/odd/place/one.rs", "RowOne"),
+        row("src/odd/place/two.rs", "RowTwo"),
+    ];
+    let meant = |structs: &[StructMetadata], name: &str| {
+        let shared = SharedIdents::of(structs);
+        let module = ["crate", "team", name].map(str::to_owned);
+        shared.qualify_type("Vec<Row>", &module)
+    };
+    for name in ["one", "two"] {
+        let expected = format!("Vec < crate :: odd :: place :: {name} :: Row >");
+        assert_eq!(meant(&structs, name).unwrap(), Some(expected));
+    }
+    structs.push(row("src/odd/place/two.rs", "RowThree"));
+    let refused = meant(&structs, "two").unwrap_err();
+    assert!(refused.to_string().contains("ambiguous type `Row`"));
 }
 
 /// Two types of one name in two functions of a module are two types at one path: a use

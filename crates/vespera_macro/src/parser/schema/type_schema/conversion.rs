@@ -18,14 +18,13 @@ pub(in crate::parser::schema) use recursion::{
     Bound, halfway_to_a_bound, limited_answers, note_limited_answer, one_level_deeper,
     resolve_definition, stopped_schema,
 };
-pub use recursion::{LIMITS, merge_stopped, take_stopped};
+pub use recursion::{LIMITS, Limits, merge_stopped, take_stopped};
 #[cfg(test)]
 pub(super) use recursion::{MAX_SCHEMA_RECURSION_DEPTH, SCHEMA_RECURSION_DEPTH};
 
 use super::super::ident_text::ident_text;
 use super::super::{
     enum_schema::parse_enum_to_schema,
-    generics::{parameter_bounds, substitute_type},
     request_view,
     serde_attrs::{EntityTarget, capitalize_first, extract_schema_ref_override},
     struct_schema::parse_struct_to_schema,
@@ -35,17 +34,17 @@ mod relation;
 use relation::relation_target;
 mod schema_def;
 pub(in crate::parser::schema) use schema_def::may_assign;
-use schema_def::{
-    SchemaDef, parse_schema_def, ref_override_of, schema_name_of, type_argument_types,
-};
-pub use schema_def::{attribute_types, rewrite_attribute_types};
+use schema_def::{Arguments, SchemaDef, parse_schema_def, ref_override_of, schema_name_of};
+pub use schema_def::{attribute_types, rewrite_attribute_types, with_default_arguments};
 pub(in crate::parser) use schema_def::{const_argument_exprs, substitute_const_type};
 mod json_paths;
 pub(in crate::parser::schema) use json_paths::is_external_json_value;
 use json_paths::{is_json_value_path, is_serde_json_map_path, serde_json_map_members};
+mod map_keys;
 mod time_schemas;
 mod unsigned_int;
-use crate::parser::type_groups::strip_expr_groups;
+use crate::parser::parameters::is_any_value_schema;
+use crate::parser::type_groups::{strip_expr_groups, strip_type_groups};
 use unsigned_int::is_unsigned_int_type;
 mod builtin_names;
 mod tuple_schema;
@@ -255,11 +254,19 @@ fn parse_type_impl(
                     // `first_type_arg` skips `Cow`'s leading lifetime argument.
                     "Box" | "Arc" | "Rc" | "Cow" => {
                         if let Some(inner_ty) = first_type_arg(args) {
-                            return parse_type_to_schema_ref(
-                                inner_ty,
-                                known_schemas,
-                                struct_definitions,
-                            );
+                            return behind_a_pointer(inner_ty, known_schemas, struct_definitions);
+                        }
+                    }
+                    // The contents of a form field, documented as a field of their
+                    // type is. One nothing is known of is a file, as most are.
+                    "FieldData" => {
+                        let contents = first_type_arg(args)
+                            .map(|ty| {
+                                parse_type_to_schema_ref(ty, known_schemas, struct_definitions)
+                            })
+                            .filter(|contents| !is_any_value_schema(contents));
+                        if let Some(contents) = contents {
+                            return contents;
                         }
                     }
                     // std::num::NonZero<T> -> T's integer schema; unsigned
@@ -390,10 +397,10 @@ fn parse_type_impl(
                     }
                     "HashMap" | "BTreeMap" => {
                         // HashMap<K, V> or BTreeMap<K, V> -> object with additionalProperties
-                        // K is typically String, we use V as the value type
+                        // (V) and, unless K is any string, propertyNames
                         if args.args.len() >= 2
                             && let (
-                                Some(syn::GenericArgument::Type(_key_ty)),
+                                Some(syn::GenericArgument::Type(key_ty)),
                                 Some(syn::GenericArgument::Type(value_ty)),
                             ) = (args.args.get(0), args.args.get(1))
                         {
@@ -412,6 +419,11 @@ fn parse_type_impl(
                                 additional_properties: Some(AdditionalProperties::Schema(
                                     value_schema,
                                 )),
+                                property_names: map_keys::property_names(
+                                    key_ty,
+                                    known_schemas,
+                                    struct_definitions,
+                                ),
                                 ..Schema::object()
                             }));
                         }
@@ -524,7 +536,6 @@ fn parse_type_impl(
                 "NaiveDate" | "Date" => Some(string_with_format("date")),
                 "Duration" => Some(duration_schema(path)),
                 // File upload types (vespera::multipart / tempfile)
-                // FieldData<NamedTempFile> → string with binary format
                 "FieldData" | "NamedTempFile" => Some(string_with_format("binary")),
                 // std::net / std::path / url: serde's human-readable impls
                 // write each as a JSON string (`"127.0.0.1"`, `"[::1]:80"`,
@@ -532,6 +543,8 @@ fn parse_type_impl(
                 // of the user's own wins, see `user_shadowed`.)
                 "Ipv4Addr" | "Ipv6Addr" | "Url" | "IpAddr" | "SocketAddr" | "SocketAddrV4"
                 | "SocketAddrV6" | "PathBuf" => Some(string_like_std_schema(&ident_str)),
+                // serde writes and reads a unit struct.
+                "PhantomData" => Some(SchemaRef::Inline(Box::new(Schema::new(SchemaType::Null)))),
                 // std::num::NonZeroU* can never be 0, so they carry `minimum: 1`
                 // (signed NonZeroI* share the base integer arms above).
                 "NonZeroU8" => Some(non_zero_unsigned(Some("uint8"), Some(u8::MAX.into()))),
@@ -663,58 +676,13 @@ fn parse_type_impl(
                     // This is a concrete generic type like GenericStruct<String>
                     // Inline the schema by substituting generic parameters with concrete types
                     if let Some(mut parsed) = parsed_def {
-                        // Extract generic parameter names (and defaults)
-                        // from the definition
-                        let (generic_params, defaults): (Vec<String>, Vec<Option<Type>>) = parsed
-                            .generics_mut()
-                            .type_params()
-                            .map(|param| {
-                                let default = param.default.as_ref().map(|(_, ty)| ty.clone());
-                                (ident_text(&param.ident), default)
-                            })
-                            .unzip();
-
-                        // Extract concrete type arguments; a parameter left
-                        // out takes its default (`Page<T, M = Meta>` used as
-                        // `Page<User>` is `Page<User, Meta>`), which may name
-                        // the parameters before it. A const argument spelled as
-                        // a bare identifier (`Buf<u8, LEN>`) is no type argument.
-                        // Const parameters take their argument's expression
-                        // (`Buf<u8, 4>` pins `[T; N]` to 4). A default may name
-                        // one too (`T = [u8; N]`), so it takes the same values.
-                        let const_exprs = const_argument_exprs(parsed.generics_mut(), args);
-                        let mut concrete_owned = type_argument_types(parsed.generics_mut(), args);
-                        for default in defaults.iter().skip(concrete_owned.len()) {
-                            let Some(default) = default else { break };
-                            let given: Vec<&Type> = concrete_owned.iter().collect();
-                            // Consts first, as for the explicit arguments below: a type
-                            // argument placed here must not be rewritten by a const.
-                            let sized = substitute_const_type(default, &const_exprs);
-                            let filled =
-                                substitute_type(&sized, &generic_params[..given.len()], &given);
-                            concrete_owned.push(filled);
-                        }
-                        let concrete_types: Vec<&Type> = concrete_owned.iter().collect();
-
-                        // Substitute generic parameters with concrete types in
-                        // all fields. A definition with neither a type nor a
-                        // const argument (`Borrowed<'a>`) has nothing to
-                        // substitute: it is its own component. A const-only
-                        // definition (`Matrix<3>`) is inlined with its lengths.
-                        if (!generic_params.is_empty() || !const_exprs.is_empty())
-                            && generic_params.len() == concrete_types.len()
-                        {
-                            // (named AND tuple fields — tuple structs now map
-                            // to their inner / prefixItems schema; every
-                            // variant's fields for an enum) and in the types
-                            // its attributes name (`value_type`, `into`).
-                            // Consts first: a concrete type argument spelled
-                            // like a const parameter (`Buf<N, 4>` with a user
-                            // type `N`) must not be rewritten by the const.
-                            let literals = parsed.body_literals(&generic_params);
-                            parsed.substitute_consts(&const_exprs);
-                            let bounds = parameter_bounds(parsed.generics_mut());
-                            parsed.substitute(&generic_params, &concrete_types, &bounds);
+                        // What stands for each parameter: its argument, else its
+                        // default.
+                        let arguments = Arguments::of(parsed.generics_mut(), args);
+                        let concrete_types: Vec<&Type> = arguments.types.iter().collect();
+                        if arguments.is_complete() {
+                            let literals = parsed.body_literals(&arguments.names);
+                            parsed.instantiate(&arguments);
 
                             // Remove generics from the definition (it's now concrete)
                             let generics = parsed.generics_mut();
@@ -738,7 +706,7 @@ fn parse_type_impl(
                             );
                             super::generic_instances::push_const_segments(
                                 &mut name,
-                                const_exprs.iter().map(|(_, expr)| expr),
+                                arguments.consts.iter().map(|(_, expr)| expr),
                             );
                             // A request-view instantiation differs from the
                             // response one when it names an input type: the
@@ -759,12 +727,16 @@ fn parse_type_impl(
                             }
                             let arg_idents = super::generic_instances::argument_identifiers(
                                 &concrete_types,
-                                &const_exprs,
+                                &arguments.consts,
                             );
                             return super::generic_instances::inline_or_reference(
                                 &name,
                                 &arg_idents,
                                 literals,
+                                |bound| {
+                                    note_limited_answer();
+                                    stopped_schema(quote::quote!(#ty), bound)
+                                },
                                 || {
                                     match &parsed {
                                         SchemaDef::Struct(item) => {
@@ -807,7 +779,7 @@ fn parse_type_impl(
         }
         Type::Reference(type_ref) => {
             // Handle &T, &mut T, etc. — goes through depth guard via public entry point
-            parse_type_to_schema_ref(&type_ref.elem, known_schemas, struct_definitions)
+            behind_a_pointer(&type_ref.elem, known_schemas, struct_definitions)
         }
         // () unit type → null (e.g. Json<()> serializes to JSON null)
         Type::Tuple(tuple) if tuple.elems.is_empty() => {
@@ -851,6 +823,29 @@ fn parse_type_impl(
         // shape of their own → any value.
         _ => SchemaRef::Inline(Box::default()),
     }
+}
+
+/// The schema of `ty` behind a `Box` / `Arc` / `Rc` / `Cow` / `&`, which serde looks
+/// through: its own. Only here a `Path` is `std::path::Path`, which is unsized and
+/// the text of the path to serde. By itself the name is a type of the crate's own,
+/// and axum's `Path<T>` is never written without its argument.
+fn behind_a_pointer(
+    ty: &Type,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> SchemaRef {
+    if let Type::Path(ty) = strip_type_groups(ty)
+        && let Some(last) = ty.path.segments.last()
+        && last.arguments.is_none()
+        && last.ident == "Path"
+        && !documented_path(
+            &crate::schema_assertions::call_site_path(&ty.path),
+            known_schemas,
+        )
+    {
+        return SchemaRef::Inline(Box::new(Schema::string()));
+    }
+    parse_type_to_schema_ref(ty, known_schemas, struct_definitions)
 }
 
 /// The component a module-scoped path names (`b::Foo`, `crate::b::Foo`, and
@@ -931,6 +926,8 @@ mod tests_const;
 mod tests_groups;
 #[cfg(test)]
 mod tests_instances;
+#[cfg(test)]
+mod tests_map_keys;
 #[cfg(test)]
 mod tests_path_keyword;
 #[cfg(test)]

@@ -4,8 +4,9 @@ use vespera_core::schema::{Schema, SchemaRef, SchemaType};
 use super::{
     super::{
         request_view::{current_side, in_request_view},
-        serde_attrs::SerdeSide,
+        serde_attrs::{SerdeEnumRepr, SerdeKeys, SerdeSide},
     },
+    representations::tag_value_schema,
     variant::WireVariant,
 };
 
@@ -184,6 +185,29 @@ pub(super) fn parse_serde_repr_enum(
         maximum: bounds.and_then(|(_, high)| high),
         ..Schema::integer()
     })
+}
+
+/// The schema the names of a map match whose keys are `enum_item`, with the
+/// container `keys`: the `component` of the enum when it is one of strings, the
+/// text of its discriminants when it is a `serde_repr` one. `None` for an enum
+/// that is no string on the current side: serde_json refuses to write it as a
+/// key.
+pub(in crate::parser::schema) fn map_key_names(
+    enum_item: &syn::ItemEnum,
+    keys: &SerdeKeys,
+    component: impl FnOnce() -> SchemaRef,
+) -> Option<SchemaRef> {
+    if let Some(repr) = parse_serde_repr_enum(enum_item, None) {
+        let names = repr.r#enum?.iter().map(ToString::to_string).collect();
+        return Some(SchemaRef::Inline(Box::new(tag_value_schema(names))));
+    }
+    let of_strings = matches!(keys.enum_repr(), SerdeEnumRepr::ExternallyTagged)
+        && enum_item
+            .variants
+            .iter()
+            .filter_map(|variant| WireVariant::new(variant, SerdeKeys::of(&variant.attrs)))
+            .all(|variant| variant.is_wire_unit() && !variant.keys.untagged);
+    of_strings.then(component)
 }
 
 /// The range of the integer type named by a `#[repr(..)]` attribute, as

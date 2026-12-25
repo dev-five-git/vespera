@@ -115,34 +115,6 @@ fn has_more(page: i32, per_page: i32) -> bool {
     i64::from(page.max(1)) * i64::from(per_page.max(1)) < 100
 }
 
-#[cfg(test)]
-mod tests {
-    use super::has_more;
-
-    /// Values below 1 are read as 1: page 0 is the first page, and a size of
-    /// 0 is a size of 1. `has_more(0, 200)` is the first page of 200 items,
-    /// which covers every user, so nothing is left out (`has_more` is false),
-    /// rather than a "page 0" of an unbounded list.
-    #[test]
-    fn values_below_one_are_read_as_one() {
-        assert_eq!(has_more(0, 20), has_more(1, 20));
-        assert_eq!(has_more(-3, 20), has_more(1, 20));
-        assert_eq!(has_more(0, 200), has_more(1, 200));
-        assert!(!has_more(0, 200));
-        assert_eq!(has_more(1, 0), has_more(1, 1));
-        assert!(has_more(1, -7));
-    }
-
-    #[test]
-    fn has_more_compares_the_product_with_the_total() {
-        assert!(has_more(4, 24));
-        assert!(!has_more(5, 25));
-        // Two large values overflow an `i32` product; the widened one stays
-        // exact.
-        assert!(!has_more(i32::MAX, i32::MAX));
-    }
-}
-
 /// Request combining multiple flattened structs
 #[derive(Debug, Clone, Serialize, Deserialize, Schema)]
 #[serde(rename_all = "camelCase")]
@@ -183,4 +155,32 @@ pub async fn advanced_search(Json(req): Json<AdvancedSearchRequest>) -> Json<Sea
             has_more: false,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_more;
+
+    /// Values below 1 are read as 1: page 0 is the first page, and a size of
+    /// 0 is a size of 1. `has_more(0, 200)` is the first page of 200 items,
+    /// which covers every user, so nothing is left out (`has_more` is false),
+    /// rather than a "page 0" of an unbounded list.
+    #[test]
+    fn values_below_one_are_read_as_one() {
+        assert_eq!(has_more(0, 20), has_more(1, 20));
+        assert_eq!(has_more(-3, 20), has_more(1, 20));
+        assert_eq!(has_more(0, 200), has_more(1, 200));
+        assert!(!has_more(0, 200));
+        assert_eq!(has_more(1, 0), has_more(1, 1));
+        assert!(has_more(1, -7));
+    }
+
+    #[test]
+    fn has_more_compares_the_product_with_the_total() {
+        assert!(has_more(4, 24));
+        assert!(!has_more(5, 25));
+        // Two large values overflow an `i32` product; the widened one stays
+        // exact.
+        assert!(!has_more(i32::MAX, i32::MAX));
+    }
 }

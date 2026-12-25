@@ -167,8 +167,9 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 # impls.  Not pulled into the production build.
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
-# Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias).
-uuid = "1.30.0"
+# Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias)
+# and read one as the key of a map (schema_map_keys).
+uuid = { version = "1.30.0", features = ["serde"] }
 tower = { version = "0.5.3", features = ["util"] }
 # `tracing` builds only: the unit-test subscriber (`src/tracing_probe.rs`) that
 # records the diagnostics a real subscriber receives. Same spec and features as

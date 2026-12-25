@@ -3183,6 +3183,70 @@
         }
       }
     },
+    "/validated/consents": {
+      "post": {
+        "operationId": "record_consent",
+        "tags": [
+          "validated"
+        ],
+        "summary": "Record a consent.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsentInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Consent"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "errors": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "message": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "path",
+                          "message"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "errors"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/validated/pages/{page}": {
       "get": {
         "operationId": "validated_page",
@@ -4387,6 +4451,58 @@
         "required": [
           "id",
           "temperature"
+        ]
+      },
+      "Consent": {
+        "type": "object",
+        "description": "Consent to the terms of service.",
+        "properties": {
+          "remark": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Remark of the user.",
+            "maxLength": 200
+          },
+          "terms_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "description": "Version of the terms. `required` → a request must name one, while a\nconsent given before the terms had versions is answered with `null`.",
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        },
+        "required": [
+          "terms_version",
+          "remark"
+        ]
+      },
+      "ConsentInput": {
+        "type": "object",
+        "description": "Consent to the terms of service.",
+        "properties": {
+          "remark": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Remark of the user.",
+            "maxLength": 200
+          },
+          "terms_version": {
+            "type": "integer",
+            "format": "uint32",
+            "description": "Version of the terms. `required` → a request must name one, while a\nconsent given before the terms had versions is answered with `null`.",
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        },
+        "required": [
+          "terms_version"
         ]
       },
       "ContactFormRequest": {

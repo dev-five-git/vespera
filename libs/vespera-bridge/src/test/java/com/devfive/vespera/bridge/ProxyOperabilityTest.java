@@ -521,6 +521,30 @@ class ProxyOperabilityTest {
         assertNull(MDC.get(VesperaProxyController.MDC_REQUEST_ID), "MDC is cleared");
     }
 
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneak(Throwable thrown) throws T {
+        throw (T) thrown;
+    }
+
+    /** Kotlin declares no checked exceptions, and its {@code TODO()} is an {@link Error}. */
+    @Test
+    void whateverAnObserverThrowsNeverReachesTheClient() throws Exception {
+        for (Throwable thrown : List.of(new IllegalStateException("bug"), new IOException("audit log full"),
+                new NoClassDefFoundError("com/example/Audit"))) {
+            RecordingObserver observer = new RecordingObserver();
+            VesperaProxyController controller = controller(request -> DispatchMode.SYNC,
+                    event -> ProxyOperabilityTest.<RuntimeException>sneak(thrown), observer);
+            MockHttpServletRequest request = new MockHttpServletRequest("GET", "/users");
+            request.addHeader("X-Vespera-App", "admin");
+            MockHttpServletResponse response = new MockHttpServletResponse();
+
+            assertNull(controller.proxy(request, response), thrown.toString());
+
+            assertEquals(404, response.getStatus());
+            assertEquals(1, observer.events.size(), "and the other observers are still told");
+        }
+    }
+
     @Test
     void proxyRestoresTheCallersMdcRequestId() throws Exception {
         AtomicReference<String> mdcSeen = new AtomicReference<>();

@@ -4,7 +4,9 @@ use syn::meta::ParseNestedMeta;
 
 use super::fields::DefaultKind;
 use super::types::{parse_byte_unit, strip_raw_prefix};
-use crate::parser::{SerdeSide, extract_default, extract_field_rename_for, rename_field};
+use crate::parser::{
+    SerdeSide, extract_default, extract_field_rename_for, parse_value, rename_field,
+};
 
 /// Field-level `#[form_data(...)]` keys, read in ONE pass over every key so
 /// an unrelated `key = value` before the one asked for never hides it.
@@ -48,7 +50,7 @@ fn flag_value(meta: &ParseNestedMeta<'_>) -> syn::Result<bool> {
 /// The `= <expr>` payload of a key (`None` for a bare key).
 fn value_expr(meta: &ParseNestedMeta<'_>) -> syn::Result<Option<syn::Expr>> {
     if meta.input.peek(syn::Token![=]) {
-        return meta.value()?.parse().map(Some);
+        return parse_value(meta.value()?).map(Some);
     }
     skip_value(meta)?;
     Ok(None)
@@ -515,6 +517,17 @@ mod tests {
             extract_limit_tokens(form.limit.as_ref()).to_string(),
             expected
         );
+    }
+
+    /// A name and a size a macro is given as fragments are read like literals.
+    #[test]
+    fn values_are_read_out_of_fragments() {
+        let list = quote!(field_name = "photo", limit = "1KiB", default = true);
+        let list = crate::parser::test_support::literals_in_groups(list, false);
+        let form = parse_form_data(&[syn::parse_quote!(#[form_data(#list)])]).unwrap();
+        assert_eq!(form.field_name.as_deref(), Some("photo"));
+        assert_eq!(form.limit.unwrap().value(), "1KiB");
+        assert!(form.default);
     }
 
     #[rstest]

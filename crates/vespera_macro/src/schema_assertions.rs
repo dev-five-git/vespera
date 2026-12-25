@@ -18,8 +18,8 @@
 //!    [`is_builtin_openapi_type`]; a user module's `api::Header` is not one,
 //!    so it is asserted), NOT `serde_json::Value`, NOT a `serde_json::Map`
 //!    (its value type is asserted instead), NOT a
-//!    generic type parameter of the current struct, NOT `PhantomData` (std's;
-//!    see the exemptions of `emit_field_assertions`), and NOT marked
+//!    generic type parameter of the current struct
+//!    (see the exemptions of `emit_field_assertions`), and NOT marked
 //!    with `#[schema(any)]` and no `value_type` (a `value_type` on an `any`
 //!    field is still asserted), this module emits one `let` in the type's
 //!    single `const _` item:
@@ -188,9 +188,6 @@ fn emit_marker_impl(input: &syn::DeriveInput) -> TokenStream {
 /// - Leaf path's last segment is a builtin OpenAPI ident
 ///   (per [`is_builtin_openapi_type`]) and the path is not a user-module path
 ///   (`api::Header` is a type of its own, asserted like any custom leaf).
-/// - Leaf's last segment is `PhantomData` and the path is not a user-module
-///   path: std's `PhantomData` has no `Schema` impl and serde writes it as a
-///   unit.
 /// - Leaf is `serde_json::Value` (bare `Value`, OR any path containing a
 ///   `serde_json` segment ending in `Value`; SeaORM's `JsonValue` under a
 ///   `sea_orm` path, or bare only when the derive's own module imports it from
@@ -480,12 +477,7 @@ impl<'s> Leaves<'s> {
         // A builtin-named leaf is the builtin only when it is bare or an
         // external crate's path; a user module's `api::Header` is a type of
         // its own, so it is checked like any other custom leaf.
-        // `PhantomData<T>` has no `Schema` impl (std type), and serde writes it
-        // as a unit (`null`): it is exempt here, not in the conversion builtin
-        // list (`is_builtin_openapi_type`), whose leaf arms must stay in sync.
-        if (is_builtin_openapi_type(name) || name == "PhantomData")
-            && !is_user_module_path(resolved)
-        {
+        if is_builtin_openapi_type(name) && !is_user_module_path(resolved) {
             return;
         }
         // A `serde_json::Map<String, V>` is a JSON object whose members are

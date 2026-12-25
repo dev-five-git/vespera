@@ -1,5 +1,6 @@
 //! Which fields serde fills in when their key is missing (a sidecar of
-//! `struct_schema`): the ones whose type it reads as an `Option`.
+//! `struct_schema`): the ones with a default, and the ones whose type it reads
+//! as an `Option`.
 
 use std::{
     borrow::Borrow,
@@ -8,6 +9,7 @@ use std::{
 };
 
 use super::super::{
+    garde_rules::refuses_none,
     ident_text::ident_text,
     item_memo::parse_item,
     serde_attrs::{SerdeKeys, SerdeSide, extract_field_codec},
@@ -68,6 +70,27 @@ fn reads(
         || steps > 0 && read_as(path).is_some_and(|ty| reads(&ty, documented, read_as, steps - 1)),
         |inner| reads(inner, documented, read_as, steps),
     )
+}
+
+/// Whether a request may leave out the key of `field`, with the serde `keys`:
+/// serde fills it in (`#[serde(default)]`, or the `None` of an `Option` it reads
+/// itself) with a value garde takes. Only a default function can give an
+/// `Option` the `Some` a `#[garde(required)]` asks for.
+pub(in crate::parser) fn may_be_missing(
+    field: &syn::Field,
+    keys: &SerdeKeys,
+    known_schemas: &HashSet<impl Borrow<str> + Eq + Hash>,
+    struct_definitions: &HashMap<impl Borrow<str> + Eq + Hash, impl AsRef<str>>,
+) -> bool {
+    match &keys.default {
+        Some(Some(_function)) => true,
+        Some(None) => !refuses_none(field),
+        None => {
+            !keys.codec.deserialize
+                && absent_is_none(&field.ty, known_schemas, struct_definitions)
+                && !refuses_none(field)
+        }
+    }
 }
 
 /// [`reads_missing_as_none`] of a type written in a stored definition.

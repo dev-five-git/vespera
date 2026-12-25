@@ -13,7 +13,8 @@ mod shared;
 
 pub(super) use header::known_typed_header_name;
 pub(super) use path::{
-    is_string_schema, path_extractor_parameters, path_parameter, string_path_schema,
+    is_any_value_schema, is_string_schema, path_extractor_parameters, path_parameter,
+    string_path_schema,
 };
 
 /// Analyze function parameter and convert to OpenAPI parameter(s).

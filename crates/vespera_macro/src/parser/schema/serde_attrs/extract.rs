@@ -465,7 +465,7 @@ pub fn extract_default(attrs: &[syn::Attribute]) -> Option<Option<String>> {
             if let syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(s),
                 ..
-            }) = meta.value()?.parse::<syn::Expr>()?
+            }) = crate::parser::parse_value(meta.value()?)?
             {
                 found.get_or_insert(Some(s.value()));
             }
