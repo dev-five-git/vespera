@@ -7,12 +7,9 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import org.springframework.aot.hint.RuntimeHints;
-import org.springframework.aot.hint.TypeReference;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ReactiveWebApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.ImportRuntimeHints;
 import org.springframework.http.HttpHeaders;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -94,19 +91,6 @@ public final class ReactiveIsolationDriver implements Callable<String> {
                     }
                 });
         require(failure.get() == null, "autoconfiguration: " + failure.get());
-
-        // The native-image hints the reactive autoconfiguration imports are servlet-free.
-        ImportRuntimeHints imported = VesperaBridgeReactiveAutoConfiguration.class
-                .getAnnotation(ImportRuntimeHints.class);
-        require(imported != null && List.of(imported.value()).contains(VesperaSecurityRuntimeHints.class),
-                "reactive runtime hints");
-        // Spring Security is absent from this classpath, so the hints register
-        // nothing for it; the call must complete without NoClassDefFoundError.
-        RuntimeHints hints = new RuntimeHints();
-        new VesperaSecurityRuntimeHints().registerHints(hints, getClass().getClassLoader());
-        require(hints.reflection().getTypeHint(
-                TypeReference.of(SecurityAuthorities.AUTHENTICATION)) == null,
-                "security hints registered without Spring Security on the classpath");
         return "ok";
     }
 

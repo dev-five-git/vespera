@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +25,8 @@ import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.GrantedAuthority;
 
 /**
  * The trusted {@code principal} wire field: {@link VesperaPrincipal}
@@ -34,37 +37,7 @@ import org.springframework.mock.web.MockHttpServletRequest;
 @ExtendWith(NativeConfigReset.class)
 class PrincipalForwardingTest {
 
-    // ── fake Spring Security types (the bridge reads them reflectively) ──
-
-    public interface FakeGrantedAuthority {
-        String getAuthority();
-    }
-
-    public interface FakeAuthentication extends Principal {
-        Object getAuthorities();
-    }
-
-    /** No {@code getAuthorities()}: disables authority lookup. */
-    public interface NotAnAuthentication {}
-
-    record Auth(String name, Object authorities) implements FakeAuthentication {
-        @Override
-        public String getName() {
-            return name;
-        }
-
-        @Override
-        public Object getAuthorities() {
-            return authorities;
-        }
-    }
-
-    private static FakeGrantedAuthority granted(String authority) {
-        return () -> authority;
-    }
-
-    private static final ServletPrincipalResolver SECURITY_AWARE =
-            new ServletPrincipalResolver(FakeAuthentication.class, FakeGrantedAuthority.class);
+    private static final ServletPrincipalResolver RESOLVER = new ServletPrincipalResolver();
 
     private static MockHttpServletRequest requestAs(Principal principal) {
         MockHttpServletRequest request = new MockHttpServletRequest("GET", "/me");
@@ -278,60 +251,35 @@ class PrincipalForwardingTest {
 
     @Test
     void anonymousRequestsForwardNothing() {
-        assertNull(SECURITY_AWARE.resolvePrincipal(new MockHttpServletRequest()));
-        assertNull(SECURITY_AWARE.resolvePrincipal(requestAs(() -> null)));
+        assertNull(RESOLVER.resolvePrincipal(new MockHttpServletRequest()));
+        assertNull(RESOLVER.resolvePrincipal(requestAs(() -> null)));
         assertNull(PrincipalResolver.none().resolvePrincipal(requestAs(() -> "alice")));
     }
 
     @Test
     void containerPrincipalForwardsItsNameOnly() {
-        assertEquals(VesperaPrincipal.of("alice"), SECURITY_AWARE.resolvePrincipal(requestAs(() -> "alice")));
+        assertEquals(VesperaPrincipal.of("alice"), RESOLVER.resolvePrincipal(requestAs(() -> "alice")));
     }
 
     @Test
     void springSecurityAuthoritiesAreForwardedInOrder() {
-        List<Object> authorities = Arrays.asList(
-                granted("ROLE_USER"), null, "not-an-authority", granted(null), granted("ROLE_ADMIN"));
-        assertEquals(VesperaPrincipal.of("alice", "ROLE_USER", "ROLE_ADMIN"),
-                SECURITY_AWARE.resolvePrincipal(requestAs(new Auth("alice", authorities))));
-        // a non-iterable authorities value forwards none
-        assertEquals(VesperaPrincipal.of("carol"),
-                SECURITY_AWARE.resolvePrincipal(requestAs(new Auth("carol", 42))));
+        assertEquals(VesperaPrincipal.of("alice", "ROLE_USER", "ROLE_ADMIN"), RESOLVER.resolvePrincipal(
+                requestAs(new TestingAuthenticationToken("alice", "secret", "ROLE_USER", "ROLE_ADMIN"))));
+        assertEquals(VesperaPrincipal.of("carol"), RESOLVER.resolvePrincipal(
+                requestAs(new TestingAuthenticationToken("carol", "secret"))));
     }
 
     @Test
-    void failingAuthoritiesSurfaceAsIllegalState() {
-        FakeAuthentication broken = new FakeAuthentication() {
+    void whatFailsInTheAuthenticationIsTheApplicationsToSee() {
+        IllegalArgumentException boom = new IllegalArgumentException("boom");
+        Principal broken = new TestingAuthenticationToken("dave", "secret") {
             @Override
-            public String getName() {
-                return "dave";
-            }
-
-            @Override
-            public Object getAuthorities() {
-                throw new IllegalArgumentException("boom");
+            public Collection<GrantedAuthority> getAuthorities() {
+                throw boom;
             }
         };
-        IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> SECURITY_AWARE.resolvePrincipal(requestAs(broken)));
-        // The getter's own exception is the cause (a method handle does not wrap it
-        // in an InvocationTargetException as Method.invoke did).
-        assertInstanceOf(IllegalArgumentException.class, failure.getCause());
-    }
-
-    @Test
-    void withoutSpringSecurityAuthoritiesAreSkipped() {
-        // Spring Security is not on this module's test classpath.
-        assertNull(ServletPrincipalResolver.load("org.springframework.security.core.Authentication"));
-        assertSame(String.class, ServletPrincipalResolver.load("java.lang.String"));
-        ServletPrincipalResolver plain = new ServletPrincipalResolver();
-        Auth auth = new Auth("erin", List.of(granted("ROLE_USER")));
-        assertEquals(VesperaPrincipal.of("erin"), plain.resolvePrincipal(requestAs(auth)));
-        // a type without the expected method also disables the lookup
-        ServletPrincipalResolver noMethod =
-                new ServletPrincipalResolver(NotAnAuthentication.class, FakeGrantedAuthority.class);
-        assertEquals(VesperaPrincipal.of("erin"), noMethod.resolvePrincipal(requestAs(auth)));
-        assertNull(ServletPrincipalResolver.method(null, "getAuthorities"));
+        assertSame(boom, assertThrows(IllegalArgumentException.class,
+                () -> RESOLVER.resolvePrincipal(requestAs(broken))));
     }
 
     // ── autoconfiguration ──

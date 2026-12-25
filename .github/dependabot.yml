@@ -41,16 +41,18 @@ updates:
     groups:
       gradle-minor-patch:
         update-types: [minor, patch]
-    # The bridge pins Spring Boot 3.5 / Framework 6.2 on purpose
-    # (`springBoot3Version` / `springFramework3Version` drive the `testBoot3`
-    # compatibility run). Dependabot cannot tell those variables from the
-    # Boot 4 / Framework 7 ones (same artifacts), so a major bump would turn
-    # the compatibility run into a second Boot 4 run. Major Spring upgrades
-    # are done by hand.
+    # The bridge pins Spring Boot 3.5 / Framework 6.2 / Security 6.5 on purpose
+    # (`springBoot3Version`, `springFramework3Version` and
+    # `springSecurity3Version` drive the `testBoot3` compatibility run).
+    # Dependabot cannot tell those variables from the Boot 4 ones (same
+    # artifacts), so a major bump would turn the compatibility run into a
+    # second Boot 4 run. Major Spring upgrades are done by hand.
     ignore:
       - dependency-name: 'org.springframework.boot:*'
         update-types: ['version-update:semver-major']
       - dependency-name: 'org.springframework:*'
+        update-types: ['version-update:semver-major']
+      - dependency-name: 'org.springframework.security:*'
         update-types: ['version-update:semver-major']
       # The bridge compiles `VesperaKotlin.kt` at language / API level 2.0
       # so applications on Kotlin 1.9+ can read it (`libs/vespera-bridge/

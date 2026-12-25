@@ -17,9 +17,8 @@ import org.springframework.aot.hint.TypeReference;
  * {@code META-INF/native-image/kr.devfive/vespera-bridge/}, so it also applies
  * to plain {@link VesperaClient} apps without Spring. This registrar only adds
  * {@code VesperaProxyController#proxy}, looked up with {@code getMethod} by
- * {@link VesperaPreflightHandlerMapping} (servlet-only). The Spring Security
- * reflection shared with the WebFlux proxy lives in
- * {@link VesperaSecurityRuntimeHints}.
+ * {@link VesperaPreflightHandlerMapping} (servlet-only). The WebFlux proxy
+ * looks nothing up and has no hints.
  *
  * <p>Registered through {@code @ImportRuntimeHints} on
  * {@link VesperaBridgeAutoConfiguration}.

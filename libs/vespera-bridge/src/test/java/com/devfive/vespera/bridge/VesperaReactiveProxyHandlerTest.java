@@ -29,6 +29,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.security.authentication.TestingAuthenticationToken;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -565,29 +566,11 @@ class VesperaReactiveProxyHandlerTest {
         assertEquals(List.of("*"), actual.headers().getValuesAsList(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
     }
 
-    /** Fake Spring Security types (Spring Security is not on the test classpath). */
-    public interface FakeGrantedAuthority {
-        String getAuthority();
-    }
-
-    public record FakeAuthentication(String name, List<FakeGrantedAuthority> authorities) implements Principal {
-        @Override
-        public String getName() {
-            return name;
-        }
-
-        public Object getAuthorities() {
-            return authorities;
-        }
-    }
-
     @Test
     void forwardsTheExchangePrincipalWithAuthorities() {
-        ExchangePrincipalResolver resolver =
-                new ExchangePrincipalResolver(FakeAuthentication.class, FakeGrantedAuthority.class);
-        VesperaReactiveProxyHandler handler = handler(
-                new ReactiveHeaderAppNameResolver("X-Vespera-App"), resolver, 1024, 1024, CorsHandling.RUST);
-        Principal alice = new FakeAuthentication("alice", List.of(() -> "ROLE_ADMIN", () -> "SCOPE_read"));
+        VesperaReactiveProxyHandler handler = handler(new ReactiveHeaderAppNameResolver("X-Vespera-App"),
+                new ExchangePrincipalResolver(), 1024, 1024, CorsHandling.RUST);
+        Principal alice = new TestingAuthenticationToken("alice", "secret", "ROLE_ADMIN", "SCOPE_read");
         WebFilter authenticate = (exchange, chain) ->
                 chain.filter(exchange.mutate().principal(Mono.just(alice)).build());
         assertEquals(200, call(client(handler, ProxyPathPatterns.defaults(), true,

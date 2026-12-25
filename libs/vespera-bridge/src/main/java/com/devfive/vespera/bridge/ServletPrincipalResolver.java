@@ -1,9 +1,7 @@
 package com.devfive.vespera.bridge;
 
 import jakarta.servlet.http.HttpServletRequest;
-import java.lang.reflect.Method;
 import java.security.Principal;
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -16,28 +14,15 @@ import java.util.Map;
  * {@code org.springframework.security.core.Authentication}, its
  * {@code getAuthorities()} are forwarded as the principal's authorities
  * (each {@code GrantedAuthority#getAuthority()}; {@code null}s skipped).
- * Spring Security is looked up reflectively, so the bridge keeps no
- * dependency on it. Anonymous requests (no user principal) forward nothing.
+ * The bridge itself does not depend on Spring Security. Anonymous requests
+ * (no user principal) forward nothing.
  *
  * <p>WebFlux applications use {@link ExchangePrincipalResolver}.
  */
 public final class ServletPrincipalResolver implements PrincipalResolver {
 
-    private final SecurityAuthorities authorities;
-
-    /** Resolver that detects Spring Security on its own class loader. */
-    public ServletPrincipalResolver() {
-        this.authorities = new SecurityAuthorities();
-    }
-
-    /**
-     * Resolver reading authorities through {@code authenticationType#getAuthorities()}
-     * and {@code grantedAuthorityType#getAuthority()}; a {@code null} type (or a
-     * missing method) disables authorities.
-     */
-    ServletPrincipalResolver(Class<?> authenticationType, Class<?> grantedAuthorityType) {
-        this.authorities = new SecurityAuthorities(authenticationType, grantedAuthorityType);
-    }
+    /** Resolver that uses Spring Security when its own class loader has it. */
+    public ServletPrincipalResolver() {}
 
     @Override
     public VesperaPrincipal resolvePrincipal(HttpServletRequest request) {
@@ -46,21 +31,6 @@ public final class ServletPrincipalResolver implements PrincipalResolver {
         if (name == null) {
             return null;
         }
-        return new VesperaPrincipal(name, authorities(principal), Map.of());
-    }
-
-    /** Spring Security authorities of {@code principal}, or none. */
-    List<String> authorities(Principal principal) {
-        return authorities.of(principal);
-    }
-
-    /** The class {@code name} if it is on the classpath, else {@code null}. */
-    static Class<?> load(String name) {
-        return SecurityAuthorities.load(name);
-    }
-
-    /** Public no-arg method {@code name} of {@code type}, or {@code null}. */
-    static Method method(Class<?> type, String name) {
-        return SecurityAuthorities.method(type, name);
+        return new VesperaPrincipal(name, SecurityAuthorities.of(principal), Map.of());
     }
 }
