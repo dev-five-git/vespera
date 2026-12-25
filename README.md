@@ -1367,7 +1367,7 @@ pub async fn reindex() {}
 The `ws` feature turns on axum's WebSocket extractor:
 
 ```toml
-vespera = { version = "0.10", features = ["ws"] }
+vespera = { version = "0.11", features = ["ws"] }
 ```
 
 ```rust

@@ -540,7 +540,7 @@ It applies to buffered requests of up to 128 KiB (wire header and body) on react
 Both proxies serve the [WebSocket routes](https://github.com/dev-five-git/vespera#websockets) of the Rust app. Build the library with the `ws` feature; there is nothing to write in Java:
 
 ```toml
-vespera = { version = "0.10", features = ["jni", "ws"] }
+vespera = { version = "0.11", features = ["jni", "ws"] }
 ```
 
 The app answers the handshake like any other request, after Spring Security and your filters. After a `101` the server takes the connection over: it speaks the protocol with the client, and the messages go to the app and back. An open WebSocket holds no thread. `DispatchObserver`s hear of the handshake (status `101`), not of the messages.
