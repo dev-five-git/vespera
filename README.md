@@ -1592,6 +1592,7 @@ the overlap panics when the merged router is built (a documented limit).
 | qualified `chrono::Duration` / `chrono::TimeDelta` | `array` `[secs: int64, nanos: int32]` with `0 <= nanos < 1e9` (chrono's serde tuple) |
 | other qualified `Duration` (`time::`) | `{}` — no single serde shape; annotate explicitly |
 | Custom struct | `$ref` to components/schemas |
+| `type` alias of the crate | the type it stands for (one of another crate cannot be read and is a compile error in a field: write the type out) |
 
 Request / response bodies follow what axum actually sends:
 
