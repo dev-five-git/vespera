@@ -395,6 +395,12 @@ pub use validated::{
 #[cfg_attr(docsrs, doc(cfg(feature = "inprocess")))]
 pub use vespera_inprocess as inprocess;
 
+#[cfg(feature = "mcp")]
+mod mcp;
+#[cfg(feature = "mcp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mcp")))]
+pub use mcp::{McpConfig, mcp};
+
 /// One-liner `Router::serve(addr)` extension — see [`serve::Serve`].
 pub mod serve;
 pub use serve::Serve;

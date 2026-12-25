@@ -87,7 +87,7 @@ pub async fn get_user_dto(Path(id): Path<u32>) -> Json<UserDTO> {
 }
 
 /// Get user by ID (full internal view)
-#[vespera::route(get, path = "/{id}")]
+#[vespera::route(get, path = "/{id}", mcp)]
 pub async fn get_user(Path(id): Path<u32>) -> Json<User> {
     Json(User {
         id,

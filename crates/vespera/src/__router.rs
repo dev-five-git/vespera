@@ -79,6 +79,22 @@ route_methods!(
     trace = TRACE,
 );
 
+#[cfg(feature = "mcp")]
+impl<S> Routes<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    /// Has the MCP tools of `tables` at hand for [`mcp`](fn@crate::mcp): those of the
+    /// app and of each app merged into it.
+    #[must_use]
+    pub fn mcp(self, tables: &[&str]) -> Self {
+        match crate::mcp::tools_route(tables) {
+            Some(tools) => Self(self.0.route(crate::mcp::TOOLS_PATH, tools)),
+            None => self,
+        }
+    }
+}
+
 /// What axum makes of a handler that is a function: its boxed future.
 type Reply = Pin<Box<dyn Future<Output = Response> + Send>>;
 

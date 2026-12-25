@@ -1,0 +1,30 @@
+---
+source: crates/vespera_macro/src/mcp/tools/tests.rs
+expression: pretty(&table)
+---
+{
+  "instructions": "Orders of a shop.",
+  "name": "Shop",
+  "tools": [
+    {
+      "body": null,
+      "method": "DELETE",
+      "path": "/orders",
+      "query": [],
+      "tool": {
+        "annotations": {
+          "destructiveHint": true,
+          "idempotentHint": true,
+          "readOnlyHint": false
+        },
+        "description": "DELETE /orders",
+        "inputSchema": {
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "name": "change"
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

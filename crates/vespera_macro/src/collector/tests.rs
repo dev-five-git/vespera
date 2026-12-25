@@ -841,6 +841,7 @@ fn stored_inline_module_route_is_a_compile_error() {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
         fn_sig_str: "async fn list()".to_string(),
         inline_module: None,

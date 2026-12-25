@@ -25,6 +25,7 @@ fn catch_all_route() -> RouteMetadata {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     }
 }
@@ -41,6 +42,7 @@ fn export_texts(routes: Vec<RouteMetadata>) -> (String, String) {
         cfg_routes: Vec::new(),
         test_only_routes: Vec::new(),
         documented_twins: Vec::new(),
+        mcp_tools: String::new(),
     };
     namespace_and_serialize_export_openapi(&mut openapi, &metadata, "/api")
         .expect("export texts serialize")
@@ -91,6 +93,40 @@ fn sidecar_marker_is_an_empty_object_without_catch_all_routes() {
         "{sidecar}"
     );
     assert!(!spec.contains(MARKER), "{spec}");
+}
+
+/// The parent reads the tools of an export from its constant: the router of the
+/// export mounts none, and a hit writes the constant of the miss.
+#[cfg(feature = "mcp")]
+#[test]
+fn an_export_names_its_tools_and_mounts_none() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let routes = temp.path().join("src/routes");
+    std::fs::create_dir_all(&routes).unwrap();
+    let source = "#[vespera::route(get, path = \"/list\", mcp)]\npub async fn list() {}\n";
+    std::fs::write(routes.join("mod.rs"), source).unwrap();
+    let _env_guard = crate::env_access::test_env::set_var("CARGO_MANIFEST_DIR", temp.path());
+    let name: syn::Ident = syn::parse_quote!(ToolApp);
+    let folder = routes.to_string_lossy().into_owned();
+    let expand = || {
+        crate::schema_macro::file_cache::bump_epoch();
+        process_export_app(
+            &name,
+            &folder,
+            &HashMap::new(),
+            &temp.path().to_string_lossy(),
+            &[],
+            "/api",
+            Span::call_site(),
+        )
+        .expect("export expands")
+        .to_string()
+    };
+    let first = expand();
+    let (_, table) = first.split_once("pub const __VESPERA_MCP : & 'static str = ").unwrap();
+    assert!(table.contains(r#"\"path\":\"/api/list\""#), "{table}");
+    assert!(!first.contains(". mcp ("), "{first}");
+    assert_eq!(expand(), first);
 }
 
 /// An export hit trusts the include copy's recorded fingerprint; a copy whose

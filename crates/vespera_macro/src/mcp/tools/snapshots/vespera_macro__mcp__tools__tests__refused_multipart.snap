@@ -1,0 +1,5 @@
+---
+source: crates/vespera_macro/src/mcp/tools/tests.rs
+expression: error.to_string()
+---
+#[route(.., mcp)] on `route0` (`POST /orders`): an MCP tool cannot send a `application/octet-stream`, `multipart/form-data` body (only JSON, a form or plain text); drop `mcp`

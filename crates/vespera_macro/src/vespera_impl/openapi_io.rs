@@ -103,6 +103,8 @@ pub(super) struct GeneratedOpenApi {
     /// The recorded output fingerprints, when every output already held the
     /// pretty spec (nothing was compared or written).
     pub(super) intact_outputs: Option<HashMap<String, u64>>,
+    /// The tools of the app's own routes ([`CollectedMetadata::mcp_tools`]).
+    pub(super) mcp_tools: String,
 }
 
 /// The compact text of the document: the one embedded (smaller binary, faster
@@ -235,7 +237,9 @@ pub(super) fn generate_openapi(
     // build (library, test harness, rust-analyzer) writes the same files.
     let documented = crate::collector::test_scope::documented_view(metadata);
     let metadata: &CollectedMetadata = &documented;
-    if input.openapi_file_names.is_empty() && !serves_spec(input) {
+    // An MCP tool is made of its operation in the document.
+    let tools = metadata.routes.iter().any(|route| route.mcp.is_some());
+    if input.openapi_file_names.is_empty() && !serves_spec(input) && !tools {
         // No document, but a route naming an undeclared scheme (or scope) is
         // still a mistake: check it against the declared schemes plus those
         // the merged children publish, like the document path does.
@@ -260,6 +264,8 @@ pub(super) fn generate_openapi(
     if openapi_doc.info.description.is_none() {
         openapi_doc.info.description = super::path_utils::package_description();
     }
+    // The tools of a merged app come from its export (`crate::mcp::mount`).
+    let mcp_tools = crate::mcp::table(&openapi_doc, metadata, !input.merge.is_empty())?;
 
     // Merge specs from child apps at compile time. This is the one point where
     // the parent and every exported child definition are all available, so
@@ -345,6 +351,7 @@ pub(super) fn generate_openapi(
         spec_json: serves_spec(input).then_some(spec_json),
         pretty,
         intact_outputs,
+        mcp_tools,
     })
 }
 

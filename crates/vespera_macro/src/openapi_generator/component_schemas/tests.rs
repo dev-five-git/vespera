@@ -37,6 +37,7 @@ fn route_meta(path: &str, fn_name: &str, file_path: &str) -> RouteMetadata {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     }
 }

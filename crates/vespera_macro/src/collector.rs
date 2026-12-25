@@ -160,6 +160,7 @@ fn push_stored_routes(
             request_example: stored.request_example.clone(),
             response_example: stored.response_example.clone(),
             deprecated: stored.deprecated,
+            mcp: stored.mcp.clone(),
             // `#[route]` already resolved the description at expansion
             // time (explicit attribute OR doc comment — see
             // `process_route_attribute`), so `stored.description` is
@@ -199,6 +200,7 @@ fn parsed_route_metadata(
         request_example: route_info.request_example,
         response_example: route_info.response_example,
         deprecated: route_info.deprecated || has_deprecated_attr(&fn_item.attrs),
+        mcp: route_info.mcp,
         description,
     }
 }

@@ -23,7 +23,8 @@ pub struct ThirdMapQuery {
     pub optional_age: Option<u32>,
 }
 
-#[vespera::route(get, path = "/third/map-query", tags = ["third"])]
+// `mcp`: a tool of the app that merges this one.
+#[vespera::route(get, path = "/third/map-query", tags = ["third"], mcp)]
 pub async fn third_map_query(Query(query): Query<ThirdMapQuery>) -> &'static str {
     println!("third map query: {:?}", query.age);
     println!("third map query: {:?}", query.name);

@@ -1,0 +1,7 @@
+---
+source: crates/vespera/src/mcp/tests.rs
+expression: answer
+---
+200 OK
+content-type: application/json
+{"jsonrpc":"2.0","id":"a","result":{"resultType":"complete","tools":[{"description":"Get a user","inputSchema":{"required":["id"],"type":"object"},"name":"get_user"},{"description":"Echo","inputSchema":{"required":["body"],"type":"object"},"name":"echo"}],"ttlMs":300000,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"Shop","version":"2.1.0"}}}}

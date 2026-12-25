@@ -1,0 +1,7 @@
+---
+source: crates/vespera/src/mcp/tests.rs
+expression: answer
+---
+404 Not Found
+content-type: application/json
+{"jsonrpc":"2.0","id":"a","error":{"code":-32601,"message":"Method not found: ping"}}

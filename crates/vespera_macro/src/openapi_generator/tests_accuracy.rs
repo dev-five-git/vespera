@@ -31,6 +31,7 @@ pub(super) fn route(path: &str, fn_name: &str) -> RouteMetadata {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     }
 }
@@ -53,6 +54,7 @@ pub(super) fn stored(fn_name: &str, sig: &str) -> StoredRouteInfo {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
         file_path: None,
         fn_sig_str: sig.to_string(),

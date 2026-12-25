@@ -50,6 +50,7 @@ fn handler_route(method: &str) -> RouteMetadata {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     }
 }
@@ -141,6 +142,7 @@ fn fast_path_route_files_are_checked() {
         request_example: None,
         response_example: None,
         deprecated: false,
+        mcp: None,
         description: None,
     };
     let real = file.to_string_lossy().into_owned();

@@ -1,0 +1,7 @@
+---
+source: crates/vespera/src/mcp/tests.rs
+expression: answer
+---
+400 Bad Request
+content-type: application/json
+{"jsonrpc":"2.0","id":"a","error":{"code":-32020,"message":"Header mismatch: MCP-Protocol-Version header value '2025-11-25' does not match body value '2026-07-28'"}}

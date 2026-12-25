@@ -20,6 +20,8 @@ pub struct RouteArgs {
     pub request_example: Option<syn::LitStr>,
     pub response_example: Option<syn::LitStr>,
     pub deprecated: bool,
+    /// The `mcp` flag, see [`crate::metadata::RouteMetadata::mcp`].
+    pub mcp: Option<String>,
     pub description: Option<syn::LitStr>,
 }
 
@@ -69,11 +71,12 @@ struct RouteArgsBuilder {
     request_example: Option<syn::LitStr>,
     response_example: Option<syn::LitStr>,
     deprecated: bool,
+    mcp: Option<String>,
     description: Option<syn::LitStr>,
 }
 
 /// The `#[route(...)]` keys besides the HTTP method names.
-const ROUTE_KEYS: [&str; 13] = [
+const ROUTE_KEYS: [&str; 14] = [
     "path",
     "error_status",
     "responses",
@@ -86,6 +89,7 @@ const ROUTE_KEYS: [&str; 13] = [
     "request_example",
     "response_example",
     "deprecated",
+    "mcp",
     "description",
 ];
 
@@ -130,6 +134,7 @@ impl RouteArgsBuilder {
             "request_example" => self.parse_request_example(input, ident),
             "response_example" => self.parse_response_example(input, ident),
             "deprecated" => self.parse_deprecated(input, ident),
+            "mcp" => self.parse_mcp(input, ident),
             "description" => self.parse_description(input, ident),
             _ => Err(unknown_argument(ident)),
         }
@@ -288,6 +293,17 @@ impl RouteArgsBuilder {
         Ok(())
     }
 
+    /// `mcp` (the tool is named after the operationId) or `mcp = "tool_name"`.
+    fn parse_mcp(
+        &mut self,
+        input: syn::parse::ParseStream,
+        ident: &syn::Ident,
+    ) -> syn::Result<()> {
+        reject_duplicate(self.mcp.as_ref(), ident, "mcp")?;
+        self.mcp = Some(crate::mcp::parse_flag(input, ident)?);
+        Ok(())
+    }
+
     fn parse_description(
         &mut self,
         input: syn::parse::ParseStream,
@@ -311,6 +327,7 @@ impl RouteArgsBuilder {
             request_example: self.request_example,
             response_example: self.response_example,
             deprecated: self.deprecated,
+            mcp: self.mcp,
             description: self.description,
         }
     }

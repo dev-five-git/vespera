@@ -54,6 +54,9 @@ pub struct RouteMetadata {
     pub response_example: Option<serde_json::Value>,
     /// Whether the OpenAPI operation is deprecated.
     pub deprecated: bool,
+    /// The `mcp` flag: the route is an MCP tool too. The name it gives the tool,
+    /// empty when the tool is named after the operationId.
+    pub mcp: Option<String>,
     /// Description for `OpenAPI` (from route attribute or doc comment)
     pub description: Option<String>,
 }
@@ -75,6 +78,7 @@ vespera_core::record!(RouteMetadata {
     request_example: "request_example" some,
     response_example: "response_example" some,
     deprecated: "deprecated" always,
+    mcp: "mcp" some,
     description: "description" some,
 });
 
@@ -289,6 +293,9 @@ pub struct CollectedMetadata {
     /// `#[cfg(not(test))]`-only routes read off a file's text (`collector::walked`),
     /// which a build that compiles them in mounts through `cfg_routes`.
     pub documented_twins: Vec<RouteMetadata>,
+    /// The MCP tools of the flagged routes as JSON text (`crate::mcp::table`),
+    /// which the router embeds; empty without any.
+    pub mcp_tools: String,
 }
 
 vespera_core::record!(CollectedMetadata {
@@ -298,6 +305,7 @@ vespera_core::record!(CollectedMetadata {
     cfg_routes: "cfg_routes" always,
     test_only_routes: "test_only_routes" filled,
     documented_twins: "documented_twins" filled,
+    mcp_tools: "mcp_tools" filled,
 });
 
 /// A compiled route (in `CollectedMetadata::routes`) that only exists in
@@ -340,11 +348,13 @@ impl CollectedMetadata {
             cfg_routes: Vec::new(),
             test_only_routes: Vec::new(),
             documented_twins: Vec::new(),
+            mcp_tools: String::new(),
         }
     }
 
-    /// What a cache hit reads of this: the routes the router mounts. The types,
-    /// and of each route what the document alone shows, are left out.
+    /// What a cache hit reads of this: the routes the router mounts and the MCP
+    /// tools. The types, and of each route what the document alone shows, are
+    /// left out.
     pub fn mounted(&self) -> Self {
         let mounted = |route: &RouteMetadata| RouteMetadata {
             method: route.method.clone(),
@@ -363,11 +373,13 @@ impl CollectedMetadata {
             summary: None,
             request_example: None,
             response_example: None,
+            mcp: None,
             description: None,
         };
         Self {
             routes: self.routes.iter().map(mounted).into_list(),
             cfg_routes: self.cfg_routes.clone(),
+            mcp_tools: self.mcp_tools.clone(),
             ..Self::new()
         }
     }

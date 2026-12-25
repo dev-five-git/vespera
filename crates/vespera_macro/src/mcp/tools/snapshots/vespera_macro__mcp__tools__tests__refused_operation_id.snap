@@ -1,0 +1,5 @@
+---
+source: crates/vespera_macro/src/mcp/tools/tests.rs
+expression: error.to_string()
+---
+#[route(.., mcp)] on `route0` (`POST /orders`): its operationId `list orders` is not a tool name (1 to 128 ASCII letters, digits, `_`, `-` and `.`); name the tool with `mcp = "..."`

@@ -524,6 +524,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
         let config = OpenApiSecurity {
@@ -591,6 +592,7 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: Some("A secured route".to_string()),
         });
 
@@ -612,29 +614,17 @@ mod tests {
             Vec::new(),
         )])]);
         let route_storage = vec![StoredRouteInfo {
-            own_test_only: false,
-            macro_call: None,
             fn_name: "secure_route".to_string(),
             method: Some("get".to_string()),
             custom_path: Some("/secure".to_string()),
-            error_status: None,
-            typed_responses: None,
             tags: Some(vec!["secure".to_string()]),
             security: Some(vec![BTreeMap::from([(
                 "bearerAuth".to_string(),
                 Vec::new(),
             )])]),
-            headers: Vec::new(),
-            success_status: None,
-            operation_id: None,
-            summary: None,
-            request_example: None,
-            response_example: None,
-            deprecated: false,
             description: Some("A secured route".to_string()),
-            file_path: None,
             fn_sig_str: "async fn secure_route() -> &'static str".to_string(),
-            inline_module: None,
+            ..Default::default()
         }];
 
         let doc = generate_openapi_doc_with_metadata(
@@ -742,30 +732,20 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: true,
+            mcp: None,
             description: None,
         });
 
         let route_storage = vec![StoredRouteInfo {
-            own_test_only: false,
-            macro_call: None,
             fn_name: "get_user".to_string(),
             method: Some("get".to_string()),
             custom_path: Some("/users/{id}".to_string()),
-            error_status: None,
-            typed_responses: None,
             tags: Some(vec!["users".to_string()]),
-            security: None,
-            headers: Vec::new(),
-            success_status: None,
             operation_id: Some("getUser".to_string()),
             summary: Some("Get a user".to_string()),
-            request_example: None,
-            response_example: None,
             deprecated: true,
-            description: None,
-            file_path: None,
             fn_sig_str: "async fn get_user() -> &'static str".to_string(),
-            inline_module: None,
+            ..Default::default()
         }];
 
         let doc = generate_openapi_doc_with_metadata(
@@ -808,30 +788,19 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
 
         let route_storage = vec![StoredRouteInfo {
-            own_test_only: false,
-            macro_call: None,
             fn_name: "get_user".to_string(),
             method: Some("get".to_string()),
             custom_path: Some("/users/{id}".to_string()),
             error_status: Some(vec![404, 500]),
             typed_responses: Some(vec![(404, "NotFoundError".to_string())]),
             tags: Some(vec!["users".to_string()]),
-            security: None,
-            headers: Vec::new(),
-            success_status: None,
-            operation_id: None,
-            summary: None,
-            request_example: None,
-            response_example: None,
-            deprecated: false,
-            description: None,
-            file_path: None,
             fn_sig_str: "async fn get_user() -> &'static str".to_string(),
-            inline_module: None,
+            ..Default::default()
         }];
 
         let doc = generate_openapi_doc_with_metadata(
@@ -885,30 +854,17 @@ mod tests {
             request_example: Some(serde_json::json!({ "name": "Alice" })),
             response_example: Some(serde_json::json!({ "name": "Alice" })),
             deprecated: false,
+            mcp: None,
             description: None,
         });
 
         let route_storage = vec![StoredRouteInfo {
-            own_test_only: false,
-            macro_call: None,
             fn_name: "create_user".to_string(),
             method: Some("post".to_string()),
             custom_path: Some("/users".to_string()),
-            error_status: None,
-            typed_responses: None,
             tags: Some(vec!["users".to_string()]),
-            security: None,
-            headers: Vec::new(),
-            success_status: None,
-            operation_id: None,
-            summary: None,
-            request_example: None,
-            response_example: None,
-            deprecated: false,
-            description: None,
-            file_path: None,
             fn_sig_str: "async fn create_user(vespera::axum::Json(user): vespera::axum::Json<User>) -> vespera::axum::Json<User>".to_string(),
-            inline_module: None,
+            ..Default::default()
         }];
 
         let doc = generate_openapi_doc_with_metadata(
@@ -947,29 +903,16 @@ mod tests {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         });
         let route_storage = vec![StoredRouteInfo {
-            own_test_only: false,
-            macro_call: None,
             fn_name: "list_users".to_string(),
             method: Some("get".to_string()),
             custom_path: Some("/users".to_string()),
-            error_status: None,
-            typed_responses: None,
             tags: Some(vec!["users".to_string()]),
-            security: None,
-            headers: Vec::new(),
-            success_status: None,
-            operation_id: None,
-            summary: None,
-            request_example: None,
-            response_example: None,
-            deprecated: false,
-            description: None,
-            file_path: None,
             fn_sig_str: "async fn list_users() -> &'static str".to_string(),
-            inline_module: None,
+            ..Default::default()
         }];
 
         let doc = generate_openapi_doc_with_metadata(

@@ -37,6 +37,10 @@ cron = ["vespera_core/cron"]
 # transitively by `vespera`'s `cron-tz` feature; without it, `tz = ...` is
 # a compile error that names the feature.
 cron-tz = ["cron", "vespera_core/cron-tz"]
+# `#[route(.., mcp)]`: the flagged routes are tools of the endpoint `vespera::mcp`
+# adds. Enabled transitively by `vespera`'s `mcp` feature, which has that
+# function; without it, `mcp` is a compile error that names the feature.
+mcp = []
 
 [dependencies]
 quote = "1.0.47"

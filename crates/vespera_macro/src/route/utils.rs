@@ -62,6 +62,7 @@ pub struct RouteInfo {
     pub request_example: Option<serde_json::Value>,
     pub response_example: Option<serde_json::Value>,
     pub deprecated: bool,
+    pub mcp: Option<String>,
     pub description: Option<String>,
 }
 
@@ -144,6 +145,7 @@ fn build_route_info_from_args(route_args: &RouteArgs) -> Option<RouteInfo> {
         request_example,
         response_example,
         deprecated: route_args.deprecated,
+        mcp: route_args.mcp.clone(),
         description,
     })
 }
@@ -245,6 +247,7 @@ fn try_extract_from_meta(meta: &syn::Meta) -> Option<RouteInfo> {
             request_example: None,
             response_example: None,
             deprecated: false,
+            mcp: None,
             description: None,
         }),
     }

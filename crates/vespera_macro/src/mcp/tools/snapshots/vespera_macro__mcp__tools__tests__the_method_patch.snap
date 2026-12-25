@@ -1,0 +1,35 @@
+---
+source: crates/vespera_macro/src/mcp/tools/tests.rs
+expression: pretty(&table)
+---
+{
+  "instructions": "Orders of a shop.",
+  "name": "Shop",
+  "tools": [
+    {
+      "body": "text/plain",
+      "method": "PATCH",
+      "path": "/orders",
+      "query": [],
+      "tool": {
+        "annotations": {
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "readOnlyHint": false
+        },
+        "description": "PATCH /orders",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "change"
+      }
+    }
+  ],
+  "version": "2.1.0"
+}

@@ -443,6 +443,8 @@ pub fn generate_router_code(
         ));
     }
 
+    router_nests.extend(crate::mcp::mount(&metadata.mcp_tools, merge_apps));
+
     // `#[cfg]`-gated routes need statements: an attribute cannot gate one
     // call of a method chain.
     let gated = if metadata.cfg_routes.is_empty() {

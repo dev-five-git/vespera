@@ -1,0 +1,7 @@
+---
+source: crates/vespera/src/mcp/tests.rs
+expression: answer
+---
+403 Forbidden
+content-type: application/json
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"Origin \"https://evil.example\" may not use this MCP server"}}

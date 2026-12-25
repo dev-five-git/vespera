@@ -59,6 +59,7 @@ mod garde_emit;
 mod gather;
 mod http;
 mod macro_storage;
+mod mcp;
 mod metadata;
 mod method;
 mod openapi_generator;
