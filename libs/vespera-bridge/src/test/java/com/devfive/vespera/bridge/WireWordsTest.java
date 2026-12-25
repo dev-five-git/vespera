@@ -148,4 +148,22 @@ class WireWordsTest {
             assertFalse(WireWords.isLatin1(wide + "abc"));
         }
     }
+
+    @Test
+    void latin1IsToldFromACopyOfTheCharsToo() {
+        for (int size : new int[] {1, 2, 7, 8, 64}) {
+            char[] scratch = new char[size];
+            assertTrue(WireWords.isLatin1("", scratch));
+            for (int n = 1; n <= 3 * size + 1; n++) {
+                String latin = "\u00FF".repeat(n);
+                assertTrue(WireWords.isLatin1(latin, scratch), size + " chars at a time, " + n);
+                for (int at = 0; at < n; at++) {
+                    for (String wide : new String[] {"\u0100", "\uD800", "\uFF00"}) {
+                        String text = latin.substring(0, at) + wide + latin.substring(at + 1);
+                        assertFalse(WireWords.isLatin1(text, scratch), size + " chars at a time, wide at " + at);
+                    }
+                }
+            }
+        }
+    }
 }

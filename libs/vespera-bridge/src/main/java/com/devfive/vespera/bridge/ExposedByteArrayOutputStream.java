@@ -47,6 +47,8 @@ final class ExposedByteArrayOutputStream extends ByteArrayOutputStream
     boolean virtualThread;
     /** Name scratch lent to {@link HeaderPolicy#forEachRequestHeader}; {@code null} while lent. */
     private String[] namePairs;
+    /** Where a {@link NativeImage} looks at the chars of a string; a JVM needs none. */
+    private final char[] chars = NativeImage.RUNNING ? new char[256] : null;
 
     ExposedByteArrayOutputStream(int size) {
         super(size);
@@ -136,7 +138,7 @@ final class ExposedByteArrayOutputStream extends ByteArrayOutputStream
      */
     @SuppressWarnings("deprecation") // the low byte getBytes(int, int, ...) keeps IS the Latin-1 char
     boolean putLatin1JsonBody(String s) {
-        if (!WireWords.isLatin1(s)) {
+        if (!(NativeImage.RUNNING ? WireWords.isLatin1(s, chars) : WireWords.isLatin1(s))) {
             return false;
         }
         int n = s.length();

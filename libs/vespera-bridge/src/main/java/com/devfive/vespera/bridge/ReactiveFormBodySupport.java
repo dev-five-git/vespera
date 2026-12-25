@@ -7,19 +7,16 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.server.reactive.ServerHttpRequest;
-import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
-import java.lang.reflect.Method;
 import java.net.URLEncoder;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -207,16 +204,14 @@ final class ReactiveFormBodySupport {
      * The WebFlux twin of {@link MultipartBodySupport#framedBodyless}: no
      * {@code Content-Length} and no {@code Transfer-Encoding} on an HTTP/1.x
      * request means no body (RFC 9112 6.3), so an empty body is forwarded.
-     * ServerHttpRequest does not expose the protocol, so it is read from the
-     * native request (reactor-netty's {@code version()}, reflectively, so the
-     * bridge keeps no reactor-netty compile dependency); an unknown protocol
-     * keeps the 500, as HTTP/2 does.
+     * ServerHttpRequest does not expose the protocol, so reactor-netty's
+     * request is asked; an unknown protocol keeps the 500, as HTTP/2 does.
      */
     private static boolean framedBodyless(ServerWebExchange exchange, long contentLength) {
         if (contentLength >= 0 || exchange.getRequest().getHeaders().getFirst(HttpHeaders.TRANSFER_ENCODING) != null) {
             return false;
         }
-        return reactorHttpVersion(exchange.getRequest()).startsWith("HTTP/1.");
+        return ReactorNettyRequest.isHttp1(exchange.getRequest());
     }
 
     /**
@@ -237,67 +232,7 @@ final class ReactiveFormBodySupport {
         return contentLength < 0
                 && (HttpMethods.isSafe(method) || ReactorNettyRequest.isReceived(request))
                 && request.getHeaders().getFirst(VesperaReactiveProxyHandler.TRANSFER_ENCODING_LOWER) == null
-                && reactorHttpVersion(request).startsWith("HTTP/1.");
-    }
-
-    /**
-     * The protocol text reactor-netty reports for {@code request} (for example
-     * {@code HTTP/1.1}), or {@code ""} when it cannot be read: the decorators are
-     * unwrapped to the reactor request, whose {@code getNativeRequest()} and the
-     * native {@code version()} are called reflectively.
-     */
-    private static String reactorHttpVersion(ServerHttpRequest request) {
-        try {
-            ServerHttpRequest inner = request;
-            while (inner instanceof ServerHttpRequestDecorator decorator) {
-                inner = decorator.getDelegate();
-            }
-            Object nativeRequest = invokeNoArg(inner, NATIVE_REQUEST);
-            if (nativeRequest == null) {
-                return "";
-            }
-            Object version = invokeNoArg(nativeRequest, VERSION);
-            return version == null ? "" : String.valueOf(version);
-        } catch (ReflectiveOperationException | RuntimeException unknown) {
-            return "";
-        }
-    }
-
-    /** {@code getNativeRequest()} per request class, looked up once (absent → {@code ""}). */
-    private static final ClassValue<Optional<Method>> NATIVE_REQUEST = noArgMethod("getNativeRequest");
-
-    /** {@code version()} per native request class, looked up once (absent → {@code ""}). */
-    private static final ClassValue<Optional<Method>> VERSION = noArgMethod("version");
-
-    /**
-     * A per-class cache of the public no-arg method {@code name}, made accessible; empty when
-     * the class has none or it cannot be made accessible (for example in a native image
-     * without reflection metadata), which {@link #reactorHttpVersion} reads as an unknown
-     * protocol, as an uncached failed lookup did.
-     */
-    private static ClassValue<Optional<Method>> noArgMethod(String name) {
-        return new ClassValue<>() {
-            @Override
-            protected Optional<Method> computeValue(Class<?> type) {
-                try {
-                    Method method = type.getMethod(name);
-                    method.setAccessible(true);
-                    return Optional.of(method);
-                } catch (ReflectiveOperationException | RuntimeException unavailable) {
-                    return Optional.empty();
-                }
-            }
-        };
-    }
-
-    /** {@code null} — read as an unknown protocol — when the cached lookup found no method. */
-    /** Shared empty argument array (a bare varargs call allocates one per invocation). */
-    private static final Object[] NO_ARGS = new Object[0];
-
-    private static Object invokeNoArg(Object target, ClassValue<Optional<Method>> lookup)
-            throws ReflectiveOperationException {
-        Method method = lookup.get(target.getClass()).orElse(null);
-        return method == null ? null : method.invoke(target, NO_ARGS);
+                && ReactorNettyRequest.isHttp1(request);
     }
 
     /** Re-encode {@code form} as an {@code application/x-www-form-urlencoded} body. */

@@ -1,8 +1,11 @@
 package com.devfive.vespera.bridge;
 
+import java.nio.ByteBuffer;
+import java.util.List;
 import org.springframework.aot.hint.ExecutableMode;
 import org.springframework.aot.hint.RuntimeHints;
 import org.springframework.aot.hint.RuntimeHintsRegistrar;
+import org.springframework.aot.hint.TypeReference;
 
 /**
  * Spring AOT hints of the servlet proxy for a GraalVM native image (Spring
@@ -32,5 +35,20 @@ public final class VesperaBridgeRuntimeHints implements RuntimeHintsRegistrar {
         hints.reflection().registerType(
                 org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerAdapter.class,
                 builder -> builder.withField("synchronizeOnSession"));
+        if (ServletByteBufferWrite.available()) {
+            registerByteBufferMethod(hints, classLoader, "org.apache.catalina.connector.CoyoteOutputStream", "write");
+            registerByteBufferMethod(hints, classLoader, "org.eclipse.jetty.ee11.servlet.HttpOutput", "write");
+        }
+        if (ServletByteBufferRead.available()) {
+            registerByteBufferMethod(hints, classLoader, "org.apache.catalina.connector.CoyoteInputStream", "read");
+            registerByteBufferMethod(hints, classLoader, "org.eclipse.jetty.ee11.servlet.HttpInput", "read");
+        }
+    }
+
+    /** The stream of a container: whether it overrides {@code method} decides between a direct buffer and a copy. */
+    private static void registerByteBufferMethod(
+            RuntimeHints hints, ClassLoader classLoader, String type, String method) {
+        hints.reflection().registerTypeIfPresent(classLoader, type, builder -> builder.withMethod(
+                method, List.of(TypeReference.of(ByteBuffer.class)), ExecutableMode.INVOKE));
     }
 }

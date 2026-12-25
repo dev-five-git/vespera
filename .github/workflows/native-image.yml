@@ -1,8 +1,8 @@
 name: Native Image (manual)
 
-# Builds the rust-jni-demo Spring Boot app as a GraalVM native image and runs
-# scripts/native-image-smoke.sh against it, exercising the reachability
-# metadata vespera-bridge ships under
+# Builds the two rust-jni-demo Spring Boot apps (servlet, WebFlux) as GraalVM
+# native images and runs scripts/native-image-smoke.sh against each, exercising
+# the reachability metadata vespera-bridge ships under
 # META-INF/native-image/kr.devfive/vespera-bridge/ (JNI lookups made by the
 # Rust side, bundled native library resources) and its Spring AOT hints.
 #
@@ -27,9 +27,17 @@ permissions:
 
 jobs:
   native-image:
-    name: Native image smoke (ubuntu-latest, GraalVM CE 25)
+    name: Native image smoke (${{ matrix.app }}, GraalVM CE 25)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: demo-app
+            kind: servlet
+          - app: demo-reactive-app
+            kind: webflux
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
@@ -56,12 +64,15 @@ jobs:
           chmod +x libs/vespera-bridge/gradlew
           chmod +x libs/vespera-bridge-gradle-plugin/gradlew
           chmod +x examples/rust-jni-demo/java/gradlew
-      - name: Build the demo-app native image
+      - name: Build the native image
         working-directory: examples/rust-jni-demo/java
         run: |
           ./gradlew -PnativeImage \
             --include-build ../../../libs/vespera-bridge \
             --include-build ../../../libs/vespera-bridge-gradle-plugin \
-            :demo-app:nativeCompile --console=plain --no-daemon
+            :${{ matrix.app }}:nativeCompile --console=plain --no-daemon
       - name: Smoke test the native image
-        run: bash scripts/native-image-smoke.sh examples/rust-jni-demo/java/demo-app/build/native/nativeCompile/demo-app
+        run: >-
+          bash scripts/native-image-smoke.sh
+          examples/rust-jni-demo/java/${{ matrix.app }}/build/native/nativeCompile/${{ matrix.app }}
+          18080 ${{ matrix.kind }}
