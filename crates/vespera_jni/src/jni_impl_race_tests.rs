@@ -199,21 +199,28 @@ fn a_callback_never_polls_a_dispatch_of_an_event_loop() {
     let started = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
     let (nested, ok) = (Arc::clone(&started), wire("GET", "/ok", ""));
     jvm::on_call(move |method| {
-        // Once per callback: the nested ones have a `complete` as well.
+        // Once per callback: the nested ones have a `complete` as well, and it
+        // may come after all the cases.
         let name = method.split('(').next().unwrap().to_owned();
         let mut nested = nested.lock().unwrap();
         nested
             .entry(name)
-            .or_insert_with(|| start(&ok, Entry::EventLoop));
+            .or_insert_with(|| Some(start(&ok, Entry::EventLoop)));
     });
     for case in Requests::new().cases() {
         assert_eq!(case.unhealthy(&(case.dispatch)()), None, "{}", case.name);
     }
-    let started = std::mem::take(&mut *started.lock().unwrap());
-    let callbacks: Vec<_> = started.keys().map(String::as_str).collect();
+    // The names stay: a `complete` that comes now starts no further one.
+    let nested: Vec<_> = (started.lock().unwrap().iter_mut())
+        .map(|(callback, dispatch)| (callback.clone(), dispatch.take().unwrap()))
+        .collect();
+    let callbacks: Vec<_> = nested
+        .iter()
+        .map(|(callback, _)| callback.as_str())
+        .collect();
     let all = ["accept", "close", "complete", "flush", "read", "write"];
     assert_eq!(callbacks, all);
-    for (callback, dispatch) in started {
+    for (callback, dispatch) in nested {
         assert!(dispatch.inline.is_none(), "{callback}: polled");
         assert_eq!(dispatch.answer().0, 200, "{callback}");
     }
