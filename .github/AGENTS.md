@@ -78,10 +78,13 @@
 #            (RUSTFLAGS=-D warnings), `cargo test -p vespera
 #            --no-default-features`, trybuild under `--features cron` /
 #            `cron-tz` + `--no-default-features --features cron --lib cron`,
+#            `--no-default-features --features mcp` (its unit tests without
+#            axum's `matched-path` / `original-uri`, and its UI case),
 #            `cargo test -p vespera_inprocess --no-default-features` and
 #            `--no-default-features --features ffi` — the only place the
 #            feature-OFF UI cases (`cron_tz_needs_feature`,
-#            `multipart_needs_feature`) and `time_zone_without_feature` run
+#            `multipart_needs_feature`, `route_mcp_needs_feature`) and
+#            `time_zone_without_feature` run
 #   bench           (bench.yml, PRs touching crates/**, Cargo.toml/.lock)
 #                   criterion gate on the
 #                   in-process hot path (+ streaming_path): merge base vs

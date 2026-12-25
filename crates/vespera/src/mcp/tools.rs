@@ -11,7 +11,8 @@ use serde_json::Value;
 pub struct Tools {
     pub server: Server,
     pub instructions: Option<String>,
-    tools: Vec<Tool>,
+    /// In the order of the tables.
+    all: Vec<Tool>,
     by_name: HashMap<String, usize>,
 }
 
@@ -69,9 +70,12 @@ impl Tools {
     ///
     /// If two apps have a tool of the same name: no client could call them both.
     pub fn read(tables: &[&str]) -> Option<Self> {
-        let mut tables = tables.iter().filter(|table| !table.is_empty()).map(|table| {
-            serde_json::from_str::<Table>(table).expect("a table is what `vespera!` wrote")
-        });
+        let mut tables = tables
+            .iter()
+            .filter(|table| !table.is_empty())
+            .map(|table| {
+                serde_json::from_str::<Table>(table).expect("a table is what `vespera!` wrote")
+            });
         let Table {
             server,
             instructions,
@@ -93,18 +97,18 @@ impl Tools {
         (!rows.is_empty()).then(|| Self {
             server,
             instructions,
-            tools: rows.into_iter().map(Tool::from).collect(),
+            all: rows.into_iter().map(Tool::from).collect(),
             by_name,
         })
     }
 
     pub fn get(&self, name: &str) -> Option<&Tool> {
-        self.by_name.get(name).map(|&index| &self.tools[index])
+        self.by_name.get(name).map(|&index| &self.all[index])
     }
 
-    /// What `tools/list` says, in the order of the tables.
+    /// What `tools/list` says.
     pub fn shown(&self) -> impl Iterator<Item = &Value> {
-        self.tools.iter().map(|tool| &tool.shown)
+        self.all.iter().map(|tool| &tool.shown)
     }
 }
 
@@ -139,10 +143,9 @@ fn pieces(path: &str) -> Vec<Piece> {
         }
         let (name, after) = after.split_once('}').unwrap_or((after, ""));
         pieces.push(Piece::Literal(std::mem::take(&mut literal)));
-        pieces.push(match name.strip_prefix('*') {
-            Some(name) => Piece::Rest(name.to_owned()),
-            None => Piece::Parameter(name.to_owned()),
-        });
+        let one = || Piece::Parameter(name.to_owned());
+        let all = |name: &str| Piece::Rest(name.to_owned());
+        pieces.push(name.strip_prefix('*').map_or_else(one, all));
         rest = after;
     }
     literal.push_str(rest);

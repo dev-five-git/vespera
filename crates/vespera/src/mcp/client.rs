@@ -18,7 +18,9 @@ impl Client {
         let headers = parts.headers.iter();
         let headers = headers.filter(|(name, _)| !is_of_the_message(name.as_str()));
         Self {
-            headers: headers.map(|(name, value)| (name.clone(), value.clone())).collect(),
+            headers: headers
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
             extensions: unrouted(&parts.extensions),
         }
     }

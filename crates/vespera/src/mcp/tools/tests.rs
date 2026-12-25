@@ -25,9 +25,15 @@ fn the_tools_of_merged_apps_join_those_of_the_app() {
     let own = table("Own", &[("b", "/b"), ("a", "/a")]);
     let child = table("Child", &[("c", "/c/{id}")]);
     let tools = Tools::read(&[&own, "", &child]).unwrap();
-    assert_eq!((&*tools.server.name, &*tools.server.version), ("Own", "1.0.0"));
+    assert_eq!(
+        (&*tools.server.name, &*tools.server.version),
+        ("Own", "1.0.0")
+    );
     assert_eq!(tools.instructions.as_deref(), Some("About Own"));
-    let names: Vec<&str> = tools.shown().map(|tool| tool["name"].as_str().unwrap()).collect();
+    let names: Vec<&str> = tools
+        .shown()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["b", "a", "c"]);
     let parameter = Piece::Parameter("id".to_owned());
     assert_eq!(tools.get("c").unwrap().path[1], parameter);

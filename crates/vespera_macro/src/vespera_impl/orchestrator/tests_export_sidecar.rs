@@ -123,7 +123,9 @@ fn an_export_names_its_tools_and_mounts_none() {
         .to_string()
     };
     let first = expand();
-    let (_, table) = first.split_once("pub const __VESPERA_MCP : & 'static str = ").unwrap();
+    let (_, table) = first
+        .split_once("pub const __VESPERA_MCP : & 'static str = ")
+        .unwrap();
     assert!(table.contains(r#"\"path\":\"/api/list\""#), "{table}");
     assert!(!first.contains(". mcp ("), "{first}");
     assert_eq!(expand(), first);

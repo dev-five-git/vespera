@@ -34,6 +34,7 @@
 //! - `garde_emit` - `garde::Validate` impls from `#[schema(...)]` rules
 //! - `http` - HTTP method constants and validation
 //! - `macro_storage` - Shared per-crate storage for `#[route]` / `#[cron]` metadata
+//! - `mcp` - MCP tools of the routes flagged `mcp`
 //! - `metadata` - Type definitions for collected metadata
 //! - `method` - HTTP method token stream generation
 //! - `multipart_impl` - `#[derive(Multipart)]` implementation

@@ -35,7 +35,10 @@ fn table() -> String {
     .to_string()
 }
 
-async fn get_user(Path(id): Path<String>, RawQuery(query): RawQuery) -> Response {
+/// What a handler `vespera!` mounts returns.
+type Reply = std::pin::Pin<Box<dyn Future<Output = Response> + Send>>;
+
+fn get_user(Path(id): Path<String>, RawQuery(query): RawQuery) -> Response {
     match &*id {
         "locked" => StatusCode::UNAUTHORIZED.into_response(),
         "admin" => StatusCode::FORBIDDEN.into_response(),
@@ -58,35 +61,40 @@ async fn echo(request: Request) -> String {
         .collect();
     headers.sort();
     let mark = parts.extensions.get::<Mark>().map(|mark| mark.0);
-    format!("{}\n{mark:?}\n{}", headers.join("\n"), String::from_utf8_lossy(&body))
+    format!(
+        "{}\n{mark:?}\n{}",
+        headers.join("\n"),
+        String::from_utf8_lossy(&body)
+    )
 }
 
 #[derive(Clone)]
 struct Mark(u8);
 
 fn router() -> Router {
-    let get_user = |path, query| -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> {
-        Box::pin(get_user(path, query))
-    };
-    let echo = |request| -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> {
-        Box::pin(async { echo(request).await.into_response() })
-    };
+    let ready = |response| -> Reply { Box::pin(std::future::ready(response)) };
     routes()
-        .get("/users/{id}", get_user)
-        .get("/users/me", || -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> {
-            Box::pin(async { "not a tool".into_response() })
+        .get("/users/{id}", move |path, query| {
+            ready(get_user(path, query))
         })
-        .post("/echo", echo)
+        .get("/users/me", move || ready("not a tool".into_response()))
+        .post("/echo", |request| -> Reply {
+            Box::pin(async { echo(request).await.into_response() })
+        })
         .mcp(&[&table()])
         .into_router()
 }
 
 fn message(headers: &[(&str, &str)], body: &str) -> Request {
-    let mut request = Request::post("/mcp").body(Body::from(body.to_owned())).unwrap();
+    let mut request = Request::post("/mcp")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
     let json = [("content-type", "application/json")];
     for (name, value) in json.iter().chain(headers) {
         let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
-        request.headers_mut().insert(name, HeaderValue::from_str(value).unwrap());
+        request
+            .headers_mut()
+            .insert(name, HeaderValue::from_str(value).unwrap());
     }
     request
 }
@@ -101,7 +109,9 @@ async fn answer(app: Router, request: Request) -> String {
         }
     }
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    format!("{told}\n{}", String::from_utf8_lossy(&body)).trim_end().to_owned()
+    format!("{told}\n{}", String::from_utf8_lossy(&body))
+        .trim_end()
+        .to_owned()
 }
 
 /// A request of the handshake revisions.
@@ -126,7 +136,10 @@ fn modern(method: &str, mut params: Value) -> Request {
 }
 
 fn call(id: &str) -> Request {
-    legacy("tools/call", &json!({ "name": "get_user", "arguments": { "id": id } }))
+    legacy(
+        "tools/call",
+        &json!({ "name": "get_user", "arguments": { "id": id } }),
+    )
 }
 
 #[rstest]
@@ -178,10 +191,16 @@ async fn a_call_is_a_request_of_the_client() {
         ("sec-fetch-site", "none"),
         ("x-forwarded-for", "192.0.2.1"),
     ] {
-        request.headers_mut().append(name, HeaderValue::from_static(value));
+        request
+            .headers_mut()
+            .append(name, HeaderValue::from_static(value));
     }
-    request.headers_mut().append("cookie", HeaderValue::from_static("a=1"));
-    request.headers_mut().append("cookie", HeaderValue::from_static("b=2"));
+    request
+        .headers_mut()
+        .append("cookie", HeaderValue::from_static("a=1"));
+    request
+        .headers_mut()
+        .append("cookie", HeaderValue::from_static("b=2"));
     request.extensions_mut().insert(Mark(7));
     let answer = answer(mcp(router(), "/mcp"), request).await;
     let answer: Value = serde_json::from_str(answer.lines().last().unwrap()).unwrap();
@@ -248,10 +267,15 @@ async fn a_header_that_contradicts_the_body_is_refused(
     #[case] header: &'static str,
     #[case] value: Option<&'static str>,
 ) {
-    let mut request = modern("tools/call", json!({ "name": "get_user", "arguments": { "id": 7 } }));
+    let mut request = modern(
+        "tools/call",
+        json!({ "name": "get_user", "arguments": { "id": 7 } }),
+    );
     request.headers_mut().remove(header);
     if let Some(value) = value {
-        request.headers_mut().insert(header, HeaderValue::from_static(value));
+        request
+            .headers_mut()
+            .insert(header, HeaderValue::from_static(value));
     }
     let answer = answer(mcp(router(), "/mcp"), request).await;
     assert_snapshot!(format!("header_{name}"), answer);
@@ -259,11 +283,17 @@ async fn a_header_that_contradicts_the_body_is_refused(
 
 #[tokio::test]
 async fn an_encoded_name_is_read() {
-    let mut request = modern("tools/call", json!({ "name": "get_user", "arguments": { "id": 7 } }));
+    let mut request = modern(
+        "tools/call",
+        json!({ "name": "get_user", "arguments": { "id": 7 } }),
+    );
     let name = HeaderValue::from_static("=?base64?Z2V0X3VzZXI=?=");
     request.headers_mut().insert("mcp-name", name);
     let answer = answer(mcp(router(), "/mcp"), request).await;
-    assert!(answer.starts_with("200 OK") && answer.contains("user 7"), "{answer}");
+    assert!(
+        answer.starts_with("200 OK") && answer.contains("user 7"),
+        "{answer}"
+    );
 }
 
 #[rstest]
@@ -271,8 +301,13 @@ async fn an_encoded_name_is_read() {
 #[case("capabilities", json!({ "io.modelcontextprotocol/protocolVersion": MODERN }))]
 #[tokio::test]
 async fn a_current_request_describes_itself(#[case] name: &str, #[case] meta: Value) {
-    let version = meta["io.modelcontextprotocol/protocolVersion"].as_str().unwrap();
-    let headers = [("mcp-protocol-version", version), ("mcp-method", "tools/list")];
+    let version = meta["io.modelcontextprotocol/protocolVersion"]
+        .as_str()
+        .unwrap();
+    let headers = [
+        ("mcp-protocol-version", version),
+        ("mcp-method", "tools/list"),
+    ];
     let params = json!({ "_meta": meta });
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params });
     let answer = answer(mcp(router(), "/mcp"), message(&headers, &body.to_string())).await;
@@ -307,7 +342,11 @@ async fn an_allowed_page_may_use_the_endpoint() {
 #[tokio::test]
 async fn a_layer_guards_the_tools() {
     async fn auth(request: Request, next: Next) -> Response {
-        if request.headers().get("authorization").is_some_and(|token| token == "Bearer x") {
+        if request
+            .headers()
+            .get("authorization")
+            .is_some_and(|token| token == "Bearer x")
+        {
             return next.run(request).await;
         }
         let challenge = [(header::WWW_AUTHENTICATE, "Bearer")];
@@ -366,11 +405,17 @@ async fn a_call_is_routed_from_the_start() {
         format!("{} {uri}", path.as_str()).into_response()
     }
     let app = mcp(router().layer(from_fn(paths)), "/mcp");
-    for (path, app) in [("/mcp", app.clone()), ("/v1/mcp", Router::new().nest("/v1", app))] {
+    for (path, app) in [
+        ("/mcp", app.clone()),
+        ("/v1/mcp", Router::new().nest("/v1", app)),
+    ] {
         let mut request = call("7");
         *request.uri_mut() = Uri::from_static(path);
         let answer = answer(app, request).await;
-        assert!(answer.contains(r#""text":"/users/{id} /users/%37""#), "{answer}");
+        assert!(
+            answer.contains(r#""text":"/users/{id} /users/%37""#),
+            "{answer}"
+        );
     }
 }
 

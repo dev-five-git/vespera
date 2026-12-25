@@ -7,8 +7,6 @@
 
 use std::collections::HashMap;
 
-use proc_macro2::TokenStream;
-use quote::quote;
 use serde_json::{Map, Value, json};
 use vespera_core::{
     OpenApi,
@@ -59,29 +57,6 @@ fn is_tool_name(name: &str) -> bool {
     (1..=128).contains(&name.len()) && name.bytes().all(allowed)
 }
 
-/// `.mcp(&[..])`: the router has the tools of its own routes, `tools` (the text
-/// of a [`table`]), and those of the apps merged into it at hand for
-/// `vespera::mcp`. `None` when there can be none.
-pub fn mount(tools: &str, merge_apps: &[syn::Path]) -> Option<TokenStream> {
-    let mut tables = Vec::new();
-    if !tools.is_empty() {
-        tables.push(quote!(#tools));
-    }
-    for app in merge_apps {
-        tables.push(quote!(#app::__VESPERA_MCP));
-    }
-    (!tables.is_empty()).then(|| quote!(.mcp(&[#(#tables),*])))
-}
-
-/// The constant of an exported app a parent's [`mount`] reads.
-pub fn export(tools: &str) -> TokenStream {
-    quote! {
-        /// The MCP tools of this app, served by the app that merges it.
-        #[doc(hidden)]
-        pub const __VESPERA_MCP: &'static str = #tools;
-    }
-}
-
 /// The name, version and purpose of the app `doc` describes and its tools, as
 /// JSON text: one tool per flagged route of `metadata` in `doc`, in their order.
 /// Empty without one, unless the tools of merged apps can join it (`merges`).
@@ -89,7 +64,9 @@ pub fn table(doc: &OpenApi, metadata: &CollectedMetadata, merges: bool) -> Macro
     let mut tools = Vec::new();
     let mut handlers: HashMap<String, String> = HashMap::new();
     for route in metadata.routes.iter().filter(|route| route.mcp.is_some()) {
-        let Some(tool) = Tool::of(doc, route) else { continue };
+        let Some(tool) = Tool::of(doc, route) else {
+            continue;
+        };
         let name = tool.name()?;
         if let Some(other) = handlers.insert(name.clone(), tool.handler()) {
             return Err(tool.refused(&format!(
@@ -195,7 +172,13 @@ impl<'a> Tool<'a> {
             let schema = schema.and_then(|schema| json::to_value(schema));
             let description = parameter.description.as_deref();
             let required = parameter.required == Some(true);
-            self.add(&mut arguments, &parameter.name, schema, description, required)?;
+            self.add(
+                &mut arguments,
+                &parameter.name,
+                schema,
+                description,
+                required,
+            )?;
         }
         let mut body = None;
         if let Some(request_body) = &self.operation.request_body {
@@ -255,7 +238,11 @@ impl<'a> Tool<'a> {
         if required {
             arguments.required.push(name.to_owned());
         }
-        if arguments.properties.insert(name.to_owned(), schema).is_none() {
+        if arguments
+            .properties
+            .insert(name.to_owned(), schema)
+            .is_none()
+        {
             return Ok(());
         }
         Err(self.refused(&format!(
@@ -300,7 +287,10 @@ impl<'a> Tool<'a> {
     /// The doc comment of the handler, or its method and path.
     fn description(&self) -> String {
         let operation = self.operation;
-        let texts = [operation.summary.as_deref(), operation.description.as_deref()];
+        let texts = [
+            operation.summary.as_deref(),
+            operation.description.as_deref(),
+        ];
         let texts = texts.into_iter().flatten().into_list();
         if texts.is_empty() {
             return format!("{} {}", self.method, self.route.path);

@@ -1,4 +1,5 @@
 use insta::assert_snapshot;
+use quote::quote;
 use rstest::rstest;
 use vespera_core::record::from_text;
 
@@ -134,7 +135,11 @@ fn only_a_flagged_route_the_document_describes_is_a_tool() {
         "operationId": "list",
         "responses": { "200": { "description": "Ok" } },
     } } }));
-    let mut metadata = routes(&[("get", "/gone", ""), ("put", "/orders", ""), ("get", "/orders", "")]);
+    let mut metadata = routes(&[
+        ("get", "/gone", ""),
+        ("put", "/orders", ""),
+        ("get", "/orders", ""),
+    ]);
     metadata.routes[2].mcp = None;
     assert_eq!(table(&described, &metadata, false).unwrap(), "");
     // An app that merges others has a name to serve their tools under.
@@ -233,16 +238,16 @@ fn a_tool_name_has_at_most_128_characters() {
     assert!(!is_tool_name(&"a".repeat(129)));
 }
 
-/// The router names the tools of its own routes and of each merged app; without
-/// either it is as it was.
+/// The router names the tools of its own routes and of each merged app; without a
+/// table of its own it is as it was.
 #[test]
 fn the_router_has_the_tools_at_hand() {
     let merged: Vec<syn::Path> = vec![syn::parse_quote!(third::App), syn::parse_quote!(Other)];
-    let call = |tools: &str, merged: &[syn::Path]| mount(tools, merged).map(|call| call.to_string());
-    assert_eq!(call("", &[]), None);
+    let call = |tools: &str, merged: &[syn::Path]| {
+        crate::mcp::mount(tools, merged).map(|call| call.to_string())
+    };
+    assert_eq!(call("", &merged), None);
     assert_eq!(call("{}", &[]).unwrap(), quote!(.mcp(&["{}"])).to_string());
     let both = quote!(.mcp(&["{}", third::App::__VESPERA_MCP, Other::__VESPERA_MCP]));
     assert_eq!(call("{}", &merged).unwrap(), both.to_string());
-    let theirs = quote!(.mcp(&[Other::__VESPERA_MCP]));
-    assert_eq!(call("", &merged[1..]).unwrap(), theirs.to_string());
 }

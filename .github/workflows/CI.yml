@@ -182,8 +182,9 @@ jobs:
   # members (axum-example turns on cron / cron-tz, rust-jni-demo jni / ffi,
   # testkit tracing, and the examples keep vespera's defaults) — so a
   # reduced-feature build, and the tests gated on a feature being OFF
-  # (trybuild `cron_tz_needs_feature` / `multipart_needs_feature`, cron's
-  # `time_zone_without_feature`), never actually ran in them. Every command
+  # (trybuild `cron_tz_needs_feature` / `multipart_needs_feature` /
+  # `route_mcp_needs_feature`, cron's `time_zone_without_feature`), never
+  # actually ran in them. Every command
   # here selects ONE package with `-p` (never `--workspace`), so its features
   # are exactly the ones on the command line.
   features:
@@ -219,6 +220,12 @@ jobs:
           cargo test -p vespera_macro --features cron --lib cron_impl
       - name: vespera cron-tz UI cases
         run: cargo test -p vespera --features cron-tz --test trybuild_diagnostics
+      # Without axum's `matched-path` / `original-uri` in the build, which the
+      # endpoint names in both cases.
+      - name: vespera mcp alone (unit tests, UI case)
+        run: |
+          cargo test -p vespera --no-default-features --features mcp --lib mcp
+          cargo test -p vespera --no-default-features --features mcp --test trybuild_diagnostics
       # tarpaulin skips benches and bench.yml only runs vespera_inprocess's
       # `dispatch`: criterion's test mode runs each vespera bench once, so
       # their byte-identity guards against the shipped 422 / multipart

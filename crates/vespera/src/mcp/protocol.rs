@@ -53,7 +53,10 @@ impl Message {
         let Value::Object(mut message) = message else {
             return Err(invalid("the body must be one JSON-RPC message"));
         };
-        if message.get("jsonrpc").is_none_or(|version| version != "2.0") {
+        if message
+            .get("jsonrpc")
+            .is_none_or(|version| version != "2.0")
+        {
             return Err(invalid("`jsonrpc` must be \"2.0\""));
         }
         let Some(Value::String(method)) = message.remove("method") else {
@@ -122,7 +125,9 @@ impl Message {
 
     /// Proxies route by the headers, the endpoint by the body: they must agree.
     fn check_header(&self, headers: &HeaderMap, name: &str, value: &str) -> Result<(), Refusal> {
-        let header = headers.get(name).map(|header| header.to_str().unwrap_or_default());
+        let header = headers
+            .get(name)
+            .map(|header| header.to_str().unwrap_or_default());
         let reason = match header.map(decoded) {
             Some(header) if header == value => return Ok(()),
             Some(header) => format!(

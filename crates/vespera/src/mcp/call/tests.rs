@@ -114,8 +114,13 @@ async fn result(response: impl IntoResponse) -> Value {
 #[case::server_error(500, "", "", "HTTP 500 Internal Server Error", true)]
 #[case::failed_image(502, "image/png", "x", "HTTP 502 Bad Gateway\nx", true)]
 #[case::binary(200, "application/pdf", "\u{ff}", "2 bytes of application/pdf", false)]
-#[case::stream(200, "text/event-stream", "data: 1\n\n",
-    "HTTP 200 OK\nan event stream, which no tool call returns", true)]
+#[case::stream(
+    200,
+    "text/event-stream",
+    "data: 1\n\n",
+    "HTTP 200 OK\nan event stream, which no tool call returns",
+    true
+)]
 #[tokio::test]
 async fn a_response_is_told_as_text(
     #[case] status: u16,
@@ -125,7 +130,11 @@ async fn a_response_is_told_as_text(
     #[case] is_error: bool,
 ) {
     // Latin-1 stands for a body that is not UTF-8.
-    let body = if media_type == "application/pdf" { b"\xff\xfe".as_slice() } else { body.as_bytes() };
+    let body = if media_type == "application/pdf" {
+        b"\xff\xfe".as_slice()
+    } else {
+        body.as_bytes()
+    };
     let status = StatusCode::from_u16(status).unwrap();
     let result = result((status, [(header::CONTENT_TYPE, media_type)], body)).await;
     let expected = json!({ "content": [{ "type": "text", "text": text }], "isError": is_error });
@@ -147,7 +156,11 @@ async fn a_medium_is_shown_as_it_is(#[case] media_type: &'static str, #[case] ki
 
 #[tokio::test]
 async fn a_redirect_says_where_to() {
-    let response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/orders/7")], "moved");
+    let response = (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, "/orders/7")],
+        "moved",
+    );
     let text = "HTTP 303 See Other\n/orders/7";
     let expected = json!({ "content": [{ "type": "text", "text": text }], "isError": false });
     assert_eq!(result(response).await, expected);

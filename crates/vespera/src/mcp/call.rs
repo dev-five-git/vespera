@@ -31,7 +31,11 @@ impl Tool {
         client: &Client,
         mut arguments: Map<String, Value>,
     ) -> Result<Request, String> {
-        if let Some(name) = self.required.iter().find(|name| !arguments.contains_key(*name)) {
+        if let Some(name) = self
+            .required
+            .iter()
+            .find(|name| !arguments.contains_key(*name))
+        {
             return Err(format!("the argument `{name}` is missing"));
         }
         let mut uri = String::new();
@@ -64,7 +68,8 @@ impl Tool {
         if let Some(name) = arguments.keys().next() {
             return Err(format!("there is no argument `{name}`"));
         }
-        let uri = Uri::try_from(uri).map_err(|error| format!("the arguments make no URL: {error}"))?;
+        let uri =
+            Uri::try_from(uri).map_err(|error| format!("the arguments make no URL: {error}"))?;
         let Some((media_type, body)) = body else {
             return Ok(client.request(self.method.clone(), uri, Body::empty()));
         };
@@ -122,8 +127,12 @@ fn encode_segment(segment: &str, out: &mut String) {
 fn encode_pairs(name: &str, value: &Value, out: &mut String) {
     match value {
         Value::Null => {}
-        Value::Array(values) => values.iter().for_each(|value| encode_pairs(name, value, out)),
-        Value::Object(members) => members.iter().for_each(|(name, value)| encode_pairs(name, value, out)),
+        Value::Array(values) => values
+            .iter()
+            .for_each(|value| encode_pairs(name, value, out)),
+        Value::Object(members) => members
+            .iter()
+            .for_each(|(name, value)| encode_pairs(name, value, out)),
         scalar => {
             out.push_str(if out.is_empty() { "" } else { "&" });
             encode(name.as_bytes(), out);
@@ -193,7 +202,10 @@ impl CallResult {
         let status = parts.status;
         let media_type = media_type(&parts.headers);
         if media_type == "text/event-stream" {
-            return Self::failed(headed(status, "an event stream, which no tool call returns"));
+            return Self::failed(headed(
+                status,
+                "an event stream, which no tool call returns",
+            ));
         }
         let Ok(body) = to_bytes(body, LIMIT).await else {
             return Self::failed(headed(status, "the response broke off, or is over 16 MiB"));

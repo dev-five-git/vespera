@@ -294,11 +294,7 @@ impl RouteArgsBuilder {
     }
 
     /// `mcp` (the tool is named after the operationId) or `mcp = "tool_name"`.
-    fn parse_mcp(
-        &mut self,
-        input: syn::parse::ParseStream,
-        ident: &syn::Ident,
-    ) -> syn::Result<()> {
+    fn parse_mcp(&mut self, input: syn::parse::ParseStream, ident: &syn::Ident) -> syn::Result<()> {
         reject_duplicate(self.mcp.as_ref(), ident, "mcp")?;
         self.mcp = Some(crate::mcp::parse_flag(input, ident)?);
         Ok(())

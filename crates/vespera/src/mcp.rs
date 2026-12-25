@@ -241,15 +241,30 @@ impl Endpoint {
             ("tools/call", _) => return self.call(message, era, tools, client).await,
             ("tools/list", _) => {
                 let tools_shown = tools.shown().collect();
-                message.reply(era, tools, ToolList { tools: tools_shown, cache })
+                message.reply(
+                    era,
+                    tools,
+                    ToolList {
+                        tools: tools_shown,
+                        cache,
+                    },
+                )
             }
             ("server/discover", Era::Modern) => {
                 let supported_versions = std::iter::once(MODERN).chain(LEGACY).collect();
-                let about = About { supported_versions, capabilities, instructions, cache };
+                let about = About {
+                    supported_versions,
+                    capabilities,
+                    instructions,
+                    cache,
+                };
                 message.reply(era, tools, about)
             }
             ("initialize", Era::Legacy) => {
-                let asked = message.params.get("protocolVersion").and_then(Value::as_str);
+                let asked = message
+                    .params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str);
                 let protocol_version = LEGACY.into_iter().find(|version| asked == Some(version));
                 let welcome = Welcome {
                     protocol_version: protocol_version.unwrap_or(LEGACY[0]),
@@ -274,13 +289,21 @@ impl Endpoint {
         let arguments = match message.params.remove("arguments") {
             None => Map::new(),
             Some(Value::Object(arguments)) => arguments,
-            Some(_) => return Err(message.invalid_params("`arguments` must be an object").into()),
+            Some(_) => {
+                return Err(message
+                    .invalid_params("`arguments` must be an object")
+                    .into());
+            }
         };
         let Some(Value::String(name)) = message.params.get("name") else {
-            return Err(message.invalid_params("`name` must be the name of a tool").into());
+            return Err(message
+                .invalid_params("`name` must be the name of a tool")
+                .into());
         };
         let Some(tool) = tools.get(name) else {
-            return Err(message.invalid_params(format!("Unknown tool: {name}")).into());
+            return Err(message
+                .invalid_params(format!("Unknown tool: {name}"))
+                .into());
         };
         let result = match tool.request(client, arguments) {
             Err(mistake) => CallResult::failed(mistake),
@@ -306,7 +329,9 @@ fn asks_to_sign_in(response: &Response) -> bool {
 /// The media type of the body, in lower case and without its parameters.
 fn media_type(headers: &HeaderMap) -> String {
     let value = headers.get(header::CONTENT_TYPE);
-    let value = value.and_then(|value| value.to_str().ok()).unwrap_or_default();
+    let value = value
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
     let essence = value.split(';').next().unwrap_or_default();
     essence.trim().to_ascii_lowercase()
 }

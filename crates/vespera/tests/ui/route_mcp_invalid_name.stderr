@@ -1,0 +1,11 @@
+error: #[route] `mcp`: `list users` is not a tool name (1 to 128 ASCII letters, digits, `_`, `-` and `.`)
+ --> tests/ui/route_mcp_invalid_name.rs:3:29
+  |
+3 | #[vespera::route(get, mcp = "list users")]
+  |                             ^^^^^^^^^^^^
+
+error: #[route] `mcp` specified more than once
+ --> tests/ui/route_mcp_invalid_name.rs:6:28
+  |
+6 | #[vespera::route(get, mcp, mcp = "again")]
+  |                            ^^^

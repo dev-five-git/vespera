@@ -17,7 +17,11 @@ async fn mcp(method: &str, params: Value) -> Value {
 
 /// The text a tool answers with, and whether the call failed.
 async fn call(name: &str, arguments: Value) -> (String, bool) {
-    let result = mcp("tools/call", json!({ "name": name, "arguments": arguments })).await;
+    let result = mcp(
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )
+    .await;
     let text = result["content"][0]["text"].as_str().unwrap().to_owned();
     (text, result["isError"].as_bool().unwrap())
 }
@@ -52,13 +56,19 @@ async fn a_call_is_validated_like_a_request() {
         "username": "alice_1", "email": "alice@example.com", "age": 30, "tags": ["a"],
     });
     let (user, failed) = call("create_user", json!({ "body": body })).await;
-    assert_eq!((user.parse::<Value>().unwrap(), failed), (body.clone(), false));
+    assert_eq!(
+        (user.parse::<Value>().unwrap(), failed),
+        (body.clone(), false)
+    );
     body["username"] = json!("x");
     let (errors, failed) = call("create_user", json!({ "body": body })).await;
     assert!(failed);
     let (status, errors) = errors.split_once('\n').unwrap();
     assert_eq!(status, "HTTP 422 Unprocessable Entity");
-    assert_eq!(errors.parse::<Value>().unwrap()["errors"][0]["path"], "username");
+    assert_eq!(
+        errors.parse::<Value>().unwrap()["errors"][0]["path"],
+        "username"
+    );
 }
 
 #[rstest]

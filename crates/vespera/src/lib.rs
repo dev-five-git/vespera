@@ -81,6 +81,7 @@
 //! | `multipart` | yes | `multipart` — `TypedMultipart`, `#[derive(Multipart)]`, `schema_type!(..., multipart)` (adds tempfile + multer) |
 //! | `cron` | no | `#[vespera::cron("...")]` jobs (evaluated in UTC) and the `cron` scheduler module (croner 5 adds no proc-macro dependencies) |
 //! | `cron-tz` | no | `#[vespera::cron("...", tz = "Asia/Seoul")]` — IANA time zones for cron jobs (implies `cron`, adds chrono-tz) |
+//! | `mcp` | no | `mcp()`: the routes flagged `#[vespera::route(.., mcp)]` are the tools of an MCP server, for AI clients |
 //! | `inprocess` | no | `inprocess` — drive a `Router` in-process without a TCP socket |
 //! | `jni` | no | `jni`, `jni_app!` / `jni_apps!` — embed the app in a Java/Spring host |
 //! | `ffi` | no | `ffi_app!` / `ffi_apps!` + the C ABI (`inprocess::ffi`, header `vespera.h`) — embed the app in a C/C++, Go, Python, .NET or Node host |
