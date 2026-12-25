@@ -1,10 +1,10 @@
 package com.devfive.vespera.bridge;
 
 /**
- * The {@link VesperaBridge} logger for the classes that run while the native
- * library is loaded and configured. A holder of its own, so a start with
- * nothing to report does not initialise the JDK's logging (some 40 classes in
- * a JVM that has not used it yet).
+ * The {@link VesperaBridge} logger of the classes that run without Spring. A
+ * holder of its own, so a program with nothing to report does not initialise
+ * the JDK's logging: 60 ms of its first request, unless something else has
+ * used it by then (Spring Boot has).
  */
 final class BridgeLog {
 

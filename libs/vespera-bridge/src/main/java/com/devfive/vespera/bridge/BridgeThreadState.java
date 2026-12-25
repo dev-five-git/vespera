@@ -3,6 +3,9 @@ package com.devfive.vespera.bridge;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
+import java.util.function.IntFunction;
+import java.util.function.LongSupplier;
+import java.util.function.ToLongFunction;
 
 /**
  * Everything the bridge keeps per (platform) thread, behind ONE
@@ -42,21 +45,41 @@ final class BridgeThreadState {
      */
     static final int DECAY_DISPATCHES = 64;
 
-    /** {@link System#nanoTime}; the default {@link #clock}. */
-    private static final java.util.function.LongSupplier NANO_TIME = System::nanoTime;
+    /**
+     * Where a thread's state takes the time, direct memory and the native
+     * address of a buffer from, unless a test puts something else in the place
+     * of one. A class: three method references would have the JVM generate three
+     * of them in the first request.
+     */
+    private static final class Platform
+            implements LongSupplier, IntFunction<ByteBuffer>, ToLongFunction<ByteBuffer> {
+        @Override
+        public long getAsLong() {
+            return System.nanoTime();
+        }
+
+        @Override
+        public ByteBuffer apply(int capacity) {
+            return ByteBuffer.allocateDirect(capacity);
+        }
+
+        @Override
+        public long applyAsLong(ByteBuffer buffer) {
+            return DirectStash.address(buffer);
+        }
+    }
+
+    private static final Platform PLATFORM = new Platform();
 
     /**
      * Monotonic time source of the decay bookkeeping (a test seam). Read only
      * while a buffer is above its floor, so the common dispatch never takes
      * the time.
      */
-    java.util.function.LongSupplier clock = NANO_TIME;
-
-    /** {@link ByteBuffer#allocateDirect}; the default {@link #directAllocator}. */
-    private static final java.util.function.IntFunction<ByteBuffer> ALLOCATE_DIRECT = ByteBuffer::allocateDirect;
+    LongSupplier clock = PLATFORM;
 
     /** Allocates every pooled direct buffer of this thread (a test seam: counting, failing). */
-    java.util.function.IntFunction<ByteBuffer> directAllocator = ALLOCATE_DIRECT;
+    IntFunction<ByteBuffer> directAllocator = PLATFORM;
 
     /** The wire-header encode buffer; {@code null} until first use, and after a shrink until the next one. */
     ExposedByteArrayOutputStream header;
@@ -312,11 +335,8 @@ final class BridgeThreadState {
         return (long) current.capacity() - spare.capacity();
     }
 
-    /** {@link DirectStash#address}; the default {@link #addressResolver}. */
-    private static final java.util.function.ToLongFunction<ByteBuffer> NATIVE_ADDRESS = DirectStash::address;
-
     /** Resolves a pooled buffer's native address, once per buffer (a test seam: no native library). */
-    java.util.function.ToLongFunction<ByteBuffer> addressResolver = NATIVE_ADDRESS;
+    ToLongFunction<ByteBuffer> addressResolver = PLATFORM;
 
     /** The native address of {@code buf} (the pooled request buffer), cached per buffer. */
     long requestAddress(ByteBuffer buf) {
@@ -483,7 +503,7 @@ final class BridgeThreadState {
          * @param clock     monotonic nanoseconds; read only above the floor
          * @return {@code capacity} to keep it, else the smaller capacity to shrink to
          */
-        int observe(int capacity, int used, int floor, int retainCap, java.util.function.LongSupplier clock) {
+        int observe(int capacity, int used, int floor, int retainCap, LongSupplier clock) {
             if (capacity > lastCapacity && shrunk) {
                 // The last shrink was wrong: the buffer had to grow again.
                 shrunk = false;

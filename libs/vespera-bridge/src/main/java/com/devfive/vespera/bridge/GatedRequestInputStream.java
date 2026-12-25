@@ -36,8 +36,6 @@ import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
  */
 final class GatedRequestInputStream extends InputStream {
 
-    private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
-
     private final InputStream delegate;
     /** Reads in flight on the delegate (a field updater: no AtomicInteger per request). */
     private volatile int inFlight;
@@ -123,8 +121,8 @@ final class GatedRequestInputStream extends InputStream {
             return;
         }
         readFailureLogged = true;
-        if (LOG.isLoggable(System.Logger.Level.DEBUG)) {
-            LOG.log(System.Logger.Level.DEBUG,
+        if (BridgeLog.LOG.isLoggable(System.Logger.Level.DEBUG)) {
+            BridgeLog.LOG.log(System.Logger.Level.DEBUG,
                     "vespera: reading the streamed request body failed; the request body is aborted", failure);
         }
     }
