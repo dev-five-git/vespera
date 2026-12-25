@@ -86,6 +86,10 @@ val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
 // What Spring Boot `springBootVersion` brings; `testBoot3` runs on reactor-netty 1.2.
 val reactorNettyVersion = "1.4.1"
+// What each of the three Spring Boot versions brings.
+val springSecurityVersion = "7.2.1"
+val springSecurity3Version = "6.5.11"
+val oldestSpringSecurity3Version = "6.5.0"
 // The first release of the 3.5 line, its Framework and a springdoc of its time, for
 // `testBoot3Oldest`.
 val oldestSpringBoot3Version = "3.5.0"
@@ -135,6 +139,9 @@ dependencies {
     // Optional like the server itself: ReactorNettyRequest.Netty is the only class
     // linked against it (and Netty), and is left alone where WebFlux runs on another.
     compileOnly("io.projectreactor.netty:reactor-netty-http:$reactorNettyVersion")
+    // Optional: SecurityAuthorities.Security, the only class linked against it, reads the
+    // authorities of the forwarded principal where the application has Spring Security.
+    compileOnly("org.springframework.security:spring-security-core:$springSecurityVersion")
     compileOnly("org.slf4j:slf4j-api:2.0.20")
     // Optional: MicrometerDispatchObserver / VesperaBridgeMetricsAutoConfiguration
     // only load when the application ships Micrometer (e.g. via Actuator).
@@ -165,6 +172,7 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-starter-web:$springBootVersion")
     // WebFlux proxy tests: WebTestClient + a real reactor-netty server.
     testImplementation("org.springframework.boot:spring-boot-starter-webflux:$springBootVersion")
+    testImplementation("org.springframework.security:spring-security-core:$springSecurityVersion")
     testImplementation("io.micrometer:micrometer-core:$micrometerVersion")
     testRuntimeOnly("io.micrometer:context-propagation:1.2.1")
     testImplementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocVersion")
@@ -199,6 +207,7 @@ val testBoot3Runtime: Configuration = configurations.create("testBoot3Runtime") 
 dependencies {
     testBoot3Runtime("org.springframework.boot:spring-boot-starter-web:$springBoot3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-starter-webflux:$springBoot3Version")
+    testBoot3Runtime("org.springframework.security:spring-security-core:$springSecurity3Version")
     testBoot3Runtime("io.micrometer:micrometer-core:$micrometerVersion")
     testBoot3Runtime("io.micrometer:context-propagation:1.1.3")
     testBoot3Runtime("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdoc3Version")
@@ -234,6 +243,7 @@ val testBoot3OldestRuntime: Configuration = configurations.create("testBoot3Olde
         when (requested.group) {
             "org.springframework.boot" -> useVersion(oldestSpringBoot3Version)
             "org.springframework" -> useVersion(oldestSpringFramework3Version)
+            "org.springframework.security" -> useVersion(oldestSpringSecurity3Version)
             "org.springdoc" -> useVersion(oldestSpringdoc3Version)
         }
     }

@@ -3,6 +3,7 @@ package com.devfive.vespera.bridge;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -21,23 +22,27 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.authority.AuthorityUtils;
 import reactor.core.publisher.Mono;
 
 /**
- * The anonymous-principal check must fail closed: in a native image without
- * a reflection hint (or behind a class loader that cannot see Spring
- * Security) the token class cannot be loaded by name, and the reactive
- * resolver must still skip Spring Security's {@code "anonymousUser"} instead
- * of forwarding it as an authenticated principal.
+ * The anonymous-principal check must fail closed: the reactive resolver
+ * skips Spring Security's {@code "anonymousUser"} instead of forwarding it as
+ * an authenticated principal, also when its class is one the bridge does not
+ * see.
  *
- * <p>A stand-in {@code AnonymousAuthenticationToken} (and a subclass) is
- * compiled at test time into a class loader the bridge cannot see, so
- * {@code Class.forName} from the bridge fails exactly like it would there.
+ * <p>For that a stand-in {@code AnonymousAuthenticationToken} (and a subclass)
+ * is compiled at test time into a class loader of its own, next to Spring
+ * Security's that the bridge sees.
  */
 class AnonymousPrincipalTest {
 
     @TempDir
     static Path classes;
+
+    private static final String TOKEN = AnonymousAuthenticationToken.class.getName();
 
     private static URLClassLoader tokens;
 
@@ -64,8 +69,7 @@ class AnonymousPrincipalTest {
         JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
         assertNotNull(javac, "tests need a JDK");
         assertEquals(0, javac.run(null, null, null, "-d", out.toString(), token.toString(), custom.toString()));
-        tokens = new URLClassLoader(new java.net.URL[] {out.toUri().toURL()},
-                AnonymousPrincipalTest.class.getClassLoader());
+        tokens = new URLClassLoader(new java.net.URL[] {out.toUri().toURL()}, ClassLoader.getPlatformClassLoader());
     }
 
     @AfterAll
@@ -77,16 +81,21 @@ class AnonymousPrincipalTest {
         return Class.forName(className, true, tokens).getDeclaredConstructor().newInstance();
     }
 
-    @Test
-    void theTokenClassIsNotLoadableFromTheBridge() {
-        // Precondition: the bridge's own lookup fails, as in a hint-less native image.
-        assertNull(SecurityAuthorities.load(SecurityAuthorities.ANONYMOUS_TOKEN));
+    /** Spring Security's own token, a stand-in from another class loader and a subclass of that. */
+    private static List<Principal> anonymous() throws Exception {
+        Principal own = new AnonymousAuthenticationToken(
+                "key", "anonymousUser", AuthorityUtils.createAuthorityList("ROLE_ANONYMOUS"));
+        Principal other = (Principal) instance(TOKEN);
+        assertNotSame(own.getClass(), other.getClass());
+        return List.of(own, other, (Principal) instance("demo.CustomAnonymousToken"));
     }
 
     @Test
     void anonymousTokenIsRecognisedByNameAlongTheSuperclassChain() throws Exception {
-        assertTrue(SecurityAuthorities.isAnonymous(instance(SecurityAuthorities.ANONYMOUS_TOKEN)));
-        assertTrue(SecurityAuthorities.isAnonymous(instance("demo.CustomAnonymousToken")));
+        for (Principal token : anonymous()) {
+            assertTrue(SecurityAuthorities.isAnonymous(token), token.getClass().toString());
+        }
+        assertFalse(SecurityAuthorities.isAnonymous(new TestingAuthenticationToken("alice", "secret")));
         assertFalse(SecurityAuthorities.isAnonymous((Principal) () -> "alice"));
         assertFalse(SecurityAuthorities.isAnonymous("anonymousUser"));
         assertFalse(SecurityAuthorities.isAnonymous(null));
@@ -95,11 +104,10 @@ class AnonymousPrincipalTest {
     @Test
     void reactiveResolverForwardsNoAnonymousPrincipal() throws Exception {
         ExchangePrincipalResolver resolver = new ExchangePrincipalResolver();
-        for (String type : List.of(SecurityAuthorities.ANONYMOUS_TOKEN, "demo.CustomAnonymousToken")) {
-            Principal anonymous = (Principal) instance(type);
+        for (Principal token : anonymous()) {
             MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/me"));
-            assertNull(resolver.resolvePrincipal(exchange.mutate().principal(Mono.just(anonymous)).build())
-                    .block(Duration.ofSeconds(5)), type + " must not be forwarded");
+            assertNull(resolver.resolvePrincipal(exchange.mutate().principal(Mono.just(token)).build())
+                    .block(Duration.ofSeconds(5)), token.getClass() + " must not be forwarded");
         }
         Principal alice = () -> "alice";
         MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/me"));

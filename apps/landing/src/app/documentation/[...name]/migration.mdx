@@ -46,6 +46,7 @@ The server takes and answers what it did, but a client generated from the docume
 - **Servlet: bodies that are not whole.** One that ends before its `Content-Length` fails the read of a `BIDIRECTIONAL_STREAMING` handler; it looked complete. A chunked multipart body that a filter has parsed is a `500`; it was forwarded empty.
 - **Settings go by the value they bind to**, so `1` / `yes` / `on` and `0` / `no` / `off` work: `vespera.bridge.controller-enabled=yes` left the proxy out, and `vespera.bridge.springdoc.enabled=no` kept the integration. A `VESPERA_MAX_BUFFERED_RESPONSE_BYTES` that is no number leaves the default cap of 64 MiB in place; it switched the cap off.
 - **springdoc `mode=merge`:** an `operationId` that Java and Rust both use is renamed `vespera_<id>` on the Rust side; the document had it twice.
+- **Authorities of the forwarded principal** are read by plain calls to Spring Security, so `VesperaSecurityRuntimeHints` is gone. **Migration:** remove an `@ImportRuntimeHints` of it, if you wrote one. What an `Authentication` of your own throws from `getAuthorities()` arrives as it is; it was wrapped in an `IllegalStateException`.
 
 ### Gradle Plugin
 

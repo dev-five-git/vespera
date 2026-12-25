@@ -127,6 +127,14 @@ can get other types:
 - springdoc `mode=merge`: an `operationId` that Java and Rust both use is
   renamed `vespera_<id>` on the Rust side; the document had it twice.
 
+### Authorities of the forwarded principal (`vespera-bridge`)
+
+- They are read by plain calls to Spring Security, so a GraalVM native image
+  needs no hint for them and `VesperaSecurityRuntimeHints` is gone.
+  **Migration:** remove an `@ImportRuntimeHints` of it, if you wrote one.
+- What an `Authentication` of your own throws from `getAuthorities()` arrives
+  as it is; it was wrapped in an `IllegalStateException`.
+
 ### `cargoBuild` (`vespera-bridge-gradle-plugin`)
 
 - `cargoBuild` builds into the directory the library is read from,

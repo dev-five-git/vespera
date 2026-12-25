@@ -700,17 +700,10 @@ class NativeImageMetadataTest {
     }
 
     @Test
-    void servletAutoConfigurationImportsProxyAndSecurityHints() {
-        List<Class<?>> imported = importedHints(VesperaBridgeAutoConfiguration.class);
-        assertTrue(imported.contains(VesperaBridgeRuntimeHints.class));
-        assertTrue(imported.contains(VesperaSecurityRuntimeHints.class));
-    }
-
-    @Test
-    void reactiveAutoConfigurationImportsOnlyTheServletFreeSecurityHints() {
+    void onlyTheServletAutoConfigurationNeedsHints() {
+        assertEquals(List.of(VesperaBridgeRuntimeHints.class), importedHints(VesperaBridgeAutoConfiguration.class));
         // VesperaBridgeRuntimeHints references the servlet-only proxy method.
-        assertEquals(List.of(VesperaSecurityRuntimeHints.class),
-                importedHints(VesperaBridgeReactiveAutoConfiguration.class));
+        assertNull(VesperaBridgeReactiveAutoConfiguration.class.getAnnotation(ImportRuntimeHints.class));
     }
 
     /** What ServletByteBufferWrite and ServletByteBufferRead ask of the class of the container's stream. */
@@ -769,21 +762,6 @@ class NativeImageMetadataTest {
         RuntimeHints hints = new RuntimeHints();
         new VesperaBridgeRuntimeHints().registerHints(hints, getClass().getClassLoader());
         assertInvokable(hints, VesperaProxyController.class.getName(), "proxy");
-    }
-
-    @Test
-    void securityHintsCoverSpringSecurityAuthoritiesOnlyWhenPresent() {
-        RuntimeHints absent = new RuntimeHints();
-        new VesperaSecurityRuntimeHints().registerHints(absent, getClass().getClassLoader());
-        // Spring Security is not on this test classpath.
-        assertEquals(null, absent.reflection().getTypeHint(TypeReference.of(SecurityAuthorities.AUTHENTICATION)));
-
-        RuntimeHints present = new RuntimeHints();
-        VesperaSecurityRuntimeHints.registerHints(present, type -> true);
-        assertInvokable(present, SecurityAuthorities.AUTHENTICATION, "getAuthorities");
-        assertInvokable(present, SecurityAuthorities.GRANTED_AUTHORITY, "getAuthority");
-        // The anonymous check compares class names: no reflection on the token type.
-        assertEquals(null, present.reflection().getTypeHint(TypeReference.of(SecurityAuthorities.ANONYMOUS_TOKEN)));
     }
 
     private static void assertInvokable(RuntimeHints hints, String type, String method) {
