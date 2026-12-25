@@ -7,9 +7,9 @@ use std::rc::Rc;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{Field, Record, from_text};
-use crate::openapi::{Contact, Info, OpenApiVersion, Server};
-use crate::route::{MediaType, Parameter, PathItem};
+use super::{Field, Parts, Record, View, from_text};
+use crate::openapi::{Contact, Info, OpenApi, OpenApiVersion, Server};
+use crate::route::{MediaType, Operation, Parameter, PathItem};
 use crate::schema::Schema;
 
 /// One field of every kind, and what the derive makes of the same.
@@ -289,6 +289,67 @@ fn a_full_output_ends_the_writing() {
     };
     assert!((0..text.len()).all(|room| written(room).is_err()), "{text}");
     assert_eq!(written(text.len()).unwrap(), text);
+}
+
+/// A schema with every keyword but `nullable`.
+const KEYWORDS: &str = r##"{
+    "$ref": "#/a", "type": "object", "format": "f", "title": "t", "description": "d",
+    "default": 1, "example": 1, "examples": [2], "minimum": 1, "maximum": 2,
+    "exclusiveMinimum": 0, "exclusiveMaximum": 3, "multipleOf": 1, "minLength": 1,
+    "maxLength": 2, "pattern": "p", "items": {}, "prefixItems": [{}], "minItems": 1,
+    "maxItems": 2, "uniqueItems": true, "properties": {"a": {}}, "required": ["a"],
+    "additionalProperties": false, "minProperties": 1, "maxProperties": 2,
+    "propertyNames": {}, "enum": [1], "allOf": [{}], "anyOf": [{}], "oneOf": [{}],
+    "not": {}, "discriminator": {"propertyName": "a"}, "readOnly": true, "writeOnly": true,
+    "deprecated": true, "externalDocs": {"url": "u"}, "$defs": {"a": {}},
+    "$dynamicAnchor": "a", "$dynamicRef": "#a"
+}"##;
+const OPERATION: &str = r#"{
+    "operationId": "i", "tags": ["t"], "summary": "s", "description": "d", "parameters": [],
+    "requestBody": {"content": {}}, "responses": {"200": {"description": "d"}}, "security": [],
+    "deprecated": true, "externalDocs": {"url": "u"}, "callbacks": {}, "servers": [],
+    "x-a": 1, "x-b": 2
+}"#;
+const DOCUMENT: &str = r#"{
+    "openapi": "3.1.0", "info": {"title": "t", "version": "v"}, "servers": [], "paths": {},
+    "webhooks": {}, "components": {"schemas": {"a": {}}}, "security": [], "tags": [],
+    "externalDocs": {"url": "u"}, "x-a": 1, "x-b": 2
+}"#;
+
+fn field<T: Field + 'static>(text: &str) -> Box<dyn Field> {
+    Box::new(from_text::<T>(text).unwrap())
+}
+
+/// Nothing is handed on after the writer said that it wants no more: an output
+/// that refuses one write and takes the next would hide the refusal.
+#[rstest]
+#[case::keywords(field::<Schema>(KEYWORDS), 39)]
+#[case::nullable_reference(field::<Schema>(r##"{"$ref":"#/a","nullable":true,"format":"f"}"##), 2)]
+#[case::nullable_type(field::<Schema>(r#"{"type":["string","null"],"format":"f"}"#), 2)]
+#[case::operation(field::<Operation>(OPERATION), 14)]
+#[case::document(field::<OpenApi>(DOCUMENT), 11)]
+#[case::every_kind(field::<Kinds>(FULL), 10)]
+#[case::list(field::<Vec<u16>>("[1,2,3]"), 3)]
+#[case::map(field::<BTreeMap<String, u16>>(r#"{"a":1,"b":2}"#), 2)]
+#[case::tuple(field::<(u16, u16, u16)>("[1,2,3]"), 3)]
+fn the_writing_ends_where_the_writer_ends_it(#[case] value: Box<dyn Field>, #[case] parts: usize) {
+    let write = |last: usize| {
+        let mut calls = 0;
+        let mut write = |_: &str, _: View<'_>| {
+            calls += 1;
+            calls != last
+        };
+        let ended = match value.view() {
+            View::Schema(schema, nullable) => !schema.written(nullable).each(&mut write),
+            View::Array(parts) | View::Object(parts) => !parts.each(&mut write),
+            _ => unreachable!("a value with parts"),
+        };
+        (calls, ended)
+    };
+    assert_eq!(write(0), (parts, false));
+    for last in 1..=parts {
+        assert_eq!(write(last), (last, true));
+    }
 }
 
 /// Only an open record keeps the `x-*` keys.

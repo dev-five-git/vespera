@@ -134,32 +134,39 @@ impl Parts for Keywords<'_> {
 impl Keywords<'_> {
     /// `$ref` … `examples`.
     fn head(&self, nullable_ref: bool, write: &mut Write<'_>) -> bool {
-        let Self { schema, nullable } = *self;
-        let reference = match &schema.ref_path {
+        let schema = self.schema;
+        self.reference(nullable_ref, write)
+            && self.types(write)
+            && some(write, "format", schema.format.as_ref())
+            && some(write, "title", schema.title.as_ref())
+            && some(write, "description", schema.description.as_ref())
+            && some(write, "default", schema.default.as_ref())
+            && self.examples(write)
+    }
+
+    /// `$ref`, a nullable one as a choice.
+    fn reference(&self, nullable_ref: bool, write: &mut Write<'_>) -> bool {
+        match &self.schema.ref_path {
             Some(path) if nullable_ref => {
                 let reference = ("$ref", View::Text(path));
                 let either = [View::Object(&reference), View::Object(&NULL)];
                 write("anyOf", View::Array(&either))
             }
             path => some(write, "$ref", path.as_ref()),
-        };
-        // Nullable scalar → `[T, "null"]`; plain scalar → `T`. A nullable
-        // `null` (e.g. `Option<()>`) stays the single `"null"` (never
-        // `["null","null"]`).
-        let types = match schema.schema_type {
-            Some(schema_type) if nullable && schema_type != SchemaType::Null => {
+        }
+    }
+
+    /// Nullable scalar → `[T, "null"]`; plain scalar → `T`. A nullable
+    /// `null` (e.g. `Option<()>`) stays the single `"null"` (never
+    /// `["null","null"]`).
+    fn types(&self, write: &mut Write<'_>) -> bool {
+        match self.schema.schema_type {
+            Some(schema_type) if self.nullable && schema_type != SchemaType::Null => {
                 let either = [schema_type.view(), NULL.1];
                 write("type", View::Array(&either))
             }
             schema_type => some(write, "type", schema_type.as_ref()),
-        };
-        reference
-            && types
-            && some(write, "format", schema.format.as_ref())
-            && some(write, "title", schema.title.as_ref())
-            && some(write, "description", schema.description.as_ref())
-            && some(write, "default", schema.default.as_ref())
-            && self.examples(write)
+        }
     }
 
     /// `examples`, the OpenAPI 3.0 `example` first.
