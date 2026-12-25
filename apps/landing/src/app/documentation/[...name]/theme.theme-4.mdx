@@ -221,7 +221,7 @@ Spring WebFlux applications (`spring-boot-starter-webflux`, reactor-netty) get a
 
 Build the Rust library with `features = ["jni", "ws"]`, and both proxies serve the app's [WebSocket routes](/documentation/features). There is nothing to write in Java. The app answers the handshake like any other request, after Spring Security and your filters. After a `101` the server takes the connection over, and an open WebSocket holds no thread.
 
-- **The server** needs WebSocket support. The Tomcat, Jetty and Undertow starters of Spring Boot have it, and so has reactor-netty. Without it, or without the `ws` feature, the proxy logs the reason once and the app refuses the handshake (`426`).
+- **The server** needs WebSocket support. The Tomcat, Jetty and Undertow starters of Spring Boot have it, and so has reactor-netty. On a server without it the app refuses the handshake (`426`), and the proxy logs the reason once.
 - **Origins.** A browser lets any page open a WebSocket to any server, sends the cookies along and does not apply CORS. So only pages of the server itself (the host and port of the request) may open one, and others get a `403`. List those that may, or `"*"` for all:
 
   ```yaml

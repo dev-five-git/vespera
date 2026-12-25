@@ -545,7 +545,7 @@ vespera = { version = "0.10", features = ["jni", "ws"] }
 
 The app answers the handshake like any other request, after Spring Security and your filters. After a `101` the server takes the connection over: it speaks the protocol with the client, and the messages go to the app and back. An open WebSocket holds no thread. `DispatchObserver`s hear of the handshake (status `101`), not of the messages.
 
-The server needs WebSocket support. The Tomcat, Jetty and Undertow starters of Spring Boot have it, and so has reactor-netty. Without it, or without the `ws` feature, the proxy logs the reason once and passes the handshake on as an ordinary request, which the app refuses (`426`).
+The server needs WebSocket support. The Tomcat, Jetty and Undertow starters of Spring Boot have it, and so has reactor-netty. On a server without it the app refuses the handshake (`426`), and the proxy logs the reason once.
 
 **Origins.** A browser lets any page open a WebSocket to any server, sends the cookies along and does not apply CORS. So only the pages of the server itself (the host and port of the request) may open one, and others are answered `403`. Name those that may:
 
