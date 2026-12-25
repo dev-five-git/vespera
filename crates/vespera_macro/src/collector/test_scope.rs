@@ -23,17 +23,19 @@
 //! A feature counts with the value this build gives it, a platform or a custom
 //! cfg not at all: every build of one cargo invocation agrees on them.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use quote::ToTokens;
-use syn::{Item, punctuated::Punctuated};
+use syn::{Item, punctuated::Punctuated, spanned::Spanned};
 
 use super::module_scope::{cfg_predicates, sibling_rs_file};
 use crate::{
     metadata::CollectedMetadata,
     schema_macro::{cfg_eval::without_and_with_test, file_cache},
+    tree_walk::{Node, Reader, walk},
 };
 
 pub(super) mod path_tree;
@@ -288,7 +290,7 @@ impl TestScope {
             .iter()
             .cloned()
             .chain(targets.open.iter().map(|(_, root)| root.clone()))
-            .collect();
+            .into_list();
         let gated = self.tree_holds(file, &all, path_tree::Reach::Any);
         gated && !self.open_path_loads(file) && !self.open_chain_loads(src_dir, segments)
     }
@@ -537,7 +539,7 @@ fn module_segments(src_dir: &Path, file: &Path) -> Option<Vec<String>> {
         .with_extension("")
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect();
+        .into_list();
     if segments.len() == 1 && matches!(segments[0].as_str(), "lib" | "main") {
         segments.clear();
     }
@@ -561,7 +563,7 @@ pub fn route_test_only(
     signature: &str,
     own_test_only: bool,
 ) -> bool {
-    let same_name: Vec<&FnDefinition> = defs.iter().filter(|def| def.name == name).collect();
+    let same_name: Vec<&FnDefinition> = defs.iter().filter(|def| def.name == name).into_list();
     if same_name.is_empty() {
         return own_test_only;
     }
@@ -571,7 +573,7 @@ pub fn route_test_only(
     let same_method: Vec<&FnDefinition> = same_name
         .into_iter()
         .filter(|def| def.method.eq_ignore_ascii_case(method))
-        .collect();
+        .into_list();
     // Both sides hold the alias-expanded signature (`fn_definitions` and
     // `stored_signature`), so the signature only decides between several
     // same-method twins.
@@ -579,7 +581,7 @@ pub fn route_test_only(
         same_method
             .into_iter()
             .filter(|def| def.signature == signature)
-            .collect()
+            .into_list()
     } else {
         same_method
     };
@@ -658,7 +660,7 @@ impl GatedItems {
             gated: false,
             out: &mut gated,
         };
-        syn::visit::Visit::visit_file(&mut collector, ast);
+        collector.read(Node::File(ast));
         gated
     }
 }
@@ -671,21 +673,21 @@ struct GatedCollector<'a> {
 }
 
 impl GatedCollector<'_> {
-    /// Visit `node` gated when its `attrs` or an ancestor gate it; the
-    /// outermost gated node records its line range.
-    fn scoped<T: syn::spanned::Spanned>(
+    /// Goes on below `node` (at `span`), gated when its `attrs` or an ancestor
+    /// gate it; the outermost gated node records its line range.
+    fn scoped(
         &mut self,
         attrs: &[syn::Attribute],
-        node: &T,
-        visit: impl FnOnce(&mut Self),
+        span: &dyn Fn() -> proc_macro2::Span,
+        node: Node<'_>,
     ) {
         let outer = self.gated;
         if !outer && (attrs_test_only(attrs) || attrs_test_harness(attrs)) {
-            let span = node.span();
+            let span = span();
             self.out.ranges.push((start_of(span), end_of(span)));
             self.gated = true;
         }
-        visit(self);
+        walk(self, node);
         self.gated = outer;
     }
 }
@@ -752,50 +754,48 @@ fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
     }
 }
 
-impl<'ast> syn::visit::Visit<'ast> for GatedCollector<'_> {
-    fn visit_item(&mut self, item: &'ast Item) {
-        if let Item::Struct(syn::ItemStruct { attrs, ident, .. })
-        | Item::Enum(syn::ItemEnum { attrs, ident, .. }) = item
-        {
-            if self.gated || attrs_test_only(attrs) || schema_derive_test_only(attrs) {
-                self.out
-                    .items
-                    .insert((ident.to_string(), start_of(ident.span())));
+impl Reader<'_> for GatedCollector<'_> {
+    fn read(&mut self, node: Node<'_>) {
+        match node {
+            Node::Item(
+                Item::Struct(syn::ItemStruct { attrs, ident, .. })
+                | Item::Enum(syn::ItemEnum { attrs, ident, .. }),
+            ) => {
+                if self.gated || attrs_test_only(attrs) || schema_derive_test_only(attrs) {
+                    self.out
+                        .items
+                        .insert((ident.to_string(), start_of(ident.span())));
+                }
             }
-            return;
+            Node::Item(item) => self.scoped(item_attrs(item), &|| item.span(), node),
+            Node::ImplItem(item) => {
+                let attrs: &[syn::Attribute] = match item {
+                    syn::ImplItem::Fn(item) => &item.attrs,
+                    syn::ImplItem::Const(item) => &item.attrs,
+                    _ => &[],
+                };
+                self.scoped(attrs, &|| item.span(), node);
+            }
+            Node::TraitItem(item) => {
+                let attrs: &[syn::Attribute] = match item {
+                    syn::TraitItem::Fn(item) => &item.attrs,
+                    syn::TraitItem::Const(item) => &item.attrs,
+                    syn::TraitItem::Macro(item) => &item.attrs,
+                    _ => &[],
+                };
+                self.scoped(attrs, &|| item.span(), node);
+            }
+            Node::Stmt(stmt) => {
+                let attrs: &[syn::Attribute] = match stmt {
+                    syn::Stmt::Macro(stmt) => &stmt.attrs,
+                    syn::Stmt::Local(stmt) => &stmt.attrs,
+                    syn::Stmt::Expr(expr, _) => expr_attrs(expr),
+                    syn::Stmt::Item(_) => &[],
+                };
+                self.scoped(attrs, &|| stmt.span(), node);
+            }
+            _ => walk(self, node),
         }
-        self.scoped(item_attrs(item), item, |this| {
-            syn::visit::visit_item(this, item);
-        });
-    }
-
-    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-        let attrs: &[syn::Attribute] = match item {
-            syn::ImplItem::Fn(item) => &item.attrs,
-            syn::ImplItem::Const(item) => &item.attrs,
-            _ => &[],
-        };
-        self.scoped(attrs, item, |this| syn::visit::visit_impl_item(this, item));
-    }
-
-    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
-        let attrs: &[syn::Attribute] = match item {
-            syn::TraitItem::Fn(item) => &item.attrs,
-            syn::TraitItem::Const(item) => &item.attrs,
-            syn::TraitItem::Macro(item) => &item.attrs,
-            _ => &[],
-        };
-        self.scoped(attrs, item, |this| syn::visit::visit_trait_item(this, item));
-    }
-
-    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
-        let attrs: &[syn::Attribute] = match stmt {
-            syn::Stmt::Macro(stmt) => &stmt.attrs,
-            syn::Stmt::Local(stmt) => &stmt.attrs,
-            syn::Stmt::Expr(expr, _) => expr_attrs(expr),
-            syn::Stmt::Item(_) => &[],
-        };
-        self.scoped(attrs, stmt, |this| syn::visit::visit_stmt(this, stmt));
     }
 }
 
@@ -825,7 +825,7 @@ pub fn documented_view(metadata: &CollectedMetadata) -> Cow<'_, CollectedMetadat
                     .as_deref()
                     .is_some_and(|identity| types.test_only(identity))
         })
-        .collect();
+        .into_list();
     if metadata.test_only_routes.is_empty()
         && metadata.documented_twins.is_empty()
         && !test_structs.contains(&true)

@@ -19,14 +19,13 @@
 //! [`crate::openapi::OpenApi`]. Accepting them would need a `RefOr<T>` in
 //! every such field, a breaking change of these public types.
 
-use serde::{Deserialize, Serialize};
+use serde_core::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::{SchemaRef, extensions::duplicate, openapi::Server, schema::ExternalDocumentation};
+use crate::{SchemaRef, openapi::Server, record::duplicate, schema::ExternalDocumentation};
 
 /// HTTP method
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HttpMethod {
     Get,
     Post,
@@ -78,16 +77,22 @@ impl std::fmt::Display for HttpMethod {
     }
 }
 
+impl Serialize for HttpMethod {
+    fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// Deserializes through [`FromStr`](std::str::FromStr), so serde accepts the same
 /// ASCII-case-insensitive spellings as the rest of the crate (`"get"`,
 /// `"Get"`). Serialization stays uppercase.
 impl<'de> Deserialize<'de> for HttpMethod {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
-        D: serde::Deserializer<'de>,
+        D: serde_core::Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        value.parse().map_err(serde::de::Error::custom)
+        value.parse().map_err(serde_core::de::Error::custom)
     }
 }
 
@@ -117,8 +122,7 @@ impl TryFrom<&str> for HttpMethod {
 }
 
 /// Parameter location in the request
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ParameterLocation {
     #[default]
     Query,
@@ -127,9 +131,17 @@ pub enum ParameterLocation {
     Cookie,
 }
 
+crate::record::names!(
+    ParameterLocation = Query {
+        Query: "query",
+        Header: "header",
+        Path: "path",
+        Cookie: "cookie",
+    }
+);
+
 /// OpenAPI parameter serialization style (`style` of a Parameter Object).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParameterStyle {
     Matrix,
     Label,
@@ -143,65 +155,46 @@ pub enum ParameterStyle {
 /// Parameter definition (inline only, see [Reference Objects](self#reference-objects))
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone, Default)]
 pub struct Parameter {
     /// Parameter name
     pub name: String,
     /// Parameter location
     pub r#in: ParameterLocation,
     /// Parameter description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Whether the parameter is required
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<bool>,
     /// Schema reference or inline schema
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<SchemaRef>,
     /// Example value (a JSON `null` example is `Some(Value::Null)`)
-    #[serde(
-        default,
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub example: Option<serde_json::Value>,
     /// Serialization style (e.g. `form` for repeated query keys). `None`
     /// means the location's OpenAPI default applies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<ParameterStyle>,
     /// Whether array/object values expand into one parameter per element.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explode: Option<bool>,
     /// Whether the parameter is deprecated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<bool>,
     /// Whether an empty value may be sent (query parameters only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_empty_value: Option<bool>,
     /// Whether reserved characters are sent without percent-encoding
     /// (query parameters only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_reserved: Option<bool>,
     /// Named examples (mutually exclusive with `example`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub examples: Option<BTreeMap<String, Example>>,
     /// Media type → schema, used instead of `schema` for complex values.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<BTreeMap<String, MediaType>>,
 }
 
 /// Request body definition (inline only, see [Reference Objects](self#reference-objects))
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone)]
 pub struct RequestBody {
     /// Request body description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Whether the request body is required
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<bool>,
     /// Schema per Content-Type
     pub content: BTreeMap<String, MediaType>,
@@ -210,21 +203,13 @@ pub struct RequestBody {
 /// Media type definition
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone)]
 pub struct MediaType {
     /// Schema reference or inline schema
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<SchemaRef>,
     /// Example (a JSON `null` example is `Some(Value::Null)`)
-    #[serde(
-        default,
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub example: Option<serde_json::Value>,
     /// Examples
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub examples: Option<BTreeMap<String, Example>>,
     /// Per-property serialization for `multipart` / form request bodies,
     /// keyed by property name.
@@ -234,7 +219,6 @@ pub struct MediaType {
     /// `NamedTempFile` fields) to `application/octet-stream`, so emitting it
     /// would only restate the default. Set it when post-processing the
     /// document to narrow a part's media type (e.g. `image/png`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<BTreeMap<String, Encoding>>,
 }
 
@@ -242,64 +226,40 @@ pub struct MediaType {
 /// (OpenAPI 3.1 Encoding Object).
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone, Default)]
 pub struct Encoding {
     /// Content-Type of the part, e.g. `image/png` or `image/png, image/jpeg`
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     /// Additional part headers (`Content-Type` is described by
     /// `content_type` and ignored here)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, Header>>,
     /// Serialization style (`application/x-www-form-urlencoded` only)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
     /// Whether array/object values generate separate parameters
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub explode: Option<bool>,
     /// Whether reserved characters are sent without percent-encoding
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_reserved: Option<bool>,
 }
 
 /// Example definition (inline only, see [Reference Objects](self#reference-objects))
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone, Default)]
 pub struct Example {
     /// Example summary
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// Example description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Example value (a JSON `null` value is `Some(Value::Null)`)
-    #[serde(
-        default,
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub value: Option<serde_json::Value>,
     /// URL of an external example (mutually exclusive with `value`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_value: Option<String>,
 }
 
-/// `deserialize_with` for an `example` / `value` field: a present JSON
-/// `null` is a real example (`Some(Value::Null)`), told apart from an absent
-/// key (`None`, via `#[serde(default)]`) the way [`crate::Schema`] keeps it.
-fn present_value<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error> {
-    serde_json::Value::deserialize(deserializer).map(Some)
-}
-
-/// A JSON value read the way a derived `Deserialize` reads an object: a
+/// A JSON value read the way a [record](crate::record) reads an object: a
 /// repeated key is an error (`duplicate field`), at every depth. A plain
 /// `serde_json::Value` keeps the last duplicate silently, which let
-/// `{"summary":"a","summary":"b"}` load where the derive refuses it.
+/// `{"summary":"a","summary":"b"}` load where the record refuses it.
 /// The one exception is `$ref`, kept as the last value as `SchemaRef` reads
 /// it (round 46). The visitor cannot tell a schema from other data, so the
 /// exemption applies to EVERY object it buffers: a repeated `$ref` loads
@@ -308,9 +268,9 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 /// `Header`, `Example`), where the first of two `$ref` values is dropped
 /// silently. A repeated `x-*` or unknown key is still refused here, unlike in
 /// `SchemaRef`: this visitor cannot tell an object's unknown key from a map
-/// key (callback names, paths, responses), whose repeats the custom readers
-/// refuse (`skip_extension_keys`, `refuse_duplicate_keys`), not the plain
-/// map derives.
+/// key (callback names, paths, responses), whose repeats the readers of the
+/// document's own maps refuse ([`Rule::Paths`](crate::record::Rule),
+/// `Rule::Once`), not the plain map reader.
 /// Limiting the `$ref` exemption to schema positions needs a type-directed
 /// read, which this buffered read does not have.
 ///
@@ -318,14 +278,14 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 pub(crate) struct StrictValue(pub(crate) serde_json::Value);
 
 impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: serde_core::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(StrictValueVisitor).map(Self)
     }
 }
 
 struct StrictValueVisitor;
 
-impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
+impl<'de> serde_core::de::Visitor<'de> for StrictValueVisitor {
     type Value = serde_json::Value;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -364,14 +324,17 @@ impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
         Ok(serde_json::Value::Null)
     }
 
-    fn visit_some<D: serde::Deserializer<'de>>(
+    fn visit_some<D: serde_core::Deserializer<'de>>(
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
         StrictValue::deserialize(deserializer).map(|value| value.0)
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    fn visit_seq<A: serde_core::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> Result<Self::Value, A::Error> {
         let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
         while let Some(StrictValue(item)) = seq.next_element()? {
             items.push(item);
@@ -379,7 +342,10 @@ impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
         Ok(serde_json::Value::Array(items))
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: serde_core::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<Self::Value, A::Error> {
         use serde_json::map::Entry;
 
         let mut object = serde_json::Map::new();
@@ -395,54 +361,118 @@ impl<'de> serde::de::Visitor<'de> for StrictValueVisitor {
     }
 }
 
-/// `Serialize` / `Deserialize` for an inline-only type (`remote = "Self"`
-/// derives the inherent twins used here). A Reference Object is refused by
-/// name: it must not be read as the type's own fields, nor reported as a
-/// missing required field.
-///
-/// Known loss (accepted): `Deserialize` buffers the object into a
-/// `serde_json::Value` before the typed read, so an error inside the object
-/// is re-raised with `D::Error::custom` and reports the enclosing parser's
-/// line/column, not the offending key's. Fields of other types keep exact
-/// positions. A streaming `$ref` check would avoid it, at the cost of a
-/// larger change to this macro.
-macro_rules! inline_only_serde {
-    ($ty:ident) => {
-        impl Serialize for $ty {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                $ty::serialize(self, serializer)
-            }
-        }
+crate::record::names!(
+    ParameterStyle = Matrix {
+        Matrix: "matrix",
+        Label: "label",
+        Form: "form",
+        Simple: "simple",
+        SpaceDelimited: "spaceDelimited",
+        PipeDelimited: "pipeDelimited",
+        DeepObject: "deepObject",
+    }
+);
 
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                use serde::de::Error as _;
-                let $crate::route::StrictValue(value) =
-                    <$crate::route::StrictValue as serde::Deserialize>::deserialize(deserializer)?;
-                if value.get("$ref").is_some() {
-                    return Err(D::Error::custom(concat!(
-                        "a Reference Object (`$ref`) is not supported as a ",
-                        stringify!($ty),
-                        " Object; inline the referenced ",
-                        stringify!($ty)
-                    )));
-                }
-                $ty::deserialize(value).map_err(D::Error::custom)
-            }
-        }
-    };
-}
+// The `inline` types refuse a Reference Object by name: it must not be read as
+// the type's own fields, nor reported as a missing required field.
 
-inline_only_serde!(Example);
-inline_only_serde!(Header);
-inline_only_serde!(Parameter);
-inline_only_serde!(RequestBody);
-inline_only_serde!(Response);
-inline_only_serde!(MediaType);
-inline_only_serde!(Encoding);
-inline_only_serde!(Operation);
-// Re-exported for `schema::components` (SecurityScheme is inline-only too).
-pub(crate) use inline_only_serde;
+crate::record!(Parameter inline {
+    name: "name" required,
+    r#in: "in" required,
+    description: "description" some,
+    required: "required" some,
+    schema: "schema" some,
+    example: "example" some by Present,
+    style: "style" some,
+    explode: "explode" some,
+    deprecated: "deprecated" some,
+    allow_empty_value: "allowEmptyValue" some,
+    allow_reserved: "allowReserved" some,
+    examples: "examples" some,
+    content: "content" some,
+});
+
+crate::record!(RequestBody inline {
+    description: "description" some,
+    required: "required" some,
+    content: "content" required,
+});
+
+crate::record!(MediaType inline {
+    schema: "schema" some,
+    example: "example" some by Present,
+    examples: "examples" some,
+    encoding: "encoding" some,
+});
+
+crate::record!(Encoding inline {
+    content_type: "contentType" some,
+    headers: "headers" some,
+    style: "style" some,
+    explode: "explode" some,
+    allow_reserved: "allowReserved" some,
+});
+
+crate::record!(Example inline {
+    summary: "summary" some,
+    description: "description" some,
+    value: "value" some by Present,
+    external_value: "externalValue" some,
+});
+
+crate::record!(Response inline {
+    description: "description" required,
+    headers: "headers" some,
+    content: "content" some,
+    links: "links" some,
+});
+
+crate::record!(Header inline {
+    description: "description" some,
+    required: "required" some,
+    deprecated: "deprecated" some,
+    schema: "schema" some,
+    style: "style" some,
+    explode: "explode" some,
+    example: "example" some by Present,
+    examples: "examples" some,
+    content: "content" some,
+});
+
+crate::record!(Operation inline open {
+    operation_id: "operationId" some,
+    tags: "tags" some,
+    summary: "summary" some,
+    description: "description" some,
+    parameters: "parameters" some,
+    request_body: "requestBody" some,
+    responses: "responses" filled by Paths,
+    security: "security" some,
+    deprecated: "deprecated" some,
+    external_docs: "externalDocs" some,
+    callbacks: "callbacks" some by Callbacks,
+    servers: "servers" some,
+} plus { extensions: crate::Extensions::new(), });
+
+crate::record!(PathItem open {
+    ref_path: "$ref" some,
+    get: "get" some,
+    post: "post" some,
+    put: "put" some,
+    patch: "patch" some,
+    delete: "delete" some,
+    head: "head" some,
+    options: "options" some,
+    trace: "trace" some,
+    parameters: "parameters" some,
+    summary: "summary" some,
+    description: "description" some,
+    servers: "servers" some,
+} plus { extensions: crate::Extensions::new(), });
+
+crate::record::serde!(
+    Parameter RequestBody MediaType Encoding Example Response Header Operation PathItem
+);
 
 /// A Link Object (or a Reference Object to one), kept as raw JSON:
 /// vespera never generates links, it only preserves them on round trip.
@@ -451,58 +481,40 @@ pub type Link = serde_json::Value;
 /// Response definition (inline only, see [Reference Objects](self#reference-objects))
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone, Default)]
 pub struct Response {
     /// Response description
     pub description: String,
     /// Header definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, Header>>,
     /// Schema per Content-Type
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<BTreeMap<String, MediaType>>,
     /// Operation links reachable from this response, keyed by name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<BTreeMap<String, Link>>,
 }
 
 /// Header definition (inline only, see [Reference Objects](self#reference-objects))
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone, Default)]
 pub struct Header {
     /// Header description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Whether the header is required
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required: Option<bool>,
     /// Whether the header is deprecated
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<bool>,
     /// Schema reference or inline schema
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<SchemaRef>,
     /// Serialization style (headers only allow `simple`)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<ParameterStyle>,
     /// Whether array/object values expand
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explode: Option<bool>,
     /// Example value (a JSON `null` example is `Some(Value::Null)`)
-    #[serde(
-        default,
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub example: Option<serde_json::Value>,
     /// Named examples (mutually exclusive with `example`)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub examples: Option<BTreeMap<String, Example>>,
     /// Media type → schema, used instead of `schema` for complex values
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<BTreeMap<String, MediaType>>,
 }
 
@@ -512,109 +524,72 @@ pub struct Header {
 pub type Callback = BTreeMap<String, PathItem>;
 
 /// `OpenAPI` Operation definition
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone, Default)]
 pub struct Operation {
     /// Operation ID (unique identifier)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     /// List of tags
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     /// Summary
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// Description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// List of parameters
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Vec<Parameter>>,
     /// Request body
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_body: Option<RequestBody>,
     /// Response definitions (status code -> Response)
     /// (optional in 3.1 — e.g. a webhook or callback operation may omit it;
     /// omitted when empty: a Responses Object must hold at least one
     /// response, so `{}` would be invalid; the Responses Object's `x-*`
     /// extension keys are skipped on deserialize, never read as statuses)
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "crate::extensions::skip_extension_keys"
-    )]
     pub responses: BTreeMap<String, Response>,
     /// Security requirements
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub security: Option<Vec<crate::schema::SecurityRequirement>>,
     /// Whether this operation is deprecated
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub deprecated: Option<bool>,
     /// External documentation for this operation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub external_docs: Option<ExternalDocumentation>,
     /// Callback definitions: callback name → [`Callback`] (runtime
     /// expression → Path Item), per the OpenAPI 3.1 Callback Object (whose
     /// `x-*` extension keys are skipped on deserialize).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::skip_callback_extension_keys"
-    )]
     pub callbacks: Option<BTreeMap<String, Callback>>,
     /// Alternative servers for this operation.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub servers: Option<Vec<Server>>,
     /// Specification extensions (`x-*` keys only).
-    #[serde(flatten, with = "crate::extensions")]
     pub extensions: crate::Extensions,
 }
 
 /// Path Item definition (all HTTP methods for a specific path)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct PathItem {
     /// Reference to another path item.
-    #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
     pub ref_path: Option<String>,
     /// GET method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub get: Option<Operation>,
     /// POST method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub post: Option<Operation>,
     /// PUT method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub put: Option<Operation>,
     /// PATCH method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<Operation>,
     /// DELETE method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub delete: Option<Operation>,
     /// HEAD method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<Operation>,
     /// OPTIONS method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Operation>,
     /// TRACE method
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<Operation>,
     /// Path parameters
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Vec<Parameter>>,
     /// Summary
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// Description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Alternative servers for all operations in this path.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub servers: Option<Vec<Server>>,
     /// Specification extensions (`x-*` keys only).
-    #[serde(flatten, with = "crate::extensions")]
     pub extensions: crate::Extensions,
 }
 

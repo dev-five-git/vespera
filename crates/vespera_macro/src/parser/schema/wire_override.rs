@@ -25,6 +25,7 @@
 //! `value_type` always wins and `#[schema(any)]` documents any JSON value.
 //! A codec on one side only changes only that side's view.
 
+use crate::gather::Gather as _;
 use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet},
@@ -322,7 +323,7 @@ fn codec_sides(attrs: &[syn::Attribute]) -> Vec<SerdeSide> {
     [SerdeSide::Serialize, SerdeSide::Deserialize]
         .into_iter()
         .filter(|side| keys.conversion(*side).is_none())
-        .collect()
+        .into_list()
 }
 
 /// The type a container is documented as on `side` instead of its own

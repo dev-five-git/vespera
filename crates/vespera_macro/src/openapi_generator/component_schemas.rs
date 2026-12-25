@@ -1,5 +1,6 @@
 //! Component schema lookup, file-cache indexing, and schema parsing.
 
+use crate::gather::Gather as _;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -24,6 +25,8 @@ use crate::{
             registry_keys, request_view,
         },
     },
+    tree_walk::{Node, Reader, walk},
+    vespera_impl::json,
 };
 
 /// The `{Name}Input` request-view names for the documented types a request can
@@ -47,7 +50,7 @@ pub(super) fn input_names(
         types.filter_map(|(meta, requested)| requested.then_some(meta))
     };
     let documented: Vec<&crate::metadata::StructMetadata> =
-        requested().filter(|s| s.include_in_openapi).collect();
+        requested().filter(|s| s.include_in_openapi).into_list();
     if !documented.iter().any(|s| {
         [
             "serde",
@@ -71,7 +74,7 @@ pub(super) fn input_names(
     let items: Vec<Option<syn::Item>> = documented
         .iter()
         .map(|s| syn::parse_str::<syn::Item>(&s.definition).ok())
-        .collect();
+        .into_list();
     // Each type's scoped keys, in `scoped` order (one pass, not one scan of
     // `scoped` per type).
     let mut scoped_keys: HashMap<&str, Vec<&str>> = documented
@@ -94,7 +97,7 @@ pub(super) fn input_names(
                 item: item.as_ref()?,
             })
         })
-        .collect();
+        .into_list();
     // The known names the views ask about: those an input could be called, and
     // those a relation of a requested type stands for (requested itself then).
     let named = requested().flat_map(|meta| [Some(&meta.name), meta.rust_ident.as_ref()]);
@@ -109,7 +112,7 @@ pub(super) fn input_names(
                 .filter(|name| name.contains("Input")),
         )
         .map(ToString::to_string)
-        .collect();
+        .into_set();
     request_view::compute_input_names(&sources, &taken)
 }
 
@@ -119,15 +122,8 @@ pub(super) fn without_identical_inputs(
     input_names: &request_view::InputNames,
     schemas: &BTreeMap<String, vespera_core::schema::Schema>,
 ) -> Option<request_view::InputNames> {
-    // Both views serialize through one `Serialize` impl, so equal JSON is
-    // equal text: they are compared as bytes written into two reused buffers
-    // (no JSON value tree per view). A view that does not serialize matches
-    // only another that does not either.
-    let (mut component_json, mut input_json) = (Vec::new(), Vec::new());
-    let serialize = |schema: &vespera_core::schema::Schema, out: &mut Vec<u8>| {
-        out.clear();
-        serde_json::to_writer(&mut *out, schema).is_ok()
-    };
+    // One writer writes both views, so equal JSON is equal text. A view that has
+    // none matches only another that has none either.
     let identical: BTreeSet<&String> = input_names
         .iter()
         .filter(|(component, input)| {
@@ -136,12 +132,10 @@ pub(super) fn without_identical_inputs(
             else {
                 return false;
             };
-            let component_ok = serialize(component, &mut component_json);
-            let input_ok = serialize(input, &mut input_json);
-            component_ok == input_ok && (!component_ok || component_json == input_json)
+            json::same(component, input)
         })
         .map(|(_, input)| input)
-        .collect();
+        .into_set();
     if identical.is_empty() {
         return None;
     }
@@ -168,7 +162,7 @@ pub(super) fn prune_unreferenced_inputs(
     let reached = reach(schemas, path_refs(paths).request);
     let unreached: Vec<&String> = built()
         .filter(|name| !reached.contains(name.as_str()))
-        .collect();
+        .into_list();
     for name in unreached {
         schemas.remove(name);
     }
@@ -187,7 +181,7 @@ pub(super) fn generated_request_views(
         .keys()
         .filter(|name| name.ends_with(".Input"))
         .cloned();
-    input_names.values().cloned().chain(materialized).collect()
+    input_names.values().cloned().chain(materialized).into_set()
 }
 
 /// Give a request-only type its own name back: when a request body reaches
@@ -220,7 +214,7 @@ pub(super) fn collapse_request_only_inputs(
             schemas.contains_key(component.as_str()) && schemas.contains_key(input.as_str())
         })
         .map(|(component, input)| (input.as_str(), component.as_str()))
-        .collect();
+        .into_map();
     inputs.extend(
         generated
             .iter()
@@ -231,7 +225,7 @@ pub(super) fn collapse_request_only_inputs(
     }
     let refs = path_refs(paths);
     let request = reach(schemas, refs.request);
-    let views: BTreeSet<&str> = inputs.values().copied().collect();
+    let views: BTreeSet<&str> = inputs.values().copied().into_set();
     let mut roots = refs.other;
     roots.extend(
         schemas
@@ -247,7 +241,7 @@ pub(super) fn collapse_request_only_inputs(
         .into_iter()
         .filter(|(_, component)| !response.contains(*component))
         .map(|(input, component)| (input.to_string(), component.to_string()))
-        .collect();
+        .into_map();
     if renames.is_empty() {
         return;
     }
@@ -356,7 +350,7 @@ pub(super) fn scoped_rust_idents(metadata: &CollectedMetadata) -> Vec<ScopedRust
                 definition: &meta.definition,
             })
         })
-        .collect()
+        .into_list()
 }
 
 /// Build file AST cache — parse each unique route file exactly once.
@@ -368,7 +362,7 @@ pub(super) fn build_file_cache(metadata: &CollectedMetadata) -> HashMap<String, 
         .routes
         .iter()
         .map(|r| r.file_path.as_str())
-        .collect();
+        .into_set();
     let mut cache = HashMap::with_capacity(unique_paths.len());
     for path in unique_paths {
         if let Some(ast) = crate::schema_macro::file_cache::get_parsed_file(Path::new(path)) {
@@ -388,7 +382,7 @@ pub(super) fn build_struct_file_index(
     let mut index = HashMap::with_capacity(file_cache.len() * 4);
     // Path order (not `HashMap` order) decides which file a struct declared
     // in several route files resolves to, so the result is deterministic.
-    let mut files: Vec<(&String, &syn::File)> = file_cache.iter().collect();
+    let mut files: Vec<(&String, &syn::File)> = file_cache.iter().into_list();
     files.sort_unstable_by_key(|(path, _)| *path);
     for (path, ast) in files {
         for item in &ast.items {
@@ -510,25 +504,28 @@ fn names_itself(item: &syn::Item, ident: &str) -> bool {
         ident: &'a str,
         found: bool,
     }
-    impl syn::visit::Visit<'_> for Finder<'_> {
-        fn visit_attribute(&mut self, attribute: &syn::Attribute) {
-            for ty in attribute_types(std::slice::from_ref(attribute)) {
-                syn::visit::Visit::visit_type(self, &ty);
+    impl Reader<'_> for Finder<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Attribute(attribute) = node {
+                for ty in attribute_types(std::slice::from_ref(attribute)) {
+                    self.read(Node::Type(&ty));
+                }
+                return;
             }
-        }
-        fn visit_path(&mut self, path: &syn::Path) {
-            self.found |= path.segments.len() == 1 && {
-                let name = ident_text(&path.segments[0].ident);
-                name == "Self" || name == self.ident
-            };
-            syn::visit::visit_path(self, path);
+            if let Node::Path(path) = node {
+                self.found |= path.segments.len() == 1 && {
+                    let name = ident_text(&path.segments[0].ident);
+                    name == "Self" || name == self.ident
+                };
+            }
+            walk(self, node);
         }
     }
     let mut finder = Finder {
         ident,
         found: false,
     };
-    syn::visit::Visit::visit_item(&mut finder, item);
+    finder.read(Node::Item(item));
     finder.found
 }
 

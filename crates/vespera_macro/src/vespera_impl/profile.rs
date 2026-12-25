@@ -6,6 +6,7 @@
 //! Counting is one thread-local increment, cheap enough to stay unconditional:
 //! only the report is gated on the profile switch.
 
+use crate::gather::Gather as _;
 use std::cell::Cell;
 
 /// One kind of work an expansion counts.
@@ -72,7 +73,7 @@ pub(super) fn take_summary() -> String {
             .iter()
             .zip(counts)
             .map(|(name, count)| format!("{name}={}", count.replace(0)))
-            .collect::<Vec<_>>()
+            .into_list()
             .join(" ")
     })
 }

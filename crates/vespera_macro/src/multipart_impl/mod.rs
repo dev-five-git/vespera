@@ -22,6 +22,7 @@ mod attrs;
 mod fields;
 mod types;
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{DeriveInput, Fields};
@@ -220,7 +221,7 @@ fn impl_generics(
     container_trait_default: bool,
 ) -> (TokenStream, TokenStream, TokenStream) {
     let mut generics = input.generics.clone();
-    let type_params: Vec<syn::Ident> = generics.type_params().map(|p| p.ident.clone()).collect();
+    let type_params: Vec<syn::Ident> = generics.type_params().map(|p| p.ident.clone()).into_list();
     generics
         .params
         .push(syn::parse_quote!(__VesperaS__: Send + Sync));

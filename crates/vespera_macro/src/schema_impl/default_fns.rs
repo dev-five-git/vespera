@@ -11,6 +11,7 @@
 //! the file's top level, a `use`-imported name) the path is resolved through
 //! the crate's module tree from the struct's absolute module.
 
+use crate::gather::Gather as _;
 use std::cell::OnceCell;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,11 +37,11 @@ fn path_segments(fn_path: &str) -> Option<Vec<String>> {
     };
     // The usual path is read without the compiler's lexer, a round trip to it.
     if fn_path.split("::").all(is_name) {
-        return Some(fn_path.split("::").map(str::to_owned).collect());
+        return Some(fn_path.split("::").map(str::to_owned).into_list());
     }
     let path: syn::Path = syn::parse_str(fn_path).ok()?;
     let names = path.segments.iter().map(|s| ident_name(&s.ident));
-    path.leading_colon.is_none().then(|| names.collect())
+    path.leading_colon.is_none().then(|| names.into_list())
 }
 
 /// Looks up the default functions the fields of one struct name.
@@ -178,7 +179,7 @@ pub(super) fn std_type_default(
         .segments
         .iter()
         .map(|s| ident_name(&s.ident))
-        .collect();
+        .into_list();
     let (function, owner) = segments.split_last()?;
     let is_default_trait = |path: &[String]| {
         matches!(path, [only] if only == "Default")

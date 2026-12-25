@@ -1,6 +1,7 @@
 //! Parsing the item `#[route]` decorates, and the error for one it cannot
 //! parse as a function.
 
+use crate::gather::Gather as _;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 use super::RouteFnHead;
@@ -34,7 +35,7 @@ impl syn::parse::Parse for HeadOnly {
 /// The body's leading inner attributes join the head's (L6, see
 /// [`RouteFnHead`]): only a body that starts with `#!` is looked into.
 pub(super) fn parse_route_fn(item: &TokenStream) -> syn::Result<RouteFnHead> {
-    let mut trees: Vec<TokenTree> = item.clone().into_iter().collect();
+    let mut trees: Vec<TokenTree> = item.clone().into_iter().into_list();
     let body = match trees.last() {
         Some(TokenTree::Group(body)) if body.delimiter() == Delimiter::Brace => Some(body.stream()),
         _ => None,

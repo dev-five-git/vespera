@@ -4,6 +4,7 @@
 //! is incomplete: it is said once, on stderr (a proc macro has no other
 //! warning channel on a stable compiler), whenever the document is generated.
 
+use crate::gather::Gather as _;
 use std::collections::BTreeSet;
 
 /// The warning text for the types `stopped` names; `None` when there is none.
@@ -11,7 +12,7 @@ pub(super) fn warning(stopped: &BTreeSet<String>) -> Option<String> {
     if stopped.is_empty() {
         return None;
     }
-    let names: Vec<String> = stopped.iter().map(|name| format!("`{name}`")).collect();
+    let names: Vec<String> = stopped.iter().map(|name| format!("`{name}`")).into_list();
     let crate::parser::schema::Limits {
         depth,
         resolutions,

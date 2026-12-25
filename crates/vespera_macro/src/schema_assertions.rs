@@ -46,12 +46,12 @@
 //! Both supplements are additive: they do not change the generated
 //! OpenAPI byte for any non-opaque field.
 
+use crate::gather::Gather as _;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use syn::visit::Visit;
 use syn::{GenericArgument, PathArguments, Type};
 
 use crate::parser::is_known_type_name;
@@ -62,6 +62,7 @@ use crate::parser::schema::{
 use crate::schema_impl::checked::{Checked, SerdeKeys, documented_type};
 use crate::schema_macro::module_scope::{MAX_ALIAS_DEPTH, MAX_ALIAS_EXPANSIONS, type_arguments};
 use crate::schema_macro::{is_crate_local_root, is_extern_crate};
+use crate::tree_walk::{Node, Reader, walk};
 
 mod map_leaf;
 #[cfg(test)]
@@ -123,7 +124,7 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
         .generics
         .type_params()
         .map(|param| param.ident.to_string())
-        .collect();
+        .into_list();
     let params: Vec<Type> = input
         .generics
         .type_params()
@@ -131,8 +132,8 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
             let ident = &param.ident;
             syn::parse_quote!(#ident)
         })
-        .collect();
-    let concrete: Vec<&Type> = params.iter().collect();
+        .into_list();
+    let concrete: Vec<&Type> = params.iter().into_list();
     // A union is not checked (it has no schema to document).
     let mut attrs: Vec<&[syn::Attribute]> = vec![&input.attrs];
     let mut field_types: Vec<&Type> = Vec::new();
@@ -154,7 +155,7 @@ fn ambiguous_projection(input: &syn::DeriveInput) -> Option<syn::Error> {
         }
         syn::Data::Union(_) => return None,
     }
-    let attribute_tys: Vec<Type> = attrs.into_iter().flat_map(attribute_types).collect();
+    let attribute_tys: Vec<Type> = attrs.into_iter().flat_map(attribute_types).into_list();
     field_types
         .into_iter()
         .chain(&attribute_tys)
@@ -268,14 +269,14 @@ fn emit_field_assertions(
 fn other_documented_fields(data: &syn::Data) -> Vec<&syn::Field> {
     match data {
         syn::Data::Struct(data_struct) if !matches!(data_struct.fields, syn::Fields::Named(_)) => {
-            data_struct.fields.iter().collect()
+            data_struct.fields.iter().into_list()
         }
         syn::Data::Enum(data_enum) => data_enum
             .variants
             .iter()
             .filter(|variant| !extract_skip(&variant.attrs))
             .flat_map(|variant| variant.fields.iter())
-            .collect(),
+            .into_list(),
         _ => Vec::new(),
     }
 }
@@ -639,26 +640,27 @@ fn type_contains_generic(ty: &Type, generic_idents: &HashSet<String>) -> bool {
         names: &'a HashSet<String>,
         found: bool,
     }
-    impl<'ast> Visit<'ast> for Mentions<'_> {
-        // Only the LEADING segment of a path can name a generic parameter
-        // (`T`, `T::Assoc`, `Self::X`): a later segment is a module or item
-        // (`models::User` is not the generic `User` of `struct Page<User>`).
-        fn visit_path(&mut self, path: &'ast syn::Path) {
-            if let Some(first) = path.segments.first() {
+    impl Reader<'_> for Mentions<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            // Only the LEADING segment of a path can name a generic parameter
+            // (`T`, `T::Assoc`, `Self::X`): a later segment is a module or item
+            // (`models::User` is not the generic `User` of `struct Page<User>`).
+            if let Node::Path(path) = node
+                && let Some(first) = path.segments.first()
+            {
                 let name = first.ident.to_string();
                 self.found |= name == "Self" || self.names.contains(&name);
+            } else if let Node::Lifetime(lifetime) = node {
+                self.found |= self.names.contains(&format!("'{}", lifetime.ident));
             }
-            syn::visit::visit_path(self, path);
-        }
-        fn visit_lifetime(&mut self, lifetime: &'ast syn::Lifetime) {
-            self.found |= self.names.contains(&format!("'{}", lifetime.ident));
+            walk(self, node);
         }
     }
     let mut mentions = Mentions {
         names: generic_idents,
         found: false,
     };
-    mentions.visit_type(ty);
+    mentions.read(Node::Type(ty));
     mentions.found
 }
 

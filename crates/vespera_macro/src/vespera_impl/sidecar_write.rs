@@ -29,6 +29,7 @@
 //! the start of the build that read it makes cargo compile the crate, and all
 //! that depend on it, once more.
 
+use crate::gather::Gather as _;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -234,7 +235,7 @@ fn record_selection(dir: &Path, stem: &str, keep: &Path) -> Option<String> {
         return Some(previous);
     }
     let now = unix_secs(SystemTime::now());
-    let mut log: Vec<(String, u64)> = lines.filter_map(parse_record).collect();
+    let mut log: Vec<(String, u64)> = lines.filter_map(parse_record).into_list();
     log.retain(|(file, _)| *file != name && file != current);
     if !current.is_empty() {
         log.push((current.to_owned(), now));
@@ -370,7 +371,7 @@ fn is_temp_leftover(name: &str, stem: &str) -> bool {
 /// names written before the token existed, which are still ours to sweep.
 fn is_pid_and_counter(text: &str) -> bool {
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    match text.split('-').collect::<Vec<_>>().as_slice() {
+    match text.split('-').into_list().as_slice() {
         [pid, count] => digits(pid) && digits(count),
         [pid, token, count] => {
             digits(pid)

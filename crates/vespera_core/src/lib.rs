@@ -15,6 +15,8 @@ mod extensions;
 pub mod gzip;
 pub mod openapi;
 pub mod pattern;
+#[doc(hidden)]
+pub mod record;
 pub mod route;
 pub mod schema;
 

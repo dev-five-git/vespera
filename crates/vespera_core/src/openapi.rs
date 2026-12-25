@@ -2,7 +2,6 @@
 
 use crate::route::{Operation, PathItem};
 use crate::schema::{Components, ExternalDocumentation};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// `OpenAPI` document version
@@ -13,197 +12,175 @@ use std::collections::BTreeMap;
 /// `exclusiveMinimum` → a number), so a kept `3.0.x` would label 3.1-only
 /// output as 3.0.  Any other string (for example `3.0.5`) is rejected with an
 /// unknown-variant error.  The `3.0.x` variants still serialize as written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(from = "OpenApiVersionWire")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OpenApiVersion {
-    #[serde(rename = "3.0.0")]
     V3_0_0,
-    #[serde(rename = "3.0.1")]
     V3_0_1,
-    #[serde(rename = "3.0.2")]
     V3_0_2,
-    #[serde(rename = "3.0.3")]
     V3_0_3,
-    #[serde(rename = "3.0.4")]
     V3_0_4,
-    #[serde(rename = "3.1.0")]
     #[default]
     V3_1_0,
-    #[serde(rename = "3.1.1")]
     V3_1_1,
-    #[serde(rename = "3.1.2")]
     V3_1_2,
 }
 
-/// The accepted `openapi` strings (deserialize only; see [`OpenApiVersion`]).
-#[derive(Deserialize)]
-enum OpenApiVersionWire {
-    #[serde(
-        rename = "3.0.0",
-        alias = "3.0.1",
-        alias = "3.0.2",
-        alias = "3.0.3",
-        alias = "3.0.4"
-    )]
-    V3_0,
-    #[serde(rename = "3.1.0")]
-    V3_1_0,
-    #[serde(rename = "3.1.1")]
-    V3_1_1,
-    #[serde(rename = "3.1.2")]
-    V3_1_2,
-}
-
-impl From<OpenApiVersionWire> for OpenApiVersion {
-    fn from(wire: OpenApiVersionWire) -> Self {
-        match wire {
-            OpenApiVersionWire::V3_0 | OpenApiVersionWire::V3_1_0 => Self::V3_1_0,
-            OpenApiVersionWire::V3_1_1 => Self::V3_1_1,
-            OpenApiVersionWire::V3_1_2 => Self::V3_1_2,
-        }
+crate::record::names!(
+    OpenApiVersion = V3_1_0 {
+        V3_0_0: "3.0.0" as V3_1_0,
+        V3_0_1: "3.0.1" as V3_1_0,
+        V3_0_2: "3.0.2" as V3_1_0,
+        V3_0_3: "3.0.3" as V3_1_0,
+        V3_0_4: "3.0.4" as V3_1_0,
+        V3_1_0: "3.1.0",
+        V3_1_1: "3.1.1",
+        V3_1_2: "3.1.2",
     }
-}
+);
 
 /// Contact information
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Contact {
     /// Contact name
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Contact URL
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Contact email
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
 }
+
+crate::record!(Contact {
+    name: "name" some,
+    url: "url" some,
+    email: "email" some,
+});
 
 /// License information
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct License {
     /// License name
     pub name: String,
     /// SPDX license expression or identifier.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub identifier: Option<String>,
     /// License URL
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 
-#[allow(clippy::ref_option)] // serde skip_serializing_if mandates &Option<T> signature
-fn is_empty_components(value: &Option<Components>) -> bool {
-    value
-        .as_ref()
-        .is_none_or(|components| !has_any_component_map(components))
-}
+crate::record!(License {
+    name: "name" required,
+    identifier: "identifier" some,
+    url: "url" some,
+});
 
 /// API information
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct Info {
     /// API title
     pub title: String,
     /// API version
     pub version: String,
     /// Short summary of the API
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// API description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Terms of service URL
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub terms_of_service: Option<String>,
     /// Contact information
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub contact: Option<Contact>,
     /// License information
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub license: Option<License>,
     /// Specification extensions (`x-*` keys only, e.g. `x-logo`).
-    #[serde(flatten, with = "crate::extensions")]
     pub extensions: crate::Extensions,
 }
+
+crate::record!(Info open {
+    title: "title" required,
+    version: "version" required,
+    summary: "summary" some,
+    description: "description" some,
+    terms_of_service: "termsOfService" some,
+    contact: "contact" some,
+    license: "license" some,
+} plus { extensions: crate::Extensions::new(), });
 
 /// Server variable
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ServerVariable {
     /// Default value
     pub default: String,
     /// Enum values
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub r#enum: Option<Vec<String>>,
     /// Description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
+
+crate::record!(ServerVariable {
+    default: "default" required,
+    r#enum: "enum" some,
+    description: "description" some,
+});
 
 /// Server information
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Server {
     /// Server URL
     pub url: String,
     /// Server description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Server variables.
     ///
     /// `BTreeMap` (not `HashMap`) so the generated OpenAPI output is
     /// deterministic across runs/processes, consistent with the rest of
     /// the document's ordered maps (CORE-01).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub variables: Option<BTreeMap<String, ServerVariable>>,
 }
+
+crate::record!(Server {
+    url: "url" required,
+    description: "description" some,
+    variables: "variables" some by Once,
+});
 
 /// Tag definition
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Tag {
     /// Tag name
     pub name: String,
     /// Tag description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// External documentation
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub external_docs: Option<ExternalDocumentation>,
 }
 
+crate::record!(Tag {
+    name: "name" required,
+    description: "description" some,
+    external_docs: "externalDocs" some,
+});
+
 /// `OpenAPI` document (root structure)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct OpenApi {
     /// `OpenAPI` version
     pub openapi: OpenApiVersion,
     /// API information
     pub info: Info,
     /// Server list
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub servers: Option<Vec<Server>>,
     /// Path definitions
     /// (optional in 3.1: a webhooks- or components-only document omits it;
     /// always serialized, as `{}` when empty; the Paths Object's `x-*`
     /// extension keys are skipped on deserialize, never read as paths)
-    #[serde(default, deserialize_with = "crate::extensions::skip_extension_keys")]
     pub paths: BTreeMap<String, PathItem>,
     /// Webhooks (OpenAPI 3.1): incoming requests the API *sends* to
     /// consumers, keyed by a unique webhook name.
@@ -213,31 +190,37 @@ pub struct OpenApi {
     /// the Paths Object, the Webhooks Object has no `x-*` exemption in OAS
     /// 3.1 (its keys are arbitrary webhook names), so every key is kept,
     /// `x-` prefix included.
-    #[serde(
-        default,
-        deserialize_with = "crate::extensions::refuse_duplicate_keys",
-        skip_serializing_if = "Option::is_none"
-    )]
     pub webhooks: Option<BTreeMap<String, PathItem>>,
     /// Components (reusable components)
-    #[serde(skip_serializing_if = "is_empty_components")]
     pub components: Option<Components>,
     /// Security requirements
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_requirements"
-    )]
     pub security: Option<Vec<crate::schema::SecurityRequirement>>,
     /// Tag definitions
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<Tag>>,
     /// External documentation
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub external_docs: Option<ExternalDocumentation>,
     /// Specification extensions (`x-*` keys only, e.g. `x-tagGroups`).
-    #[serde(flatten, with = "crate::extensions")]
     pub extensions: crate::Extensions,
+}
+
+crate::record!(OpenApi open {
+    openapi: "openapi" required,
+    info: "info" required,
+    servers: "servers" some,
+    paths: "paths" always by Paths,
+    webhooks: "webhooks" some by Once,
+    components: "components" when(has_components),
+    security: "security" some by Once,
+    tags: "tags" some,
+    external_docs: "externalDocs" some,
+} plus { extensions: crate::Extensions::new(), });
+
+crate::record::serde!(Contact License Info ServerVariable Server Tag OpenApi);
+
+/// Whether the document has a component to write.
+#[allow(clippy::ref_option)] // called with a borrowed field
+fn has_components(components: &Option<Components>) -> bool {
+    components.as_ref().is_some_and(has_any_component_map)
 }
 
 /// Merge `other` map entries into `self_map` with self-wins on key

@@ -42,6 +42,8 @@ use crate::parser::schema::schema_attrs::SchemaConstraints;
 #[cfg(feature = "validation")]
 use crate::schema_impl::checked::SerdeKeys;
 #[cfg(feature = "validation")]
+use crate::tree_walk::nested_meta;
+#[cfg(feature = "validation")]
 use proc_macro2::{Literal, Span};
 #[cfg(feature = "validation")]
 use quote::quote;
@@ -549,7 +551,7 @@ impl ExactBounds {
         let mut bounds = Self::default();
         for attr in attrs.iter().filter(|attr| attr.path().is_ident("schema")) {
             // The derive already rejected a malformed attribute.
-            let _ = attr.parse_nested_meta(|meta| {
+            let _ = nested_meta(attr, &mut |meta| {
                 let slot = if meta.path.is_ident("minimum") {
                     &mut bounds.minimum
                 } else if meta.path.is_ident("maximum") {

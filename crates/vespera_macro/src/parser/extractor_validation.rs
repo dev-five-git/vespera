@@ -29,6 +29,7 @@
 //! types into scope without naming them, so its types are not checked. Globs
 //! stay lenient on purpose; name the type in the `use` to have it checked.
 
+use crate::gather::Gather as _;
 use std::{
     cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
@@ -393,7 +394,7 @@ fn route_attr_method(attr: &syn::Attribute) -> String {
 /// need not parse as `Meta`s, so a documented brace-form argument cannot make
 /// the method unreadable.
 fn first_method_entry(tokens: proc_macro2::TokenStream) -> Option<String> {
-    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let tokens: Vec<TokenTree> = tokens.into_iter().into_list();
     tokens
         .split(|tree| matches!(tree, TokenTree::Punct(punct) if punct.as_char() == ','))
         .find_map(|entry| match entry {
@@ -472,7 +473,7 @@ fn names_module_item(path: &syn::Path, module_path: &str) -> bool {
         .segments
         .iter()
         .map(|segment| segment.ident.unraw().to_string())
-        .collect();
+        .into_list();
     match segments.as_slice() {
         [_] => path.leading_colon.is_none(),
         [first, _] if first == "self" => true,
@@ -499,7 +500,7 @@ fn collect_imported_route_types(
     file_cache: &dyn AstLookup,
     out: &mut HashSet<String>,
 ) {
-    let current: Vec<&str> = current_module.split("::").collect();
+    let current: Vec<&str> = current_module.split("::").into_list();
     for item in &ast.items {
         if let syn::Item::Use(item_use) = item
             && let Some((mut base, rest)) = resolve_use_prefix(&item_use.tree, &current)
@@ -522,7 +523,7 @@ fn resolve_use_prefix<'a>(
     match first.ident.unraw().to_string().as_str() {
         "crate" => Some((Vec::new(), first.tree.as_ref())),
         "self" => Some((
-            current.iter().map(|s| (*s).to_string()).collect(),
+            current.iter().map(|s| (*s).to_string()).into_list(),
             first.tree.as_ref(),
         )),
         "super" => {
@@ -538,7 +539,7 @@ fn resolve_use_prefix<'a>(
             }
             let kept = current.len().checked_sub(supers)?;
             Some((
-                current[..kept].iter().map(|s| (*s).to_string()).collect(),
+                current[..kept].iter().map(|s| (*s).to_string()).into_list(),
                 node,
             ))
         }

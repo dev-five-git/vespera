@@ -4,6 +4,7 @@
 //! apart, and a statically dead declaration (never compiled) is not indexed
 //! at all, so neither can make a stored job look ambiguous.
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
@@ -110,7 +111,12 @@ impl ModuleTree {
                 module_path: scope.module_path.to_owned(),
                 file_path: scope.file.to_owned(),
                 options: options.clone(),
-                cfg: gate.predicates.iter().chain(cfg.iter()).cloned().collect(),
+                cfg: gate
+                    .predicates
+                    .iter()
+                    .chain(cfg.iter())
+                    .cloned()
+                    .into_list(),
             });
         }
     }

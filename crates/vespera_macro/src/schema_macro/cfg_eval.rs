@@ -9,6 +9,7 @@
 //! rustc, everything else (`unix`, `test`, custom cfgs) is unknown and keeps
 //! the item. Only [`without_and_with_test`] gives `test` a value: both.
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::ToTokens;
 use syn::parse::{Parse, ParseStream};
@@ -133,7 +134,7 @@ pub fn cfg_attr_metas(attrs: &[syn::Attribute]) -> Vec<(Predicate, syn::Meta)> {
                 |(predicate, metas)| flatten_cfg_attr(&predicate, metas),
             )
         })
-        .collect()
+        .into_list()
 }
 
 /// [`cfg_attr_metas`] of one `cfg_attr` body: `metas` under `predicate`.
@@ -156,7 +157,7 @@ fn flatten_cfg_attr(
                 flatten_cfg_attr(&combined, nested)
             })
         })
-        .collect()
+        .into_list()
 }
 
 /// The predicate and the items of `cfg_attr(predicate, items..)`.
@@ -230,7 +231,7 @@ fn enabled_features() -> Option<Vec<String>> {
             .filter(|pair| pair[0] == "--cfg")
             .filter_map(|pair| pair[1].strip_prefix("feature="))
             .map(|value| value.trim_matches('"').to_string())
-            .collect()
+            .into_list()
     })
 }
 

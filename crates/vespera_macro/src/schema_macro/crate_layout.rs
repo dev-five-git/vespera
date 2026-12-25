@@ -9,6 +9,7 @@
 //! directory that happens to be named `src`), with `CARGO_CRATE_NAME` /
 //! `CARGO_BIN_NAME` picking the root of a multi-file target.
 
+use crate::gather::Gather as _;
 use std::path::{Path, PathBuf};
 
 use super::file_cache;
@@ -57,7 +58,7 @@ impl CrateLayout {
         let Some(relative) = relative_to(file, &self.module_dir) else {
             return segments;
         };
-        let names: Vec<&str> = relative.split('/').filter(|s| !s.is_empty()).collect();
+        let names: Vec<&str> = relative.split('/').filter(|s| !s.is_empty()).into_list();
         // The default crate roots and every `src/bin/` binary, when the
         // layout is the crate's `src`. A `bin/` directory of a test,
         // example or bench target is ordinary module code (`tests/bin/mod.rs`
@@ -129,7 +130,7 @@ pub fn layout_for(manifest_dir: &Path, call_site: Option<&Path>) -> CrateLayout 
     let relative = call_site.and_then(|file| relative_to(file, manifest_dir));
     let parts: Vec<&str> = relative
         .as_deref()
-        .map(|relative| relative.split('/').collect())
+        .map(|relative| relative.split('/').into_list())
         .unwrap_or_default();
     let target = match parts.as_slice() {
         [kind @ ("tests" | "examples" | "benches"), entry, ..] => Some((

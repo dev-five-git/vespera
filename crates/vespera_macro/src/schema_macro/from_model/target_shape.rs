@@ -2,6 +2,7 @@
 //! `schema_type!` invocation that generates it (its `omit` / `pick` / `add`
 //! decide between `From` and `from_model`, not the target `Model` alone).
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -178,8 +179,8 @@ fn source_of(
         .segments
         .iter()
         .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-        .collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        .into_list();
+    let names: Vec<&str> = names.iter().map(String::as_str).into_list();
     if matches!(names.as_slice(), ["Model"] | ["self", "Model"]) {
         return Some((module.to_vec(), model_def.to_string()));
     }
@@ -190,7 +191,7 @@ fn source_of(
         return None;
     }
     let (last, owner) = names.split_last()?;
-    let owner: Vec<String> = owner.iter().map(|s| (*s).to_string()).collect();
+    let owner: Vec<String> = owner.iter().map(|s| (*s).to_string()).into_list();
     if let Some(found) =
         crate::schema_macro::file_cache::get_struct_from_schema_path(&names.join("::"))
     {

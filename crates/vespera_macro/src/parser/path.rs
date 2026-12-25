@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 /// Extract path parameters from a path string.
 ///
 /// An axum catch-all segment `{*rest}` names the parameter `rest`; a
@@ -77,7 +78,7 @@ pub fn normalize_route_path(lit: &syn::LitStr) -> syn::Result<syn::LitStr> {
 }
 
 fn normalize_path_str(path: &str) -> Result<String, String> {
-    let segments: Vec<&str> = path.split('/').collect();
+    let segments: Vec<&str> = path.split('/').into_list();
     let last = segments.len() - 1;
     let mut names: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::with_capacity(segments.len());

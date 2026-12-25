@@ -2,6 +2,7 @@
 //!
 //! Defines input structures for `schema!` and `schema_type!` macros.
 
+use crate::gather::Gather as _;
 use syn::{
     Ident, LitStr, Token, Type, bracketed, parenthesized,
     parse::{Parse, ParseStream},
@@ -86,7 +87,7 @@ impl Parse for SchemaInput {
                     }
                     // The spelling written (as `schema_type!` keeps it): a raw
                     // name (`r#type`) can name a field by its JSON name.
-                    omit = Some(fields.iter().map(LitStr::value).collect());
+                    omit = Some(fields.iter().map(LitStr::value).into_list());
                 }
                 "pick" => {
                     if pick.is_some() {
@@ -109,7 +110,7 @@ impl Parse for SchemaInput {
                     for lit in &fields {
                         spans.record_source("pick", lit);
                     }
-                    pick = Some(fields.iter().map(LitStr::value).collect());
+                    pick = Some(fields.iter().map(LitStr::value).into_list());
                 }
                 _ => {
                     return Err(syn::Error::new(
@@ -401,7 +402,7 @@ impl Parse for SchemaTypeInput {
                     for lit in &fields {
                         spans.record_name(param, lit);
                     }
-                    let names: Vec<String> = fields.iter().map(LitStr::value).collect();
+                    let names: Vec<String> = fields.iter().map(LitStr::value).into_list();
                     if param == "omit" {
                         omit = Some(names);
                     } else {
@@ -422,7 +423,7 @@ impl Parse for SchemaTypeInput {
                         pairs
                             .into_iter()
                             .map(|p| (source_field_name(&p.from), p.to.value()))
-                            .collect(),
+                            .into_list(),
                     );
                 }
                 "relation_adapters" => {
@@ -437,7 +438,7 @@ impl Parse for SchemaTypeInput {
                     relation_adapters = pairs
                         .into_iter()
                         .map(|p| (source_field_name(&p.field_name), p.adapter))
-                        .collect();
+                        .into_list();
                 }
                 "add" => {
                     input.parse::<Token![=]>()?;
@@ -451,7 +452,12 @@ impl Parse for SchemaTypeInput {
                     for field in &fields {
                         spans.record("add", &field.name);
                     }
-                    add = Some(fields.into_iter().map(|f| (f.name.value(), f.ty)).collect());
+                    add = Some(
+                        fields
+                            .into_iter()
+                            .map(|f| (f.name.value(), f.ty))
+                            .into_list(),
+                    );
                 }
                 "clone" => {
                     input.parse::<Token![=]>()?;
@@ -472,7 +478,7 @@ impl Parse for SchemaTypeInput {
                             spans.record_source("partial", lit);
                         }
                         partial = Some(PartialMode::Fields(
-                            fields.iter().map(source_field_name).collect(),
+                            fields.iter().map(source_field_name).into_list(),
                         ));
                     } else {
                         // bare `partial` - all fields

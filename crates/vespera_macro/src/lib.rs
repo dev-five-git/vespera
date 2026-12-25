@@ -56,6 +56,7 @@ mod env_access;
 mod error;
 mod file_utils;
 mod garde_emit;
+mod gather;
 mod http;
 mod macro_storage;
 mod metadata;
@@ -72,6 +73,7 @@ mod schema_impl;
 mod schema_macro;
 mod security;
 mod source_tokens;
+mod tree_walk;
 mod trust;
 mod vespera_impl;
 

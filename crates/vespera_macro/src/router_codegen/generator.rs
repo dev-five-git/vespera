@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use proc_macro2::Span;
 use quote::quote;
 use vespera_core::route::HttpMethod;
@@ -174,7 +175,7 @@ fn gated_route_statements(
                 Err(error) => quote!(#[cfg(all(#(#predicates),*))] #error),
             }
         })
-        .collect()
+        .into_list()
 }
 
 /// The predicates of a `#[cfg(all(..))]` gate, re-parsed from their text. A
@@ -402,7 +403,7 @@ pub fn generate_router_code(
                 }
             }
         })
-        .collect();
+        .into_list();
 
     let docs_spec_expr = if has_merge {
         quote! { __vespera_merged_spec() }

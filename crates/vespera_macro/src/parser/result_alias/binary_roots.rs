@@ -2,6 +2,7 @@
 //! in the crate-wide alias scan (sidecar of `result_alias`; `use super::*`
 //! semantics not needed).
 
+use crate::gather::Gather as _;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -174,7 +175,7 @@ fn declared_path(src_dir: &Path, bin: &str) -> Option<PathBuf> {
 fn relative_parts<'a>(path: &'a Path, src_dir: &Path) -> Vec<&'a str> {
     path.strip_prefix(src_dir).map_or_else(
         |_| Vec::new(),
-        |rest| rest.iter().filter_map(|part| part.to_str()).collect(),
+        |rest| rest.iter().filter_map(|part| part.to_str()).into_list(),
     )
 }
 

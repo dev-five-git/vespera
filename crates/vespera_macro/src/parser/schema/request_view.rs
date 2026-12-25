@@ -70,6 +70,7 @@
 //! receive a copy ([`snapshot`] / [`install`]), and request bodies are built
 //! inside [`with_request_view`].
 
+use crate::gather::Gather as _;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -89,6 +90,7 @@ use super::{
 };
 use crate::parser::type_groups::strip_type_groups;
 use crate::schema_macro::type_utils::{is_option_type, option_inner};
+use crate::tree_walk::{Node, Reader, walk};
 
 use super::type_schema::{
     is_external_crate_path, is_external_crate_root, is_external_json_value, with_default_arguments,
@@ -238,10 +240,10 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
     let mut differs: BTreeSet<&str> = types()
         .filter(|(_, facts)| directly_differs(facts, &flat))
         .map(|(name, _)| name)
-        .collect();
+        .into_set();
     let referenced: Vec<(&str, BTreeSet<String>)> = types()
         .map(|(name, facts)| (name, referenced_idents(facts, taken)))
-        .collect();
+        .into_list();
     loop {
         let before = differs.len();
         for (name, idents) in &referenced {
@@ -284,7 +286,7 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
             }
         }
     }
-    let registered = component_of.keys().map(|key| (*key).to_string()).collect();
+    let registered = component_of.keys().map(|key| (*key).to_string()).into_set();
     Arc::new(InputMap {
         names,
         owners,
@@ -296,7 +298,7 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
 /// not the one written ([`with_default_arguments`]): what its component documents.
 fn named_alone(sources: &[ViewSource<'_>]) -> Vec<Option<Box<syn::Item>>> {
     let filled = |source: &ViewSource<'_>| with_default_arguments(source.item).map(Box::new);
-    sources.iter().map(filled).collect()
+    sources.iter().map(filled).into_list()
 }
 
 /// The facts of `sources` as their components document them ([`named_alone`]).
@@ -307,7 +309,7 @@ fn facts_of<'a>(
     let items = sources.iter().zip(filled);
     items
         .map(|(source, filled)| ItemFacts::of(filled.as_deref().unwrap_or(source.item)))
-        .collect()
+        .into_list()
 }
 
 /// `{name}Input`, or `{name}Input2`, `{name}Input3`, ... when taken.
@@ -795,24 +797,26 @@ pub fn type_view_differs(ty: &syn::Type, local: &dyn Fn(&syn::Path) -> bool) -> 
         differs: bool,
         local: &'a dyn Fn(&syn::Path) -> bool,
     }
-    impl<'ast> syn::visit::Visit<'ast> for Visitor<'_> {
-        fn visit_path(&mut self, path: &'ast syn::Path) {
-            let std_name = path.segments.last().is_some_and(|segment| {
-                matches!(
-                    ident_text(&segment.ident).as_str(),
-                    "HashSet" | "BTreeSet" | "Decimal"
-                )
-            });
-            self.differs |=
-                (std_name && !(self.local)(path)) || super::type_schema::is_std_duration_path(path);
-            syn::visit::visit_path(self, path);
+    impl Reader<'_> for Visitor<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            if let Node::Path(path) = node {
+                let std_name = path.segments.last().is_some_and(|segment| {
+                    matches!(
+                        ident_text(&segment.ident).as_str(),
+                        "HashSet" | "BTreeSet" | "Decimal"
+                    )
+                });
+                self.differs |= (std_name && !(self.local)(path))
+                    || super::type_schema::is_std_duration_path(path);
+            }
+            walk(self, node);
         }
     }
     let mut visitor = Visitor {
         differs: false,
         local,
     };
-    syn::visit::Visit::visit_type(&mut visitor, ty);
+    visitor.read(Node::Type(ty));
     visitor.differs
 }
 

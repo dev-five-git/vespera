@@ -4,6 +4,7 @@
 //! from the module they name.
 
 use super::{ModuleScope, module_scope};
+use crate::gather::Gather as _;
 
 /// The namespace a path segment is named in. A type path's last segment is a
 /// type or module; a serde `default` / `with` path's last segment is a value
@@ -34,7 +35,7 @@ impl Vis {
             syn::Visibility::Restricted(restricted) => {
                 let segments = restricted.path.segments.iter();
                 let names = segments.map(|segment| super::ident_name(&segment.ident));
-                Self::In(names.collect())
+                Self::In(names.into_list())
             }
         }
     }

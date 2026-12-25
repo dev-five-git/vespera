@@ -43,7 +43,10 @@ quote = "1.0.47"
 syn = { version = "3.0.10", features = ["full", "visit", "visit-mut"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 vespera_core = { workspace = true }
-serde = { version = "1.0.230", features = ["derive"] }
+# `serde_core`, not `serde`: with `serde` this crate, which every application
+# waits for, would itself wait for `serde_derive`. Its records use
+# `vespera_core::record!`. Locked by `crates/vespera/tests/build_units.rs`.
+serde_core = "1.0.230"
 serde_json = "1.0.157"
 # A `#[schema(pattern = "...")]` literal is COMPILED at expansion time by
 # `vespera_core::pattern::build` (feature `vespera_core/pattern`, enabled by
@@ -63,6 +66,8 @@ syn = { version = "3.0.10", features = ["full", "extra-traits"] }
 rstest = "0.29"
 insta = "1.49"
 prettyplease = "0.3"
+# What the tests hold a generated schema against: serde's own derive.
+serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3"
 trybuild = "1"
 

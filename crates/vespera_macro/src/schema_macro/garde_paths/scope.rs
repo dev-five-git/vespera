@@ -2,7 +2,10 @@
 //! bindings, the items of its blocks and of the `mod`s they declare, and what
 //! their `use` items import.
 
+use crate::gather::Gather as _;
 use syn::ext::IdentExt;
+
+use crate::tree_walk::{Node, Reader, walk};
 
 /// The value namespace: bindings, functions, constants, constructors.
 pub(super) const VALUE: u8 = 1;
@@ -42,17 +45,19 @@ pub(super) fn is_local(locals: &[Local], ident: &syn::Ident, spaces: u8) -> bool
 pub(super) fn pat_bindings(pat: &syn::Pat) -> Vec<&syn::Ident> {
     struct Binders<'ast>(Vec<&'ast syn::Ident>);
 
-    impl<'ast> syn::visit::Visit<'ast> for Binders<'ast> {
-        fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-            self.0.push(&pat.ident);
-            syn::visit::visit_pat_ident(self, pat);
+    impl<'ast> Reader<'ast> for Binders<'ast> {
+        fn read(&mut self, node: Node<'ast>) {
+            if let Node::Pat(syn::Pat::Ident(pat)) = node {
+                self.0.push(&pat.ident);
+            }
+            if !matches!(node, Node::Expr(_)) {
+                walk(self, node);
+            }
         }
-
-        fn visit_expr(&mut self, _expr: &'ast syn::Expr) {}
     }
 
     let mut binders = Binders(Vec::new());
-    syn::visit::Visit::visit_pat(&mut binders, pat);
+    binders.read(Node::Pat(pat));
     binders.0
 }
 
@@ -70,7 +75,7 @@ pub(super) fn block_items(stmts: &[syn::Stmt]) -> Vec<&syn::Item> {
         syn::Stmt::Item(item) => Some(item),
         _ => None,
     });
-    items.collect()
+    items.into_list()
 }
 
 /// The names `items` (of a block, or of a `mod`) declare, and the names
@@ -154,7 +159,7 @@ fn block_variants(items: &[&syn::Item], name: &syn::Ident) -> Vec<Local> {
     let variants = variants.flatten();
     variants
         .map(|variant| Local::new(&variant.ident, TYPE | VALUE))
-        .collect()
+        .into_list()
 }
 
 /// Whether the `use` tree `tree` glob-imports the module `supers` levels up

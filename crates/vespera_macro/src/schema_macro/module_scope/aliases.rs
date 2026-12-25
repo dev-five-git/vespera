@@ -3,14 +3,15 @@
 //! re-parse the module's file (and, for a module the crate does not have, walk
 //! the crate root) on every lookup.
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 
 use quote::ToTokens;
-use syn::visit_mut::VisitMut;
 
 use super::ident_name;
 use crate::parser::schema::substitute_type;
 use crate::schema_macro::cfg_eval::undecided_cfg;
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// How many aliases one after the other a name is followed through.
 pub const MAX_ALIAS_DEPTH: usize = 8;
@@ -90,7 +91,7 @@ pub(super) fn alias_targets(items: &[&syn::Item]) -> HashMap<String, AliasTarget
                     .segments
                     .iter()
                     .map(|segment| crate::parser::strip_raw_prefix_owned(segment.ident.to_string()))
-                    .collect(),
+                    .into_list(),
                 last: SegmentArgs::of(last),
             });
     }
@@ -132,7 +133,7 @@ impl TypeAlias {
             .parameters
             .iter()
             .map(|(name, _)| name.clone())
-            .collect();
+            .into_list();
         if types.len() > names.len() {
             return None;
         }
@@ -142,7 +143,7 @@ impl TypeAlias {
         for text in defaults.chain([Some(self.target.as_str())]) {
             let mut ty = syn::parse_str::<syn::Type>(text?).ok()?;
             read(&mut ty);
-            let given: Vec<&syn::Type> = types.iter().collect();
+            let given: Vec<&syn::Type> = types.iter().into_list();
             types.push(substitute_type(&ty, &names[..given.len()], &given));
         }
         types.pop()
@@ -159,7 +160,7 @@ pub fn type_arguments(arguments: &syn::PathArguments) -> Vec<syn::Type> {
         // A lifetime.
         _ => None,
     });
-    types.collect()
+    types.into_list()
 }
 
 /// Writes `'static` for each lifetime an alias takes. Where the type it stands for is written
@@ -167,12 +168,15 @@ pub fn type_arguments(arguments: &syn::PathArguments) -> Vec<syn::Type> {
 /// lifetime of its item is left alone there.
 struct Lifetimes<'a>(&'a syn::Generics);
 
-impl VisitMut for Lifetimes<'_> {
-    fn visit_lifetime_mut(&mut self, lifetime: &mut syn::Lifetime) {
-        let mut taken = self.0.lifetimes().map(|taken| &taken.lifetime);
-        if taken.any(|taken| taken.ident == lifetime.ident) {
-            lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+impl Rewriter for Lifetimes<'_> {
+    fn rewrite(&mut self, mut node: NodeMut<'_>) {
+        if let NodeMut::Lifetime(lifetime) = &mut node {
+            let mut taken = self.0.lifetimes().map(|taken| &taken.lifetime);
+            if taken.any(|taken| taken.ident == lifetime.ident) {
+                lifetime.ident = syn::Ident::new("static", lifetime.ident.span());
+            }
         }
+        walk_mut(self, node);
     }
 }
 
@@ -193,7 +197,7 @@ impl Alias {
         }
         let text = |ty: &syn::Type| {
             let mut ty = ty.clone();
-            Lifetimes(generics).visit_type_mut(&mut ty);
+            Lifetimes(generics).rewrite(NodeMut::Type(&mut ty));
             ty.to_token_stream().to_string()
         };
         let parameters = generics.type_params().map(|parameter| {
@@ -201,7 +205,7 @@ impl Alias {
             (ident_name(&parameter.ident), default)
         });
         Self::Of(TypeAlias {
-            parameters: parameters.collect(),
+            parameters: parameters.into_list(),
             target: text(&alias.ty),
         })
     }

@@ -3,6 +3,7 @@
 //! constant of the module or a binding, and the imports of the source module
 //! a rule needs around it where the macro cannot tell.
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -11,7 +12,6 @@ use std::sync::Arc;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::ext::IdentExt;
-use syn::visit_mut::VisitMut;
 
 use super::super::crate_layout::{CrateLayout, crate_layout};
 use super::super::file_cache::{Tracked, TrackedMemo};
@@ -24,6 +24,7 @@ use super::super::transformation::glob_supplied;
 use super::super::type_utils::{is_prelude_name, is_std_resolved};
 use super::walker::Walker;
 use crate::parser::strip_raw_prefix_owned;
+use crate::tree_walk::{NodeMut, Rewriter as _};
 
 /// A re-rooted path the DTO's module must be able to read: `written` is the
 /// source's spelling, `item` the crate-wide path of the item named in `ns` (the
@@ -119,7 +120,7 @@ impl Globs {
             for (glob, cfgs) in scope.iter().flat_map(|scope| scope.globs_with_cfgs()) {
                 let named = glob.split_first().and_then(|(head, rest)| {
                     let head = explicit(std::slice::from_ref(head), Namespace::Type, module)?;
-                    Some(head.into_iter().chain(rest.iter().cloned()).collect())
+                    Some(head.into_iter().chain(rest.iter().cloned()).into_list())
                 });
                 let glob: Vec<String> = named.unwrap_or_else(|| glob.clone());
                 globs.read(glob, cfgs.to_vec(), module);
@@ -179,11 +180,11 @@ impl Globs {
                 .flat_map(|module| module.globs_readable_from(importer))
                 .map(|(inner, inner_cfgs)| {
                     let more = inner_cfgs.iter().filter(|cfg| !cfgs.contains(cfg));
-                    (inner.clone(), cfgs.iter().chain(more).cloned().collect())
+                    (inner.clone(), cfgs.iter().chain(more).cloned().into_list())
                 });
             // Last in, first out: the module's first glob import is read
             // before the others under as many conditions.
-            let inner: Seen = inner.collect();
+            let inner: Seen = inner.into_list();
             for (inner, cfgs) in inner.into_iter().rev() {
                 unread.entry(cfgs.len()).or_default().push((inner, cfgs));
             }
@@ -327,7 +328,7 @@ impl Resolver {
     /// imports that cannot be read) stays as written.
     pub fn reroot_annotation(&mut self, ty: &mut syn::Type) -> bool {
         self.unplaced = false;
-        Walker::of_type(self).visit_type_mut(ty);
+        Walker::of_type(self).rewrite(NodeMut::Type(ty));
         !self.unplaced
     }
 
@@ -413,7 +414,7 @@ impl Resolver {
         Some(Imports {
             outer,
             inner,
-            bound: bound.iter().map(|name| segment_ident(name)).collect(),
+            bound: bound.iter().map(|name| segment_ident(name)).into_list(),
         })
     }
 
@@ -549,7 +550,7 @@ impl Resolver {
     fn variant(&mut self, name: &str) -> Option<Found> {
         let enum_path = self.globs().variants.get(name)?.clone();
         let path = enum_path.iter().cloned().chain([name.to_string()]);
-        Some((path.collect(), enum_path, Namespace::Type))
+        Some((path.into_list(), enum_path, Namespace::Type))
     }
 }
 
@@ -570,7 +571,7 @@ fn import_items(imports: &[Import], globs: Option<&Globs>) -> (TokenStream, Toke
     };
     let globs = globs.iter().flat_map(|globs| &globs.opaque).map(|glob| {
         let cfgs = glob.cfgs.iter().filter_map(|cfg| cfg.parse().ok());
-        let cfgs: Vec<TokenStream> = cfgs.collect();
+        let cfgs: Vec<TokenStream> = cfgs.into_list();
         let path = path_of(&glob.path);
         quote!(#(#cfgs)* use #path::*;)
     });
@@ -699,7 +700,7 @@ fn segments_of(path: &syn::Path) -> Vec<String> {
     path.segments
         .iter()
         .map(|segment| strip_raw_prefix_owned(segment.ident.to_string()))
-        .collect()
+        .into_list()
 }
 
 /// `segments` as a path (`""` first: a leading `::`); keywords are raw again.

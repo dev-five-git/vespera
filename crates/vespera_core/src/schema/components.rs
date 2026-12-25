@@ -1,85 +1,46 @@
 use super::Schema;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// `OpenAPI` Components (reusable components)
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default)]
 pub struct Components {
     /// Schema definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub schemas: Option<BTreeMap<String, Schema>>,
     /// Response definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub responses: Option<BTreeMap<String, crate::route::Response>>,
     /// Parameter definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub parameters: Option<BTreeMap<String, crate::route::Parameter>>,
     /// Example definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub examples: Option<BTreeMap<String, crate::route::Example>>,
     /// Request body definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub request_bodies: Option<BTreeMap<String, crate::route::RequestBody>>,
     /// Header definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub headers: Option<BTreeMap<String, crate::route::Header>>,
     /// Security scheme definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub security_schemes: Option<BTreeMap<String, SecurityScheme>>,
     /// Link definitions
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_link_keys"
-    )]
     pub links: Option<BTreeMap<String, crate::route::Link>>,
     /// Callback definitions
     /// (each Callback Object's `x-*` extension keys are skipped on deserialize)
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::skip_callback_extension_keys"
-    )]
     pub callbacks: Option<BTreeMap<String, crate::route::Callback>>,
     /// Reusable Path Item definitions (OpenAPI 3.1)
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::extensions::refuse_duplicate_keys"
-    )]
     pub path_items: Option<BTreeMap<String, crate::route::PathItem>>,
 }
+
+crate::record!(Components {
+    schemas: "schemas" some by Once,
+    responses: "responses" some by Once,
+    parameters: "parameters" some by Once,
+    examples: "examples" some by Once,
+    request_bodies: "requestBodies" some by Once,
+    headers: "headers" some by Once,
+    security_schemes: "securitySchemes" some by Once,
+    links: "links" some by Links,
+    callbacks: "callbacks" some by Callbacks,
+    path_items: "pathItems" some by Once,
+});
 
 /// One OpenAPI Security Requirement Object: security scheme name → the
 /// scopes (OAuth2 / OpenID Connect) or role names it requires.
@@ -90,72 +51,79 @@ pub struct Components {
 pub type SecurityRequirement = BTreeMap<String, Vec<String>>;
 
 /// Security scheme type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecuritySchemeType {
     ApiKey,
     Http,
-    /// OpenAPI's canonical wire name is `mutualTLS` (not the `camelCase`
-    /// `mutualTls` the container rule would produce).
-    #[serde(rename = "mutualTLS")]
+    /// OpenAPI's canonical wire name is `mutualTLS`, not `mutualTls`.
     MutualTls,
-    /// OpenAPI's canonical wire name is `oauth2`; the `camelCase` container
-    /// rule would otherwise lowercase only the leading char and emit the
-    /// invalid `oAuth2`.
-    #[serde(rename = "oauth2")]
+    /// OpenAPI's canonical wire name is `oauth2`, not `oAuth2`.
     OAuth2,
     OpenIdConnect,
 }
+
+crate::record::names!(
+    SecuritySchemeType = ApiKey {
+        ApiKey: "apiKey",
+        Http: "http",
+        MutualTls: "mutualTLS",
+        OAuth2: "oauth2",
+        OpenIdConnect: "openIdConnect",
+    }
+);
 
 /// Security scheme definition (inline only: a `$ref` key is refused, see
 /// [`crate::route`]'s Reference Objects note).
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", remote = "Self")]
+#[derive(Debug, Clone)]
 pub struct SecurityScheme {
     /// Security scheme type
     pub r#type: SecuritySchemeType,
     /// Description
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Name (for API Key)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Location (for API Key: query, header, cookie)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub r#in: Option<String>,
     /// Scheme (for HTTP: bearer, basic, etc.)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
     /// Bearer format (for HTTP Bearer)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub bearer_format: Option<String>,
     /// OAuth2 flows (for OAuth2 security schemes).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub flows: Option<OAuthFlows>,
     /// OpenID Connect discovery URL (for OpenID Connect security schemes).
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub open_id_connect_url: Option<String>,
 }
 
-crate::route::inline_only_serde!(SecurityScheme);
+crate::record!(SecurityScheme inline {
+    r#type: "type" required,
+    description: "description" some,
+    name: "name" some,
+    r#in: "in" some,
+    scheme: "scheme" some,
+    bearer_format: "bearerFormat" some,
+    flows: "flows" some,
+    open_id_connect_url: "openIdConnectUrl" some,
+});
 
 /// OAuth2 flow definitions for OpenAPI security schemes.
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct OAuthFlows {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub implicit: Option<OAuthFlow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<OAuthFlow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_credentials: Option<OAuthFlow>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization_code: Option<OAuthFlow>,
 }
+
+crate::record!(OAuthFlows {
+    implicit: "implicit" some,
+    password: "password" some,
+    client_credentials: "clientCredentials" some,
+    authorization_code: "authorizationCode" some,
+});
 
 impl OAuthFlows {
     /// Every flow this object configures, in OpenAPI field order.
@@ -189,14 +157,19 @@ impl OAuthFlows {
 /// OAuth2 flow definition.
 ///
 /// `x-*` extension keys are dropped on load (see the `extensions` module docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct OAuthFlow {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
     pub scopes: BTreeMap<String, String>,
 }
+
+crate::record!(OAuthFlow {
+    authorization_url: "authorizationUrl" some,
+    token_url: "tokenUrl" some,
+    refresh_url: "refreshUrl" some,
+    scopes: "scopes" required,
+});
+
+crate::record::serde!(Components SecurityScheme OAuthFlows OAuthFlow);

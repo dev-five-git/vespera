@@ -6,9 +6,9 @@
 //! parsed, alone. What the two ways give is the same, and the tests hold them against each
 //! other.
 
+use crate::gather::Gather as _;
 use proc_macro2::LineColumn;
 use syn::parse::Parser as _;
-use syn::visit::Visit as _;
 
 use super::use_tree::derives_schema;
 use super::{Binding, Declared, DeclaredAlias, GatedName, UseCollector};
@@ -16,6 +16,7 @@ use crate::collector::{Leaf, Outlined, OutlinedItem, derive_names, leaves, place
 use crate::schema_impl::serde_repr::{Declaration, declarations_of, for_each_derive};
 use crate::schema_macro::cfg_eval::{compiled_out, undecided_cfg};
 use crate::schema_macro::module_scope::Alias;
+use crate::tree_walk::{Node, Reader};
 
 impl UseCollector {
     /// The bindings and declarations of the file with the outline `items`; `None` when only
@@ -54,10 +55,10 @@ impl UseCollector {
     /// Notes the parsed `items`; of those in a module a `#[cfg]` removes (`hidden`) the
     /// declarations alone.
     fn read_parsed(&mut self, items: &[syn::Item], hidden: bool) {
-        let declarations = declarations_of(items, |at| self.placed(at));
+        let declarations = declarations_of(items, &|at| self.placed(at));
         self.declarations.extend(declarations);
         for item in items.iter().filter(|_| !hidden) {
-            self.visit_item(item);
+            Reader::read(self, Node::Item(item));
         }
     }
 
@@ -149,7 +150,7 @@ impl UseCollector {
         leaves(tree, 0..tree.len(), &mut Vec::new(), &mut |above, leaf| {
             // A leading `::` is an empty segment.
             let above = above.iter().filter(|segment| !segment.is_empty());
-            let mut path: Vec<String> = above.map(|segment| (*segment).to_owned()).collect();
+            let mut path: Vec<String> = above.map(|segment| (*segment).to_owned()).into_list();
             let binding = match leaf {
                 Leaf::Name(name) => Binding::Name(name.to_owned()),
                 Leaf::Rename { name, alias } => {

@@ -2,6 +2,7 @@
 //! them: their modules stand below the `vespera!`, or the test build compiles
 //! them out (`#[cfg(not(test))]`).
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -132,7 +133,7 @@ pub fn documented_off_file<'a>(
                 .file_test_only(file)
     };
     let scanned = files.iter().copied().filter(|file| is_module(file));
-    scanned.filter(off_file).collect()
+    scanned.filter(off_file).into_list()
 }
 
 /// Leaves out of the document what `metadata` took off `file` since it held

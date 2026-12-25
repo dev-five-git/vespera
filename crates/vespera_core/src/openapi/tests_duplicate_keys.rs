@@ -174,15 +174,16 @@ fn flattened_extensions_keep_x_keys_and_ignore_the_rest() {
     );
 }
 
-/// The flattened map reads only a map: any other input is refused by the
-/// visitor's `expecting` message, never read as an empty extension set.
+/// An object that keeps its extensions is read from a JSON object alone, never
+/// from the values of its fields in an array.
 #[test]
-fn flattened_extensions_refuse_a_non_map() {
-    let mut de = serde_json::Deserializer::from_str("1");
-    let error = crate::extensions::deserialize(&mut de)
-        .expect_err("a non-map must be refused")
-        .to_string();
-    assert!(error.contains("expected a map"), "{error}");
+fn an_object_with_extensions_refuses_another_value() {
+    for value in ["1", "[\"t\",\"1\"]"] {
+        let error = serde_json::from_str::<Info>(value)
+            .expect_err("only an object is one")
+            .to_string();
+        assert!(error.contains("expected struct Info"), "{error}");
+    }
 }
 
 /// Round 52 (R52-CJ1-L1): the Webhooks map refuses a repeated webhook name

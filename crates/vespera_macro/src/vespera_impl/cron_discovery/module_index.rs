@@ -25,6 +25,7 @@
 //! (`mod a { use crate::b::*; }` with `mod b { use crate::a::*; }`) takes
 //! nothing from the module already being resolved.
 
+use crate::gather::Gather as _;
 use std::collections::HashMap;
 
 use super::imports::{Effective, ModuleImports};
@@ -145,7 +146,7 @@ impl ModuleIndex {
                 let view = ImportView::of_glob(owner, &target);
                 self.effective(&target, view, stack)
             })
-            .collect()
+            .into_list()
     }
 
     /// The effective `use` state of the module at `module`, seen through

@@ -5,6 +5,7 @@
 //! `#[path]`-loaded file sits (its place on disk named another module, or the
 //! crate root for a file outside the module directory).
 
+use crate::gather::Gather as _;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -140,7 +141,7 @@ impl ModuleIndex {
             _ => None,
         });
         Self {
-            mods: mods.collect(),
+            mods: mods.into_list(),
             names: ModuleNames::of(items, base),
             structs: Structs::of(items, base),
             functions: Functions::of(items),
@@ -398,7 +399,7 @@ fn walk(
     visited: &mut HashSet<String>,
 ) -> Option<Vec<String>> {
     let children = cursor.index.mods.iter();
-    let children: Vec<String> = children.map(|child| child.name.clone()).collect();
+    let children: Vec<String> = children.map(|child| child.name.clone()).into_list();
     for name in children {
         let child = Child::of(cursor, &name);
         let mut child_module = module.to_vec();

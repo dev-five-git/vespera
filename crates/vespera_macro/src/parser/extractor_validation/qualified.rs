@@ -9,6 +9,7 @@
 //! same declaration a `crate::` path to it reaches). A bare name, with no
 //! prefix, stays with the local-type check.
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 
 use syn::{Type, ext::IdentExt};
@@ -24,7 +25,7 @@ pub(super) fn module_aliases(
     current_module: &str,
     route_module_files: &HashMap<&str, &str>,
 ) -> HashMap<String, Vec<String>> {
-    let current: Vec<&str> = current_module.split("::").collect();
+    let current: Vec<&str> = current_module.split("::").into_list();
     let mut aliases = HashMap::new();
     for item in &ast.items {
         if let syn::Item::Use(item_use) = item
@@ -170,7 +171,11 @@ fn qualified_route_type(
     if path.leading_colon.is_some() {
         return None;
     }
-    let idents: Vec<&syn::Ident> = path.segments.iter().map(|segment| &segment.ident).collect();
+    let idents: Vec<&syn::Ident> = path
+        .segments
+        .iter()
+        .map(|segment| &segment.ident)
+        .into_list();
     let (last, prefix) = idents.split_last()?;
     let module = module_of(prefix, current_module, aliases)?;
     let mut found = HashSet::new();
@@ -197,9 +202,9 @@ fn module_of(
     let (head, rest) = prefix.split_first()?;
     let mut module: Vec<String> = match head.unraw().to_string().as_str() {
         "crate" => Vec::new(),
-        "self" => current_module.split("::").map(str::to_owned).collect(),
+        "self" => current_module.split("::").map(str::to_owned).into_list(),
         "super" => {
-            let mut module: Vec<String> = current_module.split("::").map(str::to_owned).collect();
+            let mut module: Vec<String> = current_module.split("::").map(str::to_owned).into_list();
             module.pop()?;
             module
         }

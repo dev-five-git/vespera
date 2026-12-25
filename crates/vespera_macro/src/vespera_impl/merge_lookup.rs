@@ -37,6 +37,7 @@
 //! compile time that the merged type's `__VESPERA_EXPORT_KEY` matches, so a
 //! wrong guess is a compile error instead of a silently mismatched spec.
 
+use crate::gather::Gather as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
@@ -48,6 +49,7 @@ use crate::{
     openapi_generator::path_shape,
     parser::openapi_path_template,
     schema_macro::cfg_eval::{compiled_out, undecided_cfg},
+    tree_walk::{Node, Reader, walk},
 };
 
 /// Top-level key of an exported spec that lists its catch-all paths, as
@@ -77,7 +79,7 @@ pub(super) fn catch_all_templates(routes: &[RouteMetadata]) -> BTreeMap<String, 
                 .pop()
                 .map(|name| (openapi_path_template(&route.path), name))
         })
-        .collect()
+        .into_map()
 }
 
 /// The [`CATCH_ALL_KEY`] markers of an exported spec's `content`: `None` when
@@ -89,12 +91,12 @@ pub(super) fn catch_all_templates(routes: &[RouteMetadata]) -> BTreeMap<String, 
 /// of the document would.
 pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String>> {
     struct MarkerVisitor;
-    impl<'de> serde::de::Visitor<'de> for MarkerVisitor {
+    impl<'de> serde_core::de::Visitor<'de> for MarkerVisitor {
         type Value = Option<serde_json::Value>;
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("an OpenAPI document object")
         }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
+        fn visit_map<A: serde_core::de::MapAccess<'de>>(
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
@@ -103,7 +105,7 @@ pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String
                 if key == CATCH_ALL_KEY {
                     marker = Some(map.next_value()?);
                 } else {
-                    map.next_value::<serde::de::IgnoredAny>()?;
+                    map.next_value::<serde_core::de::IgnoredAny>()?;
                 }
             }
             Ok(marker)
@@ -111,7 +113,8 @@ pub(super) fn catch_all_markers(content: &str) -> Option<BTreeMap<String, String
     }
     super::profile::bump(super::profile::Counter::MergeParse);
     let mut deserializer = serde_json::Deserializer::from_str(content);
-    let marker = serde::Deserializer::deserialize_map(&mut deserializer, MarkerVisitor).ok()?;
+    let marker =
+        serde_core::Deserializer::deserialize_map(&mut deserializer, MarkerVisitor).ok()?;
     deserializer.end().ok()?;
     // A present but malformed marker reads leniently like an absent one: an
     // empty map would claim that no path-final parameter is a catch-all.
@@ -238,21 +241,19 @@ fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
         enclosing_gated: bool,
     }
     impl Uses<'_> {
-        /// Visits the subtree of an item carrying `attrs`: a statically false
+        /// Goes on below `node`, an item carrying `attrs`: a statically false
         /// gate on it compiles the whole subtree out, an undecided one marks
         /// every `use` below as gated.
-        fn enclosed(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+        fn enclosed(&mut self, attrs: &[syn::Attribute], node: Node<'_>) {
             if compiled_out(attrs) {
                 return;
             }
             let outer = self.enclosing_gated;
             self.enclosing_gated |= undecided_cfg(attrs);
-            visit(self);
+            walk(self, node);
             self.enclosing_gated = outer;
         }
-    }
-    impl<'ast> syn::visit::Visit<'ast> for Uses<'_> {
-        fn visit_item_use(&mut self, item_use: &'ast syn::ItemUse) {
+        fn item_use(&mut self, item_use: &syn::ItemUse) {
             // A `use` a statically false gate compiles out binds nothing.
             if compiled_out(&item_use.attrs) {
                 return;
@@ -263,29 +264,23 @@ fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
             self.out
                 .extend(bindings.into_iter().map(|(name, path)| (name, path, gated)));
         }
-        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-            self.enclosed(&item.attrs, |this| {
-                syn::visit::visit_item_mod(this, item);
-            });
-        }
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            self.enclosed(&item.attrs, |this| syn::visit::visit_item_fn(this, item));
-        }
-        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-            self.enclosed(&item.attrs, |this| syn::visit::visit_item_impl(this, item));
-        }
-        fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
-            self.enclosed(&item.attrs, |this| syn::visit::visit_item_trait(this, item));
-        }
-        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-            self.enclosed(&item.attrs, |this| {
-                syn::visit::visit_impl_item_fn(this, item);
-            });
-        }
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            self.enclosed(&item.attrs, |this| {
-                syn::visit::visit_trait_item_fn(this, item);
-            });
+    }
+    impl Reader<'_> for Uses<'_> {
+        fn read(&mut self, node: Node<'_>) {
+            match node {
+                Node::Item(syn::Item::Use(item)) => self.item_use(item),
+                Node::Item(
+                    syn::Item::Mod(syn::ItemMod { attrs, .. })
+                    | syn::Item::Fn(syn::ItemFn { attrs, .. })
+                    | syn::Item::Impl(syn::ItemImpl { attrs, .. })
+                    | syn::Item::Trait(syn::ItemTrait { attrs, .. }),
+                )
+                | Node::ImplItem(syn::ImplItem::Fn(syn::ImplItemFn { attrs, .. }))
+                | Node::TraitItem(syn::TraitItem::Fn(syn::TraitItemFn { attrs, .. })) => {
+                    self.enclosed(attrs, node);
+                }
+                _ => walk(self, node),
+            }
         }
     }
     let mut bindings = Vec::new();
@@ -294,13 +289,11 @@ fn use_bindings(file: Option<&Path>) -> Vec<(String, Vec<String>, bool)> {
     };
     // Every `use` of the file, including one in a function body (the
     // `vespera!` call often sits in `fn create_app()`) or an inline module.
-    syn::visit::visit_file(
-        &mut Uses {
-            out: &mut bindings,
-            enclosing_gated: false,
-        },
-        &ast,
-    );
+    let mut uses = Uses {
+        out: &mut bindings,
+        enclosing_gated: false,
+    };
+    uses.read(Node::File(&ast));
     bindings
 }
 
@@ -370,7 +363,7 @@ pub(super) fn resolve_export(
         .segments
         .iter()
         .map(|segment| segment.ident.to_string())
-        .collect();
+        .into_list();
     // An alias only ever replaces the first segment (that is the name the
     // file's `use` brought into scope). An ambiguous one resolves to nothing:
     // `ambiguous_alias_error` reports it.
@@ -423,7 +416,7 @@ pub(super) fn resolve_export(
     let others: Vec<String> = exporters_of(vespera_dir, &app)
         .into_iter()
         .filter(|krate| *krate != current)
-        .collect();
+        .into_list();
     Some(match others.as_slice() {
         [only] => export(only, externs.iter().find(|one| one.krate == *only)),
         _ => own,
@@ -519,7 +512,7 @@ fn exporters_of(vespera_dir: &Path, app: &str) -> Vec<String> {
         .filter_map(Result::ok)
         .filter(|entry| entry.path().join(format!("{app}.openapi.json")).is_file())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+        .into_list();
     exporters.sort();
     exporters
 }
@@ -542,7 +535,7 @@ pub(super) fn ambiguous_export_error(
     let candidates = exporters
         .iter()
         .map(|krate| format!("`{krate}`"))
-        .collect::<Vec<_>>()
+        .into_list()
         .join(", ");
     let path = super::openapi_io::display_merge_path(merge_path);
     let (app, root) = (
@@ -597,7 +590,7 @@ pub(super) fn merged_export_checks(
                 const _: () = ::core::assert!(#path::__VESPERA_EXPORT_KEY == #key, #message);
             })
         })
-        .collect()
+        .into_list()
 }
 
 #[cfg(test)]

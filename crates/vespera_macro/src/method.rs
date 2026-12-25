@@ -1,3 +1,4 @@
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::quote;
 use vespera_core::route::HttpMethod;
@@ -23,7 +24,7 @@ pub fn unsupported_method_message(path: &str, method: &str) -> String {
     let (last, rest) = HttpMethod::ALL
         .split_last()
         .expect("HttpMethod::ALL is non-empty");
-    let rest: Vec<&str> = rest.iter().map(|method| method.as_str()).collect();
+    let rest: Vec<&str> = rest.iter().map(|method| method.as_str()).into_list();
     format!(
         "vespera: route '{path}' has unsupported HTTP method '{method}'. Supported methods are \
          {}, and {last}.",

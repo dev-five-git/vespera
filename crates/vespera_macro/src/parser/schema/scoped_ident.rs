@@ -15,6 +15,7 @@
 //! the bare ident instead of picking one of the declarations.
 
 use super::ident_text::ident_text;
+use crate::gather::Gather as _;
 
 /// The keys a type `ident` declared at crate-relative module path `modules`
 /// is registered under: the exact `crate::m1::..::ident` first, then every
@@ -53,7 +54,7 @@ pub fn lookup_key(path: &syn::Path) -> Option<String> {
         .segments
         .iter()
         .map(|segment| ident_text(&segment.ident))
-        .collect();
+        .into_list();
     let ident = segments.pop()?;
     segments.retain(|segment| segment != "self" && segment != "super");
     (!segments.is_empty()).then(|| format!("{}::{ident}", segments.join("::")))
@@ -77,7 +78,7 @@ pub fn definition_key(path: &syn::Path, registered: impl Fn(&str) -> bool) -> Op
 }
 
 fn join<'a>(parts: impl Iterator<Item = &'a str>) -> String {
-    parts.collect::<Vec<_>>().join("::")
+    parts.into_list().join("::")
 }
 
 #[cfg(test)]

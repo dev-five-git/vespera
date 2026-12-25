@@ -1,6 +1,7 @@
 //! Async `from_model` impl generation for SeaORM models with
 //! relations (inline types for circular relations, FK lookups).
 
+use crate::gather::Gather as _;
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Type;
@@ -95,7 +96,7 @@ pub fn generate_from_model_with_relations(
             };
             quote! { #cfg #new_ident: #value }
         })
-        .collect();
+        .into_list();
 
     Ok(quote! {
         #[allow(deprecated)]

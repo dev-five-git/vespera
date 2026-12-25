@@ -31,6 +31,7 @@
 //! declaration anywhere under `src/`) keeps the common case — no cron jobs at
 //! all — free of any parsing.
 
+use crate::gather::Gather as _;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -41,7 +42,7 @@ use crate::schema_macro::file_cache;
 
 use imports::{CronImports, Inherited, in_module_form};
 use module_index::ModuleIndex;
-use summary::{CfgGate, CronAttr, CronJob, ItemSummary, ModuleSummary};
+use summary::{CfgGate, CronAttr, CronItem, CronJob, ItemSummary, ModItem, ModuleSummary};
 
 /// Substring every `#[cron(..)]` / `#[vespera::cron(..)]` attribute contains.
 /// Only a pre-filter: `#[cron ("..")]` is valid Rust too, so the marker is the
@@ -143,7 +144,7 @@ fn same_target<'a>(
                 })
             })
             .cloned()
-            .collect(),
+            .into_list(),
     )
 }
 
@@ -379,7 +380,7 @@ fn crate_roots(src_dir: &Path, with_binaries: bool) -> Vec<PathBuf> {
                 }
             })
             .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-            .collect();
+            .into_list();
         binaries.sort();
         roots.extend(binaries);
     }
@@ -535,12 +536,12 @@ impl ModuleTree {
         };
         for item in &module.items {
             match item {
-                ItemSummary::Mod {
+                ItemSummary::Mod(ModItem {
                     name,
                     gate,
                     path,
                     inline,
-                } => {
+                }) => {
                     let child_path = join_module(scope.module_path, name);
                     let gate = gate.inside(&scope.gate);
                     if let Some(inner) = inline {
@@ -586,7 +587,7 @@ impl ModuleTree {
                         }
                     }
                 }
-                ItemSummary::Cron { name, gate, attrs } => {
+                ItemSummary::Cron(CronItem { name, gate, attrs }) => {
                     if self.indexing {
                         continue;
                     }
@@ -606,13 +607,13 @@ impl ModuleTree {
                                     .index
                                     .claims_module_cron(scope.module_path, &attr.segments)
                         })
-                        .collect();
+                        .into_list();
                     if !claimed.is_empty() {
                         let jobs: Vec<&CronJob> = claimed
                             .iter()
                             .filter(|attr| !(foreign && attr.is_bare(at_root)))
                             .filter_map(|attr| attr.job.as_ref())
-                            .collect();
+                            .into_list();
                         self.add_cron_fn(name, &jobs, &gate.inside(&scope.gate), scope);
                     }
                 }

@@ -3,9 +3,9 @@
 
 use proc_macro2::{TokenStream, TokenTree};
 use syn::ext::IdentExt;
-use syn::visit::Visit;
 
 use super::{Bound, literal_text};
+use crate::tree_walk::{Node, Reader, walk};
 
 /// Whether `rule` reads a name garde binds around it, returns from the
 /// function around it or names its `Self::Context` ([`Captures`]).
@@ -17,7 +17,7 @@ pub(super) fn reads_garde(rule: &syn::Expr, bound: &Bound) -> bool {
         closures: 0,
         found: false,
     };
-    captures.visit_expr(rule);
+    captures.read(Node::Expr(rule));
     captures.found
 }
 
@@ -85,8 +85,53 @@ impl Captures<'_> {
     /// Walks `pat`, whose names are bindings for sure when `binding`.
     fn pattern(&mut self, pat: &syn::Pat, binding: bool) {
         let outer = std::mem::replace(&mut self.binding, binding);
-        self.visit_pat(pat);
+        self.read(Node::Pat(pat));
         self.binding = outer;
+    }
+
+    // The initializer is read before the pattern binds.
+    fn local(&mut self, local: &syn::Local) {
+        let mut refutable = false;
+        if let Some(init) = &local.init {
+            self.read(Node::Expr(&init.expr));
+            if let Some((_, diverge)) = &init.diverge {
+                refutable = true;
+                self.read(Node::Expr(diverge));
+            }
+        }
+        self.pattern(&local.pat, !refutable);
+    }
+
+    fn expr(&mut self, expr: &syn::Expr) {
+        match expr {
+            syn::Expr::Closure(closure) => {
+                let outer = self.shadows.len();
+                for input in &closure.inputs {
+                    self.pattern(input, true);
+                }
+                self.closures += 1;
+                self.read(Node::Expr(&closure.body));
+                self.closures -= 1;
+                self.shadows.truncate(outer);
+            }
+            syn::Expr::ForLoop(looped) => {
+                self.read(Node::Expr(&looped.expr));
+                let outer = self.shadows.len();
+                self.pattern(&looped.pat, true);
+                self.read(Node::Block(&looped.body));
+                self.shadows.truncate(outer);
+            }
+            syn::Expr::Let(condition) => {
+                self.read(Node::Expr(&condition.expr));
+                self.pattern(&condition.pat, false);
+            }
+            _ => {
+                // Outside a closure a `return` leaves the function around the rule:
+                // garde's `validate_into`, which returns `()`, not a `garde::Result`.
+                self.found |= matches!(expr, syn::Expr::Return(_)) && self.closures == 0;
+                walk(self, Node::Expr(expr));
+            }
+        }
     }
 
     /// `<T>::Context` (no `as Trait`): with `Self` for `T` it is
@@ -99,115 +144,61 @@ impl Captures<'_> {
     }
 }
 
-impl Visit<'_> for Captures<'_> {
-    fn visit_expr_path(&mut self, path: &syn::ExprPath) {
-        if path.qself.is_none()
-            && let Some(ident) = path.path.get_ident()
-        {
-            self.name(ident);
-        }
-        self.qualified(path.qself.as_ref(), &path.path);
-        syn::visit::visit_expr_path(self, path);
-    }
-
-    fn visit_type_path(&mut self, path: &syn::TypePath) {
-        self.qualified(path.qself.as_ref(), &path.path);
-        syn::visit::visit_type_path(self, path);
-    }
-
-    fn visit_pat_ident(&mut self, pat: &syn::PatIdent) {
-        if self.bound.binds(&pat.ident) {
-            if self.binding {
-                self.shadows.push(pat.ident.unraw().to_string());
-            } else {
-                self.found = true;
+impl Reader<'_> for Captures<'_> {
+    fn read(&mut self, node: Node<'_>) {
+        match node {
+            // An expression inside a pattern (a guard, a `const { .. }`) has its own
+            // patterns: a `match` arm (walked by default: its pattern, guard included,
+            // then its body) may be refuted. Tokens syn keeps unparsed are read like
+            // a macro's; only a macro reads a string, and it is written with a `!`
+            // (the scan, `plain_closure`, asks the same of the whole rule).
+            Node::Expr(expr) => {
+                if let syn::Expr::Verbatim(tokens) = expr {
+                    self.tokens(tokens.clone(), invokes(tokens.clone()));
+                }
+                let outer = std::mem::replace(&mut self.binding, false);
+                self.expr(expr);
+                self.binding = outer;
+                return;
             }
-        }
-        syn::visit::visit_pat_ident(self, pat);
-    }
-
-    fn visit_block(&mut self, block: &syn::Block) {
-        let outer = self.shadows.len();
-        syn::visit::visit_block(self, block);
-        self.shadows.truncate(outer);
-    }
-
-    // The initializer is read before the pattern binds.
-    fn visit_local(&mut self, local: &syn::Local) {
-        let mut refutable = false;
-        if let Some(init) = &local.init {
-            self.visit_expr(&init.expr);
-            if let Some((_, diverge)) = &init.diverge {
-                refutable = true;
-                self.visit_expr(diverge);
+            Node::ExprPath(path) => {
+                if path.qself.is_none()
+                    && let Some(ident) = path.path.get_ident()
+                {
+                    self.name(ident);
+                }
+                self.qualified(path.qself.as_ref(), &path.path);
             }
+            Node::Type(syn::Type::Path(path)) => self.qualified(path.qself.as_ref(), &path.path),
+            Node::Pat(syn::Pat::Ident(pat)) if self.bound.binds(&pat.ident) => {
+                if self.binding {
+                    self.shadows.push(pat.ident.unraw().to_string());
+                } else {
+                    self.found = true;
+                }
+            }
+            Node::Block(_) => {
+                let outer = self.shadows.len();
+                walk(self, node);
+                self.shadows.truncate(outer);
+                return;
+            }
+            Node::Stmt(syn::Stmt::Local(local)) => return self.local(local),
+            // `Self::Context` is the associated type of garde's impl: the inherent
+            // impl a hidden function sits in has none (E0223).
+            Node::Path(path) => {
+                let mut segments = path.segments.iter().map(|segment| &segment.ident);
+                let own = segments.next().is_some_and(|first| first == "Self");
+                self.found |= own && segments.next().is_some_and(|second| second == "Context");
+            }
+            // An item declared inside the rule sees no local of the function around
+            // it; a `macro_rules!` body is expanded where it is invoked.
+            Node::Macro(mac) | Node::Item(syn::Item::Macro(syn::ItemMacro { mac, .. })) => {
+                return self.tokens(mac.tokens.clone(), true);
+            }
+            Node::Item(_) => return,
+            _ => {}
         }
-        self.pattern(&local.pat, !refutable);
-    }
-
-    fn visit_expr_closure(&mut self, closure: &syn::ExprClosure) {
-        let outer = self.shadows.len();
-        for input in &closure.inputs {
-            self.pattern(input, true);
-        }
-        self.closures += 1;
-        self.visit_expr(&closure.body);
-        self.closures -= 1;
-        self.shadows.truncate(outer);
-    }
-
-    // Outside a closure a `return` leaves the function around the rule:
-    // garde's `validate_into`, which returns `()`, not a `garde::Result`.
-    fn visit_expr_return(&mut self, returned: &syn::ExprReturn) {
-        self.found |= self.closures == 0;
-        syn::visit::visit_expr_return(self, returned);
-    }
-
-    // `Self::Context` is the associated type of garde's impl: the inherent
-    // impl a hidden function sits in has none (E0223).
-    fn visit_path(&mut self, path: &syn::Path) {
-        let mut segments = path.segments.iter().map(|segment| &segment.ident);
-        let own = segments.next().is_some_and(|first| first == "Self");
-        self.found |= own && segments.next().is_some_and(|second| second == "Context");
-        syn::visit::visit_path(self, path);
-    }
-
-    fn visit_expr_for_loop(&mut self, looped: &syn::ExprForLoop) {
-        self.visit_expr(&looped.expr);
-        let outer = self.shadows.len();
-        self.pattern(&looped.pat, true);
-        self.visit_block(&looped.body);
-        self.shadows.truncate(outer);
-    }
-
-    fn visit_expr_let(&mut self, condition: &syn::ExprLet) {
-        self.visit_expr(&condition.expr);
-        self.pattern(&condition.pat, false);
-    }
-
-    fn visit_macro(&mut self, mac: &syn::Macro) {
-        self.tokens(mac.tokens.clone(), true);
-    }
-
-    // An expression inside a pattern (a guard, a `const { .. }`) has its own
-    // patterns: a `match` arm (walked by default: its pattern, guard included,
-    // then its body) may be refuted. Tokens syn keeps unparsed are read like
-    // a macro's; only a macro reads a string, and it is written with a `!`
-    // (the scan, `plain_closure`, asks the same of the whole rule).
-    fn visit_expr(&mut self, expr: &syn::Expr) {
-        if let syn::Expr::Verbatim(tokens) = expr {
-            self.tokens(tokens.clone(), invokes(tokens.clone()));
-        }
-        let outer = std::mem::replace(&mut self.binding, false);
-        syn::visit::visit_expr(self, expr);
-        self.binding = outer;
-    }
-
-    // An item declared inside the rule sees no local of the function around
-    // it; a `macro_rules!` body is expanded where it is invoked.
-    fn visit_item(&mut self, item: &syn::Item) {
-        if let syn::Item::Macro(item) = item {
-            self.tokens(item.mac.tokens.clone(), true);
-        }
+        walk(self, node);
     }
 }

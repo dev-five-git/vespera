@@ -2,11 +2,11 @@
 //! `map_leaf`).
 
 use rstest::rstest;
-use syn::visit_mut::VisitMut;
 
 use super::test_support::{bare_names_at, collect, crate_aliases_at, name_the_files_items};
 use super::*;
 use crate::schema_macro::file_cache;
+use crate::tree_walk::{NodeMut, Rewriter as _};
 
 fn parse_ty(src: &str) -> Type {
     syn::parse_str::<Type>(src).expect("valid type")
@@ -110,7 +110,7 @@ fn alias_rewrite_moves_the_qualified_self_position_with_a_grown_root() {
         aliases: &aliases,
         targets: &[],
     }
-    .visit_type_mut(&mut ty);
+    .rewrite(NodeMut::Type(&mut ty));
     let out = quote::quote!(#ty).to_string();
     assert!(out.contains("as vespera :: serde_json :: Tr >"), "{out}");
 }

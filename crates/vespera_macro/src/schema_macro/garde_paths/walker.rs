@@ -2,11 +2,11 @@
 //! every path the source module names is re-rooted there, and every name the
 //! expression itself declares (a binding, an item of a block) is left alone.
 
+use crate::gather::Gather as _;
 use proc_macro2::Span;
 use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
-use syn::visit_mut::{self, VisitMut};
 
 use super::super::file_lookup::is_extern_crate;
 use super::super::module_scope::Namespace;
@@ -16,6 +16,7 @@ use super::scope::{
     BlockNames, Local, TYPE, VALUE, block_items, globs_out, is_local, item_generics, item_names,
     pat_bindings, use_names,
 };
+use crate::tree_walk::{NodeMut, Rewriter, walk_mut};
 
 /// The walker: the names of the source module, and the names in scope at the
 /// node being walked (closure and `fn` parameters, `let`, match arms, `if let`
@@ -199,13 +200,13 @@ impl<'a> Walker<'a> {
         let depth = self.mods;
         let leaves = |item: &syn::Item| matches!(item, syn::Item::Use(item) if item.leading_colon.is_none() && globs_out(&item.tree, depth));
         let open = items.iter().any(leaves);
-        let declared = open.then(|| item_names(&items.iter().collect::<Vec<_>>()).locals);
+        let declared = open.then(|| item_names(&items.iter().into_list()).locals);
         let locals = std::mem::replace(&mut self.locals, declared.unwrap_or_default());
         let shadowed = std::mem::take(&mut self.shadowed);
         let around = open.then(|| self.names.enter_mod());
         let was_open = std::mem::replace(&mut self.open, open);
         for item in items.iter_mut() {
-            self.visit_item_mut(item);
+            self.item(item);
         }
         if let Some(around) = around {
             let imports = self.names.leave_mod(around);
@@ -270,16 +271,16 @@ impl<'a> Walker<'a> {
             self.reroot(path, ns);
         }
         for segment in &mut path.segments {
-            self.visit_path_arguments_mut(&mut segment.arguments);
+            walk_mut(self, NodeMut::PathArguments(&mut segment.arguments));
         }
     }
 
     /// The `<T as Trait>::` of [`Self::qualified`]: the trait is the path up to
     /// the qualifier's position, which moves with the re-rooted trait.
     fn qualifier(&mut self, qself: &mut syn::QSelf, path: &mut syn::Path) {
-        self.visit_type_mut(&mut qself.ty);
+        self.rewrite(NodeMut::Type(&mut qself.ty));
         let mut segments: Vec<syn::PathSegment> =
-            std::mem::take(&mut path.segments).into_iter().collect();
+            std::mem::take(&mut path.segments).into_iter().into_list();
         let member = segments.split_off(qself.position);
         path.segments = segments.into_iter().collect();
         // `<T>::f` names no trait.
@@ -316,7 +317,8 @@ impl<'a> Walker<'a> {
     /// the `mod` glob-imports the source module.
     fn constant_patterns(&mut self, pat: &mut syn::Pat) {
         if self.reads_source() {
-            ConstantPatterns(self.names, &self.locals, self.shadowed > 0).visit_pat_mut(pat);
+            ConstantPatterns(self.names, &self.locals, self.shadowed > 0)
+                .rewrite(NodeMut::Pat(pat));
         }
     }
 
@@ -398,9 +400,9 @@ impl<'a> Walker<'a> {
     fn visit_macro_arg(&mut self, arg: &mut syn::Expr) {
         match arg {
             syn::Expr::Assign(assign) if ident_of(&assign.left).is_some() => {
-                self.visit_expr_mut(&mut assign.right);
+                self.expr(&mut assign.right);
             }
-            _ => self.visit_expr_mut(arg),
+            _ => self.expr(arg),
         }
     }
 
@@ -413,13 +415,13 @@ impl<'a> Walker<'a> {
         else {
             return false;
         };
-        self.visit_expr_mut(&mut scrutinee);
+        self.expr(&mut scrutinee);
         self.constant_patterns(&mut pat);
         let depth = self.locals.len();
-        self.visit_pat_mut(&mut pat);
+        self.pat(&mut pat);
         self.bind(&pat);
         if let Some(guard) = guard.as_mut() {
-            self.visit_expr_mut(guard);
+            self.expr(guard);
         }
         self.locals.truncate(depth);
         let guard = guard.map(|guard| quote!(if #guard));
@@ -432,41 +434,93 @@ impl<'a> Walker<'a> {
 /// the names in scope, and whether a block's glob import shadows the module.
 struct ConstantPatterns<'a>(&'a mut Resolver, &'a [Local], bool);
 
-impl VisitMut for ConstantPatterns<'_> {
-    fn visit_pat_mut(&mut self, pat: &mut syn::Pat) {
-        if let syn::Pat::Ident(ident) = pat
-            && ident.by_ref.is_none()
-            && ident.mutability.is_none()
-            && ident.subpat.is_none()
-            && !is_local(self.1, &ident.ident, VALUE)
-            && let Some(path) = self.0.pattern(&ident.ident, self.2)
-        {
-            *pat = syn::Pat::Path(syn::PatPath {
-                attrs: ident.attrs.clone(),
-                qself: None,
-                path,
-            });
-            return;
+impl Rewriter for ConstantPatterns<'_> {
+    fn rewrite(&mut self, node: NodeMut<'_>) {
+        match node {
+            NodeMut::Pat(pat) => {
+                if let syn::Pat::Ident(ident) = pat
+                    && ident.by_ref.is_none()
+                    && ident.mutability.is_none()
+                    && ident.subpat.is_none()
+                    && !is_local(self.1, &ident.ident, VALUE)
+                    && let Some(path) = self.0.pattern(&ident.ident, self.2)
+                {
+                    *pat = syn::Pat::Path(syn::PatPath {
+                        attrs: ident.attrs.clone(),
+                        qself: None,
+                        path,
+                    });
+                    return;
+                }
+                walk_mut(self, NodeMut::Pat(pat));
+            }
+            // A shorthand field (`Limits { MAX }`) that is a constant is written in
+            // full: a path is no shorthand.
+            NodeMut::FieldPat(field) => {
+                walk_mut(self, NodeMut::FieldPat(field));
+                if !matches!(*field.pat, syn::Pat::Ident(_)) {
+                    field.colon_token.get_or_insert_default();
+                }
+            }
+            // The patterns inside an expression of the pattern (a range bound's
+            // block) are the main walker's, with their own scope.
+            NodeMut::Expr(_) => {}
+            node => walk_mut(self, node),
         }
-        visit_mut::visit_pat_mut(self, pat);
     }
-
-    /// A shorthand field (`Limits { MAX }`) that is a constant is written in
-    /// full: a path is no shorthand.
-    fn visit_field_pat_mut(&mut self, field: &mut syn::FieldPat) {
-        visit_mut::visit_field_pat_mut(self, field);
-        if !matches!(*field.pat, syn::Pat::Ident(_)) {
-            field.colon_token.get_or_insert_default();
-        }
-    }
-
-    /// The patterns inside an expression of the pattern (a range bound's
-    /// block) are the main walker's, with their own scope.
-    fn visit_expr_mut(&mut self, _expr: &mut syn::Expr) {}
 }
 
-impl VisitMut for Walker<'_> {
-    fn visit_expr_mut(&mut self, expr: &mut syn::Expr) {
+impl Rewriter for Walker<'_> {
+    fn rewrite(&mut self, node: NodeMut<'_>) {
+        match node {
+            NodeMut::Expr(expr) => self.expr(expr),
+            // A path pattern (`Kind::Low`, `<T as Limits>::MAX`): an expression path
+            // is re-rooted in [`Self::expr`].
+            NodeMut::ExprPath(path) => {
+                self.qualified(&mut path.qself, &mut path.path, Namespace::Value);
+            }
+            NodeMut::Pat(pat) => self.pat(pat),
+            // A type in the expression (`x as Wire`, `collect::<Vec<Wire>>()`) names a
+            // type of the source module like a type of a field does, unless a block
+            // of the expression declares it.
+            NodeMut::Type(syn::Type::Path(ty)) => {
+                self.qualified(&mut ty.qself, &mut ty.path, Namespace::Type);
+            }
+            // Any other path names a trait (`dyn Check`, `impl Check for Local`, a
+            // bound).
+            NodeMut::Path(path) => {
+                self.reroot(path, Namespace::Type);
+                walk_mut(self, NodeMut::Path(path));
+            }
+            // An attribute (`#[allow(..)]`, `#[inline]`) names no item of the module,
+            // and `pub(super)` on an item of a block is not a path to re-root.
+            NodeMut::Attribute(_) | NodeMut::Visibility(_) => {}
+            NodeMut::GenericArgument(argument) => self.generic_argument(argument),
+            NodeMut::Block(block) => self.block(block),
+            NodeMut::Item(item) => self.item(item),
+            // What a method declares ([`Self::signature`]) is in scope in it only.
+            node @ (NodeMut::ImplItem(_) | NodeMut::TraitItem(_)) => {
+                let depth = self.locals.len();
+                walk_mut(self, node);
+                self.locals.truncate(depth);
+            }
+            NodeMut::Signature(signature) => self.signature(signature),
+            // A match arm's pattern binds its names for its guard and body only.
+            NodeMut::Arm(arm) => {
+                let depth = self.locals.len();
+                self.constant_patterns(&mut arm.pat);
+                self.bind(&arm.pat);
+                walk_mut(self, NodeMut::Arm(arm));
+                self.locals.truncate(depth);
+            }
+            NodeMut::Macro(mac) => self.macro_tokens(mac),
+            node => walk_mut(self, node),
+        }
+    }
+}
+
+impl Walker<'_> {
+    fn expr(&mut self, expr: &mut syn::Expr) {
         match expr {
             syn::Expr::Path(path) => {
                 self.qualified(&mut path.qself, &mut path.path, Namespace::Value);
@@ -484,25 +538,57 @@ impl VisitMut for Walker<'_> {
                     self.constant_patterns(input);
                     self.bind(input);
                 }
-                visit_mut::visit_expr_closure_mut(self, closure);
+                walk_mut(self, NodeMut::Expr(expr));
                 self.locals.truncate(depth);
             }
-            _ => visit_mut::visit_expr_mut(self, expr),
+            syn::Expr::Struct(literal) => self.expr_struct(literal),
+            // An `if let` binds its names in the then-branch only (`else` does not see
+            // them).
+            syn::Expr::If(expr) => {
+                let depth = self.locals.len();
+                self.expr(&mut expr.cond);
+                self.block(&mut expr.then_branch);
+                self.locals.truncate(depth);
+                if let Some((_, else_branch)) = &mut expr.else_branch {
+                    self.expr(else_branch);
+                }
+            }
+            // The names of a `let` condition, after its scrutinee (the `if` / `while`
+            // that holds it scopes them).
+            syn::Expr::Let(condition) => {
+                self.constant_patterns(&mut condition.pat);
+                self.pat(&mut condition.pat);
+                self.expr(&mut condition.expr);
+                self.bind(&condition.pat);
+            }
+            // A `while let` binds its names in its body only.
+            syn::Expr::While(expr) => {
+                let depth = self.locals.len();
+                self.expr(&mut expr.cond);
+                self.block(&mut expr.body);
+                self.locals.truncate(depth);
+            }
+            // A `for` pattern binds its names in the body only (the iterated
+            // expression does not see them).
+            syn::Expr::ForLoop(expr) => {
+                self.expr(&mut expr.expr);
+                let depth = self.locals.len();
+                self.constant_patterns(&mut expr.pat);
+                self.pat(&mut expr.pat);
+                self.bind(&expr.pat);
+                self.block(&mut expr.body);
+                self.locals.truncate(depth);
+            }
+            _ => walk_mut(self, NodeMut::Expr(expr)),
         }
-    }
-
-    /// A path pattern (`Kind::Low`, `<T as Limits>::MAX`): an expression path
-    /// is re-rooted in [`Self::visit_expr_mut`].
-    fn visit_expr_path_mut(&mut self, path: &mut syn::ExprPath) {
-        self.qualified(&mut path.qself, &mut path.path, Namespace::Value);
     }
 
     /// A struct literal names a type or a variant; its field names are no
     /// paths.
-    fn visit_expr_struct_mut(&mut self, node: &mut syn::ExprStruct) {
+    fn expr_struct(&mut self, node: &mut syn::ExprStruct) {
         self.qualified(&mut node.qself, &mut node.path, Namespace::Type);
         for field in &mut node.fields {
-            self.visit_expr_mut(&mut field.expr);
+            self.expr(&mut field.expr);
             // A shorthand field (`Limits { MAX }`) that is a path now is
             // written in full.
             if !matches!(&field.expr, syn::Expr::Path(path) if path.path.get_ident().is_some()) {
@@ -510,50 +596,34 @@ impl VisitMut for Walker<'_> {
             }
         }
         if let Some(rest) = &mut node.rest {
-            self.visit_expr_mut(rest);
+            self.expr(rest);
         }
     }
 
-    /// A tuple-struct pattern names a constructor, a value: the variant a glob
-    /// import brings in, not the braced struct of that name (`Circle(c)` with
-    /// `struct Circle { .. }` beside `enum Shape { Circle(Circle) }`).
-    fn visit_pat_tuple_struct_mut(&mut self, node: &mut syn::PatTupleStruct) {
-        self.qualified(&mut node.qself, &mut node.path, Namespace::Value);
-        for elem in &mut node.elems {
-            self.visit_pat_mut(elem);
+    fn pat(&mut self, pat: &mut syn::Pat) {
+        match pat {
+            // A tuple-struct pattern names a constructor, a value: the variant a glob
+            // import brings in, not the braced struct of that name (`Circle(c)` with
+            // `struct Circle { .. }` beside `enum Shape { Circle(Circle) }`).
+            syn::Pat::TupleStruct(node) => {
+                self.qualified(&mut node.qself, &mut node.path, Namespace::Value);
+                for elem in &mut node.elems {
+                    self.pat(elem);
+                }
+            }
+            syn::Pat::Struct(node) => {
+                self.qualified(&mut node.qself, &mut node.path, Namespace::Type);
+                for field in &mut node.fields {
+                    self.pat(&mut field.pat);
+                }
+            }
+            _ => walk_mut(self, NodeMut::Pat(pat)),
         }
     }
-
-    fn visit_pat_struct_mut(&mut self, node: &mut syn::PatStruct) {
-        self.qualified(&mut node.qself, &mut node.path, Namespace::Type);
-        for field in &mut node.fields {
-            self.visit_pat_mut(&mut field.pat);
-        }
-    }
-
-    /// A type in the expression (`x as Wire`, `collect::<Vec<Wire>>()`) names a
-    /// type of the source module like a type of a field does, unless a block
-    /// of the expression declares it.
-    fn visit_type_path_mut(&mut self, node: &mut syn::TypePath) {
-        self.qualified(&mut node.qself, &mut node.path, Namespace::Type);
-    }
-
-    /// Any other path names a trait (`dyn Check`, `impl Check for Local`, a
-    /// bound).
-    fn visit_path_mut(&mut self, path: &mut syn::Path) {
-        self.reroot(path, Namespace::Type);
-        visit_mut::visit_path_mut(self, path);
-    }
-
-    /// An attribute (`#[allow(..)]`, `#[inline]`) names no item of the module.
-    fn visit_attribute_mut(&mut self, _attr: &mut syn::Attribute) {}
-
-    /// `pub(super)` on an item of a block is not a path to re-root.
-    fn visit_visibility_mut(&mut self, _vis: &mut syn::Visibility) {}
 
     /// A generic argument that is a single name parses as a type: a constant
     /// of the source module (`Buf::<MAX>`) is re-rooted as the value it is.
-    fn visit_generic_argument_mut(&mut self, argument: &mut syn::GenericArgument) {
+    fn generic_argument(&mut self, argument: &mut syn::GenericArgument) {
         if self.reads_source()
             && let syn::GenericArgument::Type(syn::Type::Path(ty)) = argument
             && ty.qself.is_none()
@@ -573,13 +643,13 @@ impl VisitMut for Walker<'_> {
             }));
             return;
         }
-        visit_mut::visit_generic_argument_mut(self, argument);
+        walk_mut(self, NodeMut::GenericArgument(argument));
     }
 
     /// A `let` binds its names for the rest of its block: its initialiser (and
     /// `else`) still sees the outer names. The items the block declares are in
     /// scope for all of it.
-    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+    fn block(&mut self, block: &mut syn::Block) {
         let depth = self.locals.len();
         let names = item_names(&block_items(&block.stmts));
         self.locals.extend(names.locals);
@@ -587,10 +657,10 @@ impl VisitMut for Walker<'_> {
         for stmt in &mut block.stmts {
             if let syn::Stmt::Local(local) = stmt {
                 self.constant_patterns(&mut local.pat);
-                visit_mut::visit_local_mut(self, local);
+            }
+            walk_mut(self, NodeMut::Stmt(stmt));
+            if let syn::Stmt::Local(local) = stmt {
                 self.bind(&local.pat);
-            } else {
-                visit_mut::visit_stmt_mut(self, stmt);
             }
         }
         self.shadowed -= usize::from(names.opaque);
@@ -599,7 +669,7 @@ impl VisitMut for Walker<'_> {
 
     /// An item's generic parameters, and a `fn`'s parameters, are in scope in
     /// that item only.
-    fn visit_item_mut(&mut self, item: &mut syn::Item) {
+    fn item(&mut self, item: &mut syn::Item) {
         let depth = self.locals.len();
         if let syn::Item::Use(item) = item {
             if item.leading_colon.is_none() && !self.reborrow {
@@ -616,26 +686,14 @@ impl VisitMut for Walker<'_> {
             self.visit_block_mod(module);
             return;
         }
-        visit_mut::visit_item_mut(self, item);
-        self.locals.truncate(depth);
-    }
-
-    fn visit_impl_item_mut(&mut self, item: &mut syn::ImplItem) {
-        let depth = self.locals.len();
-        visit_mut::visit_impl_item_mut(self, item);
-        self.locals.truncate(depth);
-    }
-
-    fn visit_trait_item_mut(&mut self, item: &mut syn::TraitItem) {
-        let depth = self.locals.len();
-        visit_mut::visit_trait_item_mut(self, item);
+        walk_mut(self, NodeMut::Item(item));
         self.locals.truncate(depth);
     }
 
     /// The generic parameters and the parameters of a `fn` (an item, a method
     /// of an `impl` or a `trait`): the item that holds the signature ends
     /// their scope.
-    fn visit_signature_mut(&mut self, signature: &mut syn::Signature) {
+    fn signature(&mut self, signature: &mut syn::Signature) {
         self.declare(&signature.generics);
         for input in &mut signature.inputs {
             if let syn::FnArg::Typed(typed) = input {
@@ -643,56 +701,7 @@ impl VisitMut for Walker<'_> {
                 self.bind(&typed.pat);
             }
         }
-        visit_mut::visit_signature_mut(self, signature);
-    }
-
-    /// A match arm's pattern binds its names for its guard and body only.
-    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
-        let depth = self.locals.len();
-        self.constant_patterns(&mut arm.pat);
-        self.bind(&arm.pat);
-        visit_mut::visit_arm_mut(self, arm);
-        self.locals.truncate(depth);
-    }
-
-    /// An `if let` binds its names in the then-branch only (`else` does not see
-    /// them).
-    fn visit_expr_if_mut(&mut self, expr: &mut syn::ExprIf) {
-        let depth = self.locals.len();
-        self.visit_expr_mut(&mut expr.cond);
-        self.visit_block_mut(&mut expr.then_branch);
-        self.locals.truncate(depth);
-        if let Some((_, else_branch)) = &mut expr.else_branch {
-            self.visit_expr_mut(else_branch);
-        }
-    }
-
-    /// The names of a `let` condition, after its scrutinee (the `if` / `while`
-    /// that holds it scopes them).
-    fn visit_expr_let_mut(&mut self, expr: &mut syn::ExprLet) {
-        self.constant_patterns(&mut expr.pat);
-        visit_mut::visit_expr_let_mut(self, expr);
-        self.bind(&expr.pat);
-    }
-
-    /// A `while let` binds its names in its body only.
-    fn visit_expr_while_mut(&mut self, expr: &mut syn::ExprWhile) {
-        let depth = self.locals.len();
-        self.visit_expr_mut(&mut expr.cond);
-        self.visit_block_mut(&mut expr.body);
-        self.locals.truncate(depth);
-    }
-
-    /// A `for` pattern binds its names in the body only (the iterated
-    /// expression does not see them).
-    fn visit_expr_for_loop_mut(&mut self, expr: &mut syn::ExprForLoop) {
-        self.visit_expr_mut(&mut expr.expr);
-        let depth = self.locals.len();
-        self.constant_patterns(&mut expr.pat);
-        self.visit_pat_mut(&mut expr.pat);
-        self.bind(&expr.pat);
-        self.visit_block_mut(&mut expr.body);
-        self.locals.truncate(depth);
+        walk_mut(self, NodeMut::Signature(signature));
     }
 
     /// A macro's argument tokens are not visited by syn's default walker, so
@@ -701,7 +710,7 @@ impl VisitMut for Walker<'_> {
     /// when they parse as a comma list (`vec![a, b]`, `format!(..)`) or as
     /// an array repeat (`vec![x; n]`); `matches!` is walked as its pattern and
     /// guard; other tokens stay as written.
-    fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+    fn macro_tokens(&mut self, mac: &mut syn::Macro) {
         let name = mac
             .path
             .segments
@@ -719,7 +728,7 @@ impl VisitMut for Walker<'_> {
         );
         if let Ok(mut args) = list {
             let captures = format_captures(&name, &args);
-            let mut named: Vec<String> = args.iter().filter_map(named_arg).collect();
+            let mut named: Vec<String> = args.iter().filter_map(named_arg).into_list();
             for arg in &mut args {
                 self.visit_macro_arg(arg);
             }
@@ -769,8 +778,8 @@ impl VisitMut for Walker<'_> {
             mac.tokens.clone(),
         );
         if let Ok((mut value, mut count)) = repeat {
-            self.visit_expr_mut(&mut value);
-            self.visit_expr_mut(&mut count);
+            self.expr(&mut value);
+            self.expr(&mut count);
             mac.tokens = quote!(#value ; #count);
         }
     }

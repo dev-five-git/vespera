@@ -6,6 +6,7 @@
 //! 3. `#[serde(default)]` / `#[serde(default = "fn_name")]` attributes
 //!    (the function variant needs a parsed file AST)
 
+use crate::gather::Gather as _;
 use std::{
     cell::{OnceCell, RefCell},
     collections::{BTreeMap, HashMap},
@@ -22,6 +23,8 @@ use crate::{
         strip_raw_prefix_owned,
     },
     schema_macro::type_utils::{get_type_default as utils_get_type_default, option_inner},
+    tree_walk::{Node, Reader, walk},
+    vespera_impl::json,
 };
 
 /// Set the default value on a property schema, if not already set.
@@ -251,7 +254,7 @@ pub(super) fn process_default_functions_in(
             );
             (named || stored_defaults.contains_key(&name)).then_some((field, name))
         })
-        .collect();
+        .into_list();
     if fields.is_empty() {
         return;
     }
@@ -487,7 +490,7 @@ fn exact_integer_literal(literal: &str) -> Option<serde_json::Number> {
 fn untyped_default_value(literal: String) -> serde_json::Value {
     let parsed = parse_default_string_to_json_value(&literal);
     if !matches!(parsed, serde_json::Value::String(_))
-        && serde_json::to_string(&parsed).is_ok_and(|text| text == literal)
+        && json::to_string(&parsed).is_ok_and(|text| text == literal)
     {
         parsed
     } else {
@@ -612,35 +615,30 @@ pub fn extract_default_value_from_function(body: &syn::Block) -> Option<serde_js
 /// Whether `stmt` contains anything that can leave the function body before
 /// its last statement: `return`, `?`, or a branch / loop (which may hold one).
 fn may_exit_early(stmt: &syn::Stmt) -> bool {
-    use syn::visit::Visit;
-
     struct ExitFinder(bool);
-    impl<'ast> Visit<'ast> for ExitFinder {
-        fn visit_macro(&mut self, _: &'ast syn::Macro) {
+    impl Reader<'_> for ExitFinder {
+        fn read(&mut self, node: Node<'_>) {
             // A macro body is only tokens: a `return` or `?` inside it is not
             // visible to this walk, so any macro before the tail may exit.
-            self.0 = true;
-        }
-
-        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-            if matches!(
-                expr,
-                syn::Expr::Return(_)
-                    | syn::Expr::Try(_)
-                    | syn::Expr::If(_)
-                    | syn::Expr::Match(_)
-                    | syn::Expr::Loop(_)
-                    | syn::Expr::While(_)
-                    | syn::Expr::ForLoop(_)
-            ) {
-                self.0 = true;
-            }
-            syn::visit::visit_expr(self, expr);
+            self.0 |= matches!(
+                node,
+                Node::Macro(_)
+                    | Node::Expr(
+                        syn::Expr::Return(_)
+                            | syn::Expr::Try(_)
+                            | syn::Expr::If(_)
+                            | syn::Expr::Match(_)
+                            | syn::Expr::Loop(_)
+                            | syn::Expr::While(_)
+                            | syn::Expr::ForLoop(_)
+                    )
+            );
+            walk(self, node);
         }
     }
 
     let mut finder = ExitFinder(false);
-    finder.visit_stmt(stmt);
+    finder.read(Node::Stmt(stmt));
     finder.0
 }
 

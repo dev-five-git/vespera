@@ -37,14 +37,17 @@ cron-tz = ["cron", "dep:chrono-tz"]
 pattern = ["dep:regex", "dep:regex-syntax"]
 
 [dependencies]
-serde = { version = "1.0.230", features = ["derive"] }
-# `raw_value`, `serde_core` and `memchr` are for the build only, no code names
-# them (cargo's unused-dependency lint passes over a dependency that may be
-# there for its features). An application needs this crate twice, for
-# `vespera_macro` and for itself, and axum turns these features on in its own
-# half. Asked for here, both halves have the same ones, so a dev build compiles
-# serde_core, serde, serde_json, memchr, aho-corasick, regex-automata, regex and
-# this crate once (locked by `crates/vespera/tests/build_units.rs`).
+# `serde_core`, not `serde`: this crate and `vespera_macro` compile before
+# anything of an application, and with `serde` they would wait for
+# `serde_derive` as well (`src/record.rs` is there instead).
+#
+# `raw_value`, `alloc` and `memchr` are for the build only, no code names them
+# (cargo's unused-dependency lint passes over a dependency that may be there for
+# its features). An application needs this crate twice, for `vespera_macro` and
+# for itself, and axum turns these features on in its own half. Asked for here,
+# both halves have the same ones, so a dev build compiles serde_core, serde_json,
+# memchr, aho-corasick, regex-automata, regex and this crate once. Both are
+# locked by `crates/vespera/tests/build_units.rs`.
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 serde_core = { version = "1.0.230", features = ["alloc"] }
 memchr = "2.8"
@@ -68,6 +71,7 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 [dev-dependencies]
 insta = "1.49"
 rstest = "0.29"
+serde = { version = "1.0.230", features = ["derive"] }
 
 [lints]
 workspace = true

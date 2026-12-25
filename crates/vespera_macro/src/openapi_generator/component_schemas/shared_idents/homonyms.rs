@@ -16,6 +16,7 @@
 //! nothing, one missed keeps the lookup by name. Missed is what a glob import (`use
 //! shared::*;`) or a macro brings in.
 
+use crate::gather::Gather as _;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -67,7 +68,7 @@ impl<'a> Written<'a> {
             routes,
             off_file: unstored
                 .filter_map(|scope| Some((scope.file, get_file_content(scope.file)?)))
-                .collect(),
+                .into_list(),
         }
     }
 }
@@ -147,7 +148,9 @@ pub(super) fn homonyms<'a>(
         }
     }
     let found = finder.found.into_iter();
-    found.map(|(name, index)| (name, structs[index])).collect()
+    found
+        .map(|(name, index)| (name, structs[index]))
+        .into_list()
 }
 
 /// The line of a struct's source identity (`file::Ident@line:column`).
@@ -210,7 +213,7 @@ impl<'a> Scope<'a> {
         if path[0] == "crate" || is_foreign_root(&path[0]) {
             return Some(path);
         }
-        let mut module: Vec<String> = self.module()?.iter().chain(chain).cloned().collect();
+        let mut module: Vec<String> = self.module()?.iter().chain(chain).cloned().into_list();
         for segment in path {
             match segment.as_str() {
                 "self" => {}
@@ -258,7 +261,7 @@ impl Finder<'_, '_> {
         let documented: Vec<&str> = std::iter::once("crate")
             .chain(modules.iter().map(String::as_str))
             .chain([declared_ident(meta)])
-            .collect();
+            .into_list();
         if path == documented || self.found.contains_key(name) {
             return;
         }
@@ -305,7 +308,7 @@ impl Finder<'_, '_> {
             if let Some(name) = segments.last()
                 && self.names.contains_key(*name)
             {
-                let path: Vec<String> = segments.iter().map(ToString::to_string).collect();
+                let path: Vec<String> = segments.iter().map(ToString::to_string).into_list();
                 self.check(name, &path, scope, chain);
             }
         }
