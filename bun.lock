@@ -19,7 +19,7 @@
       "dependencies": {
         "@devup-api/fetch": "^0.1",
         "@devup-api/react-query": "^0.1",
-        "@devup-ui/components": "^1.2.7",
+        "@devup-ui/components": "^1.2.8",
         "@devup-ui/react": "^1",
         "@devup-ui/reset-css": "^1",
         "@mdx-js/loader": "^3.1.1",
@@ -131,7 +131,7 @@
 
     "@devup-ui/bun-plugin": ["@devup-ui/bun-plugin@1.1.2", "", { "dependencies": { "@devup-ui/plugin-utils": "^1.1.2", "@devup-ui/wasm": "^1.1.1" } }, "sha512-hZazmnDxB0UIdmCQlRdsLnWDzvgNYN79ETQ1Efv/TUEi54Nu7OzldTq1fVqFm8MVbQogEILTZHh3VQ3zE6mPpw=="],
 
-    "@devup-ui/components": ["@devup-ui/components@1.2.7", "", { "dependencies": { "@devup-ui/react": "^1.1.2", "clsx": "^2.1.1" }, "peerDependencies": { "react": "^18 || ^19" } }, "sha512-3nX/TO2qp7vJi02M4e6zYPlT76dFLztuAdMSi+6w9Vcg3uQ6VDXnGaDVNKv/sMjXwwSjeay6Xmm0rQtjkOVpvQ=="],
+    "@devup-ui/components": ["@devup-ui/components@1.2.8", "", { "dependencies": { "@devup-ui/react": "^1.1.2", "clsx": "^2.1.1" }, "peerDependencies": { "react": "^18 || ^19" } }, "sha512-gkaicuyNlvK2QujVA4JdEaScR0puO9GbFoV68AMe0Q3esmqZkESzpkxlT67l9FDOFNNLjVogzxw5Sczr5SxLGA=="],
 
     "@devup-ui/eslint-plugin": ["@devup-ui/eslint-plugin@1.1.1", "", { "dependencies": { "@typescript-eslint/utils": "^8.76.0", "typescript-eslint": "^8.76.0" }, "peerDependencies": { "eslint": "^8.57.0 || ^9.0.0 || ^10.0.0" } }, "sha512-tz78T7D0HGnGQZAtPkwK9d5s9s9YXPY4Qm+KqbFnDv4xdjB/tent0pFqRgwnAhCDwedCSvR0Jrd0mRzuJqGJmQ=="],
 
