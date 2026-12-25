@@ -2,8 +2,9 @@
 //!
 //! When the `validation` feature is enabled, `#[derive(vespera::Schema)]`
 //! emits an `impl ::vespera::__validation::garde::Validate` block.  The
-//! impl body is a chain on [`Rules`] with a call per rule: it applies garde's
-//! rule to the field and reports what it says at the field's path.
+//! impl body is a chain on [`Rules`](crate::__validation::Rules) with a call
+//! per rule: it applies garde's rule to the field and reports what it says at
+//! the field's path.
 //!
 //! Going through this `__validation` facade keeps two guarantees:
 //!

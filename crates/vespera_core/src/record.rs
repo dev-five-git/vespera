@@ -8,8 +8,8 @@
 //! built. Hence no derive below `vespera_macro`, which
 //! `crates/vespera/tests/build_units.rs` locks.
 //!
-//! Here a type only says where its parts are, which [`record!`](crate::record)
-//! writes for a struct: a [`Slot`] for each value to read, a [`View`] of each
+//! Here a type only says where its parts are, which the macro `record!` writes
+//! for a struct: a [`Slot`] for each value to read, a [`View`] of each
 //! value to write. One reader ([`Fill`]) and one writer ([`View`]'s
 //! `Serialize`) per format serve every type. What they accept, refuse and
 //! write, and how they word an error, is what the derive did.
@@ -308,7 +308,7 @@ macro_rules! record {
 /// Makes an enum without data a [`Field`] that holds one of its variants' names,
 /// `$blank` before it is read. A name can be read `as` another variant.
 macro_rules! names {
-    ($type:ident = $blank:ident { $($variant:ident: $name:literal $(as $read:ident)?,)* }) => {
+    ($type:ident = $blank:ident { $($variant:ident: $name:literal $(as $read:ident)?),* $(,)? }) => {
         impl $type {
             /// Its name in the document.
             pub(crate) const fn document_name(self) -> &'static str {

@@ -18,7 +18,7 @@ use crate::route::StrictValue;
 pub struct Fill<'a> {
     pub slot: Slot<'a>,
     pub rule: Rule,
-    /// The input is a [`StrictValue`] already.
+    /// The input is a `StrictValue` already.
     pub strict: bool,
 }
 

@@ -7,7 +7,7 @@
 //! user's crate compiles all of it again for every route: some twenty
 //! functions.
 //!
-//! A handler is therefore mounted behind a `dyn Fn` ([`Erased`]): axum's part
+//! A handler is therefore mounted behind a `dyn Fn` (`Erased`): axum's part
 //! is compiled once per state type, and only the call of the handler per
 //! route. A request takes the allocations it takes without that: axum clones
 //! the boxed service of a route for each one, and the state is in it. The
