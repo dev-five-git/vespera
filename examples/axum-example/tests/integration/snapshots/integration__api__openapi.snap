@@ -1,6 +1,5 @@
 ---
 source: examples/axum-example/tests/integration/api.rs
-assertion_line: 537
 expression: "std::fs::read_to_string(\"openapi.json\").unwrap()"
 ---
 {
@@ -3730,6 +3729,20 @@ expression: "std::fs::read_to_string(\"openapi.json\").unwrap()"
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/ws": {
+      "get": {
+        "operationId": "echo",
+        "tags": [
+          "events"
+        ],
+        "summary": "Echo every text message in upper case until the client closes the connection.",
+        "responses": {
+          "101": {
+            "description": "Switching Protocols: the connection is a WebSocket from now on"
           }
         }
       }
