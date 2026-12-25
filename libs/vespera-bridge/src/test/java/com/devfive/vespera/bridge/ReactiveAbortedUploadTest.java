@@ -20,6 +20,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -94,11 +95,15 @@ class ReactiveAbortedUploadTest {
         return next;
     }
 
-    /** What the bridge and Spring wrote at WARN or above; Reactor's own lines are not ours to judge. */
+    /**
+     * What the bridge and Spring wrote at WARN or above. The lines of others are not ours to judge:
+     * Reactor's, and Netty's about a DNS library it misses on macOS once a client is made.
+     */
     private List<String> warnings() {
         return List.copyOf(logged.list).stream()
                 .filter(line -> line.getLevel().isGreaterOrEqual(Level.WARN))
-                .filter(line -> !line.getLoggerName().startsWith("reactor."))
+                .filter(line -> Stream.of("com.devfive.", "org.springframework.")
+                        .anyMatch(line.getLoggerName()::startsWith))
                 .map(ILoggingEvent::getFormattedMessage).toList();
     }
 
