@@ -11,6 +11,130 @@ marked *Additive* need none); see the
 [migration guide](https://vespera.devfive.kr/documentation/migration) for
 details.
 
+## 0.11.0
+
+Breaking changes (0.x `Minor`) since 0.10.1. Most applications need no change
+to compile. Two things to look at before one goes live: the handlers that are
+served now, and the generated document if clients are made from it.
+
+### Handlers that were left out are served (`vespera_macro`)
+
+- A few kinds of handler answered `404` and were missing from the document
+  without a word. They are mounted and documented now: one that a
+  `macro_rules!` of another file writes (`crud!(User, "/users")`); in a file
+  with another handler behind a `#[cfg]`, one that a macro writes, one whose
+  attribute goes by another name (`use vespera::route as endpoint;`) and one
+  under `#[cfg_attr(feature = "..", vespera::route(..))]`; and one below the
+  `vespera!` call of its own file when another stands above it. A handler that
+  `vespera!` cannot place is named in a warning.
+  **Migration:** compare the `paths` of the new `openapi.json` with the old
+  ones, and take `#[vespera::route]` off a handler that is not meant to be
+  public.
+
+### A path with a brace, a space or a character outside ASCII (`vespera_macro`)
+
+- Such a path (`{{x}}`, `/한글`) answered `404` to every browser and URL
+  client, because they send it percent-encoded. It is served under both
+  spellings.
+  **Migration:** remove a route you mounted under the encoded spelling
+  yourself: axum refuses the second one when the application starts.
+
+### The document says what the server does in more places (`vespera_macro`)
+
+The server takes and answers what it did. A client generated from the document
+can get other types:
+
+- Fields and query parameters that may be left out are not `required` any
+  more: an `Option` behind `Box`, `Arc`, `Cow` and the like, and a type
+  that serde reads as one (`#[serde(transparent)]`,
+  `#[serde(from = "Option<..>")]`). With `#[garde(required)]` an `Option`
+  is required and not nullable in a request.
+- A `type` alias of the crate (`type OrderId = i64;`) is documented as what
+  it stands for, a generic type named without arguments with its defaults, a
+  `Box<std::path::Path>` as a string and a `PhantomData<T>` as `null`; each
+  was any value (`{}`). A `FieldData<T>` of a multipart form is its `T`;
+  every one was a binary string.
+- `Query<Box<T>>` and a flattened `Box<T>` list the parameters of `T`, a
+  flattened enum is a parameter of its own, and an enum in a flattened struct
+  keeps its values.
+- A map whose keys cannot be any string has `propertyNames`.
+- A type of another crate, or one without `#[derive(Schema)]`, that has the
+  name of a documented type is any value instead of that other type.
+- A `#[serde(default)]` is documented only when it is of the type the key has
+  on the wire. `cargo test` writes the document `cargo build` writes.
+
+**Migration:** make the clients again and read the difference once.
+`#[schema(value_type = T)]` names the type of a field that became any value.
+
+### The crates require each other's exact version (all crates)
+
+- The code the macros write is made for the `vespera` of the same release, so
+  the five crates depend on each other with `=`. Updating one alone
+  (`cargo update -p vespera_macro`) could combine two releases that do not
+  compile.
+  **Migration:** update `vespera` and let cargo follow. If your manifest names
+  `vespera_core`, `vespera_macro`, `vespera_inprocess` or `vespera_jni`,
+  remove that line: everything is reached through `vespera`.
+
+### `Parameter::serialize` and `Parameter::deserialize` (`vespera_core`)
+
+- The two functions that serde's derive had left public on
+  `vespera::route::Parameter`, beside the trait methods of the same names, are
+  gone.
+  **Migration:** import `serde::Serialize` / `serde::Deserialize`; the same
+  calls reach the trait methods.
+
+### WebFlux proxy (`vespera-bridge`)
+
+- A response is built and written on the event loop of its connection, and a
+  `DispatchObserver` runs there.
+  **Migration:** an observer must not block. One that writes to a database or
+  calls a service hands that to an executor of its own.
+- A streamed response sends its status and headers as soon as the Rust body
+  waits, even before its first chunk, so an `EventSource` opens at once. A
+  body that fails after that ends the connection, as on the servlet stack; it
+  used to be answered with the proxy's own `500`.
+- Observers see `499` for a client that leaves a running stream (it was
+  `200`) or its own upload (`500`), `400` for a malformed chunked upload,
+  which no longer reaches the handler as a complete body, and `408` for a
+  stalled one where the server has a `readTimeout` or `requestTimeout`
+  (`500`).
+  **Migration:** adjust dashboards and alerts that count these.
+
+### Servlet proxy (`vespera-bridge`)
+
+- An HTTP/1.x request with neither `Content-Length` nor `Transfer-Encoding`
+  (a `DELETE` from `fetch` or curl) has no body and is dispatched `DIRECT`,
+  so its response falls under `vespera.bridge.max-buffered-response-bytes`
+  (64 MiB), like one with `Content-Length: 0` did.
+- In `ASYNC` mode behind Spring Security a `Cache-Control` or
+  `X-Frame-Options` of the Rust handler takes the place of Spring Security's
+  default. With Spring 6.2 both were sent, and `no-store` won.
+- A body that ends before its `Content-Length` fails the read of a
+  `BIDIRECTIONAL_STREAMING` handler; it looked complete. A chunked multipart
+  body that a filter has parsed is a `500`; it was forwarded empty.
+
+### Settings and springdoc (`vespera-bridge`)
+
+- `vespera.bridge.controller-enabled`, `fast-handler-adapter`, `cors`,
+  `multipart-passthrough`, `clear-threadlocals-after-request`,
+  `springdoc.enabled` and `springdoc.mode` go by the value they bind to, so
+  `1` / `yes` / `on` and `0` / `no` / `off` work.
+  `controller-enabled=yes` left the proxy out, `springdoc.enabled=no` kept
+  the integration.
+- A `VESPERA_MAX_BUFFERED_RESPONSE_BYTES` that is no number leaves the default
+  cap of 64 MiB in place; it switched the cap off.
+- springdoc `mode=merge`: an `operationId` that Java and Rust both use is
+  renamed `vespera_<id>` on the Rust side; the document had it twice.
+
+### `cargoBuild` (`vespera-bridge-gradle-plugin`)
+
+- `cargoBuild` builds into the directory the library is read from,
+  `<cargoRoot>/target` unless `vespera.targetDir` is set, also when
+  `CARGO_TARGET_DIR` or a Cargo config names another one. An older library left
+  there used to go into the jar.
+  **Migration:** set `vespera.targetDir` to go on using a shared directory.
+
 ## 0.10.0
 
 Breaking changes (0.x `Minor`) since 0.9.1.
