@@ -6,7 +6,7 @@ Get Vespera running in your Axum project in under five minutes.
 
 ```toml
 [dependencies]
-vespera = "0.10"
+vespera = "0.11"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -110,7 +110,7 @@ To embed Vespera inside a Java/Spring application, enable the `jni` feature and 
 crate-type = ["cdylib"]
 
 [dependencies]
-vespera = { version = "0.10", features = ["jni"] }
+vespera = { version = "0.11", features = ["jni"] }
 ```
 
 Then export the app from `src/lib.rs`:
@@ -133,7 +133,7 @@ Enable the `cron` feature to schedule background tasks:
 
 ```toml
 [dependencies]
-vespera = { version = "0.10", features = ["cron"] }
+vespera = { version = "0.11", features = ["cron"] }
 ```
 
 See [Features](/documentation/features) for usage details.
