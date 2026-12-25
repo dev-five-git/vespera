@@ -96,6 +96,11 @@ final class ReactorNettyRequest {
         return true;
     }
 
+    /** Whether the server of {@code request} is reactor-netty. */
+    static boolean isNative(ServerHttpRequest request) {
+        return PRESENT && Netty.isNative(nativeRequest(request));
+    }
+
     /** Whether {@code request} came over HTTP/1.x; {@code false} when its server does not tell. */
     static boolean isHttp1(ServerHttpRequest request) {
         return PRESENT && Netty.isHttp1(nativeRequest(request));
@@ -189,6 +194,10 @@ final class ReactorNettyRequest {
 
         static Iterator<Map.Entry<CharSequence, CharSequence>> entries(Object headers) {
             return ((HttpHeaders) headers).iteratorCharSequence();
+        }
+
+        static boolean isNative(Object request) {
+            return request instanceof HttpServerRequest;
         }
 
         static boolean isHttp1(Object request) {

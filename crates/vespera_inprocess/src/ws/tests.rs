@@ -193,6 +193,46 @@ async fn an_app_that_waits_hears_of_a_lost_client() {
     assert_eq!(next(&called), Call::Closed);
 }
 
+/// What an app reads until the end, and whether it could answer.
+async fn last_words(ws: WebSocketUpgrade, ends: mpsc::Sender<String>) -> impl IntoResponse {
+    ws.on_upgrade(|mut socket| async move {
+        while let Some(message) = socket.recv().await {
+            let answered = socket.send("still there?".into()).await.is_ok();
+            let message = message.map_err(|error| error.to_string());
+            ends.send(format!("{message:?} {answered}")).unwrap();
+        }
+        ends.send("end".to_owned()).unwrap();
+    })
+}
+
+/// To the app, a client that says goodbye and leaves is not an error, one that just leaves
+/// is. Neither can be sent a message.
+#[rstest]
+#[case::in_order(true, &["Ok(Close(None)) false", "end"])]
+#[case::lost(false, &[
+    "Err(\"WebSocket protocol error: Connection reset without closing handshake\") false",
+    "end",
+])]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_in_order_is_no_error(#[case] in_order: bool, #[case] read: &[&str]) {
+    let (ends, ended) = mpsc::channel();
+    let app = if in_order { "ws-left" } else { "ws-lost" };
+    let router = Router::new().route("/ws", get(move |ws| last_words(ws, ends)));
+    crate::try_register_app_named(app, move || router.clone()).unwrap();
+    let (calls, called) = mpsc::channel();
+    let connection = Arc::new(Connection::default());
+    let answer = Flow::Continue;
+    let input = wire(app, "/ws", "");
+    dispatch_websocket(input, Arc::clone(&connection), Host { calls, answer }).await;
+    connection.resume();
+    if in_order {
+        connection.message(Kind::Close, true, b"");
+    }
+    connection.hang_up();
+    assert_eq!(ended.iter().take(read.len()).collect::<Vec<_>>(), read);
+    assert_eq!(next(&called), Call::Closed);
+}
+
 /// Any other answer than `101` is an ordinary response, and there is no WebSocket.
 #[rstest]
 #[case::refused("/ws", r#","x-refuse":"1""#, 403, "not you")]

@@ -180,6 +180,8 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     private final VesperaStreamingExecutor streamingExecutor;
     /** Whether the event loop polls the handler of a buffered request first ({@link ReactiveProxyCall#buffered}). */
     final boolean pollFirst;
+    /** Set once by the autoconfiguration, before the first request; {@code null}: no WebSockets. */
+    ReactiveWebSockets webSockets = new ReactiveWebSockets(List.of());
 
     /** Handler with the defaults: no principal, 64 MiB buffered caps, no request ids. */
     public VesperaReactiveProxyHandler(ReactiveAppNameResolver appResolver) {
@@ -327,8 +329,10 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         ReactiveHeaderSource headers = new ReactiveHeaderSource(
                 request, appSelectionHeader, requestIdHeaderLower, px.requestId);
         call.headers = headers;
+        call.webSocket = webSockets == null ? null : webSockets.asked(request, method);
         // Every Accept field line counts (RFC 9110 section 5.3), not just the first.
-        int accept = ReactiveAccept.classify(headers.received("accept"), requestHeaders);
+        int accept = call.webSocket != null ? 0
+                : ReactiveAccept.classify(headers.received("accept"), requestHeaders);
         long declared = declaredLength(requestHeaders);
         call.streaming = !"HEAD".equals(method) && (accept & ReactiveAccept.STREAMING) != 0;
         // A bodyless GET that did not ask for a stream may still get one (an
@@ -443,6 +447,14 @@ public class VesperaReactiveProxyHandler implements WebHandler {
                 acc.status, method, bodyLen, acc.declaredContentLength()));
         int toWrite = WireResponseWriter.responsePermitsBody(acc.status, method) ? bodyLen : 0;
         return out.writeBody(wire, bodyOff, toWrite);
+    }
+
+    /** Open the WebSocket the app has accepted with {@code wire}. */
+    Mono<Void> openWebSocket(ReactiveProxyCall call, byte[] wire) {
+        int status = call.out.applyWireHeader(wire, 4, VesperaWireCodec.readHeaderLength(wire)).status;
+        call.px.markRustAnswered(status);
+        long longest = maxBufferedRequestBytes == 0 ? Integer.MAX_VALUE : maxBufferedRequestBytes;
+        return webSockets.open(call.exchange, call.webSocket, (int) Math.min(longest, Integer.MAX_VALUE));
     }
 
     /**

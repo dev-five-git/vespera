@@ -96,6 +96,8 @@ public class VesperaProxyController {
     private volatile boolean contextClosing;
     /** {@code Access-Control-*} de-duplication mode, or {@code null} (none). */
     private final CorsHandling cors;
+    /** Set once by the autoconfiguration, before the first request; {@code null}: no WebSockets. */
+    ServletWebSockets webSockets = new ServletWebSockets(List.of());
     /** Whether {@link VesperaAsyncResponseBodyAdvice} runs in the context of the last ASYNC request. */
     private volatile VesperaAsyncResponseBodyAdvice.Registration asyncAdvice;
 
@@ -495,6 +497,11 @@ public class VesperaProxyController {
         if (effectiveMode != DispatchMode.ASYNC) {
             // ASYNC answers with a ResponseEntity; its builder adds the id.
             response.applyDefaultRequestId();
+        }
+        if (webSockets != null && webSockets.asked(request, shape) && webSockets.serve(request, response, exchange,
+                VesperaBridge.encodeRequestHeader(appName, method, path, query,
+                        forwardedHeaders(request, null, exchange)))) {
+            return null;
         }
 
         // For bidirectional streaming, pass the servlet InputStream

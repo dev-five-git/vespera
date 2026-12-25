@@ -86,6 +86,7 @@ val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
 // What Spring Boot `springBootVersion` brings; `testBoot3` runs on reactor-netty 1.2.
 val reactorNettyVersion = "1.4.1"
+val tomcatVersion = "11.0.30"
 // What each of the three Spring Boot versions brings.
 val springSecurityVersion = "7.2.1"
 val springSecurity3Version = "6.5.11"
@@ -139,6 +140,9 @@ dependencies {
     // Optional like the server itself: ReactorNettyRequest.Netty is the only class
     // linked against it (and Netty), and is left alone where WebFlux runs on another.
     compileOnly("io.projectreactor.netty:reactor-netty-http:$reactorNettyVersion")
+    // Optional: ServletWebSockets.Bridge is linked against the WebSocket API and Tomcat's session,
+    // which come with the Tomcat starter (this artifact has both), and used where the server has the API.
+    compileOnly("org.apache.tomcat.embed:tomcat-embed-websocket:$tomcatVersion")
     // Optional: SecurityAuthorities.Security, the only class linked against it, reads the
     // authorities of the forwarded principal where the application has Spring Security.
     compileOnly("org.springframework.security:spring-security-core:$springSecurityVersion")

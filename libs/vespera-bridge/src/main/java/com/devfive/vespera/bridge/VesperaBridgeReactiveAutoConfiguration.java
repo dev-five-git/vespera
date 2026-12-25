@@ -93,7 +93,7 @@ public class VesperaBridgeReactiveAutoConfiguration {
             VesperaBridgeNativeSettings nativeSettings,
             ObjectProvider<DispatchObserver> observers,
             VesperaStreamingExecutor streamingExecutor) {
-        return new VesperaReactiveProxyHandler(
+        VesperaReactiveProxyHandler handler = new VesperaReactiveProxyHandler(
                 appResolver,
                 principalResolver,
                 props.getMaxBufferedRequestBytes(),
@@ -103,6 +103,9 @@ public class VesperaBridgeReactiveAutoConfiguration {
                 props.getCors(),
                 streamingExecutor,
                 props.isReactivePollFirst());
+        handler.webSockets = props.getWebsocket().isEnabled()
+                ? new ReactiveWebSockets(props.getWebsocket().getAllowedOrigins()) : null;
+        return handler;
     }
 
     /** Routes the proxied URL space ({@code include-patterns} / {@code exclude-patterns}) to the handler. */

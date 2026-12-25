@@ -60,6 +60,26 @@
     ]
   },
   {
+    "name": "com.devfive.vespera.bridge.WebSocketTunnel",
+    "methods": [
+      {
+        "name": "message",
+        "parameterTypes": [
+          "int",
+          "byte[]"
+        ]
+      },
+      {
+        "name": "drained",
+        "parameterTypes": []
+      },
+      {
+        "name": "closed",
+        "parameterTypes": []
+      }
+    ]
+  },
+  {
     "name": "java.io.IOException",
     "methods": [
       {

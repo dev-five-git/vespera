@@ -286,6 +286,7 @@ impl<H: WebSocketHost + Unpin> Write for AppSide<H> {
             return Poll::Ready(Ok(this.skip_head(bytes)));
         }
         let mut state = this.connection.state();
+        let gone = state.client == Client::Gone;
         match state.client {
             // Until the host has said otherwise: its `resume` can come before its answer.
             Client::Ready => state.client = Client::Busy,
@@ -293,13 +294,18 @@ impl<H: WebSocketHost + Unpin> Write for AppSide<H> {
                 state.writer = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            Client::Gone => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Client::Gone => {}
         }
         drop(state);
-        let (read, flow) = this
-            .frames
-            .read(bytes, |kind, payload| this.host.message(kind, payload));
+        let (read, flow) = this.frames.read(bytes, |kind, payload| match kind {
+            _ if !gone => this.host.message(kind, payload),
+            // Answers the `Close` of a client that left in order. To the app, that is not
+            // an error.
+            Kind::Close => Flow::Wait,
+            _ => Flow::Gone,
+        });
         match flow {
+            Some(Flow::Gone) if gone => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
             None | Some(Flow::Continue) => this.connection.state().ready(),
             Some(Flow::Wait) => {}
             Some(Flow::Gone) => this.connection.hang_up(),

@@ -20,6 +20,13 @@
       "sourceType": "com.devfive.vespera.bridge.VesperaBridgeProperties",
       "sourceMethod": "getSpringdoc()",
       "description": "springdoc-openapi integration: shows the Rust app's OpenAPI document (served by vespera!(spec_url = ...), fetched in-process) in the application's Swagger UI. Only active when springdoc-openapi is on the classpath."
+    },
+    {
+      "name": "vespera.bridge.websocket",
+      "type": "com.devfive.vespera.bridge.VesperaWebSocketProperties",
+      "sourceType": "com.devfive.vespera.bridge.VesperaBridgeProperties",
+      "sourceMethod": "getWebsocket()",
+      "description": "WebSocket routes of the Rust app. Needs a native library built with the feature ws of vespera and, in a servlet application, a server with WebSocket support (Spring Boot's Tomcat starter has it)."
     }
   ],
   "properties": [
