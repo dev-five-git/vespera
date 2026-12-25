@@ -231,6 +231,6 @@ repositories {
     mavenCentral()
 }
 dependencies {
-    implementation("kr.devfive:vespera-bridge:0.11.0")
+    implementation("kr.devfive:vespera-bridge:0.11.1")
 }
 ```
