@@ -174,7 +174,7 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-starter-webflux:$springBootVersion")
     testImplementation("org.springframework.security:spring-security-core:$springSecurityVersion")
     testImplementation("io.micrometer:micrometer-core:$micrometerVersion")
-    testRuntimeOnly("io.micrometer:context-propagation:1.2.1")
+    testRuntimeOnly("io.micrometer:context-propagation:1.1.4")
     testImplementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdocVersion")
     testImplementation("org.springframework.boot:spring-boot-health:$springBootVersion")
     // VesperaWireTest cross-checks the hand-rolled JSON codec against Jackson.
@@ -209,7 +209,7 @@ dependencies {
     testBoot3Runtime("org.springframework.boot:spring-boot-starter-webflux:$springBoot3Version")
     testBoot3Runtime("org.springframework.security:spring-security-core:$springSecurity3Version")
     testBoot3Runtime("io.micrometer:micrometer-core:$micrometerVersion")
-    testBoot3Runtime("io.micrometer:context-propagation:1.1.3")
+    testBoot3Runtime("io.micrometer:context-propagation:1.1.4")
     testBoot3Runtime("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdoc3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-actuator:$springBoot3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-test:$springBoot3Version")
