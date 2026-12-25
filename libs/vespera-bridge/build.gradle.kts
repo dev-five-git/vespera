@@ -7,7 +7,7 @@ plugins {
     // JAR — no separate artifact. kotlin-stdlib / kotlinx-coroutines are
     // compileOnly (gradle.properties: kotlin.stdlib.default.dependency=false),
     // so the POM stays empty and Java users never load a Kotlin class.
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     jacoco
     id("com.vanniktech.maven.publish") version "0.37.0"
     // CycloneDX SBOM of the published JAR (see "SBOM" at the end of this file).
@@ -209,7 +209,7 @@ dependencies {
     testBoot3Runtime("org.springframework.boot:spring-boot-starter-webflux:$springBoot3Version")
     testBoot3Runtime("org.springframework.security:spring-security-core:$springSecurity3Version")
     testBoot3Runtime("io.micrometer:micrometer-core:$micrometerVersion")
-    testBoot3Runtime("io.micrometer:context-propagation:1.1.3")
+    testBoot3Runtime("io.micrometer:context-propagation:1.2.1")
     testBoot3Runtime("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdoc3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-actuator:$springBoot3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-test:$springBoot3Version")
