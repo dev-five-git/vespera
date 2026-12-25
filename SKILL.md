@@ -944,7 +944,7 @@ schema_type!(PatchUploadRequest from CreateUploadRequest, multipart, partial, om
 
 **Dependencies required in your Cargo.toml:**
 ```toml
-vespera = "0.10"                # multipart support (incl. `vespera::tempfile`) is in the default features
+vespera = "0.11"                # multipart support (incl. `vespera::tempfile`) is in the default features
 ```
 
 ### Quick Reference
