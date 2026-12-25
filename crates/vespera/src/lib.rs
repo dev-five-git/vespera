@@ -197,13 +197,8 @@ pub use vespera_macro::MultipartFeatureDisabled as Multipart;
 )]
 pub trait Schema {}
 
-/// Implemented by `#[derive(Schema)]` for a struct with a type of the user's in a field, with
-/// a [`__FieldType`] per such type in the where clause: rustc checks a clause that names no
-/// parameter where the impl stands, and has no body to check with it.
-#[doc(hidden)]
-pub trait __Documents {}
-
-/// A type the schema of another one documents. To name it is to assert its [`Schema`] impl.
+/// A type the schema of another one documents. To name it is to assert its [`Schema`] impl,
+/// which is what `#[derive(Schema)]` does for each type of the user's in a field.
 #[doc(hidden)]
 pub struct __FieldType<T: Schema>(core::marker::PhantomData<T>);
 

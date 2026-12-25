@@ -17,9 +17,9 @@ pub(super) fn site_with(facts: ScopeFacts) -> ItemSite {
 fn leaves_of_type(ty: &Type) -> Vec<String> {
     let (generics, site) = (HashSet::new(), ItemSite::default());
     let mut leaves = Leaves::new(&generics, &site);
-    leaves.document(ty, true);
+    leaves.document(ty);
     assert!(leaves.refused.is_empty());
-    leaves.declared.iter().map(leaf_in).collect()
+    leaves.asserted.iter().map(leaf_in).collect()
 }
 
 /// The leaf the `::vespera::__FieldType<leaf>` `checked` asserts.
@@ -143,12 +143,8 @@ fn pushed_with_aliases(src: &str, import: bool, aliases: &[(&str, &str)]) -> Str
         .collect();
     let (generics, site) = (HashSet::new(), site_with(facts));
     let mut leaves = Leaves::new(&generics, &site);
-    leaves.document(&parse_ty(src), true);
-    leaves
-        .items(&parse_quote!(
-            struct S;
-        ))
-        .to_string()
+    leaves.document(&parse_ty(src));
+    leaves.items().to_string()
 }
 
 /// MR4-M1: a leaf through a crate alias (`use vespera::serde_json as sj;`,
@@ -695,47 +691,44 @@ fn no_assertion_for_non_struct_kinds() {
     assert_eq!(assertions(&input), "");
 }
 
-/// The leaves `emitted` asserts, in emission order: those the body of its constant names and
-/// those of the clauses of its impl.
-pub(super) fn asserted(emitted: impl AsRef<str>) -> Vec<String> {
-    let file = syn::parse_file(emitted.as_ref()).unwrap();
-    let checked = |ty: &Type| match ty {
-        Type::Path(checked) => leaf_in(&checked.path),
-        _ => panic!("a path"),
-    };
-    let mut asserted = Vec::new();
-    for item in &file.items {
-        match item {
-            syn::Item::Const(item) => {
-                let syn::Expr::Block(body) = &*item.expr else {
-                    panic!("a block")
-                };
-                for statement in &body.block.stmts {
-                    let syn::Stmt::Local(syn::Local {
-                        pat: syn::Pat::Type(named),
+/// The types the `let`s of the one constant in `emitted` name, in emission order; none where
+/// nothing is emitted.
+pub(super) fn named_types(emitted: TokenStream) -> Vec<syn::Path> {
+    let items = syn::parse2::<syn::File>(emitted).unwrap().items;
+    assert!(items.len() < 2, "one constant for all leaves");
+    let mut types = Vec::new();
+    for item in items {
+        let syn::Item::Const(syn::ItemConst { ident, expr, .. }) = item else {
+            panic!("a constant")
+        };
+        assert_eq!(ident, "_");
+        let syn::Expr::Block(body) = *expr else {
+            panic!("a block")
+        };
+        types.extend(
+            body.block
+                .stmts
+                .into_iter()
+                .map(|statement| match statement {
+                    syn::Stmt::Local(syn::Local {
+                        pat: syn::Pat::Type(syn::PatType { ty, .. }),
+                        init: None,
                         ..
-                    }) = statement
-                    else {
-                        panic!("a type")
-                    };
-                    asserted.push(checked(&named.ty));
-                }
-            }
-            syn::Item::Impl(item) => {
-                for clause in &item.generics.where_clause.as_ref().unwrap().predicates {
-                    let syn::WherePredicate::Type(clause) = clause else {
-                        panic!("a type")
-                    };
-                    // The clauses of the item come first.
-                    if clause.bounds.is_empty() {
-                        asserted.push(checked(&clause.bounded_ty));
-                    }
-                }
-            }
-            _ => panic!("an impl or a constant"),
-        }
+                    }) => match *ty {
+                        Type::Path(named) => named.path,
+                        _ => panic!("a path"),
+                    },
+                    _ => panic!("a `let` with a type and no value"),
+                }),
+        );
     }
-    asserted
+    types
+}
+
+/// The leaves `emitted` asserts, in emission order.
+pub(super) fn asserted(emitted: impl AsRef<str>) -> Vec<String> {
+    let types = named_types(emitted.as_ref().parse().unwrap());
+    types.iter().map(leaf_in).collect()
 }
 
 /// The leaf types asserted by `emit_field_assertions`, in emission order.

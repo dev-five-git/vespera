@@ -116,7 +116,7 @@ fn vespera_verdict(path: &Path, index: usize, field_ty: &Type, is_map: bool) -> 
     let site = ItemSite::of(&format!("Page_{index}"), None, path);
     let (generics, facts) = (HashSet::new(), &site.facts);
     let mut leaves = Leaves::new(&generics, &site);
-    leaves.document(field_ty, true);
+    leaves.document(field_ty);
     if !leaves.refused.is_empty() {
         return Verdict::Refused;
     }
@@ -129,7 +129,7 @@ fn vespera_verdict(path: &Path, index: usize, field_ty: &Type, is_map: bool) -> 
     };
     if exempt {
         Verdict::Exempt
-    } else if leaves.declared.is_empty() {
+    } else if leaves.asserted.is_empty() {
         Verdict::Plain
     } else {
         Verdict::Asserted

@@ -29,8 +29,8 @@
 //!    field schemas.
 //! 2. **`garde::Validate` emission** (`schema_impl::derive_schema`,
 //!    behind the `validation` feature): the same constraints are translated
-//!    into `garde::rules::*::apply` calls inside the generated `validate_into`
-//!    method body.
+//!    into calls of garde's rules inside the generated `validate_into` method
+//!    body.
 //!
 //! Keys that have no garde counterpart (`example`, `read_only`, `write_only`,
 //! `unique_items`) are still parsed — they only affect OpenAPI output.

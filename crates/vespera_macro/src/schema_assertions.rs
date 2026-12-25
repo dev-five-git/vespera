@@ -21,25 +21,27 @@
 //!    generic type parameter of the current struct, NOT `PhantomData` (std's;
 //!    see the exemptions of `emit_field_assertions`), and NOT marked
 //!    with `#[schema(any)]` and no `value_type` (a `value_type` on an `any`
-//!    field is still asserted), this module emits one clause of the type's
-//!    single hidden impl:
+//!    field is still asserted), this module emits one `let` in the type's
+//!    single `const _` item:
 //!
 //!    ```ignore
-//!    impl ::vespera::__Documents for #Ident
-//!    where
-//!        ::vespera::__FieldType<#leaf_ty>:, // one clause per leaf
-//!    {
-//!    }
+//!    const _: () = {
+//!        let _: ::vespera::__FieldType<#leaf_ty>; // one per leaf
+//!    };
 //!    ```
 //!
 //!    `__FieldType<T: Schema>` is well formed only for a type with a `Schema`
-//!    impl, and rustc checks a clause that names no parameter where it stands.
-//!    The clause carries the span of its leaf, so the compile error points at
+//!    impl. It carries the span of its leaf, so the compile error points at
 //!    that type in the offending field — a forgotten `#[derive(Schema)]` on a
 //!    custom type becomes a loud build break instead of a silent
-//!    `{type:"object"}` in `openapi.json`. An impl has no body, and no item
-//!    beside it: of 3000 structs with three such fields `cargo check` takes
-//!    20 MB for the impls, where a function per field took 174.
+//!    `{type:"object"}` in `openapi.json`.
+//!
+//!    rustc checks this for every type in every build, so the form counts: of
+//!    3000 structs with three such fields `cargo check` takes 40 MB for it,
+//!    where a function per field took 174. The clauses of a hidden impl would
+//!    take 20, but a type is not used by one as far as `dead_code` can tell: the
+//!    row type of a `schema_type!` DTO nobody uses yet would be a new warning.
+//!    What a `const _` names is used.
 //!
 //! Both supplements are additive: they do not change the generated
 //! OpenAPI byte for any non-opaque field.
@@ -236,7 +238,7 @@ fn emit_field_assertions(
     let overrides = [SerdeSide::Serialize, SerdeSide::Deserialize]
         .map(|side| checked.container_override(&input.attrs, side));
     for ty in overrides.iter().flatten() {
-        leaves.document(ty, false);
+        leaves.document(ty);
     }
     let fields_documented = overrides.iter().any(Option::is_none);
     if fields_documented
@@ -248,7 +250,7 @@ fn emit_field_assertions(
         let read = checked.fields.iter().zip(&checked.keys);
         for (field, (constraints, keys)) in named.named.iter().zip(read) {
             if let Some(documented) = documented_type(field, constraints, *keys) {
-                leaves.document(documented, std::ptr::eq(documented, &raw const field.ty));
+                leaves.document(documented);
             }
         }
     }
@@ -260,7 +262,7 @@ fn emit_field_assertions(
             leaves.refuse_inherited(field);
         }
     }
-    leaves.items(input)
+    leaves.items()
 }
 
 /// The fields `emit_field_assertions` does not walk as named struct fields: a
@@ -332,10 +334,8 @@ struct Leaves<'s> {
     depth: usize,
     /// How many aliases it may still be looked through.
     expansions: usize,
-    /// The leaves to assert of the types the fields are declared with, as [`field_type`]s.
-    declared: Vec<syn::Path>,
-    /// Those of the types an attribute names.
-    named: Vec<syn::Path>,
+    /// The leaves to assert, as [`field_type`]s.
+    asserted: Vec<syn::Path>,
     /// The compile errors of the refused fields.
     refused: TokenStream,
 }
@@ -358,28 +358,23 @@ impl<'s> Leaves<'s> {
             within: false,
             depth: 0,
             expansions: MAX_ALIAS_EXPANSIONS,
-            declared: Vec::new(),
-            named: Vec::new(),
+            asserted: Vec::new(),
             refused: TokenStream::new(),
         }
     }
 
-    /// Asserts the leaves of a type the schema documents: the one a field is `declared` with,
-    /// or one an attribute names. A type that roots an inherited name is refused by that error
-    /// alone: its leaves are not asserted too (they would name the glob's item).
-    fn document(&mut self, ty: &Type, declared: bool) {
+    /// Asserts the leaves of a type the schema documents. A type that roots an inherited name
+    /// is refused by that error alone: its leaves are not asserted too (they would name the
+    /// glob's item).
+    fn document(&mut self, ty: &Type) {
         if self.refuse(ty) {
             return;
         }
         self.expansions = MAX_ALIAS_EXPANSIONS;
         self.read(ty);
-        let asserted = if declared {
-            &mut self.declared
-        } else {
-            &mut self.named
-        };
         let found = self.found.drain(..);
-        asserted.extend(found.map(|(leaf, place)| field_type(leaf, place)));
+        self.asserted
+            .extend(found.map(|(leaf, place)| field_type(leaf, place)));
     }
 
     /// Collects the leaves of `ty`, a type as the file writes it.
@@ -588,29 +583,17 @@ impl<'s> Leaves<'s> {
         true
     }
 
-    /// The errors, and the items that assert the leaves collected: an impl for `input` with a
-    /// clause per leaf of its fields. What an attribute names stands in a body instead: the
-    /// type may leave a lifetime out there (`#[schema(value_type = Borrowed)]`), which a
-    /// clause may not.
-    fn items(self, input: &syn::DeriveInput) -> TokenStream {
+    /// The errors, and the constant that asserts the leaves collected. Each has a `let` of its
+    /// own (an error in a tuple of them points at the tuple), in a body: a type an attribute
+    /// names may leave a lifetime out there (`#[schema(value_type = Borrowed)]`).
+    fn items(self) -> TokenStream {
         let Self {
-            declared,
-            named,
+            asserted,
             refused: mut items,
             ..
         } = self;
-        if !named.is_empty() {
-            items.extend([quote! { const _: () = { #(let _: #named;)* }; }]);
-        }
-        if !declared.is_empty() {
-            let name = &input.ident;
-            let (impl_generics, ty_generics, clauses) = input.generics.split_for_impl();
-            let own = clauses.into_iter().flat_map(|clauses| &clauses.predicates);
-            items.extend([quote! {
-                #[automatically_derived]
-                impl #impl_generics ::vespera::__Documents for #name #ty_generics
-                where #(#own,)* #(#declared:,)* {}
-            }]);
+        if !asserted.is_empty() {
+            items.extend([quote! { const _: () = { #(let _: #asserted;)* }; }]);
         }
         items
     }

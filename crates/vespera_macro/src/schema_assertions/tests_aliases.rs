@@ -7,7 +7,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 
 use super::tests::{asserted, checked};
-use super::tests_emission::clause_places;
+use super::tests_emission::places;
 use super::*;
 use crate::env_access::{COMPILER_ARGS_KEY, test_env::set_var};
 use crate::schema_macro::crate_layout::test_call_site;
@@ -189,7 +189,7 @@ fn a_leaf_of_an_alias_stands_at_the_alias() {
     );
     let word = |line: usize, from: usize, to: usize| [[(line, from), (line, to)]; 2];
     assert_eq!(
-        clause_places(emitted),
+        places(emitted),
         [
             word(2, 14, 17),
             word(2, 14, 17),

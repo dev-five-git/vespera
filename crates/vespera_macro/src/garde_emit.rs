@@ -174,7 +174,12 @@ pub fn emit_garde_validate(input: &DeriveInput, checked: &Checked) -> TokenStrea
     let Checks { calls, refused } = checks;
     let chain = (!calls.is_empty())
         .then(|| quote! { ::vespera::__validation::rules(__garde_report, __garde_path) #calls; });
+    validate_impl(input, &quote! { #unchecked #refused #chain })
+}
 
+/// The `Validate` impl of `input` whose `validate_into` is `body`.
+#[cfg(feature = "validation")]
+fn validate_impl(input: &DeriveInput, body: &TokenStream) -> TokenStream {
     let struct_ident = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     // No lint attribute: an `allow` is refused in a crate that forbids the lint, and
@@ -191,9 +196,7 @@ pub fn emit_garde_validate(input: &DeriveInput, checked: &Checked) -> TokenStrea
                 __garde_path: &mut dyn ::core::ops::FnMut() -> ::vespera::__validation::garde::Path,
                 __garde_report: &mut ::vespera::__validation::garde::Report,
             ) {
-                #unchecked
-                #refused
-                #chain
+                #body
             }
         }
     }
@@ -279,7 +282,7 @@ impl Rules<'_> {
             // `BTreeMap<K, V>` unwrap / iterate on their own and push the right path
             // components (`name`, `tags[0]`, `m["key"]`, …), so the call is the same
             // whatever the container.
-            self.rule("dive", [quote!(__garde_user_ctx)]);
+            self.rule("dive", &[quote!(__garde_user_ctx)]);
         }
     }
 
@@ -329,13 +332,13 @@ impl Rules<'_> {
                         ::vespera::__validation::Pattern::new(#pattern);
                     &__VESPERA_PATTERN
                 }};
-                self.rule("pattern", [compiled]);
+                self.rule("pattern", &[compiled]);
             }
         }
         // ── Format-driven rules (email / uri / ipv4 / ipv6 / ip) ──────────
         match c.format.as_deref() {
-            Some("uri" | "url") => self.rule("url", []),
-            Some(format @ ("email" | "ipv4" | "ipv6" | "ip")) => self.rule(format, []),
+            Some("uri" | "url") => self.rule("url", &[]),
+            Some(format @ ("email" | "ipv4" | "ipv6" | "ip")) => self.rule(format, &[]),
             // "uuid" / "date" / "date-time" / "byte" / "binary" /
             // "password" / "hostname" / "regex" → OpenAPI annotation
             // only; no garde counterpart.  Silently skip.
@@ -345,7 +348,7 @@ impl Rules<'_> {
     }
 
     /// Writes the call of the rule `method` with `args`.
-    fn rule<const N: usize>(&mut self, method: &str, args: [TokenStream; N]) {
+    fn rule(&mut self, method: &str, args: &[TokenStream]) {
         let method = syn::Ident::new(method, Span::call_site());
         let (segment, value) = (&self.segment, &self.value);
         let call = quote! { .#method(#segment, #value #(, #args)*) };
@@ -357,9 +360,9 @@ impl Rules<'_> {
     fn length(&mut self, both: &str, lower: &str, min: Option<usize>, max: Option<usize>) {
         let min = min.unwrap_or(0);
         if let Some(max) = max {
-            self.rule(both, [quote!(#min), quote!(#max)]);
+            self.rule(both, &[quote!(#min), quote!(#max)]);
         } else {
-            self.rule(lower, [quote!(#min)]);
+            self.rule(lower, &[quote!(#min)]);
         }
     }
 
@@ -395,9 +398,9 @@ impl Rules<'_> {
         // through, rejects a non-finite value first.
         if !matches!(kind, None | Some("f32" | "f64")) {
             match (min, max) {
-                (Some(min), Some(max)) => self.rule("range", [min, max]),
-                (Some(min), None) => self.rule("minimum", [min]),
-                (None, max) => self.rule("maximum", [max.unwrap_or_default()]),
+                (Some(min), Some(max)) => self.rule("range", &[min, max]),
+                (Some(min), None) => self.rule("minimum", &[min]),
+                (None, max) => self.rule("maximum", &[max.unwrap_or_default()]),
             }
             return Ok(());
         }
