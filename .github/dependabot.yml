@@ -46,8 +46,10 @@ updates:
     # `springSecurity3Version` drive the `testBoot3` compatibility run).
     # Dependabot cannot tell those variables from the Boot 4 ones (same
     # artifacts), so a major bump would turn the compatibility run into a
-    # second Boot 4 run. Major Spring upgrades are done by hand. The same goes
-    # for the context-propagation of each line, where a minor is enough.
+    # second Boot 4 run. Major Spring upgrades are done by hand. The two lines
+    # have their own context-propagation as well (what their micrometer-tracing
+    # brings: 1.1.x and 1.2.x); Dependabot sets both to one version, whichever
+    # update types it may propose, so it is bumped with Spring Boot by hand.
     ignore:
       - dependency-name: 'org.springframework.boot:*'
         update-types: ['version-update:semver-major']
@@ -56,8 +58,6 @@ updates:
       - dependency-name: 'org.springframework.security:*'
         update-types: ['version-update:semver-major']
       - dependency-name: 'io.micrometer:context-propagation'
-        update-types:
-          ['version-update:semver-minor', 'version-update:semver-major']
       # The bridge compiles `VesperaKotlin.kt` at language / API level 2.0
       # so applications on Kotlin 1.9+ can read it (`libs/vespera-bridge/
       # build.gradle.kts`). Kotlin 2.5 dropped that level ("Language version
