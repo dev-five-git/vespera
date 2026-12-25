@@ -2,10 +2,10 @@
 //!
 //! axum's `WebSocketUpgrade` extractor asks a request for its connection: hyper's
 //! `OnUpgrade`, which only hyper makes, and only for a request it read from a connection
-//! itself. So [`dispatch_websocket`] lets hyper serve one, [`AppSide`], from which it
-//! reads a request that is a constant of this file. The `OnUpgrade` of that one goes into
-//! the request of the host. When the app answers `101`, so does hyper, and the app has
-//! the connection.
+//! itself. So [`dispatch_websocket`] lets hyper serve one in memory (`AppSide`), from
+//! which it reads a request that is a constant of this file. The `OnUpgrade` of that one
+//! goes into the request of the host. When the app answers `101`, so does hyper, and the
+//! app has the connection.
 //!
 //! Two conversations in the protocol of RFC 6455 meet here: that of the client and the
 //! host, whose server speaks it, and that of the app and this module. What goes from one
