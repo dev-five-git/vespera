@@ -114,7 +114,7 @@ fn cancel(token: jlong) -> bool {
 }
 
 /// `VesperaBridge.shutdown0`.
-fn shutdown(millis: jlong) -> bool {
+pub(super) fn shutdown(millis: jlong) -> bool {
     let native = symbol!(super::super::config::Java_com_devfive_vespera_bridge_VesperaBridge_shutdown0
         as (jlong) -> jni::sys::jboolean);
     jvm::native_call(|env| native(env, ptr::null_mut(), millis)).0

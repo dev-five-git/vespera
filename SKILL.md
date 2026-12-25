@@ -299,8 +299,11 @@ pub async fn echo(ws: WebSocketUpgrade) -> Response {
   response (`401`) instead of `ws.on_upgrade(..)`.
 - **Compare the `Origin` header** before trusting a cookie: CORS does not apply.
 - A graceful shutdown does not wait for open WebSockets.
-- Test over a real listener with a client (`tokio-tungstenite`): an in-process
-  request (`oneshot`, Spring, C ABI) has no connection to upgrade and gets a `426`.
+- Test over a real listener with a client (`tokio-tungstenite`): a request without a
+  connection (`oneshot`, the C ABI) gets a `426`.
+- Spring Boot passes WebSockets on with `features = ["jni", "ws"]`; no Java code.
+  Pages of another origin get a `403` there unless
+  `vespera.bridge.websocket.allowed-origins` names them.
 - **Compile errors:** any method but `get`, a `status = N`, the `mcp` flag.
 
 ---

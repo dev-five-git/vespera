@@ -23,6 +23,9 @@ vespera:
     multipart-passthrough: true          # proxied multipart bodies reach Rust raw
     fast-handler-adapter: true           # skip RequestMappingHandlerAdapter where equivalent
     # container-compression: true        # unset = follows server.compression.enabled
+    websocket:                           # WebSocket routes, see below
+      enabled: true
+      allowed-origins: []                # pages of other origins that may open one
     reactive-poll-first: false           # WebFlux only, see below
     reactive-streaming:                  # WebFlux only, see below
       max-threads: 0                     # 0 = 10 x available processors
@@ -70,6 +73,7 @@ vespera:
 | `multipart-passthrough` | `true` | A multipart request the proxy serves reaches the Rust `Multipart` / `TypedMultipart` extractor raw, and Spring's `spring.servlet.multipart.*` limits do not apply to it. With `false` Spring parses the body first |
 | `fast-handler-adapter` | `true` | Call the proxy method without Spring's `RequestMappingHandlerAdapter` where the result is provably the same |
 | `container-compression` | follows `server.compression.enabled` | Set `true` when the container compresses on its own (a WAR): large `DIRECT` bodies then skip the write that Tomcat's gzip filter would copy into fresh arrays |
+| `websocket.enabled` / `.allowed-origins` | `true` / none | The WebSocket routes of the Rust app, and the pages of other origins that may open one, see below |
 | `reactive-poll-first` | `false` | WebFlux only: the event loop runs a buffered request's Rust handler itself up to its first wait, see below. Not for handlers that compute for long or block before it |
 | `reactive-streaming.max-threads` / `.max-queued` | `0` (= 10 × CPUs) / `100` | WebFlux only: streamed responses that run / wait; beyond both → `503`, see below |
 | `request-id.enabled` / `.header` | `true` / `X-Request-Id` | Request-id propagation, see below |
@@ -212,6 +216,23 @@ Spring WebFlux applications (`spring-boot-starter-webflux`, reactor-netty) get a
   Beyond both a streaming request is answered `503` before anything is dispatched; a client that disconnects while queued is never dispatched to Rust.
 - `app-header` / `exposed-apps`, `include-patterns` / `exclude-patterns`, `cors`, `forward-principal`, `request-id.*`, `native.*`, observers / metrics and the health indicator work as on the servlet side. `dispatch-mode`, `direct-retry-on-overflow`, `async-pool-size` and `clear-threadlocals-after-request` do not apply, and the springdoc document integration is servlet-only.
 - Replaceable beans (`@ConditionalOnMissingBean`): `ReactiveAppNameResolver`, `ReactivePrincipalResolver`, `VesperaReactiveProxyHandler`, `VesperaStreamingExecutor`, `VesperaReactiveHandlerMapping`, `VesperaReactivePreflightFilter`.
+
+## WebSockets
+
+Build the Rust library with `features = ["jni", "ws"]`, and both proxies serve the app's [WebSocket routes](/documentation/features). There is nothing to write in Java. The app answers the handshake like any other request, after Spring Security and your filters. After a `101` the server takes the connection over, and an open WebSocket holds no thread.
+
+- **The server** needs WebSocket support. The Tomcat, Jetty and Undertow starters of Spring Boot have it, and so has reactor-netty. Without it, or without the `ws` feature, the proxy logs the reason once and the app refuses the handshake (`426`).
+- **Origins.** A browser lets any page open a WebSocket to any server, sends the cookies along and does not apply CORS. So only pages of the server itself (the host and port of the request) may open one, and others get a `403`. List those that may, or `"*"` for all:
+
+  ```yaml
+  vespera.bridge.websocket:
+    allowed-origins: ["https://app.example.com"]
+  ```
+
+  Behind a reverse proxy that changes `Host`, list the origin of your own pages too, or set `server.forward-headers-strategy`.
+- **A slow client** makes the app's `send` wait. **A slow app** makes Tomcat and WebFlux stop reading from the client. Jetty and Undertow cannot do that on the servlet stack: they keep up to `max-buffered-request-bytes` of what the app has not read, then close the WebSocket with `1013`.
+- **The longest message** is up to the app on the servlet stack (`WebSocketUpgrade::max_message_size`, 64 MiB). On WebFlux it is also limited by `max-buffered-request-bytes` with reactor-netty, and by the server's own limit otherwise (Tomcat 8 KiB, Jetty 64 KiB). A longer one closes the WebSocket with `1009`.
+- **When the Rust runtime stops**, open WebSockets are closed with `1011`.
 
 ## Request IDs
 

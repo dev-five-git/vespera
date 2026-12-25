@@ -120,7 +120,7 @@ abstract class WebSocketProxyContract {
         }
     }
 
-    private Client connect(int port, String... headers) throws Exception {
+    Client connect(int port, String... headers) throws Exception {
         Client client = new Client();
         WebSocket.Builder builder = HTTP.newWebSocketBuilder();
         for (int i = 0; i < headers.length; i += 2) {
@@ -162,6 +162,8 @@ abstract class WebSocketProxyContract {
             assertEquals(List.of("connection: upgrade",
                     "sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=", "sec-websocket-protocol: chat.v2",
                     "upgrade: websocket", "x-from-app: yes"), headers);
+            // Of the handshake, not of the WebSocket: that is still open.
+            assertEquals(101, events.poll(10, TimeUnit.SECONDS).status());
         }
         assertEquals("GET", app.handshake.get("method").asText());
         String query = app.handshake.path("query").asText();
@@ -169,8 +171,7 @@ abstract class WebSocketProxyContract {
         assertEquals("a=1", app.handshake.get("headers").get("cookie").asText());
         assertEquals("dGhlIHNhbXBsZSBub25jZQ==", app.handshake.get("headers").get("sec-websocket-key").asText());
         app.hears("gone");
-        DispatchEvent event = events.poll(10, TimeUnit.SECONDS);
-        assertEquals(101, event.status());
+        assertEquals(List.of(), List.copyOf(events));
     }
 
     @Test

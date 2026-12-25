@@ -1,6 +1,7 @@
 package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -31,6 +32,21 @@ class ReactiveWebSocketsTest extends WebSocketProxyContract {
         if (server != null) {
             server.close();
         }
+    }
+
+    /** The fixture takes a request body of 1 MiB. */
+    @Test
+    void aMessageCanBeTooLong() throws Exception {
+        Client client = connect(start());
+        client.socket.sendText("x".repeat((1 << 20) + 1), true);
+        assertEquals("close 1009 ", client.hears());
+        // What comes after the first word goes nowhere.
+        app.hears("gone", "close 1009 ", "gone");
+        // One that has much more to send may not get to read that.
+        client = connect(server.port());
+        client.socket.sendText("x".repeat(20 << 20), true);
+        assertNotNull(client.hears());
+        app.hears("gone");
     }
 
     @Test

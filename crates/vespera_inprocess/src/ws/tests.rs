@@ -165,6 +165,18 @@ async fn the_host_waits_for_the_app() {
     assert_eq!(next(&called), text(&len));
 }
 
+/// axum takes messages of 64 MiB, but no frame longer than 16. A host may have put this one
+/// together from many.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_is_not_a_long_frame() {
+    let (_, connection, called) = open(Flow::Continue).await;
+    connection.resume();
+    let long = vec![0; (16 << 20) + 1];
+    assert_eq!(connection.message(Kind::Binary, true, &long), Flow::Wait);
+    assert_eq!(next(&called), Call::Drained);
+    assert_eq!(next(&called), text(&long.len().to_string()));
+}
+
 /// The app is told that the client is gone, whoever notices it: the host at any time, or
 /// with a message it could not deliver.
 #[rstest]

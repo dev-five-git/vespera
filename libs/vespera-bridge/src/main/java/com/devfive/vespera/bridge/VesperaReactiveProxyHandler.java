@@ -449,12 +449,16 @@ public class VesperaReactiveProxyHandler implements WebHandler {
         return out.writeBody(wire, bodyOff, toWrite);
     }
 
-    /** Open the WebSocket the app has accepted with {@code wire}. */
+    /**
+     * Open the WebSocket the app has accepted with {@code wire}. The observers hear of the handshake,
+     * as on the servlet proxy, not of how long the WebSocket was open.
+     */
     Mono<Void> openWebSocket(ReactiveProxyCall call, byte[] wire) {
         int status = call.out.applyWireHeader(wire, 4, VesperaWireCodec.readHeaderLength(wire)).status;
         call.px.markRustAnswered(status);
         long longest = maxBufferedRequestBytes <= 0 ? Integer.MAX_VALUE : maxBufferedRequestBytes;
-        return webSockets.open(call.exchange, call.webSocket, (int) Math.min(longest, Integer.MAX_VALUE));
+        return webSockets.open(call.exchange, call.webSocket, (int) Math.min(longest, Integer.MAX_VALUE),
+                () -> call.px.complete(status, false));
     }
 
     /**

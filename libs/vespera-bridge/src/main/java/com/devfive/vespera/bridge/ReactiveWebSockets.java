@@ -76,8 +76,9 @@ final class ReactiveWebSockets {
      * now, which is complete then, and connects {@code tunnel}.
      *
      * @param longest the longest message of a client, in bytes
+     * @param opened  runs when the handshake is complete
      */
-    Mono<Void> open(ServerWebExchange exchange, WebSocketTunnel tunnel, int longest) {
+    Mono<Void> open(ServerWebExchange exchange, WebSocketTunnel tunnel, int longest, Runnable opened) {
         String subprotocol = exchange.getResponse().getHeaders().getFirst("Sec-WebSocket-Protocol");
         boolean netty = ReactorNettyRequest.isNative(exchange.getRequest());
         WebSocketHandler handler = new WebSocketHandler() {
@@ -88,6 +89,7 @@ final class ReactiveWebSockets {
 
             @Override
             public Mono<Void> handle(WebSocketSession session) {
+                opened.run();
                 return new Bridge(tunnel, session).run(netty);
             }
         };
@@ -115,7 +117,7 @@ final class ReactiveWebSockets {
         private final WebSocketSession session;
         /** Where the messages of the app go. */
         private FluxSink<WebSocketMessage> client;
-        /** What the app has said goodbye with. */
+        /** What the app has said goodbye with, or what is said for it. */
         private volatile CloseStatus goodbye;
 
         Bridge(WebSocketTunnel tunnel, WebSocketSession session) {
@@ -184,9 +186,12 @@ final class ReactiveWebSockets {
             session.closeStatus().subscribe(this::hangUp, this::lost, tunnel::hangUp);
         }
 
+        /** The client is gone, or it has sent a message that is too long. */
         @Override
         protected void hookOnError(Throwable failure) {
             lost(failure);
+            goodbye = CloseStatus.TOO_BIG_TO_PROCESS;
+            client.complete();
         }
 
         /** Nothing comes that was not asked for. */

@@ -1403,8 +1403,11 @@ messages: write them in the doc comment.
 - **A graceful shutdown** does not wait for open WebSockets. To say goodbye to the
   clients first, tell the handlers yourself, with a `tokio::sync::watch` in the
   state for example.
-- **A WebSocket needs the connection itself.** Requests that arrive through the
-  in-process dispatch (Spring Boot, the C ABI) have none and are answered `426`.
+- **Behind Spring Boot** WebSockets work too, with `features = ["jni", "ws"]` and
+  nothing to write in Java
+  ([vespera-bridge](https://github.com/dev-five-git/vespera/tree/main/libs/vespera-bridge#websockets)).
+  Any other request without a connection of its own (the C ABI, `oneshot` in a
+  test) is answered `426`.
 - It is a compile error to give the route another method than `get`, the `mcp` flag
   or a `status`.
 

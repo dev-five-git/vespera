@@ -38,6 +38,10 @@ use crate::wire::error_wire;
 /// Bytes of the client that may wait for the app before the host is asked to wait.
 const RECEIVE_BUFFER_BYTES: usize = 64 * 1024;
 
+/// The longest frame the app reads. A message of the host can be longer than an app allows a
+/// frame to be: axum takes one of 16 MiB, and a message of 64.
+const FRAME_BYTES: usize = 64 * 1024;
+
 /// The request hyper reads: all it has to say is that the connection may be upgraded.
 const ASK: &[u8] = b"GET / HTTP/1.1\r\nconnection: upgrade\r\nupgrade: x\r\n\r\n";
 
@@ -179,7 +183,17 @@ impl Connection {
         if matches!(kind, Kind::Text | Kind::Binary) && replace(&mut state.in_message, !last) {
             opcode = frames::CONTINUATION;
         }
-        frames::write(&mut state.received, opcode, last, payload);
+        let count = 1 + payload.len() / FRAME_BYTES;
+        let received = &mut state.received;
+        received.reserve(payload.len() + count * frames::HEAD_BYTES);
+        let mut rest = payload;
+        while rest.len() > FRAME_BYTES {
+            let (frame, after) = rest.split_at(FRAME_BYTES);
+            frames::write(received, opcode, false, frame);
+            opcode = frames::CONTINUATION;
+            rest = after;
+        }
+        frames::write(received, opcode, last, rest);
         // Until all is read: that is when the host is told to go on.
         state.host_waits |= state.received.len() - state.read >= RECEIVE_BUFFER_BYTES;
         let flow = if state.host_waits {

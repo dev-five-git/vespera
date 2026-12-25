@@ -21,9 +21,11 @@ const LEN_16: u8 = 0x7E;
 /// The same in eight bytes.
 const LEN_64: u8 = 0x7F;
 
+/// The most that comes before the payload of a frame.
+pub(super) const HEAD_BYTES: usize = 14;
+
 /// Appends a frame to `to`.
 pub(super) fn write(to: &mut Vec<u8>, opcode: u8, last: bool, payload: &[u8]) {
-    to.reserve(14 + payload.len());
     to.push(if last { LAST | opcode } else { opcode });
     if let Ok(len @ 0..LEN_16) = u8::try_from(payload.len()) {
         to.push(MASKED | len);

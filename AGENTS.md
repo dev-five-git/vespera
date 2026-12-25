@@ -48,6 +48,7 @@ A wire-format, limit or dispatch-mode change touches Rust and Java: read the
 | Test new features | `examples/axum-example/` | Add route, run example |
 | In-process dispatch | `crates/vespera_inprocess/src/dispatch.rs` | RequestEnvelope → Router → ResponseEnvelope; wire + direct-write entry points |
 | Wire header parse/serialize | `crates/vespera_inprocess/src/wire/` | Hand-rolled `header_read` (request parse) + `header_write` (response serialize); byte-identical to serde_json, whose twins are kept private (`*_serde`) for the criterion A/B |
+| WebSockets | `crates/vespera_macro/src/parser/websocket.rs` (document), `crates/vespera_inprocess/src/ws.rs`, `crates/vespera_jni/src/jni_impl_ws.rs`, `WebSocketTunnel.java` | axum's extractor on its own server; behind Spring the server speaks the protocol and messages cross JNI |
 | App factory (FFI pattern) | `crates/vespera_inprocess/src/registry.rs` | register_app(), resolve_app_router() |
 | JNI integration | `crates/vespera_jni/src/jni_impl.rs` | re-exports the shared runtime (`vespera_inprocess::runtime`), JNI symbol export; `jni_app!` / `jni_apps!` in `crates/vespera_jni/src/lib.rs` |
 | C ABI (non-JVM hosts) | `crates/vespera_inprocess/src/ffi.rs` + `include/vespera.h` | `extern "C"` symbols, `ffi_app!`/`ffi_apps!`; keep the header and `tests/ffi_header.rs` in sync |

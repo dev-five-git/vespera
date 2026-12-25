@@ -211,6 +211,24 @@ fn a_client_takes_one_message_at_a_time_or_is_gone() {
     assert_eq!(jvm::take_violations(), Vec::<String>::new());
 }
 
+/// The app of an open WebSocket never ends by itself, so it is not waited for.
+#[test]
+fn a_shutdown_closes_the_websocket() {
+    if !in_talking_child("a_shutdown_closes_the_websocket") {
+        return;
+    }
+    let ws = ask(1);
+    ws.resume();
+    assert_eq!(ws.hears(), "1 hello");
+    let started = Instant::now();
+    assert!(races::shutdown(20_000));
+    assert_eq!(ws.hears(), "closed()V");
+    ws.is_forgotten();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(ask(2).status(), 503);
+    assert_eq!(jvm::take_violations(), Vec::<String>::new());
+}
+
 /// From the request to the last thing Java is told, with a number of messages both ways.
 const BUDGETS: [(usize, &str); 2] = [
     (
