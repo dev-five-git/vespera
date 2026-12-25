@@ -10,7 +10,7 @@ Schedule background tasks with `#[vespera::cron]`. Jobs are auto-discovered like
 
 ```toml
 [dependencies]
-vespera = { version = "0.10", features = ["cron"] }
+vespera = { version = "0.11", features = ["cron"] }
 ```
 
 `cron` pulls in croner 5, which has no proc-macro dependencies (no `derive_builder`, no second `syn`), so it adds little to clean builds.
@@ -59,7 +59,7 @@ All times are **UTC** unless a job names an IANA time zone with `tz`. Time zones
 
 ```toml
 [dependencies]
-vespera = { version = "0.10", features = ["cron", "cron-tz"] }
+vespera = { version = "0.11", features = ["cron", "cron-tz"] }
 ```
 
 ```rust
@@ -106,7 +106,7 @@ The REST API can be an [MCP](https://modelcontextprotocol.io) server as well, so
 
 ```toml
 [dependencies]
-vespera = { version = "0.10", features = ["mcp"] }
+vespera = { version = "0.11", features = ["mcp"] }
 ```
 
 ### Flag Routes

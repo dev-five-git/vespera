@@ -32,7 +32,7 @@ let app = vespera!(openapi = "openapi.json", docs_url = "/docs");
 
 ```toml
 [dependencies]
-vespera = "0.10"
+vespera = "0.11"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
@@ -1242,7 +1242,7 @@ Schedule background tasks with `#[vespera::cron]`. A tiny built-in tokio schedul
 
 ```toml
 [dependencies]
-vespera = { version = "0.10", features = ["cron"] }
+vespera = { version = "0.11", features = ["cron"] }
 ```
 
 `cron` pulls in croner 5, which has no proc-macro dependencies (no `derive_builder`, no second `syn`), so it adds little to clean builds.
@@ -1308,7 +1308,7 @@ with `tz`. Time zones need the opt-in `cron-tz` feature (it adds
 ~7 MB of generated source, which is why it is not part of `cron`):
 
 ```toml
-vespera = { version = "0.10", features = ["cron", "cron-tz"] }
+vespera = { version = "0.11", features = ["cron", "cron-tz"] }
 ```
 
 ```rust
@@ -1368,7 +1368,7 @@ that AI clients (Claude, ChatGPT, Cursor, ...) use its routes as tools. Flag the
 routes with `mcp`:
 
 ```toml
-vespera = { version = "0.10", features = ["mcp"] }
+vespera = { version = "0.11", features = ["mcp"] }
 ```
 
 ```rust
@@ -1621,7 +1621,7 @@ Embed your Vespera router inside a Java/Spring application — no TCP, no JSON e
 
 ```rust
 // Cargo.toml
-// vespera = { version = "0.10", features = ["jni"] }
+// vespera = { version = "0.11", features = ["jni"] }
 
 pub fn create_app() -> axum::Router {
     vespera!(title = "My API")
@@ -1666,7 +1666,7 @@ it derefs to): extracting it — as `Principal`, `Option<Principal>` or
 ### Rust-side observability (`tracing` feature)
 
 ```toml
-vespera = { version = "0.10", features = ["jni", "tracing"] }
+vespera = { version = "0.11", features = ["jni", "tracing"] }
 ```
 
 With the opt-in `tracing` feature every in-process / JNI dispatch runs inside a
@@ -1696,7 +1696,7 @@ the in-process dispatch), whether a handler reads it or not. To extract
 feature of the same name:
 
 ```toml
-vespera = { version = "0.10", features = ["matched-path", "original-uri"] }
+vespera = { version = "0.11", features = ["matched-path", "original-uri"] }
 ```
 
 See [`libs/vespera-bridge`](https://github.com/dev-five-git/vespera/tree/main/libs/vespera-bridge) for the Java library docs and [`examples/rust-jni-demo`](https://github.com/dev-five-git/vespera/tree/main/examples/rust-jni-demo) for a complete end-to-end demo.
@@ -1707,7 +1707,7 @@ The `ffi` feature exposes the same in-process dispatch through a stable C ABI, s
 host that can load a shared library embeds the app without HTTP or a JVM:
 
 ```rust
-// Cargo.toml: vespera = { version = "0.10", features = ["ffi"] }, crate-type = ["cdylib"]
+// Cargo.toml: vespera = { version = "0.11", features = ["ffi"] }, crate-type = ["cdylib"]
 pub fn create_app() -> axum::Router {
     vespera!(title = "My API")
 }
