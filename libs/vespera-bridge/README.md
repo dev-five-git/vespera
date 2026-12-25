@@ -505,7 +505,7 @@ vespera.bridge:
   reactive-poll-first: true   # default false
 ```
 
-the event loop runs the Rust handler itself up to its first wait. One that never waits (validation, a lookup in memory, a health check) is answered without a change of thread; one that waits goes on from there on a Tokio worker. On four CPUs under full load that made 14 to 23 % more requests per second of a small `GET` or a 1 KiB JSON `POST`, with 12 to 19 % less CPU time for each and about half the 99th percentile of the latency. Cancel-on-disconnect, the deadline, the limits, shutdown, panics and observers work as without it.
+the event loop runs the Rust handler itself up to its first wait. One that never waits (validation, a lookup in memory, a health check) is answered without a change of thread; one that waits goes on from there on a Tokio worker. On four CPUs under full load that made 14 to 23 % more requests per second of a small `GET` or a 1 KiB JSON `POST`, with 12 to 19 % less CPU time for each and about half the 99th percentile of the latency. At a fixed rate on two CPUs (4,000 to 28,000 small `GET`s per second) the median latency falls by 41 to 56 % and the 99th percentile by 48 to 68 %, to what a WebFlux handler written in Java takes there. Cancel-on-disconnect, the deadline, the limits, shutdown, panics and observers work as without it.
 
 Leave it off when
 
