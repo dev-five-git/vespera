@@ -7,7 +7,7 @@ use std::rc::Rc;
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use super::{Field, from_text};
+use super::{Field, Record, from_text};
 use crate::openapi::{Contact, Info, OpenApiVersion, Server};
 use crate::route::{MediaType, Parameter, PathItem};
 use crate::schema::Schema;
@@ -269,6 +269,33 @@ fn a_value_that_cannot_be_written_is_an_error(#[case] shape: Value) {
     assert!(serde_json::to_value(&media).is_err());
     let by_status = HashMap::from([("200".to_owned(), media)]);
     assert!(serde_json::to_value(by_status.view()).is_err());
+}
+
+/// So does an output that is full, wherever that is.
+#[test]
+fn a_full_output_ends_the_writing() {
+    let schema = Schema {
+        example: Some(json!("a")),
+        examples: Some(vec![json!("b"), json!(2)]),
+        r#enum: Some(vec![json!("a"), json!(1)]),
+        nullable: Some(true),
+        ..Schema::string()
+    };
+    let text = serde_json::to_string(&schema).unwrap();
+    let written = |room: usize| {
+        let mut output = vec![0; room];
+        let end = serde_json::to_writer(output.as_mut_slice(), &schema);
+        end.map(|()| String::from_utf8(output).unwrap())
+    };
+    assert!((0..text.len()).all(|room| written(room).is_err()), "{text}");
+    assert_eq!(written(text.len()).unwrap(), text);
+}
+
+/// Only an open record keeps the `x-*` keys.
+#[test]
+fn a_closed_record_has_no_place_for_an_extension() {
+    let mut closed: Kinds = from_text(LEAST).unwrap();
+    assert!(closed.extensions().is_none());
 }
 
 /// The buffer of an inline object is read once: a nested one is not buffered

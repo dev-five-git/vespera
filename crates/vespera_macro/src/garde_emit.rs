@@ -43,6 +43,7 @@ use crate::parser::schema::schema_attrs::SchemaConstraints;
 use crate::schema_impl::checked::SerdeKeys;
 #[cfg(feature = "validation")]
 use crate::tree_walk::nested_meta;
+#[cfg(feature = "validation")]
 use proc_macro2::{Literal, Span};
 #[cfg(feature = "validation")]
 use quote::quote;
