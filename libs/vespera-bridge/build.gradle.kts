@@ -84,6 +84,8 @@ val springBootVersion = "4.2.1"
 val springFrameworkVersion = "7.1.1"
 val springBoot3Version = "3.5.16"
 val springFramework3Version = "6.2.19"
+// What Spring Boot `springBootVersion` brings; `testBoot3` runs on reactor-netty 1.2.
+val reactorNettyVersion = "1.4.1"
 // The first release of the 3.5 line, its Framework and a springdoc of its time, for
 // `testBoot3Oldest`.
 val oldestSpringBoot3Version = "3.5.0"
@@ -130,6 +132,9 @@ dependencies {
     // application, whose spring-webflux + reactor-core come with the app
     // (spring-boot-starter-webflux). compileOnly keeps both out of the POM.
     compileOnly("org.springframework:spring-webflux:$springFrameworkVersion")
+    // Optional like the server itself: ReactorNettyRequest.Netty is the only class
+    // linked against it (and Netty), and is left alone where WebFlux runs on another.
+    compileOnly("io.projectreactor.netty:reactor-netty-http:$reactorNettyVersion")
     compileOnly("org.slf4j:slf4j-api:2.0.20")
     // Optional: MicrometerDispatchObserver / VesperaBridgeMetricsAutoConfiguration
     // only load when the application ships Micrometer (e.g. via Actuator).

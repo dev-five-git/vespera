@@ -5,10 +5,16 @@ plugins {
     jacoco
     id("org.springframework.boot") version "4.2.1"
     id("io.spring.dependency-management") version "1.1.7"
+    // GraalVM native image, opt-in with -PnativeImage: see demo-app.
+    id("org.graalvm.buildtools.native") version "1.1.21" apply false
     // Same plugin as demo-app: bundles the rust_jni_demo cdylib and adds the
     // kr.devfive:vespera-bridge dependency (which brings NO transitive deps —
     // this app has WebFlux but no servlet API / Spring MVC on its classpath).
     id("kr.devfive.vespera-bridge")
+}
+
+if (providers.gradleProperty("nativeImage").isPresent) {
+    apply(plugin = "org.graalvm.buildtools.native")
 }
 
 group = "kr.go.demo"

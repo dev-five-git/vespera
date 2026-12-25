@@ -3,6 +3,7 @@ package com.devfive.vespera.bridge;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -710,6 +711,25 @@ class NativeImageMetadataTest {
         // VesperaBridgeRuntimeHints references the servlet-only proxy method.
         assertEquals(List.of(VesperaSecurityRuntimeHints.class),
                 importedHints(VesperaBridgeReactiveAutoConfiguration.class));
+    }
+
+    /** What ServletByteBufferWrite and ServletByteBufferRead ask of the class of the container's stream. */
+    @Test
+    void servletHintsNameTheStreamsOfTheContainer() {
+        assertEquals(ServletByteBufferWrite.available(), ServletByteBufferRead.available());
+        List<String> tomcat = List.of("org.apache.catalina.connector.CoyoteOutputStream",
+                "org.apache.catalina.connector.CoyoteInputStream");
+        RuntimeHints hints = new RuntimeHints();
+        new VesperaBridgeRuntimeHints().registerHints(hints, getClass().getClassLoader());
+        if (ServletByteBufferWrite.available()) {
+            assertInvokable(hints, tomcat.get(0), "write");
+            assertInvokable(hints, tomcat.get(1), "read");
+            // Another container: nothing is registered that is not there.
+            assertNull(hints.reflection().getTypeHint(TypeReference.of("org.eclipse.jetty.ee11.servlet.HttpOutput")));
+        } else {
+            // Servlet 6.0 (Spring Boot 3) has no such method: the streams are never asked.
+            tomcat.forEach(type -> assertNull(hints.reflection().getTypeHint(TypeReference.of(type))));
+        }
     }
 
     @Test

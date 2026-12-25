@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ManagementFactory;
 import java.nio.charset.StandardCharsets;
@@ -15,6 +17,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -115,12 +118,37 @@ class NativeStartupBudgetTest {
         }
     }
 
-    /** Child JVM: a first start, a warm one, and the configuration after them. */
+    /** Answers every request with {@code ok}, as the native side of a handler would. */
+    private static final class Answering implements VesperaClient.Transport {
+        @Override
+        public byte[] dispatch(byte[] wireRequest) {
+            byte[] header = "{\"v\":1,\"status\":200,\"headers\":{\"content-type\":\"text/plain\"}}"
+                    .getBytes(StandardCharsets.UTF_8);
+            return VesperaWireCodec.assembleWire(header, header.length, new byte[] {'o', 'k'});
+        }
+
+        @Override
+        public CompletableFuture<byte[]> dispatchAsync(byte[] wireRequest) {
+            return CompletableFuture.completedFuture(dispatch(wireRequest));
+        }
+
+        @Override
+        public byte[] dispatchStreaming(byte[] wireRequestHeader, InputStream in, OutputStream out) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /** Child JVM: a first start, a warm one, the configuration after them, and a first request. */
     public static void main(String[] args) {
         try {
             VesperaNativeLoader.loadBundled(args[0]);
             VesperaNativeLoader.loadBundled(args[0]);
             VesperaNativeConfig.applyAfterLoad();
+            String answer = new VesperaClient(new Answering(), null).post("/greet").query("n", "1")
+                    .header("x-request-id", "7").json("{\"name\":\"vespera\"}").send().bodyString();
+            if (!answer.equals("ok")) {
+                throw new IllegalStateException(answer);
+            }
             System.out.println("STARTED " + args[0]); // the trace shows this one
         } catch (UnsatisfiedLinkError refused) {
             System.out.println("REFUSED ".concat(refused.toString()));
@@ -128,11 +156,11 @@ class NativeStartupBudgetTest {
     }
 
     /**
-     * A logger costs a start some sixty classes and is needed only for a
-     * warning; secure random numbers cost Windows some 70 ms, for the name of
-     * a file nobody else can create; and each lambda or {@code +} of strings
-     * makes the JVM generate classes, five milliseconds for the first and half
-     * a one for every other.
+     * A logger costs a start some sixty classes, and a program without Spring
+     * 60 ms of its first request, and is needed only for a warning; secure
+     * random numbers cost Windows some 70 ms, for the name of a file nobody else
+     * can create; and each lambda or {@code +} of strings makes the JVM generate
+     * classes, five milliseconds for the first and half a one for every other.
      */
     @Test
     void aStartBringsUpNoSubsystemItCanDoWithout() throws Exception {

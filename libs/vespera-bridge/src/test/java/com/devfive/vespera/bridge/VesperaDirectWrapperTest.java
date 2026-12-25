@@ -231,6 +231,7 @@ class VesperaDirectWrapperTest {
                     maximalDecay.run();
                     // The proxy path never pools on a virtual thread.
                     assertTrue(VesperaDirectBufferPool.currentThreadIsVirtual());
+                    assertTrue(VesperaDirectBufferPool.classIsVirtual(Thread.currentThread()));
                 });
         java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
         vt.setUncaughtExceptionHandler((t, e) -> failure.set(e));
@@ -514,7 +515,9 @@ class VesperaDirectWrapperTest {
 
     @Test
     void currentPlatformThreadIsNotVirtual() {
+        assertFalse(NativeImage.RUNNING);
         assertFalse(VesperaDirectBufferPool.currentThreadIsVirtual());
+        assertFalse(VesperaDirectBufferPool.classIsVirtual(Thread.currentThread()));
     }
 
     @Test

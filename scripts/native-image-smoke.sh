@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Smoke test of the rust-jni-demo GraalVM native image (vespera-bridge's
+# Smoke test of the rust-jni-demo GraalVM native images (vespera-bridge's
 # shipped reachability metadata + Spring AOT hints, end to end).
 #
-#   scripts/native-image-smoke.sh <demo-app native executable> [port]
+#   scripts/native-image-smoke.sh <native executable> [port] [servlet|webflux]
 #
-# Starts the executable three times -- platform threads;
-# spring.threads.virtual.enabled=true (SYNC dispatches poll first on the
-# caller, AsyncDispatch.dispatchPollFirst0, and these requests all complete
-# inline there); then virtual threads with
+# servlet (demo-app, the default): starts the executable three times --
+# platform threads; spring.threads.virtual.enabled=true (SYNC dispatches poll
+# first on the caller, AsyncDispatch.dispatchPollFirst0, and these requests all
+# complete inline there); then virtual threads with
 # -Dvespera.virtualThread.pollFirst=false (SYNC dispatches park on
 # dispatchAsync, i.e. the CompletableFuture.complete JNI callback from a
 # Tokio worker) -- and drives every dispatch path whose JNI lookups the
@@ -21,12 +21,17 @@
 #   422 hoisting  POST /documents/register {"title":"","pageCount":0} (garde rules)
 #   panic         POST /echo/panic                (HTTP 500 only: the panic metadata and
 #                                                 WARN log are not asserted here)
+# webflux (demo-reactive-app): the same requests through the WebFlux proxy
+# (dispatchAsync, streaming for the SSE one), plus one to an endpoint of the
+# Java app; first as it comes, then with vespera.bridge.reactive-poll-first=true
+# (dispatchPollFirst0 on the event loop).
 # Exit 1 on the first failed check. Needs: bash, curl, head, cmp.
 # Env: KEEP_LOG=<file> keeps the last application log (for crash reports).
 set -euo pipefail
 
-BIN=${1:?usage: native-image-smoke.sh <native executable> [port]}
+BIN=${1:?usage: native-image-smoke.sh <native executable> [port] [servlet|webflux]}
 PORT=${2:-18080}
+KIND=${3:-servlet}
 BASE="http://127.0.0.1:$PORT"
 WORK=$(mktemp -d)
 PID=
@@ -71,13 +76,18 @@ run_round() { # <label> [extra app args...]
     sleep 0.5
   done
 
-  expect "GET /health (direct)" 200 "$BASE/health"
+  expect "GET /health" 200 "$BASE/health"
   [ "$(cat "$WORK/body")" = "ok" ] || fail "GET /health: body $(cat "$WORK/body")"
 
-  expect "GET /stream/big (direct overflow)" 200 "$BASE/stream/big"
+  if [ "$KIND" = webflux ]; then
+    expect "GET /java/hello (the app's own)" 200 "$BASE/java/hello"
+    body_contains "GET /java/hello" 'hello from WebFlux'
+  fi
+
+  expect "GET /stream/big (over 64 KiB)" 200 "$BASE/stream/big"
   [ "$(wc -c <"$WORK/body")" -gt 65536 ] || fail "GET /stream/big: short body"
 
-  expect "POST /echo (sync)" 200 -H 'Content-Type: application/json' \
+  expect "POST /echo" 200 -H 'Content-Type: application/json' \
     --data-binary '{"hello":"native"}' "$BASE/echo"
   body_contains "POST /echo" '"hello":"native"'
 
@@ -111,8 +121,20 @@ run_round() { # <label> [extra app args...]
   PID=
 }
 
-run_round "platform threads"
-run_round "virtual threads (poll-first)" --spring.threads.virtual.enabled=true
-run_round "virtual threads (parked dispatchAsync)" -Dvespera.virtualThread.pollFirst=false \
-  --spring.threads.virtual.enabled=true
-echo "native-image smoke: all checks passed"
+case "$KIND" in
+servlet)
+  run_round "platform threads"
+  run_round "virtual threads (poll-first)" --spring.threads.virtual.enabled=true
+  run_round "virtual threads (parked dispatchAsync)" -Dvespera.virtualThread.pollFirst=false \
+    --spring.threads.virtual.enabled=true
+  ;;
+webflux)
+  run_round "WebFlux"
+  run_round "WebFlux (poll-first)" --vespera.bridge.reactive-poll-first=true
+  ;;
+*)
+  echo "unknown kind of app: $KIND" >&2
+  exit 2
+  ;;
+esac
+echo "native-image smoke ($KIND): all checks passed"

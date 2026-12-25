@@ -116,7 +116,8 @@
 #            needs 1.41); proc-macro2 >= 1.0.100 for `Span::local_file`)
 #   fuzz-build (not a release gate) `cargo fuzz build` of fuzz/ on pinned nightly
 #   native-image (native-image.yml, workflow_dispatch only, never a gate)
-#            GraalVM CE 25 `-PnativeImage :demo-app:nativeCompile` (bridge +
+#            GraalVM CE 25 `-PnativeImage :demo-app:nativeCompile`, and
+#            `:demo-reactive-app:nativeCompile` (WebFlux) beside it (bridge +
 #            plugin as --include-build, no mavenLocal) + scripts/native-image-smoke.sh
 #            (direct / overflow / sync / async-on-virtual-threads / SSE /
 #            bidirectional / 422 / panic). Local Windows needs MSVC (vcvars64).

@@ -197,10 +197,11 @@ class VesperaStreamingExecutorTest {
     private static void awaitCondition(java.util.function.BooleanSupplier condition, String what)
             throws InterruptedException {
         long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-        while (!condition.getAsBoolean() && System.nanoTime() < deadline) {
+        // Never asked again once it held: a thread may time out right behind the answer.
+        while (!condition.getAsBoolean()) {
+            assertTrue(System.nanoTime() < deadline, what);
             Thread.sleep(2);
         }
-        assertTrue(condition.getAsBoolean(), what);
     }
 
     /**

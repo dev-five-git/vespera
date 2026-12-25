@@ -367,8 +367,9 @@ final class VesperaWireCodec {
 
     /** {@code {"v":1,"method":"<METHOD>","path":} for a method that needs no escaping. */
     private static byte[] prefixWithMethod(String method) {
+        // concat: a + of strings would have the JVM generate a class in the first request.
         return ExposedByteArrayOutputStream.ascii(
-                "{\"v\":" + WIRE_VERSION + ",\"method\":\"" + method + "\",\"path\":");
+                ("{\"v\":" + WIRE_VERSION + ",\"method\":\"").concat(method).concat("\",\"path\":"));
     }
 
     /**
@@ -500,7 +501,6 @@ final class VesperaWireCodec {
         }
     }
 
-    private static final System.Logger LOG = System.getLogger(VesperaBridge.class.getName());
     /** One-time guard for the principal-truncation warning (reset by tests). */
     static final AtomicBoolean PRINCIPAL_TRUNCATION_WARNED = new AtomicBoolean();
 
@@ -614,7 +614,7 @@ final class VesperaWireCodec {
         if ((bytesDropped || authorities > VesperaPrincipal.MAX_ENTRIES
                         || attributes > VesperaPrincipal.MAX_ENTRIES)
                 && PRINCIPAL_TRUNCATION_WARNED.compareAndSet(false, true)) {
-            LOG.log(System.Logger.Level.WARNING, "vespera: a principal has " + authorities + " authorities and " + attributes
+            BridgeLog.LOG.log(System.Logger.Level.WARNING, "vespera: a principal has " + authorities + " authorities and " + attributes
                     + " attributes; only the first " + VesperaPrincipal.MAX_ENTRIES
                     + " of each (Rust MAX_PRINCIPAL_ENTRIES) that keep the wire header within "
                     + MAX_WIRE_HEADER_BYTES + " bytes are forwarded. Logged once.");

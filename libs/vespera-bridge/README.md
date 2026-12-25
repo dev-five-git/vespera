@@ -1578,7 +1578,7 @@ The JAR ships GraalVM reachability metadata under `META-INF/native-image/kr.devf
 | `resource-config.json` | Bundled libraries `native/<platform>/<lib>` and `vespera-bridge.properties`. |
 | `reflect-config.json` | `Thread.isVirtual()` (looked up reflectively; the bridge targets Java 17). |
 
-With Spring Boot, the autoconfigurations also contribute Spring AOT hints via `@ImportRuntimeHints`: `VesperaBridgeRuntimeHints` (servlet only) for the proxy handler method the CORS preflight mapping resolves by reflection, and `VesperaSecurityRuntimeHints` (servlet and WebFlux) for Spring Security's `Authentication.getAuthorities()` / `GrantedAuthority.getAuthority()` when Spring Security is present (forwarded principal authorities), and `VesperaSpringdocRuntimeHints` (springdoc integration) for `VesperaOpenApiDocsController#openApi(String)`, which group mode registers programmatically (without it a native image fails at startup with `NoSuchMethodException`), and for the swagger `Json31.mapper()` / `ObjectMapper#readValue(byte[], Class)` / `#writeValueAsString(Object)` methods merge mode reaches through method handles (Jackson 2 or 3, whichever is present). Anonymous authentication is recognised by class name, so `anonymousUser` is never forwarded even without a reflection hint. So a Spring Boot app that already builds natively only needs the `org.graalvm.buildtools.native` plugin:
+With Spring Boot, the autoconfigurations also contribute Spring AOT hints via `@ImportRuntimeHints`: `VesperaBridgeRuntimeHints` (servlet only) for the proxy handler method the CORS preflight mapping resolves by reflection and for the stream classes of Tomcat and Jetty that take a direct buffer without a copy, `VesperaSecurityRuntimeHints` (servlet and WebFlux) for Spring Security's `Authentication.getAuthorities()` / `GrantedAuthority.getAuthority()` when Spring Security is present (forwarded principal authorities), and `VesperaSpringdocRuntimeHints` (springdoc integration) for `VesperaOpenApiDocsController#openApi(String)`, which group mode registers programmatically (without it a native image fails at startup with `NoSuchMethodException`), and for the swagger `Json31.mapper()` / `ObjectMapper#readValue(byte[], Class)` / `#writeValueAsString(Object)` methods merge mode reaches through method handles (Jackson 2 or 3, whichever is present). Anonymous authentication is recognised by class name, so `anonymousUser` is never forwarded even without a reflection hint. So a Spring Boot app that already builds natively only needs the `org.graalvm.buildtools.native` plugin:
 
 ```kotlin
 plugins {
@@ -1594,7 +1594,7 @@ plugins {
 ./build/native/nativeCompile/my-app
 ```
 
-The repository's demo app builds the same way (`./gradlew -PnativeImage :demo-app:nativeCompile` in `examples/rust-jni-demo/java`); `scripts/native-image-smoke.sh` drives every dispatch mode against the executable, and the manual `Native Image` workflow (`.github/workflows/native-image.yml`) runs both on ubuntu.
+The repository's demo apps build the same way (`./gradlew -PnativeImage :demo-app:nativeCompile`, and `:demo-reactive-app:nativeCompile` for WebFlux, in `examples/rust-jni-demo/java`); `scripts/native-image-smoke.sh` drives every dispatch mode against the executable, and the manual `Native Image` workflow (`.github/workflows/native-image.yml`) builds and runs both on ubuntu.
 
 **Limitations**
 
@@ -1603,7 +1603,7 @@ The repository's demo app builds the same way (`./gradlew -PnativeImage :demo-ap
 - **Same release for both halves**, as on the JVM: the metadata matches the JNI lookups of the `vespera_jni` version from the same release. A cdylib from another release may look up something that is not registered, which fails only inside the image (a JNI lookup error, a streaming callback falling back to a slower path, or a `StackOverflowError` from the `jni` crate's recursive lookup).
 - **Charsets.** `VesperaResponse.bodyString()` and form decoding honour the `charset` parameter; a native image only contains the charsets GraalVM includes by default, so add `-H:+AddAllCharsets` if your Rust handlers answer in charsets other than UTF-8 / ISO-8859-1 / US-ASCII.
 - **Your own app's reflection** (DTOs Jackson binds in Java code, and so on) is outside this metadata; vespera's DTOs live in Rust and need none.
-- Tested with GraalVM CE 25 and Spring Boot 4.2; the metadata uses the classic `*-config.json` format, which GraalVM 22.3 and later read.
+- Tested with GraalVM CE 25 and Spring Boot 4.2, on the servlet stack and on WebFlux (reactor-netty); the metadata uses the classic `*-config.json` format, which GraalVM 22.3 and later read.
 
 ## SBOM and provenance
 

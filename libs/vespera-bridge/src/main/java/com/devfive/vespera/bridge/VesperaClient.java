@@ -396,6 +396,9 @@ public final class VesperaClient {
      * reads a byte), so it only costs on a string that holds wider chars.
      */
     static boolean allLatin1(String s) {
+        if (NativeImage.RUNNING) {
+            return WireWords.isLatin1(s, new char[Math.min(s.length(), 512)]);
+        }
         int n = s.length();
         int i = 0;
         while (i < n && s.charAt(i) <= 0xFF) {

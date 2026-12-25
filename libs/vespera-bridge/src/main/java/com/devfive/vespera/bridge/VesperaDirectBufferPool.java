@@ -243,8 +243,23 @@ final class VesperaDirectBufferPool {
      * ({@link ParkingDispatch#park}) instead.
      */
     static boolean currentThreadIsVirtual() {
-        return invokeThreadBooleanMethod(IS_VIRTUAL, Thread.currentThread());
+        Thread current = Thread.currentThread();
+        return NativeImage.RUNNING ? classIsVirtual(current) : invokeThreadBooleanMethod(IS_VIRTUAL, current);
     }
+
+    /** {@link #currentThreadIsVirtual} for a native image, which asks several times per request. */
+    static boolean classIsVirtual(Thread current) {
+        return VIRTUAL.get(current.getClass());
+    }
+
+    /** What {@link #IS_VIRTUAL} answers for the threads of a class: it goes by nothing else. */
+    private static final ClassValue<Boolean> VIRTUAL = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            // The only class ever asked for is that of the current thread.
+            return invokeThreadBooleanMethod(IS_VIRTUAL, Thread.currentThread());
+        }
+    };
 
     static boolean invokeThreadBooleanMethod(
             java.lang.invoke.MethodHandle method, Thread thread) {

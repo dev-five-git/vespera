@@ -20,6 +20,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.server.RequestPath;
 import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.util.MultiValueMap;
@@ -163,20 +164,22 @@ class ReactiveFormBodySupportTest {
     }
 
     /**
-     * A request that is not a decorator (so the protocol probe reaches it) and counts how often
-     * the reflective protocol probe calls {@code getNativeRequest()}; it has no native request.
+     * Counts how often it is unwrapped, which only the question for the protocol does (to reach
+     * the request of the server): every other method answers without {@code getDelegate()}.
      */
-    public static final class CountingNativeRequest implements ServerHttpRequest {
+    private static final class CountingRequest extends ServerHttpRequestDecorator {
         private final ServerHttpRequest base;
-        final AtomicInteger nativeRequestCalls = new AtomicInteger();
+        final AtomicInteger unwrapped = new AtomicInteger();
 
-        CountingNativeRequest(ServerHttpRequest base) {
+        CountingRequest(ServerHttpRequest base) {
+            super(base);
             this.base = base;
         }
 
-        public <T> T getNativeRequest() {
-            nativeRequestCalls.incrementAndGet();
-            return null;
+        @Override
+        public ServerHttpRequest getDelegate() {
+            unwrapped.incrementAndGet();
+            return base;
         }
 
         @Override public String getId() { return base.getId(); }
@@ -190,7 +193,7 @@ class ReactiveFormBodySupportTest {
         @Override public Flux<DataBuffer> getBody() { return base.getBody(); }
     }
 
-    private static ServerWebExchange exchangeOf(CountingNativeRequest request) {
+    private static ServerWebExchange exchangeOf(CountingRequest request) {
         ServerWebExchange base = MockServerWebExchange.from(MockServerHttpRequest.get("/x"));
         return new ServerWebExchangeDecorator(base) {
             @Override
@@ -207,29 +210,29 @@ class ReactiveFormBodySupportTest {
 
     /**
      * A length-less, bodyless GET without a form Content-Type (every WebFlux GET) is a short
-     * read, but only a form body can be recovered, so the reflective protocol probe never runs.
+     * read, but only a form body can be recovered, so nobody asks for the protocol.
      */
     @Test
-    void aBodylessNonFormGetNeverProbesTheNativeRequest() {
-        CountingNativeRequest get = new CountingNativeRequest(MockServerHttpRequest.get("/x").build());
+    void aBodylessNonFormGetIsNotAskedForItsProtocol() {
+        CountingRequest get = new CountingRequest(MockServerHttpRequest.get("/x").build());
 
         byte[] body = ReactiveFormBodySupport.recoverConsumedBody(exchangeOf(get), DRAINED, -1).block();
 
         assertSame(DRAINED, body);
-        assertEquals(0, get.nativeRequestCalls.get());
+        assertEquals(0, get.unwrapped.get());
     }
 
-    /** The control: a short length-less form body does probe the protocol, once per request. */
+    /** The control: a short length-less form body is asked for its protocol, once per request. */
     @Test
-    void aLengthlessFormBodyProbesTheNativeRequestOncePerRequest() {
+    void aLengthlessFormBodyIsAskedForItsProtocolOnce() {
         for (int i = 0; i < 2; i++) {
-            CountingNativeRequest form = new CountingNativeRequest(MockServerHttpRequest.post("/x")
+            CountingRequest form = new CountingRequest(MockServerHttpRequest.post("/x")
                     .contentType(MediaType.APPLICATION_FORM_URLENCODED).build());
 
             byte[] body = ReactiveFormBodySupport.recoverConsumedBody(exchangeOf(form), DRAINED, -1).block();
 
             assertArrayEquals(DRAINED, body);
-            assertEquals(1, form.nativeRequestCalls.get());
+            assertEquals(1, form.unwrapped.get());
         }
     }
 }
