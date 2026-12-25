@@ -169,15 +169,19 @@ impl Connection {
         if state.client == Client::Gone {
             return Flow::Gone;
         }
-        // What was read goes, or a connection that is never idle would keep it.
-        let read = take(&mut state.read);
-        state.received.drain(..read);
+        // What was read goes, or a connection that is never idle would keep it. The rest has
+        // to move, so not before that is less.
+        if state.read > state.received.len() / 2 {
+            let read = take(&mut state.read);
+            state.received.drain(..read);
+        }
         let mut opcode = kind as u8;
         if matches!(kind, Kind::Text | Kind::Binary) && replace(&mut state.in_message, !last) {
             opcode = frames::CONTINUATION;
         }
         frames::write(&mut state.received, opcode, last, payload);
-        state.host_waits = state.received.len() >= RECEIVE_BUFFER_BYTES;
+        // Until all is read: that is when the host is told to go on.
+        state.host_waits |= state.received.len() - state.read >= RECEIVE_BUFFER_BYTES;
         let flow = if state.host_waits {
             Flow::Wait
         } else {

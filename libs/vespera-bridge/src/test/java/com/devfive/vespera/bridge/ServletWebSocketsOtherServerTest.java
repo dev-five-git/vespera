@@ -38,7 +38,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 class ServletWebSocketsOtherServerTest {
 
     private final FakeWebSocketApp app = new FakeWebSocketApp();
-    private final ServletWebSockets webSockets = new ServletWebSockets(List.of(), app);
+    private final ServletWebSockets webSockets = new ServletWebSockets(List.of(), 6, app);
     private final MockHttpServletRequest request = new MockHttpServletRequest("GET", "/chat");
     private final MockHttpServletResponse response = new MockHttpServletResponse();
     /** What becomes of the session. */
@@ -114,25 +114,22 @@ class ServletWebSocketsOtherServerTest {
     }
 
     @Test
-    void itsThreadWaitsUntilTheAppHasRead() throws Exception {
+    void itsClientMayBeAheadOfTheAppByABit() throws Exception {
         connect();
-        receives("one");
+        receives("much, but the app has read it");
         app.flow = WebSocketTunnel.WAIT;
-        Thread reading = new Thread(() -> receives("two"));
-        reading.start();
-        app.hears("binary one", "binary two");
-        reading.join(50);
-        assertTrue(reading.isAlive());
+        receives("one");
+        receives("two");
         app.tunnel.drained();
-        reading.join(10_000);
-        assertFalse(reading.isAlive());
+        receives("three");
         assertTrue(session.isEmpty());
-        // Once more, and the app does not read at all: 1013, "try again later".
-        reading = new Thread(() -> receives("three"));
-        reading.start();
-        app.hears("binary three");
-        reading.interrupt();
+        // 1013: "try again later".
+        receives("four");
         assertEquals("close 1013", happens());
+        app.hears("binary much, but the app has read it", "binary one", "binary two", "binary three",
+                "binary four", "gone");
+        app.tunnel.closed();
+        assertTrue(session.isEmpty());
     }
 
     @Test

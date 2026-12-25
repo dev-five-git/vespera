@@ -202,15 +202,14 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_WebSocketTunnel_message0<
             let len = usize::try_from(len).unwrap_or(0);
             crate::jni_buf::read_byte_array_in_bounds(env, payload.as_raw(), len)
         };
-        answer = match payload.map(|payload| connection.message(kind, last, &payload)) {
-            Ok(Flow::Continue) => CONTINUE,
-            Ok(Flow::Wait) => WAIT,
-            Ok(Flow::Gone) => GONE,
-            Err(_) => {
-                // No memory: the app must not take the rest for all there was.
-                connection.hang_up();
-                GONE
-            }
+        // Without memory for it, the app must not take the rest for all there was.
+        let Ok(payload) = payload else {
+            return connection.hang_up();
+        };
+        answer = match connection.message(kind, last, &payload) {
+            Flow::Continue => CONTINUE,
+            Flow::Wait => WAIT,
+            Flow::Gone => GONE,
         };
     });
     answer

@@ -180,7 +180,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     private final VesperaStreamingExecutor streamingExecutor;
     /** Whether the event loop polls the handler of a buffered request first ({@link ReactiveProxyCall#buffered}). */
     final boolean pollFirst;
-    /** Set once by the autoconfiguration, before the first request; {@code null}: no WebSockets. */
+    /** The autoconfiguration sets its own before the first request; {@code null}: no WebSockets. */
     ReactiveWebSockets webSockets = new ReactiveWebSockets(List.of());
 
     /** Handler with the defaults: no principal, 64 MiB buffered caps, no request ids. */
@@ -453,7 +453,7 @@ public class VesperaReactiveProxyHandler implements WebHandler {
     Mono<Void> openWebSocket(ReactiveProxyCall call, byte[] wire) {
         int status = call.out.applyWireHeader(wire, 4, VesperaWireCodec.readHeaderLength(wire)).status;
         call.px.markRustAnswered(status);
-        long longest = maxBufferedRequestBytes == 0 ? Integer.MAX_VALUE : maxBufferedRequestBytes;
+        long longest = maxBufferedRequestBytes <= 0 ? Integer.MAX_VALUE : maxBufferedRequestBytes;
         return webSockets.open(call.exchange, call.webSocket, (int) Math.min(longest, Integer.MAX_VALUE));
     }
 

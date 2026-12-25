@@ -4,7 +4,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
 use axum::http::HeaderMap;
-use axum::response::{AppendHeaders, IntoResponse};
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::routing::get;
 use rstest::rstest;
 
@@ -193,8 +193,47 @@ async fn an_app_that_waits_hears_of_a_lost_client() {
     assert_eq!(next(&called), Call::Closed);
 }
 
+/// The app reads in parts, and the client may be ahead of it: a host that was told to wait
+/// is told once when to go on, whatever it sent meanwhile.
+#[test]
+fn a_host_that_waits_is_told_when_to_go_on() {
+    let (calls, called) = mpsc::channel();
+    let connection = Arc::new(Connection::default());
+    let answer = Flow::Continue;
+    let mut app = AppSide {
+        host: Host { calls, answer },
+        connection: Arc::clone(&connection),
+        head_end: HEAD_END.len(),
+        frames: frames::Reader::new(),
+    };
+    let mut read = |len: usize| {
+        let mut bytes = vec![0; len];
+        let mut into = hyper::rt::ReadBuf::new(&mut bytes);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            Pin::new(&mut app)
+                .poll_read(&mut cx, into.unfilled())
+                .is_ready()
+        );
+        into.filled().to_vec()
+    };
+    assert_eq!(read(1000), ASK);
+    let large = vec![b'x'; RECEIVE_BUFFER_BYTES];
+    assert_eq!(connection.message(Kind::Text, true, &large), Flow::Wait);
+    assert_eq!(read(large.len()).len(), large.len());
+    assert_eq!(connection.message(Kind::Text, true, b"one"), Flow::Wait);
+    assert!(read(8).starts_with(b"x"));
+    assert_eq!(connection.message(Kind::Text, true, b"two"), Flow::Wait);
+    assert!(called.try_recv().is_err());
+    let rest = String::from_utf8_lossy(&read(1000)).into_owned();
+    assert!(rest.contains("one") && rest.ends_with("two"), "{rest:?}");
+    assert_eq!(called.try_recv(), Ok(Call::Drained));
+    assert_eq!(connection.message(Kind::Text, true, b""), Flow::Continue);
+    assert!(called.try_recv().is_err());
+}
+
 /// What an app reads until the end, and whether it could answer.
-async fn last_words(ws: WebSocketUpgrade, ends: mpsc::Sender<String>) -> impl IntoResponse {
+fn last_words(ws: WebSocketUpgrade, ends: mpsc::Sender<String>) -> Response {
     ws.on_upgrade(|mut socket| async move {
         while let Some(message) = socket.recv().await {
             let answered = socket.send("still there?".into()).await.is_ok();
@@ -217,7 +256,7 @@ async fn last_words(ws: WebSocketUpgrade, ends: mpsc::Sender<String>) -> impl In
 async fn a_client_that_leaves_in_order_is_no_error(#[case] in_order: bool, #[case] read: &[&str]) {
     let (ends, ended) = mpsc::channel();
     let app = if in_order { "ws-left" } else { "ws-lost" };
-    let router = Router::new().route("/ws", get(move |ws| last_words(ws, ends)));
+    let router = Router::new().route("/ws", get(async move |ws| last_words(ws, ends)));
     crate::try_register_app_named(app, move || router.clone()).unwrap();
     let (calls, called) = mpsc::channel();
     let connection = Arc::new(Connection::default());

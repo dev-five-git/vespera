@@ -96,8 +96,8 @@ public class VesperaProxyController {
     private volatile boolean contextClosing;
     /** {@code Access-Control-*} de-duplication mode, or {@code null} (none). */
     private final CorsHandling cors;
-    /** Set once by the autoconfiguration, before the first request; {@code null}: no WebSockets. */
-    ServletWebSockets webSockets = new ServletWebSockets(List.of());
+    /** The autoconfiguration sets its own before the first request; {@code null}: no WebSockets. */
+    ServletWebSockets webSockets;
     /** Whether {@link VesperaAsyncResponseBodyAdvice} runs in the context of the last ASYNC request. */
     private volatile VesperaAsyncResponseBodyAdvice.Registration asyncAdvice;
 
@@ -265,6 +265,7 @@ public class VesperaProxyController {
         this.asyncAdmission = AsyncAdmission.of(asyncResponseExecutor);
         this.direct = direct;
         this.maxBufferedRequestBytes = Math.max(0, maxBufferedRequestBytes);
+        this.webSockets = new ServletWebSockets(List.of(), maxBufferedRequestBytes);
         this.maxBufferedResponseBytes = Math.max(0, maxBufferedResponseBytes);
         direct.maxBufferedResponseBytes = this.maxBufferedResponseBytes;
         direct.natives = natives;

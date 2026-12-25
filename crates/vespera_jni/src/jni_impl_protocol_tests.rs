@@ -989,3 +989,6 @@ fn a_collected_array_is_replaced() {
 mod callbacks;
 #[path = "jni_impl_race_tests.rs"]
 mod races;
+#[cfg(feature = "ws")]
+#[path = "jni_impl_ws_tests.rs"]
+mod websockets;

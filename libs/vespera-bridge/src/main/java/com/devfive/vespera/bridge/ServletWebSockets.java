@@ -20,12 +20,12 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.tomcat.websocket.WsSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,9 +35,9 @@ import org.slf4j.LoggerFactory;
  * ({@link WebSocketTunnel}); after a {@code 101} the server's own WebSocket support (Jakarta
  * WebSocket, a part of Boot's Tomcat starter) takes the connection over.
  *
- * <p>No thread waits for a client or for the app, with one exception: a server other than Tomcat
- * cannot be asked to stop reading, so its thread is held while the app has much to read, for at most
- * {@link #HELD_SECONDS}.
+ * <p>No thread waits for a client or for the app. While the app has much to read, Tomcat reads nothing
+ * more from the client. The API has no way to ask another server for that: what the client sends then
+ * is kept, up to the size of a request body ({@code vespera.bridge.max-buffered-request-bytes}).
  *
  * <p>An application need not have that support: only {@link Bridge} is linked against it, and only
  * {@link Tomcat} against Tomcat's. No signature outside of them shows a type of theirs.
@@ -48,21 +48,21 @@ final class ServletWebSockets {
 
     private static final Logger log = LoggerFactory.getLogger(ServletWebSockets.class);
 
-    /** How long a thread is held for an app that does not read before the connection is closed. */
-    static final long HELD_SECONDS = 60;
-
     private final WebSocketOrigins origins;
+    private final long maxAhead;
     private final WebSocketTunnel.Natives natives;
     /** Why there are none, once that is known. */
     private volatile String missing;
 
-    ServletWebSockets(List<String> allowedOrigins) {
-        this(allowedOrigins, WebSocketTunnel.JNI);
+    /** @param maxAhead the bytes a client may be ahead of the app where it cannot be held up; 0 for any */
+    ServletWebSockets(List<String> allowedOrigins, long maxAhead) {
+        this(allowedOrigins, maxAhead, WebSocketTunnel.JNI);
     }
 
     /** Test seam: {@code natives} stands in for the native library. */
-    ServletWebSockets(List<String> allowedOrigins, WebSocketTunnel.Natives natives) {
+    ServletWebSockets(List<String> allowedOrigins, long maxAhead, WebSocketTunnel.Natives natives) {
         this.origins = new WebSocketOrigins(allowedOrigins);
+        this.maxAhead = maxAhead <= 0 ? Long.MAX_VALUE : maxAhead;
         this.natives = natives;
     }
 
@@ -100,7 +100,7 @@ final class ServletWebSockets {
         try {
             WireResponseWriter.writeWireResponse(answer, response, exchange.method);
             if (WebSocketTunnel.accepted(answer)) {
-                Bridge.open(server, request, response, tunnel);
+                Bridge.open(server, request, response, new Bridge(tunnel, maxAhead));
                 // The server may have found something wrong with the handshake itself.
                 open = response.getStatus() == HttpServletResponse.SC_SWITCHING_PROTOCOLS;
             }
@@ -139,24 +139,26 @@ final class ServletWebSockets {
         }
     }
 
-    /** One WebSocket, between the session of the server and the tunnel to the app. */
-    private static final class Bridge extends Endpoint implements WebSocketTunnel.Client {
+    /** One WebSocket, between the session of the server and the tunnel to the app. Public for Jetty. */
+    public static final class Bridge extends Endpoint implements WebSocketTunnel.Client {
         private final WebSocketTunnel tunnel;
+        private final long maxAhead;
+        /** The bytes received while the app had enough to read. */
+        private final AtomicLong ahead = new AtomicLong();
         private Session session;
         private RemoteEndpoint.Async client;
-        /** The app has said goodbye. */
+        /** The app has said goodbye, or it is said for it. */
         private volatile boolean closing;
-        /** Closed while the app has much to read, on a server other than Tomcat. */
-        private volatile CountDownLatch gate;
 
-        private Bridge(WebSocketTunnel tunnel) {
+        private Bridge(WebSocketTunnel tunnel, long maxAhead) {
             this.tunnel = tunnel;
+            this.maxAhead = maxAhead;
         }
 
-        static void open(Object server, HttpServletRequest request, HttpServletResponse response,
-                WebSocketTunnel tunnel) throws IOException {
+        private static void open(Object server, HttpServletRequest request, HttpServletResponse response,
+                Bridge bridge) throws IOException {
             ServerEndpointConfig config = ServerEndpointConfig.Builder.create(Bridge.class, "/")
-                    .configurator(new Accepted(new Bridge(tunnel), response.getHeader("Sec-WebSocket-Protocol")))
+                    .configurator(new Accepted(bridge, response.getHeader("Sec-WebSocket-Protocol")))
                     .build();
             try {
                 ((ServerContainer) server).upgradeHttpToWebSocket(request, response, config, Map.of());
@@ -189,39 +191,31 @@ final class ServletWebSockets {
                 bytes = new byte[length];
                 payload.get(bytes);
             }
-            if (!tunnel.received(kind, last, bytes, length) && gate != null) {
-                hold();
+            if (!tunnel.received(kind, last, bytes, length) && !isTomcat() && ahead.addAndGet(length) > maxAhead) {
+                closing = true;
+                // What still comes goes nowhere.
+                tunnel.hangUp();
+                Waiting.THREADS.execute(() -> close(CloseReason.CloseCodes.TRY_AGAIN_LATER, ""));
             }
         }
 
-        /** Keeps the thread that reads until the app has read. */
-        private void hold() {
-            boolean read = false;
-            try {
-                read = gate.await(HELD_SECONDS, TimeUnit.SECONDS);
-            } catch (InterruptedException stopped) {
-                Thread.currentThread().interrupt();
-            }
-            if (!read) {
-                close(CloseReason.CloseCodes.TRY_AGAIN_LATER, "");
-            }
+        private boolean isTomcat() {
+            return Tomcat.PRESENT && Tomcat.is(session);
         }
 
         @Override
         public void pause() {
-            if (Tomcat.PRESENT && Tomcat.pause(session)) {
-                return;
+            if (isTomcat()) {
+                Tomcat.pause(session);
             }
-            gate = new CountDownLatch(1);
         }
 
         @Override
         public void resume() {
-            if (gate == null) {
+            if (isTomcat()) {
                 Tomcat.resume(session);
-            } else {
-                gate.countDown();
             }
+            ahead.set(0);
         }
 
         @Override
@@ -359,13 +353,12 @@ final class ServletWebSockets {
             }
         }
 
-        /** @return {@code false} when the session is not one of Tomcat */
-        static boolean pause(Session session) {
-            if (session instanceof WsSession tomcat) {
-                tomcat.suspend();
-                return true;
-            }
-            return false;
+        static boolean is(Session session) {
+            return session instanceof WsSession;
+        }
+
+        static void pause(Session session) {
+            ((WsSession) session).suspend();
         }
 
         static void resume(Session session) {

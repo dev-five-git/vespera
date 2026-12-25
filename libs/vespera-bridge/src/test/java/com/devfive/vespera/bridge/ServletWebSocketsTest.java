@@ -25,7 +25,7 @@ class ServletWebSocketsTest extends WebSocketProxyContract {
 
     @Override
     int start(String... origins) throws Exception {
-        return start(new ServletWebSockets(List.of(origins), app), true);
+        return start(new ServletWebSockets(List.of(origins), 1, app), true);
     }
 
     private int start(ServletWebSockets webSockets, boolean supported) throws Exception {
@@ -74,7 +74,7 @@ class ServletWebSocketsTest extends WebSocketProxyContract {
 
     @Test
     void aServerWithoutWebSocketsPassesTheHandshakeOn() throws Exception {
-        int port = start(new ServletWebSockets(List.of(), app), false);
+        int port = start(new ServletWebSockets(List.of(), 1, app), false);
         assertEquals(ORDINARY, refused(port));
         assertEquals(ORDINARY, refused(port));
         assertEquals(0, app.asked);
