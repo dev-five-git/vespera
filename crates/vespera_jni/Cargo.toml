@@ -54,6 +54,9 @@ rstest = "0.29"
 # slower on the allocation-heavy dispatch paths (input Vec, response
 # collect, wire response, streaming chunks).
 mimalloc = ["dep:mimalloc"]
+# WebSockets behind the Spring proxies: the natives of the bridge's `WebSocketTunnel`.
+# Turned on by the `ws` feature of `vespera`.
+ws = ["vespera_inprocess/ws"]
 
 [lints]
 workspace = true

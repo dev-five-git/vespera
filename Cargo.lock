@@ -3624,6 +3624,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
  "loom",
  "mimalloc",
  "pin-project-lite",

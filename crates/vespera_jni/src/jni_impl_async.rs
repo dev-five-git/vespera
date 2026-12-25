@@ -69,6 +69,9 @@ fn unscheduled_wire(outcome: &std::thread::Result<bool>) -> Vec<u8> {
     }
 }
 
+/// Body of the `500` wire of a dispatch that could not keep a Java object it needs.
+pub(super) const JNI_GLOBAL_REF_FAILED_MSG: &str = "JNI global ref failed";
+
 /// Body of the tiny `500` wire a completion falls back to when the payload it
 /// meant to deliver could not be allocated.
 const ASYNC_COMPLETION_FAILED_MSG: &str = "async completion failed";
@@ -181,6 +184,23 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
     request_bytes: JByteArray<'local>,
 ) -> jlong {
     let env = LocalEnv::of(&unowned_env);
+    dispatch_to_future(env, &future_obj, &request_bytes, |input| {
+        Ok(dispatch_for_array(input))
+    })
+}
+
+/// The body of `dispatch0`, and of every other symbol that answers through a future
+/// with the same contract: `dispatch` makes the dispatch of the request it is given, on
+/// this thread, or says why it cannot be made with a wire response.
+pub(super) fn dispatch_to_future<D>(
+    env: LocalEnv<'_>,
+    future_obj: &JObject<'_>,
+    request_bytes: &JByteArray<'_>,
+    dispatch: impl FnOnce(Vec<u8>) -> Result<D, Vec<u8>>,
+) -> jlong
+where
+    D: Future<Output = WireResponse> + Send + 'static,
+{
     // Cancellation token of the spawned task; stays 0 on every on-thread path.
     let mut token: u64 = 0;
     // Whether the body completed the future (or threw instead of completing
@@ -216,15 +236,15 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
         // in-flight cap answers a retryable 503 immediately instead of
         // queueing unbounded tasks (and their request buffers).
         let Some(permit) = try_acquire_async_permit() else {
-            complete_on_thread(env, &future_obj, &async_overloaded_wire());
+            complete_on_thread(env, future_obj, &async_overloaded_wire());
             future_notified = true;
             return;
         };
-        let input = match read_request_byte_array(env, &request_bytes) {
-            Ok(buf) => buf,
+        let dispatch = match read_request_byte_array(env, request_bytes).and_then(dispatch) {
+            Ok(dispatch) => dispatch,
             Err(err) => {
                 drop(permit);
-                complete_on_thread(env, &future_obj, &err);
+                complete_on_thread(env, future_obj, &err);
                 future_notified = true;
                 return;
             }
@@ -241,8 +261,8 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             drop(permit);
             complete_on_thread(
                 env,
-                &future_obj,
-                &vespera_inprocess::error_wire(500, "JNI global ref failed"),
+                future_obj,
+                &vespera_inprocess::error_wire(500, JNI_GLOBAL_REF_FAILED_MSG),
             );
             future_notified = true;
             return;
@@ -278,7 +298,7 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
             let completion = AsyncCompletion(Some(future_for_task));
             // Registered BEFORE the spawn, so a cancel can never miss it.
             let (cancel_token, dispatch) = vespera_inprocess::cancellable(
-                std::panic::AssertUnwindSafe(dispatch_for_array(input)).catch_unwind(),
+                std::panic::AssertUnwindSafe(dispatch).catch_unwind(),
             );
             let handle = runtime.handle();
             handle.spawn(deliver(
@@ -293,12 +313,12 @@ pub extern "system" fn Java_com_devfive_vespera_bridge_AsyncDispatch_dispatch0<'
         }));
         if !matches!(scheduled, Ok(true)) {
             let wire = unscheduled_wire(&scheduled);
-            complete_on_thread(env, &future_obj, &wire);
+            complete_on_thread(env, future_obj, &wire);
         }
         future_notified = true;
     });
     if panicked && !future_notified && !future_obj.is_null() {
-        guard_void_symbol(|| complete_on_thread(env, &future_obj, &panic_wire()));
+        guard_void_symbol(|| complete_on_thread(env, future_obj, &panic_wire()));
     }
     // Tokens are sequential from 1, far below `i64::MAX`.
     jlong::try_from(token).unwrap_or(0)

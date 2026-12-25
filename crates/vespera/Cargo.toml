@@ -100,9 +100,10 @@ mimalloc = ["vespera_jni?/mimalloc"]
 # The `garde` crate is bundled internally and never named by user code.
 validation = ["dep:garde", "dep:pin-project-lite", "dep:regex", "dep:serde_path_to_error", "vespera_core/pattern", "vespera_macro/validation"]
 # WebSockets: axum's `WebSocketUpgrade` extractor (`vespera::axum::extract::ws`).
-# Adds tokio-tungstenite and sha1. The servers of `vespera::Serve` speak it; a
-# request through the in-process / JNI dispatch has no connection to upgrade.
-ws = ["axum/ws"]
+# Adds tokio-tungstenite and sha1. The servers of `vespera::Serve` speak it, and with
+# `jni` the Spring proxies too. Any other in-process request has no connection to
+# upgrade.
+ws = ["axum/ws", "vespera_inprocess?/ws", "vespera_jni?/ws"]
 # axum's `MatchedPath` extractor (`vespera::axum::extract::MatchedPath`, the
 # route template a request matched). Off by default: with it on, axum inserts
 # the extension into every routed request (a boxed `Arc<str>` clone), whether

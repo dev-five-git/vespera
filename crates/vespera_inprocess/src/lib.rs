@@ -151,7 +151,11 @@ pub mod runtime;
 mod streaming;
 #[cfg(test)]
 mod test_child;
+// WebSockets of requests without a connection (feature `ws`), for JNI.
 mod wire;
+#[cfg(feature = "ws")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ws")))]
+pub mod ws;
 
 #[doc(hidden)]
 pub use app_names::{__app_names_unique, __app_names_valid};
