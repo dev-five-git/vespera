@@ -56,6 +56,10 @@ class VesperaStreamingExecutorTest {
      * The threads a burst started time out although a few streams keep coming:
      * they are served by the thread that went idle last, not by all of them in
      * turn (which kept every thread, and what it holds, for good).
+     *
+     * <p>It ends with one thread, but not at a certain time: a thread whose time
+     * is up takes the task it finds in the queue, and the one woken for that
+     * task goes idle in its place, for one more keep-alive.
      */
     @Test
     void threadsOfAPastBurstTimeOutWhileATrickleOfStreamsGoesOn() throws Exception {
@@ -78,22 +82,16 @@ class VesperaStreamingExecutorTest {
             assertEquals(burst, executor.threadCount());
             release.countDown();
 
-            java.util.Set<Thread> used = new java.util.HashSet<>();
-            long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_000);
-            while (System.nanoTime() < end) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (executor.threadCount() > 1) {
+                assertTrue(System.nanoTime() < deadline, "threads of the burst are left: " + executor.threadCount());
                 // The previous stream's thread is idle again before the next one comes.
                 awaitCondition(() -> executor.idleThreadCount() == executor.threadCount(), "idle");
-                AtomicReference<Thread> worker = new AtomicReference<>();
                 CountDownLatch ran = new CountDownLatch(1);
-                executor.tryReserve().executor().execute(() -> {
-                    worker.set(Thread.currentThread());
-                    ran.countDown();
-                });
+                executor.tryReserve().executor().execute(ran::countDown);
                 assertTrue(ran.await(5, TimeUnit.SECONDS));
-                used.add(worker.get());
                 TimeUnit.MILLISECONDS.sleep(20);
             }
-            assertEquals(1, executor.threadCount(), "the threads of the burst are gone; used: " + used);
         }
     }
 
