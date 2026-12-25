@@ -209,7 +209,7 @@ dependencies {
     testBoot3Runtime("org.springframework.boot:spring-boot-starter-webflux:$springBoot3Version")
     testBoot3Runtime("org.springframework.security:spring-security-core:$springSecurity3Version")
     testBoot3Runtime("io.micrometer:micrometer-core:$micrometerVersion")
-    testBoot3Runtime("io.micrometer:context-propagation:1.1.3")
+    testBoot3Runtime("io.micrometer:context-propagation:1.1.4")
     testBoot3Runtime("org.springdoc:springdoc-openapi-starter-webmvc-ui:$springdoc3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-actuator:$springBoot3Version")
     testBoot3Runtime("org.springframework.boot:spring-boot-test:$springBoot3Version")
