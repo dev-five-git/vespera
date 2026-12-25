@@ -238,6 +238,10 @@ class ConfigurationMetadataTest {
                 properties.get(PREFIX + ".reactive-streaming.max-queued").path("defaultValue").asInt());
         assertFalse(byName(root.path("groups")).get(PREFIX + ".reactive-streaming")
                 .path("description").asText().isBlank());
+        JsonNode pollFirst = properties.get(PREFIX + ".reactive-poll-first");
+        assertFalse(pollFirst.path("defaultValue").asBoolean(true), "handlers run on Tokio workers by default");
+        assertTrue(pollFirst.path("description").asText().contains("holds up every connection of that event loop"),
+                "the IDE tells who should leave it off");
         // Unset, the indicator follows management.health.defaults.enabled:
         // a fixed defaultValue would tell the IDE it is always on.
         JsonNode health = properties.get("management.health.vespera.enabled");

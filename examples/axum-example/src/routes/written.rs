@@ -5,6 +5,8 @@ pub type Answer = &'static str;
 
 crate::written::answer!(first, "/first", "the first");
 crate::written::answer!(second, "/second/{id}", "the second");
+crate::written::handed_on!(alone, told, "/told");
+crate::written::beside!(named);
 
 #[cfg(test)]
 mod tests {
@@ -25,6 +27,10 @@ mod tests {
         for (url, text) in [
             ("/written/first", "the first"),
             ("/written/second/2", "the second"),
+            ("/written", "alone"),
+            ("/written/told", "told"),
+            ("/written/beside", "beside"),
+            ("/written/named", "named"),
             ("/written-cats", "Cat"),
             ("/written-cats/3", "Cat 3"),
             ("/written-dogs", "Dog"),

@@ -107,6 +107,8 @@ fn extract_value_from_expr_float_parse_failure_does_not_panic() {
 #[case::u32("u32", Some(Value::Number(0.into())))]
 #[case::u64("u64", Some(Value::Number(0.into())))]
 #[case::bool("bool", Some(Value::Bool(false)))]
+#[case::option("Option<u8>", Some(Value::Null))]
+#[case::marker("std::marker::PhantomData<fn() -> u8>", Some(Value::Null))]
 #[case::unknown_custom("CustomType", None)]
 #[case::non_path_ref("&str", None)]
 #[case::tuple("(i32, String)", None)]

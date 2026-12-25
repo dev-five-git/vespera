@@ -37,7 +37,7 @@ pub fn parse_security_values(
     input: ParseStream,
 ) -> syn::Result<(Vec<SecurityRequirement>, syn::ExprArray)> {
     input.parse::<syn::Token![=]>()?;
-    let arr: syn::ExprArray = input.parse()?;
+    let arr = crate::parser::parse_values(input)?;
     Ok((parse_security_requirements(&arr, TOP_LEVEL)?, arr))
 }
 

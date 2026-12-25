@@ -4,7 +4,8 @@
 
 ```bash
 # CI: jni-e2e job (JDK 17 on ubuntu/windows/macos + ubuntu-24.04-arm +
-# macos-15-intel; JDK 21/25 on ubuntu) runs the vespera-bridge
+# macos-15-intel; JDK 21/25 on ubuntu; Microsoft's build on the two ARM hosts,
+# which hold no Temurin 17 and would wait for Adoptium's API) runs the vespera-bridge
 # unit suite AND the demo-app E2E tests (incl. StreamingClosureStressTest and
 # StreamingBufferGcStressTest: a child JVM under -Xmx64m -Xcheck:jni streaming
 # through the weakly held >64 KiB arrays under System.gc() pressure, with the

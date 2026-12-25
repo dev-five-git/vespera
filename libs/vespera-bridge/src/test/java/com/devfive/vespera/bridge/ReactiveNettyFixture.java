@@ -5,6 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
+import io.netty.util.concurrent.GlobalEventExecutor;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -19,6 +22,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
@@ -63,11 +67,19 @@ final class ReactiveNettyFixture implements AutoCloseable {
 
     private final AnnotationConfigApplicationContext ctx = new AnnotationConfigApplicationContext();
     private final UnpooledByteBufAllocator buffers = new UnpooledByteBufAllocator(true);
+    /** The connections that are not closed yet. */
+    private final ChannelGroup connections = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
     private final DisposableServer server;
 
     /** @param beans registers further beans (filters, mappings) before the context starts */
     ReactiveNettyFixture(VesperaReactiveProxyHandler handler, Consumer<AnnotationConfigApplicationContext> beans) {
-        this(beans.andThen(ctx -> registerProxy(ctx, handler)), false);
+        this(handler, beans, UnaryOperator.identity());
+    }
+
+    /** @param options what the server is to do differently (its threads, its protocols) */
+    ReactiveNettyFixture(VesperaReactiveProxyHandler handler, Consumer<AnnotationConfigApplicationContext> beans,
+            UnaryOperator<HttpServer> options) {
+        this(beans.andThen(ctx -> registerProxy(ctx, handler)), options);
     }
 
     private static void registerProxy(AnnotationConfigApplicationContext ctx, VesperaReactiveProxyHandler handler) {
@@ -77,7 +89,7 @@ final class ReactiveNettyFixture implements AutoCloseable {
 
     /** The proxy alone, for clients that pipeline: the server reads on where it would stop. */
     static ReactiveNettyFixture pipelined(VesperaReactiveProxyHandler handler) {
-        return new ReactiveNettyFixture(ctx -> registerProxy(ctx, handler), STOPS_READING);
+        return new ReactiveNettyFixture(ctx -> registerProxy(ctx, handler), ReactiveNettyFixture::readingOn);
     }
 
     /** An application whose every path is served by {@code handler}, an ordinary WebFlux one; it reads on, too. */
@@ -88,17 +100,23 @@ final class ReactiveNettyFixture implements AutoCloseable {
                     protected Mono<?> getHandlerInternal(ServerWebExchange exchange) {
                         return Mono.just(handler);
                     }
-                }), STOPS_READING);
+                }), ReactiveNettyFixture::readingOn);
     }
 
-    private ReactiveNettyFixture(Consumer<AnnotationConfigApplicationContext> beans, boolean readsOn) {
+    private static HttpServer readingOn(HttpServer http) {
+        return STOPS_READING ? http.childObserve(ReactiveNettyFixture::readOn) : http;
+    }
+
+    private ReactiveNettyFixture(Consumer<AnnotationConfigApplicationContext> beans,
+            UnaryOperator<HttpServer> options) {
         ctx.register(WebFluxConfig.class);
         beans.accept(ctx);
         ctx.refresh();
         HttpServer http = HttpServer.create().host("127.0.0.1").port(0)
                 .childOption(ChannelOption.ALLOCATOR, buffers)
+                .doOnConnection(connection -> connections.add(connection.channel()))
                 .handle(new ReactorHttpHandlerAdapter(WebHttpHandlerBuilder.applicationContext(ctx).build()));
-        server = (readsOn ? http.childObserve(ReactiveNettyFixture::readOn) : http).bindNow();
+        server = options.apply(http).bindNow();
     }
 
     /** Asks for the next request after every exchange, which is what {@link #STOPS_READING} forgets. */
@@ -127,12 +145,17 @@ final class ReactiveNettyFixture implements AutoCloseable {
     public void close() {
         server.disposeNow();
         ctx.close();
-        // The last connections may still be closing.
+        // The last connections may still be closing, and each reads the end of its input into a
+        // buffer: what counts is what is left once they are gone.
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        while (bufferedBytes() != 0 && System.nanoTime() < deadline) {
+        boolean closed = connections.isEmpty();
+        long left = bufferedBytes();
+        while (!(closed && left == 0) && System.nanoTime() < deadline) {
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            closed = connections.isEmpty();
+            left = bufferedBytes();
         }
-        assertEquals(0, bufferedBytes(), "bytes of server buffers never released");
+        assertEquals(0, left, "bytes of server buffers never released");
     }
 
     static final class Connection implements AutoCloseable {

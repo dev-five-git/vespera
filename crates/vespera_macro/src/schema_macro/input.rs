@@ -8,6 +8,8 @@ use syn::{
     punctuated::Punctuated,
 };
 
+use crate::parser::parse_type;
+
 /// Input for the schema! macro
 ///
 /// Supports:
@@ -34,16 +36,6 @@ impl SchemaInput {
         };
         path.map_or_else(proc_macro2::Span::call_site, |first| first.ident.span())
     }
-}
-
-/// The type `input` goes on with, without the invisible group a `macro_rules!` hands
-/// a `$t:ty` on in.
-fn parse_type(input: ParseStream) -> syn::Result<Type> {
-    let mut ty = input.parse()?;
-    while let Type::Group(group) = ty {
-        ty = *group.elem;
-    }
-    Ok(ty)
 }
 
 impl Parse for SchemaInput {
@@ -210,6 +202,8 @@ pub struct SchemaTypeInput {
 #[derive(Clone, Debug, Default)]
 pub struct ParamSpans {
     fields: Vec<(&'static str, String, proc_macro2::Span)>,
+    /// That of the `from`.
+    pub from: Option<proc_macro2::Span>,
 }
 
 /// A source field name as the macro reads it: `r#type` names the field
@@ -281,7 +275,7 @@ impl Parse for AddField {
         parenthesized!(content in input);
         let name: LitStr = content.parse()?;
         content.parse::<Token![:]>()?;
-        let ty: Type = content.parse()?;
+        let ty = parse_type(&content)?;
         Ok(Self { name, ty })
     }
 }
@@ -355,7 +349,10 @@ impl Parse for SchemaTypeInput {
         let mut rename_all = None;
         let mut multipart = false;
         let mut omit_default = false;
-        let mut spans = ParamSpans::default();
+        let mut spans = ParamSpans {
+            from: Some(from_ident.span()),
+            ..ParamSpans::default()
+        };
         // Reject a repeated parameter (e.g. `pick = .., pick = ..` or a bare
         // `partial, partial`) with a spanned error instead of letting the
         // later value silently overwrite the earlier one.

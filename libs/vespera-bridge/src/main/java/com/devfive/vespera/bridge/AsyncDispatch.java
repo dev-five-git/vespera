@@ -2,6 +2,7 @@ package com.devfive.vespera.bridge;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -122,6 +123,26 @@ final class AsyncDispatch {
         future.link(dispatch0(future, wireRequest));
         return future;
     }
+
+    /**
+     * {@link #dispatchListening} for an event loop, which polls the handler once itself: the future is
+     * already complete when that was enough, without another thread. A handler that waits goes on on a
+     * Tokio worker, as after {@link #dispatchListening}.
+     */
+    static ListeningFuture dispatchOnEventLoop(byte[] wireRequest) {
+        ListeningFuture future = new ListeningFuture(AsyncDispatch::cancel0);
+        byte[] answer = dispatchOnEventLoop0(future, wireRequest);
+        if (answer.length == Long.BYTES) {
+            future.link((long) TOKEN.get(answer, 0));
+        } else {
+            future.complete(answer);
+        }
+        return future;
+    }
+
+    /** Reads the token {@link #dispatchOnEventLoop0} may answer. */
+    private static final VarHandle TOKEN =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
     /**
      * A {@link CancellingFuture} that hands its outcome to ONE listener itself,
@@ -283,4 +304,15 @@ final class AsyncDispatch {
      *         will be completed
      */
     static native byte[] dispatchPollFirst0(CompletableFuture<byte[]> future, byte[] wireRequest);
+
+    /**
+     * {@link #dispatchPollFirst0} for an event loop: it never blocks, not even without memory for the
+     * hand-over; a dispatch that waits can be cancelled; and nothing is polled while this thread is inside
+     * another dispatch (a Rust handler that called Java, which dispatches again).
+     *
+     * @return the wire response when the dispatch finished on this thread ({@code future} untouched), or
+     *         the eight bytes of its cancellation token, big-endian, when {@code future} will be completed
+     *         (every wire response is longer)
+     */
+    static native byte[] dispatchOnEventLoop0(CompletableFuture<byte[]> future, byte[] wireRequest);
 }

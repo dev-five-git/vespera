@@ -618,6 +618,54 @@ fn query_struct_parameters_document_validation_rules() {
     );
 }
 
+/// `#[garde(required)]` refuses a query without the key, unless serde may fill
+/// it in with a value.
+#[test]
+fn a_query_parameter_garde_asks_for_is_required() {
+    let known = HashSet::from(["Search", "Filter", "Order"]);
+    let definitions = HashMap::from([
+        (
+            "Search",
+            r#"struct Search {
+                #[garde(required, range(min = 1))] page: Option<u32>,
+                #[garde(required)] #[serde(default)] order: Option<Order>,
+                #[garde(required)] #[serde(default = "limit")] limit: Option<bool>,
+                #[garde(skip)] plain: Option<bool>,
+                #[garde(required)] #[serde(flatten)] filter: Option<Filter>,
+            }"#,
+        ),
+        ("Filter", "struct Filter { tag: String }"),
+        ("Order", "enum Order { Up, Down }"),
+    ]);
+    let ty: Type = syn::parse_str("Search").unwrap();
+    let parameters = parse_query_struct_to_parameters(&ty, &known, &definitions).unwrap();
+    let parameters: Vec<_> = parameters
+        .iter()
+        .map(|parameter| {
+            let schema = serde_json::to_value(&parameter.schema).unwrap();
+            (&*parameter.name, parameter.required.unwrap(), schema)
+        })
+        .collect();
+    let page = serde_json::json!({
+        "type": "integer", "format": "uint32", "minimum": 1, "maximum": u32::MAX
+    });
+    let order = serde_json::json!({ "$ref": "#/components/schemas/Order" });
+    assert_eq!(
+        parameters,
+        [
+            ("page", true, page),
+            ("order", true, order),
+            ("limit", false, serde_json::json!({ "type": "boolean" })),
+            (
+                "plain",
+                false,
+                serde_json::json!({ "type": ["boolean", "null"] })
+            ),
+            ("tag", true, serde_json::json!({ "type": "string" })),
+        ]
+    );
+}
+
 #[test]
 fn query_struct_fields_honour_value_type_and_custom_deserializers() {
     let struct_definitions = HashMap::from([(

@@ -16,7 +16,7 @@
 //!   `rename_all(deserialize = ..)` differs from the serialize side,
 //! - the container is documented through a different type per direction
 //!   (`#[serde(into = "A")]` and/or `from` / `try_from = "B"`, see
-//!   `wire_override`),
+//!   `wire_override`), or through one that differs itself like a field's,
 //! - a field's `with` / `serialize_with` / `deserialize_with` codec documents
 //!   a different type per side (without `#[schema(value_type)]`, see
 //!   `codec_differs`: only when the two sides' documented shapes differ),
@@ -31,7 +31,8 @@
 //!   on input, unless a custom deserializer reads it: serde then requires it
 //!   on input too, see `field_codec_differs`) or with
 //!   `skip_serializing_if = "Option::is_none"` (never `null` on output;
-//!   nullable on input),
+//!   nullable on input), or an `Option` with `#[garde(required)]` (garde
+//!   refuses `null` and a missing key on input, a response may have both),
 //! - a tuple position is skipped / custom-converted on one side only, or a
 //!   tuple of two or more fields has a `#[serde(default)]` position (or
 //!   container `default`): trailing items may be omitted, or a
@@ -89,7 +90,9 @@ use super::{
 use crate::parser::type_groups::strip_type_groups;
 use crate::schema_macro::type_utils::{is_option_type, option_inner};
 
-use super::type_schema::{is_external_crate_path, is_external_crate_root, is_external_json_value};
+use super::type_schema::{
+    is_external_crate_path, is_external_crate_root, is_external_json_value, with_default_arguments,
+};
 
 /// The bare ident a module-qualified registry key falls back to (`b::Foo` →
 /// `Foo`). `None` for a path under an external crate: `serde_json::Value` is not
@@ -224,11 +227,9 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
             .get(ident)
             .or_else(|| bare_fallback(ident).and_then(|bare| component_of.get(bare)))
     };
-    let facts: Vec<Option<ItemFacts<'_>>> = sources
-        .iter()
-        .map(|source| ItemFacts::of(source.item))
-        .collect();
-    let flat = FlatKinds::of(sources, &facts);
+    let filled = named_alone(sources);
+    let facts = facts_of(sources, &filled);
+    let flat = FlatKinds::of(sources, &filled, &facts);
     // (Only a struct or enum has anything to read.)
     let types = || {
         let named = sources.iter().zip(&facts);
@@ -291,6 +292,24 @@ pub fn compute_input_names(sources: &[ViewSource<'_>], taken: &BTreeSet<String>)
     })
 }
 
+/// The definition a use of each of `sources` without arguments means, where it is
+/// not the one written ([`with_default_arguments`]): what its component documents.
+fn named_alone(sources: &[ViewSource<'_>]) -> Vec<Option<Box<syn::Item>>> {
+    let filled = |source: &ViewSource<'_>| with_default_arguments(source.item).map(Box::new);
+    sources.iter().map(filled).collect()
+}
+
+/// The facts of `sources` as their components document them ([`named_alone`]).
+fn facts_of<'a>(
+    sources: &[ViewSource<'a>],
+    filled: &'a [Option<Box<syn::Item>>],
+) -> Vec<Option<ItemFacts<'a>>> {
+    let items = sources.iter().zip(filled);
+    items
+        .map(|(source, filled)| ItemFacts::of(filled.as_deref().unwrap_or(source.item)))
+        .collect()
+}
+
 /// `{name}Input`, or `{name}Input2`, `{name}Input3`, ... when taken.
 fn free_input_name(name: &str, used: &BTreeSet<String>) -> String {
     let base = format!("{name}Input");
@@ -305,8 +324,9 @@ fn free_input_name(name: &str, used: &BTreeSet<String>) -> String {
 }
 
 /// The container is documented through a different type per direction
-/// (`#[serde(into = "A")]` without a matching `from` / `try_from`, …).
-fn container_override_differs(item: &ItemFacts<'_>) -> bool {
+/// (`#[serde(into = "A")]` without a matching `from` / `try_from`, …), or through
+/// one whose schema differs per side.
+fn container_override_differs(item: &ItemFacts<'_>, flat: &FlatKinds) -> bool {
     match (
         item.container_override(SerdeSide::Serialize),
         item.container_override(SerdeSide::Deserialize),
@@ -314,6 +334,7 @@ fn container_override_differs(item: &ItemFacts<'_>) -> bool {
         (None, None) => false,
         (Some(output), Some(input)) => {
             output.to_token_stream().to_string() != input.to_token_stream().to_string()
+                || type_view_differs(input, &|path| flat.claims(path))
         }
         _ => true,
     }
@@ -350,7 +371,7 @@ fn codec_differs(field: &FieldFacts<'_>) -> bool {
 /// The type's own attributes make its request view differ. `flat` classifies
 /// the types a flattened member may name (see [`FlatKinds`]).
 fn directly_differs(item: &ItemFacts<'_>, flat: &FlatKinds) -> bool {
-    container_override_differs(item)
+    container_override_differs(item, flat)
         || match &item.members {
             Members::Struct { fields, facts } => struct_differs(item, fields, facts, flat),
             Members::Enum(variants) => enum_differs(item, variants, flat),
@@ -434,8 +455,13 @@ fn item_ident(item: &syn::Item) -> Option<String> {
 }
 
 impl FlatKinds {
-    /// The kinds of `sources`, whose `facts` were read once.
-    fn of(sources: &[ViewSource<'_>], facts: &[Option<ItemFacts<'_>>]) -> Self {
+    /// The kinds of `sources`, whose `facts` were read once: of the `filled`
+    /// definition where the parameters have defaults.
+    fn of(
+        sources: &[ViewSource<'_>],
+        filled: &[Option<Box<syn::Item>>],
+        facts: &[Option<ItemFacts<'_>>],
+    ) -> Self {
         let mut flat = Self {
             kinds: vec![None; sources.len()],
             param_of: BTreeMap::new(),
@@ -450,10 +476,14 @@ impl FlatKinds {
             if let Some(ident) = item_ident(source.item) {
                 claim(&mut flat.bare, &ident, index);
             }
-            if let Some(param) = facts.as_ref().and_then(own_param) {
+            // What arguments of a use change is read off the definition as written.
+            let written = filled[index].as_ref();
+            let written = written.and_then(|_| ItemFacts::of(source.item));
+            let written = written.as_ref().or(facts.as_ref());
+            if let Some(param) = written.and_then(own_param) {
                 flat.param_of.insert(index, param);
             }
-            if let Some(ty) = facts.as_ref().and_then(ItemFacts::read_in_place) {
+            if let Some(ty) = written.and_then(ItemFacts::read_in_place) {
                 flat.read_as.insert(index, ty.clone());
             }
         }
@@ -560,12 +590,10 @@ impl FlatKinds {
             return Some(FlatKind::Leaves { known_keys: false });
         }
         let index = self.resolve(&path.path)?;
-        if let Some(&param) = self.param_of.get(&index) {
+        if let Some(&param) = self.param_of.get(&index)
+            && let syn::PathArguments::AngleBracketed(args) = &path.path.segments.last()?.arguments
+        {
             // `W<X>` over its own parameter reads what `X` reads (see `ParamUse`).
-            let segment = path.path.segments.last()?;
-            let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
-                return None;
-            };
             // A const argument (`3`, or an identifier parsed as a type) still
             // takes a position: only lifetimes are left out of the list.
             let argument = args
@@ -683,6 +711,7 @@ fn field_differs(facts: &FieldFacts<'_>, owner_serializes: bool, flat: &FlatKind
             || keys.default.is_some()
             || crate::multipart_impl::has_form_data_default(&field.attrs)
             || !keys.aliases.is_empty()
+            || facts.refuses_none
             // `required` differs: a `skip_serializing_if` field may be
             // omitted from output but is a required key on input (serde has
             // no default to fill it in), and an `Option` is always written
@@ -703,13 +732,14 @@ fn field_differs(facts: &FieldFacts<'_>, owner_serializes: bool, flat: &FlatKind
 
 /// A tuple-struct / tuple-variant position reads differently than it
 /// writes: skipped on one side only (the array length differs), a
-/// serialize-side custom serde function, or a type whose schema differs
-/// per side.
+/// serialize-side custom serde function, a type whose schema differs per side,
+/// or an `Option` garde refuses as `None`.
 fn positional_differs(field: &FieldFacts<'_>, flat: &FlatKinds) -> bool {
     let skip = field.keys.skip;
     !skip.fully_skipped()
         && (skip.skip_serializing != skip.skip_deserializing
             || codec_differs(field)
+            || field.refuses_none
             || field_type_differs(field, flat))
 }
 

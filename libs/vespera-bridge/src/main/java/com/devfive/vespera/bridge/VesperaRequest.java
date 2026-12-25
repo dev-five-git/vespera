@@ -17,8 +17,6 @@ import java.util.concurrent.Executor;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
-import com.devfive.vespera.bridge.VesperaBridge.DecodedResponse;
-
 /**
  * Request builder returned by {@link VesperaClient}'s {@code get}/{@code post}/...
  * methods; finish it with {@link #send()} or {@link #sendAsync()}.
@@ -592,15 +590,12 @@ public final class VesperaRequest {
             // Nothing streamed: an empty body, or an error wire carrying its own small body.
             return head;
         }
-        DecodedResponse d = head.decoded();
         // The growth buffer can be up to twice the body: the response would
         // retain that for its lifetime.
         out.trimIfWasteful();
         // `out` is local and complete (the native call returned), so its array
         // backs this response alone.
-        return new VesperaResponse(new DecodedResponse(
-                d.status(), d.headers(), d.metadata(), out.view(), d.validationErrors()),
-                out.array(), 0, (int) out.size());
+        return head.withBody(out.array(), (int) out.size());
     }
 
     /** Encode this request (with {@code payload} as body) via the shared wire codec. */
@@ -703,12 +698,7 @@ public final class VesperaRequest {
             throw new VesperaClientException("native dispatch returned no wire response");
         }
         try {
-            // The body view is the tail of `wire` (a fresh native result nothing
-            // else holds), so bodyString() can decode it in place. Its offset is read
-            // from the frame: decoded.body() makes a new view each time.
-            DecodedResponse decoded = VesperaWireCodec.decodeResponse(wire);
-            int bodyOffset = 4 + VesperaWireCodec.readHeaderLength(wire);
-            return new VesperaResponse(decoded, wire, bodyOffset, wire.length - bodyOffset);
+            return VesperaWireCodec.decodeClientResponse(wire);
         } catch (RuntimeException e) {
             throw new VesperaClientException("malformed wire response (" + wire.length + " bytes)", e);
         }

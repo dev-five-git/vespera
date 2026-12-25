@@ -214,6 +214,25 @@ pub struct GardeProfile {
     pub nickname: String,
 }
 
+/// Consent to the terms of service.
+#[derive(Debug, Deserialize, Serialize, Schema, garde::Validate)]
+pub struct Consent {
+    /// Version of the terms. `required` → a request must name one, while a
+    /// consent given before the terms had versions is answered with `null`.
+    #[garde(required, range(min = 1))]
+    pub terms_version: Option<u32>,
+
+    /// Remark of the user.
+    #[garde(length(chars, max = 200))]
+    pub remark: Option<String>,
+}
+
+/// Record a consent.
+#[vespera::route(post, path = "/consents", tags = ["validated"])]
+pub async fn record_consent(Validated(Json(consent)): Validated<Json<Consent>>) -> Json<Consent> {
+    Json(consent)
+}
+
 /// Create a profile validated by `#[derive(garde::Validate)]`.
 #[vespera::route(post, path = "/profiles", tags = ["validated"])]
 pub async fn create_garde_profile(

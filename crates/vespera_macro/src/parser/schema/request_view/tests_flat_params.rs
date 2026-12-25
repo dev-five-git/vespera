@@ -42,6 +42,33 @@ fn generic_struct_flattening_a_map_argument_reads_every_key() {
     assert!(item_differs(&items[2], &flat));
 }
 
+/// Named alone, a generic type reads what the default of its parameter reads; with
+/// an argument, what that one does.
+#[test]
+fn a_parameter_left_out_reads_like_its_default() {
+    let items = items(&[
+        "struct Holds<T = HashMap<String, String>> { id: u8, #[serde(flatten)] x: T }",
+        "struct Is<T = HashMap<String, String>>(T);",
+        "struct Page { page: u32 }",
+        "struct Outer { #[serde(flatten)] h: Holds, #[serde(flatten)] p: Page }",
+        "struct Closed { #[serde(flatten)] h: Holds<Page>, #[serde(flatten)] p: Page }",
+        "struct Alone { #[serde(flatten)] h: Is, #[serde(flatten)] p: Page }",
+    ]);
+    let flat = flat_kinds(&sources_of(&items));
+    let map = Some(FlatKind::Map);
+    for (ty, kind) in [
+        ("Holds", map),
+        ("Holds<Page>", Some(FlatKind::Leaves { known_keys: true })),
+        ("Is", map),
+        ("Is<Page>", None),
+        ("Is<HashMap<String, u8>>", map),
+    ] {
+        assert_eq!(kind_of(&flat, ty), kind, "{ty}");
+    }
+    let differs = |item: usize| item_differs(&items[item], &flat);
+    assert_eq!([3, 4, 5].map(differs), [true, false, true]);
+}
+
 /// The argument is the parameter's position among the generic arguments: in
 /// `Named<A, T>` the map argument is `T`, not `A`.
 #[test]

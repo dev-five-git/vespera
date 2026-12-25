@@ -17,7 +17,7 @@ use crate::{
         rename_field,
         schema::{
             SerdeKeys, SerdeSide, derives_serialize, extract_rename_all_for,
-            extract_serde_rename_all,
+            extract_serde_rename_all, refuses_none,
         },
         strip_raw_prefix_owned,
     },
@@ -291,9 +291,15 @@ pub(super) fn process_default_functions_in(
                 ToString::to_string,
             );
 
+            // A `None` that garde refuses in a request is no default of its key.
+            let asked_for = side == SerdeSide::Deserialize && refuses_none(field);
+            let documents = |property, value: &serde_json::Value| {
+                is_of_documented_type(property, value) && !(asked_for && value.is_null())
+            };
+
             // Priority 0: Pre-extracted defaults from SCHEMA_STORAGE (populated by #[derive(Schema)])
             if let Some(value) = stored_defaults.get(&rust_field_name)
-                && is_of_documented_type(properties.get(&field_name), value)
+                && documents(properties.get(&field_name), value)
             {
                 set_property_default(properties, &field_name, value.clone());
                 continue;
@@ -326,8 +332,7 @@ pub(super) fn process_default_functions_in(
                 Some(None) if !is_option_of_option(&field.ty) => type_default(&field.ty),
                 _ => None,
             };
-            if let Some(value) =
-                value.filter(|value| is_of_documented_type(properties.get(&field_name), value))
+            if let Some(value) = value.filter(|value| documents(properties.get(&field_name), value))
             {
                 set_property_default(properties, &field_name, value);
             }

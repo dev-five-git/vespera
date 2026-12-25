@@ -5,6 +5,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.IllegalCharsetNameException;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.UnsupportedCharsetException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -29,45 +30,46 @@ import com.devfive.vespera.bridge.VesperaBridge.DecodedResponse;
 @NullMarked
 public final class VesperaResponse {
 
-    private final DecodedResponse decoded;
-    /**
-     * The array backing the body view, or {@code null} when unknown: lets
-     * {@link #bodyString(Charset)} decode in place instead of copying the body
-     * first. Never exposed; only {@link #body()}'s read-only view reads it.
-     */
-    private final byte @Nullable [] bodyArray;
+    private final int status;
+    private final Map<String, Object> headers;
+    private final Map<String, String> metadata;
+    private final @Nullable List<Map<String, Object>> validationErrors;
+    /** Holds the body from {@link #bodyOffset} on. Never exposed: only a read-only view or a copy of the body is. */
+    private final byte[] bodyArray;
     private final int bodyOffset;
     private final int bodyLength;
 
-    VesperaResponse(DecodedResponse decoded) {
-        this.decoded = Objects.requireNonNull(decoded, "decoded");
-        this.bodyArray = null;
-        this.bodyOffset = 0;
-        this.bodyLength = 0;
-    }
-
     /**
      * A response whose body bytes are {@code bodyArray[bodyOffset ..
-     * bodyOffset + bodyLength)}, the same bytes the read-only body view of
-     * {@code decoded} reads. The array must belong to this response alone:
-     * nothing writes it afterwards and it is never handed out.
+     * bodyOffset + bodyLength)}. The array must belong to this response alone:
+     * nothing writes it afterwards and it is never handed out. The maps and
+     * the list are immutable.
      */
-    VesperaResponse(DecodedResponse decoded, byte[] bodyArray, int bodyOffset, int bodyLength) {
-        this.decoded = Objects.requireNonNull(decoded, "decoded");
+    VesperaResponse(int status, Map<String, Object> headers, Map<String, String> metadata,
+            @Nullable List<Map<String, Object>> validationErrors,
+            byte[] bodyArray, int bodyOffset, int bodyLength) {
         Objects.checkFromIndexSize(bodyOffset, bodyLength, bodyArray.length);
+        this.status = status;
+        this.headers = headers;
+        this.metadata = metadata;
+        this.validationErrors = validationErrors;
         this.bodyArray = bodyArray;
         this.bodyOffset = bodyOffset;
         this.bodyLength = bodyLength;
     }
 
+    /** This response with another body, the first {@code length} bytes of {@code array}. */
+    VesperaResponse withBody(byte[] array, int length) {
+        return new VesperaResponse(status, headers, metadata, validationErrors, array, 0, length);
+    }
+
     /** HTTP status code the Rust router answered. */
     public int status() {
-        return decoded.status();
+        return status;
     }
 
     /** Whether {@link #status()} is {@code 2xx}. */
     public boolean isSuccessful() {
-        int status = decoded.status();
         return status >= 200 && status < 300;
     }
 
@@ -77,7 +79,7 @@ public final class VesperaResponse {
      * e.g. {@code set-cookie}). Immutable.
      */
     public Map<String, Object> headers() {
-        return decoded.headers();
+        return headers;
     }
 
     /**
@@ -108,7 +110,6 @@ public final class VesperaResponse {
 
     private @Nullable Object rawHeader(String name) {
         Objects.requireNonNull(name, "name");
-        Map<String, Object> headers = decoded.headers();
         Object value = headers.get(name);
         return value != null ? value : headers.get(name.toLowerCase(Locale.ROOT));
     }
@@ -120,12 +121,12 @@ public final class VesperaResponse {
 
     /** Read-only, zero-copy view of the body (position 0, limit = length). */
     public ByteBuffer body() {
-        return decoded.body();
+        return ByteBuffer.wrap(bodyArray, bodyOffset, bodyLength).slice().asReadOnlyBuffer();
     }
 
     /** The body as an owned {@code byte[]} copy. */
     public byte[] bodyBytes() {
-        return decoded.bodyBytes();
+        return Arrays.copyOfRange(bodyArray, bodyOffset, bodyOffset + bodyLength);
     }
 
     /**
@@ -140,14 +141,10 @@ public final class VesperaResponse {
     /** The body decoded with {@code charset}. */
     public String bodyString(Charset charset) {
         Objects.requireNonNull(charset, "charset");
-        // new String(byte[]) decodes in bulk; Charset.decode on the read-only
-        // body view (hasArray() == false) went byte by byte into a CharBuffer
-        // and then copied it again. Malformed input is replaced the same way.
-        // With the backing array known, it decodes in place (no body copy).
-        byte[] array = bodyArray;
-        return array != null
-                ? new String(array, bodyOffset, bodyLength, charset)
-                : new String(decoded.bodyBytes(), charset);
+        // Decodes in bulk and in place; Charset.decode on the read-only body view
+        // (hasArray() == false) went byte by byte into a CharBuffer and then copied
+        // it again. Malformed input is replaced the same way.
+        return new String(bodyArray, bodyOffset, bodyLength, charset);
     }
 
     /**
@@ -156,24 +153,24 @@ public final class VesperaResponse {
      * {@code path} and {@code message}. Empty for any other response.
      */
     public List<Map<String, Object>> validationErrors() {
-        List<Map<String, Object>> errors = decoded.validationErrors();
+        List<Map<String, Object>> errors = validationErrors;
         return errors == null ? List.of() : errors;
     }
 
     /** Whether the response carries hoisted validation errors. */
     public boolean hasValidationErrors() {
-        List<Map<String, Object>> errors = decoded.validationErrors();
+        List<Map<String, Object>> errors = validationErrors;
         return errors != null && !errors.isEmpty();
     }
 
     /** Vespera response metadata (e.g. {@code version}); immutable. */
     public Map<String, String> metadata() {
-        return decoded.metadata();
+        return metadata;
     }
 
     /** Whether the Rust handler panicked (a {@code 500} with {@code panicked=true} metadata). */
     public boolean panicked() {
-        return "true".equals(decoded.metadata().get("panicked"));
+        return "true".equals(metadata.get("panicked"));
     }
 
     /**
@@ -185,21 +182,21 @@ public final class VesperaResponse {
      * @since 0.10.0
      */
     public boolean handlerRan() {
-        return "true".equals(decoded.metadata().get("handler_ran"));
+        return "true".equals(metadata.get("handler_ran"));
     }
 
-    /** The underlying low-level {@link DecodedResponse}. */
+    /** This response as a low-level {@link DecodedResponse}, which reads the same body. */
     public DecodedResponse decoded() {
-        return decoded;
+        return new DecodedResponse(status, headers, metadata, body(), validationErrors);
     }
 
     @Override
     public String toString() {
         // Header NAMES only: values can carry session cookies and other secrets, and a
         // response is routinely logged whole.
-        return "VesperaResponse{status=" + decoded.status()
-                + ", headerNames=" + decoded.headers().keySet()
-                + ", bodyBytes=" + decoded.body().remaining() + '}';
+        return "VesperaResponse{status=" + status
+                + ", headerNames=" + headers.keySet()
+                + ", bodyBytes=" + bodyLength + '}';
     }
 
     /**

@@ -22,6 +22,8 @@ use std::{
     rc::Rc,
 };
 
+use super::type_schema::with_default_arguments;
+
 /// Entries a kept memo holds before it starts over.
 const MAX_ITEMS: usize = 1024;
 
@@ -99,9 +101,20 @@ fn parse(definition: &str) -> syn::Result<Rc<syn::Item>> {
 /// else a parse the memo does NOT keep. A worker's memo lives as long as the
 /// worker, and the items of all the types it builds took half as much memory
 /// again as the rest of a large document.
+///
+/// The component is the type as a use without arguments means it
+/// ([`named_alone`]).
 pub fn parse_own_item(definition: &str) -> syn::Result<Rc<syn::Item>> {
     let opened = ITEMS.with_borrow(|items| items.as_ref()?.get(definition).cloned().flatten());
-    opened.map_or_else(|| parse(definition), Ok)
+    opened
+        .map_or_else(|| parse(definition), Ok)
+        .map(named_alone)
+}
+
+/// `item` with the defaults of its parameters, if they are what a use without
+/// arguments gives it ([`with_default_arguments`]).
+pub(super) fn named_alone(item: Rc<syn::Item>) -> Rc<syn::Item> {
+    with_default_arguments(&item).map_or(item, Rc::new)
 }
 
 /// `syn::parse_str::<syn::Item>(definition)`, through the memo when one is

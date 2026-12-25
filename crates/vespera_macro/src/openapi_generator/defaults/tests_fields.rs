@@ -129,6 +129,33 @@ fn a_request_may_leave_a_default_out(#[case] field: &str, #[case] default: Optio
     }
 }
 
+/// The `None` serde fills a missing key with is no default of a request that
+/// garde refuses for it (`#[garde(required)]`), a `Some` is.
+#[rstest]
+#[case::types_default("default", None, None, true)]
+#[case::function_of_none("default = \"f\"", Some(json!(null)), None, false)]
+#[case::function_of_some("default = \"f\"", Some(json!(7)), Some(json!(7)), false)]
+fn a_none_garde_refuses_is_no_default(
+    #[case] serde: &str,
+    #[case] stored: Option<Value>,
+    #[case] request: Option<Value>,
+    #[case] required: bool,
+) {
+    let field = format!("#[serde({serde})] #[garde(required)] a: Option<u8>");
+    let response = stored.clone().unwrap_or(Value::Null);
+    let stored = stored.map(|value| ("a".to_string(), value));
+    let views = views(&field, None, &stored.into_iter().collect());
+    let [asked, answered] = views.map(|view| key_of(view, "a"));
+    assert_eq!(
+        (asked.0.get("default"), asked.1),
+        (request.as_ref(), required)
+    );
+    assert_eq!(
+        (answered.0.get("default"), answered.1),
+        (Some(&response), true)
+    );
+}
+
 /// A codec or a `value_type` may give a key another type than its field has: no
 /// default is documented then, for what the wire makes of the Rust value is not
 /// known (`"type": "string", "default": []`). One the field names itself is.

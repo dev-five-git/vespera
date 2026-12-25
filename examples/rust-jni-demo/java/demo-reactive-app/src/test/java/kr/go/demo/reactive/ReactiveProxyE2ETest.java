@@ -18,9 +18,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.Principal;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -138,6 +142,57 @@ class ReactiveProxyE2ETest {
         assertEquals(200, echo.statusCode());
         assertEquals("{\"hello\":\"webflux\"}", echo.body());
         assertEquals("application/json", echo.headers().firstValue("content-type").orElseThrow());
+    }
+
+    /** {@code vespera.bridge.reactive-poll-first}, see {@link ReactivePollFirstE2ETest}. */
+    boolean pollsFirst() {
+        return false;
+    }
+
+    @Test
+    void aReadyHandlerRunsOnAWorkerUnlessTheEventLoopPollsIt() throws Exception {
+        for (int again = 0; again < 5; again++) {
+            assertEquals(pollsFirst() ? "host" : "worker",
+                    get("/diag/thread", "Accept", "application/json").body());
+        }
+    }
+
+    /** {@link ReactiveStressProbe} in a JVM of its own: it shuts the runtime down. */
+    @Test
+    void cancelsDeadlinesAndAShutdownRaceWithReadyAndWaitingHandlers() throws Exception {
+        List<String> command = new ArrayList<>(List.of(ProcessHandle.current().info().command().orElse("java"),
+                "-cp", System.getProperty("java.class.path")));
+        String nativeDir = System.getProperty("vespera.native.dir");
+        if (nativeDir != null) {
+            command.add("-Dvespera.native.dir=" + nativeDir);
+        }
+        // Few event loops, so that the clients keep each of them busy.
+        command.add("-Dreactor.netty.ioWorkerCount=3");
+        command.add(ReactiveStressProbe.class.getName());
+        command.add(Boolean.toString(pollsFirst()));
+        // A file, not a pipe, so that the bound below applies.
+        Path log = Files.createTempFile("vespera-reactive-stress", ".log");
+        try {
+            Process child = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            boolean exited = child.waitFor(120, TimeUnit.SECONDS);
+            if (!exited) {
+                child.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
+            }
+            String text = Files.readString(log);
+            assertTrue(exited, "still running:\n" + text);
+            assertTrue(text.contains("RESULT ok "), text.substring(Math.max(0, text.length() - 6_000)));
+        } finally {
+            Files.deleteIfExists(log);
+        }
+    }
+
+    @Test
+    void aPanicOfAHandlerIsA500() throws Exception {
+        HttpResponse<String> panicked = http.send(HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + port + "/echo/panic")).timeout(REQUEST_TIMEOUT)
+                .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(500, panicked.statusCode());
+        assertEquals("ok", get("/health", "Accept", "application/json").body());
     }
 
     @Test

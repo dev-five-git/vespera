@@ -73,7 +73,7 @@ class ClientAllocationBudgetTest {
     void getWithHeadersAndQuery() throws Exception {
         Canned transport = new Canned();
         VesperaClient client = new VesperaClient(transport, null);
-        AllocationBudget.assertWithin("client GET with 2 headers + 2 query parameters", 1_020,
+        AllocationBudget.assertWithin("client GET with 2 headers + 2 query parameters", 680,
                 () -> status = client.get("/users/42")
                         .header("Accept", "application/json")
                         .header("x-trace-id", "abc-123")
@@ -88,7 +88,7 @@ class ClientAllocationBudgetTest {
     void postOfTwoKibJson() throws Exception {
         Canned transport = new Canned();
         VesperaClient client = new VesperaClient(transport, null);
-        AllocationBudget.assertWithin("client POST 2 KiB JSON", 2_920,
+        AllocationBudget.assertWithin("client POST 2 KiB JSON", 2_580,
                 () -> status = client.post("/items").json(JSON_2K).send().status());
         assertEquals(200, status);
     }
@@ -126,7 +126,7 @@ class ClientAllocationBudgetTest {
     @Test
     void sendAsyncAnsweredAtOnce() throws Exception {
         VesperaClient client = new VesperaClient(new Other(), null);
-        AllocationBudget.assertWithin("client sendAsync GET, answered at once", 840,
+        AllocationBudget.assertWithin("client sendAsync GET, answered at once", 470,
                 () -> status = client.get("/users/42").sendAsync().join().status());
         assertEquals(200, status);
     }
@@ -136,7 +136,7 @@ class ClientAllocationBudgetTest {
         Other transport = new Other();
         transport.later = true;
         VesperaClient client = new VesperaClient(transport, null);
-        AllocationBudget.assertWithin("client sendAsync GET, answered later", 880, () -> {
+        AllocationBudget.assertWithin("client sendAsync GET, answered later", 510, () -> {
             CompletableFuture<VesperaResponse> response = client.get("/users/42").sendAsync();
             transport.running.complete(RESPONSE);
             status = response.join().status();
@@ -148,7 +148,7 @@ class ClientAllocationBudgetTest {
     void streamedUploadWithASmallResponse() throws Exception {
         VesperaClient client = new VesperaClient(new Other(), null);
         ByteArrayInputStream upload = new ByteArrayInputStream(ServletProxyFakes.json2k());
-        AllocationBudget.assertWithin("client POST of an InputStream", 1_220, () -> {
+        AllocationBudget.assertWithin("client POST of an InputStream", 680, () -> {
             upload.reset();
             status = client.post("/items").body(upload, "application/json").send().status();
         });

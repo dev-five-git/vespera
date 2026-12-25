@@ -207,46 +207,119 @@ fn scoped_default_self_reference_is_the_component(
 
 /// Polymorphic recursion (`Nested<T>` holds `Nested<Vec<T>>` twice) never
 /// repeats an instance, so no `$ref` cuts it, and its expansion doubles with
-/// every level. The schema stays bounded: the instance cap
-/// (`MAX_INSTANCES_PER_ROOT`) is what bounds the size (the size bound below
-/// fails when it is removed), while the depth guard ends each branch of the
-/// walk first, so the innermost level is the depth-limit description and not
-/// the cap's `{}`.
-#[test]
-fn polymorphic_recursion_is_capped_per_top_level_instance() {
+/// every level: it ends after a few levels, at a description that says so.
+#[rstest]
+#[case::wrapped(
+    "struct Nested<T> { a: Vec<Nested<Vec<T>>>, b: Vec<Nested<Vec<T>>> }",
+    "u8"
+)]
+#[case::beside_another(
+    "struct Nested<T> { a: Vec<Nested<(T, u8)>>, b: Vec<Nested<T>> }",
+    "u8"
+)]
+#[case::arguments_in_turn("struct Nested<A, B> { a: Vec<Nested<B, Vec<A>>> }", "u8, String")]
+#[case::another_wrapper_each_time(
+    "struct Nested<T> { a: Vec<Nested<HashMap<String, T>>>, b: Vec<Nested<(T, T)>> }",
+    "u8"
+)]
+fn polymorphic_recursion_ends_after_a_few_instances(#[case] nested: &str, #[case] args: &str) {
     take_materialized();
+    let _ = crate::parser::schema::take_stopped();
     let known: HashSet<String> = HashSet::from(["Nested".to_string()]);
-    let defs = HashMap::from([(
-        "Nested".to_string(),
-        "struct Nested<T> { a: Vec<Nested<Vec<T>>>, b: Vec<Nested<Vec<T>>> }".to_string(),
-    )]);
-    let ty: Type = syn::parse_str("Nested<u8>").unwrap();
-    let schema = serde_json::to_string(&parse_type_to_schema_ref(&ty, &known, &defs)).unwrap();
-    // Each expanded level is `{properties: {a: {items: <next level>}}, ..}`;
-    // the innermost level carries only the depth-limit description (no type,
-    // no properties): an any-value schema reached by the depth guard.
-    let mut level: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let defs = HashMap::from([("Nested".to_string(), nested.to_string())]);
+    let ty: Type = syn::parse_str(&format!("Nested<{args}>")).unwrap();
+    let mut level = serde_json::to_value(parse_type_to_schema_ref(&ty, &known, &defs)).unwrap();
+    // Each level is `{properties: {a: {items: <next level>}}, ..}`, or the `$ref` of
+    // the component that is (`b: Vec<Nested<T>>` makes each level one).
+    let components = serde_json::to_value(take_materialized()).unwrap();
     let mut depth = 0;
-    while let Some(items) = level.pointer("/properties/a/items") {
+    loop {
+        if let Some(name) = level["$ref"].as_str() {
+            level = components[name.rsplit('/').next().unwrap()].clone();
+        }
+        let Some(items) = level.pointer("/properties/a/items") else {
+            break;
+        };
         level = items.clone();
         depth += 1;
     }
-    assert!(depth > 1, "the instances expand before the cap: {depth}");
-    assert_eq!(
-        level.as_object().map(serde_json::Map::len),
-        Some(1),
-        "{level}"
-    );
+    assert_eq!(depth, 6);
+    let told = level["description"].as_str().unwrap();
     assert!(
-        level["description"]
-            .as_str()
-            .is_some_and(|text| text.contains("recursion depth limit")),
-        "{level}"
+        told.contains("nested instance limit (6) for `Nested <"),
+        "{told}"
     );
+    assert_eq!(level.as_object().unwrap().len(), 1, "any value: {level}");
+    let stopped = crate::parser::schema::take_stopped();
     assert!(
-        schema.len() < 2_000_000,
-        "the expansion is bounded: {} bytes",
-        schema.len()
+        stopped.iter().all(|ty| ty.starts_with("Nested <")),
+        "{stopped:?}"
+    );
+    assert!(!stopped.is_empty());
+}
+
+/// Generic types that nest each other twice double with every level, though none grows:
+/// what is past the cap is any value and named, not left out without a word.
+#[test]
+fn the_instances_of_one_type_are_bounded() {
+    let _ = crate::parser::schema::take_stopped();
+    let level = |n: u8, next: &str| (format!("L{n}"), format!("struct L{n}<T> {{ {next} }}"));
+    let mut defs: HashMap<String, String> = (0..13)
+        .map(|n| level(n, &format!("a: L{0}<T>, b: L{0}<T>", n + 1)))
+        .collect();
+    defs.extend([level(13, "own: T")]);
+    let known: HashSet<String> = defs.keys().cloned().collect();
+    let build = |ty: &str| {
+        let ty: Type = syn::parse_str(ty).unwrap();
+        serde_json::to_string(&parse_type_to_schema_ref(&ty, &known, &defs)).unwrap()
+    };
+    // The type itself and the 4095 instances of its `a`, 2048 of them innermost.
+    let schema = build("L1<u8>");
+    assert_eq!(schema.matches("\"own\":").count(), 2048);
+    let told = "Schema generation stopped after reaching generic instance limit (4096) for `";
+    assert_eq!(schema.matches(told).count(), 1);
+    let stopped = crate::parser::schema::take_stopped();
+    assert_eq!(stopped.iter().collect::<Vec<_>>(), ["L2 < u8 >"]);
+    // The next type starts over.
+    assert!(!build("L3<u8>").contains(told));
+    assert!(crate::parser::schema::take_stopped().is_empty());
+}
+
+/// Instances of one type inside each other that do not grow so are all built: ever
+/// shorter ones (the arguments of the outermost), and ones a definition each writes.
+#[rstest]
+#[case::ever_shorter("Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<Wrap<u8>>>>>>>>>", 9)]
+#[case::written_one_by_one("Wrap<A>", 9)]
+fn instances_that_do_not_grow_are_all_built(#[case] ty: &str, #[case] expected: usize) {
+    take_materialized();
+    let _ = crate::parser::schema::take_stopped();
+    let mut defs = HashMap::from([(
+        "Wrap".to_string(),
+        "struct Wrap<T> { #[serde(flatten)] inner: T }".to_string(),
+    )]);
+    // `A` flattens `Wrap<BB>`, that one `Wrap<CCC>`, and so on.
+    let names: Vec<String> = ('A'..='I')
+        .zip(1..)
+        .map(|(c, n)| c.to_string().repeat(n))
+        .collect();
+    for (index, name) in names.iter().enumerate() {
+        let next = names.get(index + 1);
+        let next = next.map(|next| format!("#[serde(flatten)] next: Wrap<{next}>,"));
+        let next = next.unwrap_or_default();
+        defs.insert(
+            name.clone(),
+            format!("struct {name} {{ {next} own_{index}: u8 }}"),
+        );
+    }
+    let known: HashSet<String> = defs.keys().cloned().collect();
+    let ty: Type = syn::parse_str(ty).unwrap();
+    let schema = serde_json::to_string(&parse_type_to_schema_ref(&ty, &known, &defs)).unwrap();
+    assert!(crate::parser::schema::take_stopped().is_empty(), "{schema}");
+    assert!(!schema.contains("stopped"), "{schema}");
+    let own = schema.matches("\"own_").count();
+    assert!(
+        own == 0 && expected == 9 || own >= expected,
+        "{own}: {schema}"
     );
 }
 

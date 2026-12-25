@@ -156,7 +156,9 @@ pub fn derive_schema(input: TokenStream) -> TokenStream {
 
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
     let span = input.ident.span();
-    schema_macro::crate_layout::place_at(span, || quote::ToTokens::to_token_stream(&input));
+    schema_macro::crate_layout::place_at(span, schema_impl::keyword(&input), || {
+        quote::ToTokens::to_token_stream(&input)
+    });
     let (metadata, expanded) = schema_impl::derive_schema(input);
     let Some(metadata) = metadata else {
         return TokenStream::from(expanded);
@@ -285,7 +287,8 @@ pub fn schema(input: TokenStream) -> TokenStream {
 
     let tokens = input.clone();
     let input = syn::parse_macro_input!(input as schema_macro::SchemaInput);
-    schema_macro::crate_layout::place_at(input.first_span(), || tokens.into());
+    let name = input.first_span();
+    schema_macro::crate_layout::place_at(name, name, || tokens.into());
 
     let storage = schema_impl::current_crate_schemas();
 
@@ -367,7 +370,10 @@ pub fn schema_type(input: TokenStream) -> TokenStream {
     let tokens = input.clone();
     let mut input = syn::parse_macro_input!(input as schema_macro::SchemaTypeInput);
     let name = input.new_type.span();
-    let told = schema_macro::crate_layout::place_at(name, || tokens.into());
+    let from = input.spans.from.unwrap_or(name);
+    let told = schema_macro::crate_layout::place_at(name, from, || tokens.into());
+    // The name of a `schema_type!` is in no declaration of the file, whoever writes it.
+    schema_macro::crate_layout::tell_the_call();
     if let schema_macro::crate_layout::Told::Token(given) = told {
         // The derive on the type asks where its name stands.
         input.new_type.set_span(name.located_at(given));

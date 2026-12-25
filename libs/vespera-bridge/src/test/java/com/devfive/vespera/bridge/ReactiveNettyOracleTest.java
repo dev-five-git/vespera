@@ -24,7 +24,8 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.server.reactive.ServerHttpRequest;
@@ -352,8 +353,10 @@ class ReactiveNettyOracleTest {
         return text.substring(0, Math.min(600, text.length()));
     }
 
-    @Test
-    void theProxyAnswersLikeAnOrdinaryHandler() throws Exception {
+    /** {@code pollFirst}: the event loop asks Rust itself, which answers at once or later. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theProxyAnswersLikeAnOrdinaryHandler(boolean pollFirst) throws Exception {
         Random random = new Random(20261224);
         int requests = 0;
         List<String> differences = new ArrayList<>();
@@ -361,7 +364,7 @@ class ReactiveNettyOracleTest {
                 VesperaStreamingExecutor streaming = new VesperaStreamingExecutor(4, 64);
                 ReactiveNettyFixture proxy = ReactiveNettyFixture.pipelined(new VesperaReactiveProxyHandler(
                         new ReactiveHeaderAppNameResolver("X-Vespera-App"), null, 1 << 20, 0, null, List.of(),
-                        CorsHandling.RUST, rust, Schedulers.parallel(), streaming));
+                        CorsHandling.RUST, rust, Schedulers.parallel(), streaming, pollFirst));
                 ReactiveNettyFixture plain = ReactiveNettyFixture.plain(new Reference())) {
             for (int connection = 0; connection < 40 && differences.size() < 6; connection++) {
                 try (Connection viaProxy = proxy.connect(); Connection viaPlain = plain.connect()) {

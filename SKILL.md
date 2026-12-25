@@ -127,8 +127,9 @@ pub async fn create(
   `ipv6`/`ip` → `format` (`ip` = `anyOf`; `format` is annotation-only under
   OpenAPI 3.1, so schema validators do not enforce it, but garde still does),
   `pattern`/`prefix`/`suffix`/
-  `contains`/`ascii` → `pattern` (+`allOf`), `inner(..)` → `items`. Explicit
-  `#[schema(...)]` keywords win. Not documented: `alphanumeric`, `required`,
+  `contains`/`ascii` → `pattern` (+`allOf`), `inner(..)` → `items`, `required` on
+  an `Option` → `required` and not nullable in requests (responses keep `null`).
+  Explicit `#[schema(...)]` keywords win. Not documented: `alphanumeric`,
   `custom`, `matches`, `credit_card`, `phone_number`, `dive`, `if`, consts.
   `Query<T>` / `Path<T>` struct parameters carry the same constraints.
 - Or skip garde entirely: a runtime `#[schema(...)]` rule (`min_length`,
@@ -253,16 +254,17 @@ pub async fn reindex() {}
 | `Vec<T>` | `array` + items | |
 | `BTreeSet<T>`, `HashSet<T>` | `array` + items; `uniqueItems: true` in responses only | Set types. Request views omit `uniqueItems`: serde reads a duplicate and drops it |
 | `Option<T>` | T, nullable | Required in responses (serde writes `null`), optional in request bodies |
-| `HashMap<K,V>` | `object` + additionalProperties | |
+| `HashMap<K,V>` | `object` + additionalProperties | `propertyNames` for a key that is not just any string: integers, `bool`, `char`, `Uuid`, dates, unit enums, newtypes of these |
 | `Uuid` | `string` + `format: uuid` | |
 | `Decimal` | `string` + `format: decimal` | |
 | `NaiveDate` | `string` + `format: date` | |
 | `NaiveTime`, `NaiveDateTime`, bare sea-orm `DateTime` / `Time` | `string` | No offset, so no `time` / `date-time` format (RFC 3339 requires one) |
 | `PrimitiveDateTime`, `OffsetDateTime`, `time::Date`, `time::Time` | `string` (no `format`) — always, whatever the crate's features. Correct only with the `time` crate's `serde-human-readable` feature; without it the wire is an array of numbers (its tuple encoding) | The `time` crate's own encoding, not RFC 3339. For the other shape, use `#[schema(value_type = ..)]` or `#[serde(with = ..)]` |
 | `DateTime<Tz>`, `DateTimeWithTimeZone`, `DateTimeUtc`, `DateTimeLocal` | `string` + `format: date-time` | |
-| `FieldData<NamedTempFile>` | `string` + `format: binary` | File upload field |
+| `FieldData<NamedTempFile>` | `string` + `format: binary` | File upload field; any other `FieldData<T>` is documented as its `T` |
 | `Ipv4Addr` / `Ipv6Addr` | `string` + `format: ipv4` / `ipv6` | |
-| `IpAddr`, `SocketAddr` (+`V4`/`V6`), `PathBuf` | `string` | serde writes them as strings |
+| `IpAddr`, `SocketAddr` (+`V4`/`V6`), `PathBuf`, `Box<Path>` | `string` | serde writes them as strings |
+| `PhantomData<T>` | `null` | A request must have the key; `#[serde(skip)]` leaves it out |
 | `url::Url` | `string` + `format: uri` | |
 | `serde_json::Value`, SeaORM `Json` / `JsonValue` | `{}` | Any JSON value (a `Json<T>` with a type argument is axum's wrapper) |
 | field `#[schema(value_type = T)]` | `T`'s schema | Use with `#[serde(with = ..)]` etc. |

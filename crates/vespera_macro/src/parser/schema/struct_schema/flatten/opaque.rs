@@ -133,6 +133,6 @@ pub(super) fn opaque_member(
     if request && deny_unknown_fields {
         list_keys(own, listed);
     }
-    own.opaque.push(schema);
+    own.push_opaque(schema);
     open
 }
