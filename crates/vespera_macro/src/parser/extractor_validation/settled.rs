@@ -34,12 +34,8 @@ pub(super) fn settled_files<'a>(
         }
     }
     let mut files: HashMap<&str, Vec<&RouteMetadata>> = HashMap::new();
-    for route in &metadata.routes {
+    for route in metadata.routes.iter().chain(&metadata.documented_twins) {
         files.entry(&route.file_path).or_default().push(route);
-    }
-    // The production twin of a stored handler is in no storage.
-    for twin in &metadata.documented_twins {
-        files.remove(twin.file_path.as_str());
     }
 
     let mut settled = HashSet::new();
@@ -379,6 +375,28 @@ mod tests {
         assert_eq!(parsed, told);
     }
 
+    /// A test build stores the stand-in of a production handler: it tells about
+    /// both where they are written alike.
+    #[rstest]
+    #[case::written_alike("Body", true)]
+    #[case::of_another_type("Other", false)]
+    fn the_twin_of_a_stored_handler(#[case] production: &str, #[case] alike: bool) {
+        let source = format!(
+            "#[derive(Schema)] struct Body; struct Other;
+            #[cfg(test)] #[route] pub async fn f(Json(b): Json<Body>) {{}}
+            #[cfg(not(test))] #[route] pub async fn f(Json(b): Json<{production}>) {{}}"
+        );
+        let mut files = crate_of(&[("own", &source)]);
+        files.stored.pop();
+        let twin = files.metadata.routes.pop().unwrap();
+        files.metadata.documented_twins.push(twin);
+
+        assert_eq!(files.settled().len(), usize::from(alike));
+        let [parsed, told] = files.verdicts();
+        assert_eq!(parsed.is_none(), alike);
+        assert_eq!(parsed, told);
+    }
+
     /// What the storage does not hold is told by the parse: a handler no
     /// `#[route]` stored, one read off the file beside its stored twin, one of an
     /// inline module, and a file that cannot be read.
@@ -389,7 +407,8 @@ mod tests {
         let mut files = crate_of(&[("own", source)]);
         assert_eq!(files.settled(), ["own"]);
 
-        let twin = files.metadata.routes[0].clone();
+        let mut twin = files.metadata.routes[0].clone();
+        "h".clone_into(&mut twin.function_name);
         files.metadata.documented_twins.push(twin);
         assert_eq!(files.settled(), none);
         files.metadata.documented_twins.clear();
