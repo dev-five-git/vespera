@@ -132,8 +132,12 @@ fn utc(rfc3339: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(rfc3339).unwrap().to_utc()
 }
 
+/// Ends only a wait for what never happens: the jobs of these tests are due
+/// every second, and a busy runner may stand still for more than one.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 fn wait_for(counter: &AtomicUsize, at_least: usize) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
         if counter.load(Ordering::SeqCst) >= at_least {
             return true;
@@ -144,7 +148,7 @@ fn wait_for(counter: &AtomicUsize, at_least: usize) -> bool {
 }
 
 async fn wait_for_async(counter: &AtomicUsize, at_least: usize) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
         if counter.load(Ordering::SeqCst) >= at_least {
             return true;
@@ -276,7 +280,7 @@ fn daylight_saving_transitions_follow_the_documented_rules(
 async fn unschedulable_job_returns_without_running(#[case] job: CronJob, #[case] message: &str) {
     let error = Schedule::new(&job).err().expect("must not schedule");
     assert!(error.contains(message), "{error}");
-    tokio::time::timeout(Duration::from_secs(2), run_job(job, controller()))
+    tokio::time::timeout(PATIENCE, run_job(job, controller()))
         .await
         .expect("returns at once");
 }
@@ -289,8 +293,7 @@ async fn expression_without_future_occurrence_returns() {
 #[tokio::test]
 async fn every_second_job_fires_repeatedly() {
     start([CronJob::new("* * * * * *", tick)]);
-    tokio::time::sleep(Duration::from_millis(2600)).await;
-    assert!(TICKS.load(Ordering::SeqCst) >= 2);
+    assert!(wait_for_async(&TICKS, 2).await, "fired once at most");
 }
 
 /// `Skip` starts one run while it is still going; `Allow` starts one per
@@ -307,12 +310,13 @@ async fn overlap_policy_controls_concurrent_runs(
     let controller = controller();
     let job = CronJob::new("* * * * * *", run).with_overlap(overlap);
     tokio::spawn(run_job(job, controller));
-    tokio::time::sleep(Duration::from_millis(3200)).await;
-    let started = starts.load(Ordering::SeqCst);
     if overlap == Overlap::Skip {
+        assert!(wait_for_async(starts, 1).await, "never started");
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let started = starts.load(Ordering::SeqCst);
         assert_eq!(started, 1, "skip must not stack runs");
     } else {
-        assert!(started >= 2, "allow must overlap, got {started}");
+        assert!(wait_for_async(starts, 2).await, "allow must overlap");
     }
     controller.shutdown();
 }
@@ -423,7 +427,7 @@ async fn stopped_controller_never_runs_a_job() {
     let controller = controller();
     controller.shutdown();
     tokio::time::timeout(
-        Duration::from_secs(2),
+        PATIENCE,
         run_job(CronJob::new("* * * * * *", stopped_tick), controller),
     )
     .await
@@ -500,7 +504,7 @@ fn start_on_a_runtime_without_timers_runs_the_jobs_on_it() {
         .unwrap();
     let fired = no_timers.block_on(async {
         start([CronJob::new("* * * * * *", no_timer_tick)]);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while NO_TIMER_TICKS.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             tokio::task::yield_now().await;
         }

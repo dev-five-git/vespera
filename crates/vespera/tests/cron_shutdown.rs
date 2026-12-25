@@ -35,7 +35,7 @@ fn late_job() -> JobFuture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graceful_serve_stops_cron_and_waits_for_in_flight_runs() {
     vespera::cron::start([CronJob::new("* * * * * *", slow_job).with_name("slow_job")]);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while STARTED.load(Ordering::SeqCst) == 0 {
         assert!(Instant::now() < deadline, "cron job never started");
         tokio::time::sleep(Duration::from_millis(20)).await;

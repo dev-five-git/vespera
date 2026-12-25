@@ -125,15 +125,17 @@ class ReactiveStreamMemoryBoundTest {
                     new ReactiveHeaderAppNameResolver("X-Vespera-App"), null, 1 << 20, 1 << 20, null, List.of(),
                     CorsHandling.RUST, transport, Schedulers.parallel(), streaming);
             Disposable flow = handler.handle(exchange).subscribe();
-            // Wait until the Rust side is blocked (nothing produced for a while).
+            long bound = (long) SEND_GROUPS_PREFETCH * VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES;
+            // Wait until the Rust side is blocked: at the bound, and nothing produced for a while.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
             long last = -1;
             for (int stable = 0; stable < 10; ) {
                 TimeUnit.MILLISECONDS.sleep(50);
                 long now = transport.produced.get();
-                stable = now == last ? stable + 1 : 0;
+                boolean blocked = now == last && (now >= bound - RUST_WRITE || System.nanoTime() > deadline);
+                stable = blocked ? stable + 1 : 0;
                 last = now;
             }
-            long bound = (long) SEND_GROUPS_PREFETCH * VesperaReactiveProxyHandler.STREAM_CHUNK_BYTES;
             assertTrue(last <= bound, "produced " + last + " bytes, bound " + bound);
             assertTrue(last >= bound - RUST_WRITE, "the writer's whole demand was used: " + last);
             synchronized (response.bufferSizes) {

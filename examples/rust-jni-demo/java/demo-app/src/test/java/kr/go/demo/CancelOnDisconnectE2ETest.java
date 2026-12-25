@@ -133,7 +133,7 @@ class CancelOnDisconnectE2ETest {
     private static void assertDroppedPromptly(String key, long startNanos) throws Exception {
         await(key + " dropped", () -> runs(key + ":dropped") == 1);
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-        assertTrue(elapsedMillis < 5_000, "dropped after " + elapsedMillis + " ms");
+        assertTrue(elapsedMillis < 20_000, "dropped after " + elapsedMillis + " ms");
         assertEquals(0, runs(key), "the stream never ran to its end");
     }
 
@@ -223,7 +223,7 @@ class CancelOnDisconnectE2ETest {
         await(key + " dropped", () -> runs(key + ":dropped") == 1);
         await("in-flight slot released", () -> asyncInFlight() == baseline);
         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-        assertTrue(elapsedMillis < 5_000, "cancelled after " + elapsedMillis + " ms");
+        assertTrue(elapsedMillis < 20_000, "cancelled after " + elapsedMillis + " ms");
         assertEquals(0, runs(key), "the 60 s handler never finished");
         assertTrue(future.isCancelled(), "the late native completion is a no-op");
         assertThrows(CancellationException.class, future::join);

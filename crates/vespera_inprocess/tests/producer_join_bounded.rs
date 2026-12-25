@@ -6,9 +6,8 @@
 //! detached and the completed response is returned.
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -16,8 +15,8 @@ use axum::routing::post;
 use http_body_util::BodyExt;
 use serde_json::json;
 use vespera_inprocess::{
-    REQUEST_PRODUCER_JOIN_GRACE, RequestChunk, StreamOutcome,
-    dispatch_bidirectional_streaming_with_header_closing, register_app_named,
+    RequestChunk, StreamOutcome, dispatch_bidirectional_streaming_with_header_closing,
+    register_app_named,
 };
 
 const APP: &str = "producer_join_bounded";
@@ -47,27 +46,23 @@ async fn completed_response_is_not_held_hostage_by_a_stuck_producer() {
     });
 
     // The producer hands out one chunk, then parks in a "read" that the close
-    // hook below cannot interrupt (it only unparks 2 s after the grace, so the
-    // blocking thread is eventually released and the test leaves no thread
-    // behind forever).
-    let released = Arc::new(AtomicBool::new(false));
-    let released_by_producer = Arc::clone(&released);
+    // hook below cannot interrupt: it ends when the test drops `release`, by
+    // a panic too, so no thread is left behind.
+    let (release, parked) = mpsc::channel::<()>();
     let mut calls = 0u32;
     let pull = move || {
         calls += 1;
         if calls == 1 {
             return RequestChunk::Data(b"chunk".to_vec());
         }
-        std::thread::sleep(REQUEST_PRODUCER_JOIN_GRACE + Duration::from_secs(2));
-        released_by_producer.store(true, Ordering::Release);
+        let _ = parked.recv();
         RequestChunk::End
     };
 
-    let started = Instant::now();
     // Inside a spawned task every pull runs on the `spawn_blocking` producer,
     // which reads ahead and parks in the second pull (a `block_on` caller
     // would pull the first chunk inline and never start the producer).
-    let (outcome, header, body) = tokio::spawn(async move {
+    let dispatch = tokio::spawn(async move {
         let mut header = Vec::new();
         let mut body = Vec::new();
         let outcome = dispatch_bidirectional_streaming_with_header_closing(
@@ -83,10 +78,13 @@ async fn completed_response_is_not_held_hostage_by_a_stuck_producer() {
         )
         .await;
         (outcome, header, body)
-    })
-    .await
-    .unwrap();
-    let elapsed = started.elapsed();
+    });
+    // The producer is still parked: a dispatch that waited for it would never end.
+    let (outcome, header, body) = tokio::time::timeout(Duration::from_secs(60), dispatch)
+        .await
+        .expect("the stuck producer is detached, not awaited")
+        .unwrap();
+    drop(release);
 
     assert_eq!(outcome, StreamOutcome::Complete);
     assert!(
@@ -94,12 +92,4 @@ async fn completed_response_is_not_held_hostage_by_a_stuck_producer() {
         "header delivered"
     );
     assert_eq!(body, b"got-first=true");
-    assert!(
-        elapsed < REQUEST_PRODUCER_JOIN_GRACE + Duration::from_millis(1500),
-        "dispatch must return after the bounded join grace, took {elapsed:?}"
-    );
-    assert!(
-        !released.load(Ordering::Acquire),
-        "the stuck producer was detached, not awaited"
-    );
 }

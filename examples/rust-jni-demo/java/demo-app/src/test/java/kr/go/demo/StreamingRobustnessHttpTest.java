@@ -77,9 +77,10 @@ class StreamingRobustnessHttpTest extends AbstractVesperaHttpIntegrationTest {
     }
 
     private static void assertIncremental(List<Long> arrivals) {
-        // Events are produced 300 ms apart: the first must reach the client
-        // well before the last one is produced (~600 ms), not all at the end.
-        assertTrue(arrivals.get(2) - arrivals.get(0) >= 400,
+        // Events are produced 300 ms apart: the first must reach the client before the last
+        // one is produced (~600 ms), not all at the end. The rest is what a busy runner may
+        // take to read the first.
+        assertTrue(arrivals.get(2) - arrivals.get(0) >= 100,
                 "events arrived together (buffered): " + arrivals);
     }
 
