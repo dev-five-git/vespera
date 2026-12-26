@@ -2,6 +2,7 @@ package com.devfive.vespera.bridge;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -219,9 +220,11 @@ abstract class WebSocketProxyContract {
     void theAppSaysGoodbye() throws Exception {
         int port = start();
         Client client = connect(port);
+        app.awaitClient();
         app.leaves(4002, "done");
         assertEquals("close 4002 done", client.hears());
         client = connect(port);
+        app.awaitClient();
         app.leaves(0, "");
         assertEquals("close 1000 ", client.hears());
     }
@@ -300,9 +303,12 @@ abstract class WebSocketProxyContract {
         sendAll(client);
         awaitAll();
         client.socket.sendClose(1000, "").join();
-        while (!app.hears().startsWith("close 1000")) {
-            assertFalse(app.heard.isEmpty() && app.bytes.get() > MESSAGES * MESSAGE);
-        }
+        String last;
+        do {
+            last = app.hears();
+            assertNotNull(last, "no goodbye");
+        } while (last.startsWith("binary "));
+        assertEquals("close 1000 ", last);
     }
 
     private static void sendAll(Client client) {
