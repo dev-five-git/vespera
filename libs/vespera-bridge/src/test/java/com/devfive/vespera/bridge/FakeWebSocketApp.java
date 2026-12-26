@@ -24,7 +24,8 @@ final class FakeWebSocketApp implements WebSocketTunnel.Natives {
 
     /** What it hears, in order. {@code resume} is not among it: it only frees {@link #canSend}. */
     final BlockingQueue<String> heard = new LinkedBlockingQueue<>();
-    private final BlockingQueue<Boolean> canSend = new LinkedBlockingQueue<>();
+    /** Whose client can take a message (again). One that has left may have said so more than once. */
+    private final BlockingQueue<Long> canSend = new LinkedBlockingQueue<>();
     /** The headers of its {@code 101}. */
     volatile String headers = "\"sec-websocket-accept\":\"of the app\"";
     /** Its answer to a handshake it does not accept. */
@@ -43,6 +44,8 @@ final class FakeWebSocketApp implements WebSocketTunnel.Natives {
     volatile int asked;
     volatile JsonNode handshake;
     volatile WebSocketTunnel tunnel;
+    /** The number of {@link #tunnel}. */
+    private volatile long current;
 
     @Override
     public long open(CompletableFuture<byte[]> answer, byte[] request, WebSocketTunnel opened, long id) {
@@ -56,6 +59,7 @@ final class FakeWebSocketApp implements WebSocketTunnel.Natives {
             throw new UncheckedIOException(impossible);
         }
         tunnel = opened;
+        current = id;
         byte[] wire = refusal != null ? refusal
                 : ("\0\0\0\0{\"v\":1,\"status\":101,\"headers\":{" + headers + "}}").getBytes(StandardCharsets.UTF_8);
         if (refusal == null) {
@@ -96,7 +100,7 @@ final class FakeWebSocketApp implements WebSocketTunnel.Natives {
             tunnel.message(WebSocketTunnel.TEXT, first.getBytes(StandardCharsets.UTF_8));
             return;
         }
-        canSend.add(true);
+        canSend.add(id);
     }
 
     @Override
@@ -111,7 +115,11 @@ final class FakeWebSocketApp implements WebSocketTunnel.Natives {
 
     /** Waits until the client is there, or has taken the message before. */
     void awaitClient() throws InterruptedException {
-        assertNotNull(canSend.poll(10, TimeUnit.SECONDS), "the client takes nothing");
+        Long ready;
+        do {
+            ready = canSend.poll(10, TimeUnit.SECONDS);
+            assertNotNull(ready, "the client takes nothing");
+        } while (ready != current);
     }
 
     /** Sends one message and waits until the client has taken it. */

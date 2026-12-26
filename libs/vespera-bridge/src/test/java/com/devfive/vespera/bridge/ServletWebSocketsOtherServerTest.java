@@ -147,9 +147,8 @@ class ServletWebSocketsOtherServerTest {
         app.awaitClient();
         // Nor can a control frame.
         failure = new IOException("reset");
-        app.tunnel.message(WebSocketTunnel.PING, new byte[0]);
+        app.sends(WebSocketTunnel.PING, new byte[0]);
         app.hears("gone");
-        app.awaitClient();
         // Nor a goodbye.
         app.leaves(1000, "");
         app.hears("gone");
