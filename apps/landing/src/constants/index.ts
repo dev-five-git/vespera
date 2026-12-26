@@ -8,8 +8,8 @@
  * (and the samples) on the version PR via `scripts/sync-landing-versions.ts`.
  */
 export const VESPERA_VERSION = '0.11'
-export const VESPERA_BRIDGE_VERSION = '0.11.0'
-export const VESPERA_BRIDGE_PLUGIN_VERSION = '0.11.0'
+export const VESPERA_BRIDGE_VERSION = '0.11.1'
+export const VESPERA_BRIDGE_PLUGIN_VERSION = '0.11.1'
 
 /**
  * Every version literal the documentation samples quote (capture group 1),
