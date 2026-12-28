@@ -3566,7 +3566,7 @@ version = "0.11.1"
 dependencies = [
  "axum",
  "axum-extra",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "criterion",
  "futures-util",

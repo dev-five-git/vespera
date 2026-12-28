@@ -123,7 +123,7 @@ vespera_macro = { workspace = true }
 # in vespera reads; opt in with the features of the same name.
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 axum-extra = { version = "0.12", default-features = false }
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"], optional = true }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"], optional = true }
 chrono = { version = "0.4.46", default-features = false, features = ["serde", "now"] }
 tempfile = { version = "3", optional = true }
 # `http_body::Frame`, to name the frame type in the multipart extractor's body
