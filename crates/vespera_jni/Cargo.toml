@@ -32,7 +32,7 @@ memchr = "2.8"
 # Optional high-performance global allocator for the final cdylib.
 # Opt-in because #[global_allocator] is process-wide and must be the
 # embedding crate's decision.
-mimalloc = { version = "0.1.52", optional = true }
+mimalloc = { version = "3.7.3", optional = true }
 
 # On musl the cdylib could not be loaded at all with mimalloc in it: its C
 # sources are compiled for the initial-exec TLS model, which musl's dynamic
