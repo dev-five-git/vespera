@@ -47,8 +47,8 @@
 #   jni-e2e-musl the rust-jni-demo cdylib (default features, dynamic musl, no
 #            LTO) on a musl JVM in the same image: ctypes_demo.py and
 #            `:demo-app:test`. A musl loader refuses what a glibc one accepts:
-#            every cdylib with mimalloc in it failed to load there until
-#            vespera_jni asked for `local_dynamic_tls` on musl targets
+#            every cdylib with mimalloc in it failed to load there until it was
+#            built for the local-dynamic TLS model (mimalloc 3.7.3+ does so itself)
 #   cache-differential scripts/expand-diff.sh over the two
 #            example crates: cold, warm, mtime-reset and touched-file expansions
 #            must give the same tokens and the same openapi.json (hit == miss),

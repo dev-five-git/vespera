@@ -110,7 +110,7 @@ val micrometerVersion = "1.18.1"
 // line is supported: bumping it to 3.2.1+ leaves only `testBoot3` on swagger-core 2.2.x.
 val springdocVersion = "3.2.0"
 val springdocSwaggerCore3Version = "3.3.1"
-val springdoc3Version = "2.10.2"
+val springdoc3Version = "2.10.3"
 // Kotlin extensions: compiled against these, provided by the Kotlin app.
 // kotlinx-coroutines >= 1.7 carries `kotlinx.coroutines.future.await` in core.
 // Stay on 2.4 with the compiler plugin above: Kotlin 2.5 refuses the language levels 2.0 and 2.1,
