@@ -80,7 +80,7 @@ pin-project-lite = "0.2.19"
 serde = { version = "1.0.230", features = ["derive"] }
 # Only for the twins of `bench-support` (and the tests, below): the crate reads
 # and writes its JSON itself.
-serde_json = { version = "1.0.157", optional = true }
+serde_json = { version = "1.0.158", optional = true }
 # `time`: the optional per-dispatch deadline (`set_dispatch_timeout`) and the
 # bounded request-producer join on the bidirectional streaming paths.
 # `rt-multi-thread`: `tokio::task::block_in_place`, which the bidirectional
@@ -100,7 +100,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Case-table unit tests (the repo-wide convention, already used by
 # vespera_core / vespera_macro).  Test-only: never linked into the cdylib.
 rstest = "0.29"
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 # Span/event capture for `tests/tracing_instrumentation.rs` (feature
 # `tracing`): a `Registry` + a tiny collecting `Layer`.  Test-only.
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["registry", "std"] }

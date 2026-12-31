@@ -58,6 +58,10 @@ updates:
       - dependency-name: 'org.springframework.security:*'
         update-types: ['version-update:semver-major']
       - dependency-name: 'io.micrometer:context-propagation'
+      # Four versions of springdoc, one per compatibility run of the bridge
+      # (`springdocVersion` and the ones below it in build.gradle.kts);
+      # Dependabot sets them to one. Bumped by hand.
+      - dependency-name: 'org.springdoc:*'
       # The bridge compiles `VesperaKotlin.kt` at language / API level 2.0
       # so applications on Kotlin 1.9+ can read it (`libs/vespera-bridge/
       # build.gradle.kts`). Kotlin 2.5 dropped that level ("Language version
