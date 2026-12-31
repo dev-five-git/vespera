@@ -143,7 +143,11 @@
 # each version bump started from an empty cache, and `basic` saves after a
 # failed job too (an entry is immutable, so a half-filled one made every later
 # run download the rest). These rules, the pins, a `timeout-minutes` on every
-# job and the gate list above are locked by scripts/workflows.test.ts. Workflows default to
+# job and the gate list above are locked by scripts/workflows.test.ts.
+# The version PR (changepacks/main): GITHUB_TOKEN pushes to it, so its
+# `pull_request` runs wait for an approval nobody gives, and a merge turns them
+# into failures without a job. The release job dispatches CI on the branch
+# instead and deletes the waiting runs. Workflows default to
 # `permissions: contents: read`. After changepacks publishes (even partially),
 # the release job runs scripts/release-artifacts.sh: it collects the published
 # .crate files (sha256 checked against crates.io) + JARs and regenerates the

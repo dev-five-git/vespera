@@ -967,6 +967,39 @@ jobs:
               git push origin HEAD:changepacks/main
           fi
           gh workflow run CI.yml --repo "$GITHUB_REPOSITORY" --ref changepacks/main
+      - name: Delete the version PR runs that wait for approval
+        # Every GITHUB_TOKEN push to an open PR makes GitHub create one
+        # `pull_request` run per workflow in an approval-required state, with
+        # no jobs. Nobody approves them (the dispatch above runs the checks),
+        # and merging the version PR turns them into failed check suites: a
+        # burst of "checks failure on changepacks/main" alerts per release for
+        # runs that never started. Deleted here, before anyone merges. A run
+        # that was approved in the meantime is no longer `action_required` and
+        # is kept, and so is a fork's branch of the same name.
+        if: ${{ !cancelled() && steps.sync.outputs.synced == 'true' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The job times out after 60 minutes, so this covers its own pushes
+          # and leaves the runs of earlier version PRs alone.
+          since=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)
+          # The runs appear a few seconds after the push: look for a minute.
+          for _ in 1 2 3 4 5 6; do
+            sleep 10
+            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs" \
+              -f branch=changepacks/main -f event=pull_request \
+              -f status=action_required -f "created=>=$since" -F per_page=100 \
+              --jq '.workflow_runs[]
+                | select(.head_repository.full_name == env.GITHUB_REPOSITORY)
+                | select(.triggering_actor.login == "github-actions[bot]")
+                | "\(.id) \(.name)"' |
+              while read -r id name; do
+                echo "deleting run $id ($name)"
+                gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/runs/$id" \
+                  || echo "::warning::could not delete run $id ($name)"
+              done
+          done
     outputs:
       changepacks: ${{ steps.changepacks.outputs.changepacks }}
       release_assets_urls: ${{ steps.changepacks.outputs.release_assets_urls }}
