@@ -32,15 +32,12 @@ memchr = "2.8"
 # Optional high-performance global allocator for the final cdylib.
 # Opt-in because #[global_allocator] is process-wide and must be the
 # embedding crate's decision.
-mimalloc = { version = "0.1.52", optional = true }
-
-# On musl the cdylib could not be loaded at all with mimalloc in it: its C
-# sources are compiled for the initial-exec TLS model, which musl's dynamic
-# linker refuses in a library opened with `dlopen`, the way a JVM loads one
-# ("initial-exec TLS resolves to dynamic definition"). glibc keeps the faster
-# model: it reserves static TLS space for such libraries.
-[target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "0.1.52", optional = true, features = ["local_dynamic_tls"] }
+# Never below 3.7.3: from that version on, its build script compiles the C sources
+# for the local-dynamic TLS model on musl. With the initial-exec model of the other
+# targets the cdylib cannot be loaded there at all: musl's dynamic linker refuses it
+# in a library opened with `dlopen`, the way a JVM loads one ("initial-exec TLS
+# resolves to dynamic definition"). glibc reserves static TLS space for such libraries.
+mimalloc = { version = "3.7.3", optional = true }
 
 [dev-dependencies]
 # Shared-runtime regression test routes (test-only, never in the cdylib).
