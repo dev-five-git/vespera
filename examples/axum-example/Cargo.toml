@@ -31,8 +31,8 @@ rstest = "0.29"
 # Checks the documented `pattern` values of `openapi.json` against samples
 # (`regex` is already in the lock file through garde).
 regex = "1.13"
-# The client of the WebSocket tests (axum's own version of it).
-tokio-tungstenite = "0.29"
+# The client of the WebSocket tests (axum brings its own version for the server).
+tokio-tungstenite = "0.30"
 # Inflates the gzip docs responses (`tests/integration/docs.rs`).
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 

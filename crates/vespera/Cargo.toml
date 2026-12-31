@@ -66,9 +66,8 @@ cron = ["tokio/rt", "tokio/sync", "vespera_core/cron-chrono", "vespera_macro/cro
 # is opt-in; without it `tz = ...` is a compile error.
 cron-tz = ["cron", "vespera_core/cron-tz", "vespera_macro/cron-tz"]
 # `#[vespera::route(.., mcp)]` + `vespera::mcp`: the flagged routes are the tools of an
-# MCP (Model Context Protocol) endpoint as well. base64 (already compiled for
-# axum-extra's `typed-header`) encodes the images and audio a tool returns. Without
-# the feature the `mcp` flag is a compile error that names it.
+# MCP (Model Context Protocol) endpoint as well. base64 encodes the images and audio
+# a tool returns. Without the feature the `mcp` flag is a compile error that names it.
 mcp = ["dep:base64", "vespera_macro/mcp"]
 inprocess = ["dep:vespera_inprocess", "vespera_inprocess/connect-info"]
 jni = ["inprocess", "dep:vespera_jni", "vespera_inprocess/runtime"]
@@ -123,14 +122,14 @@ vespera_macro = { workspace = true }
 # in vespera reads; opt in with the features of the same name.
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 axum-extra = { version = "0.12", default-features = false }
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"], optional = true }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"], optional = true }
 chrono = { version = "0.4.46", default-features = false, features = ["serde", "now"] }
 tempfile = { version = "3", optional = true }
 # `http_body::Frame`, to name the frame type in the multipart extractor's body
 # adapter (`multipart/eof_guard.rs`). Already compiled for axum: no new crate.
 http-body = { version = "1", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 tower-layer = "0.3.3"
 tower-service = "0.3.3"
 # Used by the `Serve` extension trait to bind a TcpListener and drive
@@ -180,7 +179,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias)
 # and read one as the key of a map (schema_map_keys).
-uuid = { version = "1.30.0", features = ["serde"] }
+uuid = { version = "1.30.1", features = ["serde"] }
 tower = { version = "0.5.3", features = ["util"] }
 # `tracing` builds only: the unit-test subscriber (`src/tracing_probe.rs`) that
 # records the diagnostics a real subscriber receives. Same spec and features as
@@ -197,7 +196,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 # `derive` for the `#[derive(Validate)]` fixture; `email`/`url` for its
 # field validators (the workspace `garde` is `default-features = false`).
 garde = { version = "0.23", features = ["derive", "email", "url"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 # Compile-fail (UI) tests that assert the `#[route(responses=[...])]` and
 # `#[cron("...")]` macros reject malformed input with a clean compile error
 # instead of silently dropping it / panicking at runtime. See tests/ui/.

@@ -48,7 +48,7 @@ pattern = ["dep:regex", "dep:regex-syntax"]
 # both halves have the same ones, so a dev build compiles serde_core, serde_json,
 # memchr, aho-corasick, regex-automata, regex and this crate once. Both are
 # locked by `crates/vespera/tests/build_units.rs`.
-serde_json = { version = "1.0.157", features = ["raw_value"] }
+serde_json = { version = "1.0.158", features = ["raw_value"] }
 serde_core = { version = "1.0.230", features = ["alloc"] }
 memchr = "2.8"
 croner = { version = "5", default-features = false, optional = true }
