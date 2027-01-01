@@ -1,0 +1,131 @@
+---
+source: crates/vespera_macro/src/mcp/events/tests.rs
+expression: "format!(\"{:#}\", tables[0])"
+---
+{
+  "description": "A task was assigned to you.",
+  "inputSchema": {
+    "$defs": {
+      "State": {
+        "enum": [
+          "open",
+          "done"
+        ],
+        "type": "string"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "projectId": {
+        "description": "Only the tasks of this project.",
+        "format": "uint32",
+        "maximum": 4294967295,
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "state": {
+        "$ref": "#/$defs/State"
+      }
+    },
+    "required": [
+      "state"
+    ],
+    "type": "object"
+  },
+  "payloadSchema": {
+    "$defs": {
+      "State": {
+        "enum": [
+          "open",
+          "done"
+        ],
+        "type": "string"
+      },
+      "TaskAssigned": {
+        "description": "A task was assigned to you.",
+        "properties": {
+          "due": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Such as LAN-1.",
+            "type": "string"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TaskAssigned"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "projectId": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/$defs/State"
+          }
+        },
+        "required": [
+          "key",
+          "projectId",
+          "due",
+          "state",
+          "parent"
+        ],
+        "type": "object"
+      }
+    },
+    "description": "A task was assigned to you.",
+    "properties": {
+      "due": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "key": {
+        "description": "Such as LAN-1.",
+        "type": "string"
+      },
+      "parent": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/TaskAssigned"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "projectId": {
+        "format": "uint32",
+        "maximum": 4294967295,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "state": {
+        "$ref": "#/$defs/State"
+      }
+    },
+    "required": [
+      "key",
+      "projectId",
+      "due",
+      "state",
+      "parent"
+    ],
+    "type": "object"
+  }
+}

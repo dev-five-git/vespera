@@ -1,0 +1,10 @@
+{
+  "name": "mcp-events-e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end check: the MCP events of examples/axum-example, read by the clients that receive them",
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "standardwebhooks": "1.4.2"
+  }
+}

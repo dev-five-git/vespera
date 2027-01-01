@@ -1,0 +1,11 @@
+---
+source: crates/vespera/src/mcp/events/tests.rs
+expression: "format!(\"{:#}\", answer[\"error\"])"
+---
+{
+  "code": -32023,
+  "data": {
+    "kind": "event"
+  },
+  "message": "NotFound"
+}

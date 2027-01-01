@@ -302,6 +302,31 @@ pub fn schema(input: TokenStream) -> TokenStream {
     }
 }
 
+/// Lists the events of an MCP endpoint, for `vespera::mcp_events::Events::new`.
+///
+/// ```ignore
+/// vespera::mcp_events![TaskAssigned(TaskFilter), ProjectClosed]
+/// ```
+///
+/// Each is a type with `vespera::mcp_events::Event`; in parentheses stands its
+/// `Arguments` type, nothing when that is `()`. Both need `#[derive(vespera::Schema)]`:
+/// what a client is told of them is made of their fields and doc comments, like the
+/// schemas of the OpenAPI document. Like `vespera!`, the macro knows the types of the
+/// modules declared above the one that calls it.
+#[cfg(feature = "mcp-events")]
+#[cfg(not(tarpaulin_include))]
+#[proc_macro]
+pub fn mcp_events(input: TokenStream) -> TokenStream {
+    let _timed =
+        schema_macro::file_cache::profile::time(schema_macro::file_cache::profile::Macro::Schema);
+    schema_macro::file_cache::bump_epoch();
+    let events = syn::parse_macro_input!(input as mcp::EventList);
+    let schemas = schema_impl::current_crate_schemas();
+    mcp::event_types(&events, &schemas)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
+
 /// Generate a new struct type derived from an existing type with field filtering.
 ///
 /// This macro creates a new struct at compile time by picking or omitting fields

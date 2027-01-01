@@ -1,0 +1,25 @@
+---
+source: crates/vespera_macro/src/mcp/events/tests.rs
+expression: "format!(\"{:#}\", tables[1])"
+---
+{
+  "description": null,
+  "inputSchema": {
+    "additionalProperties": false,
+    "type": "object"
+  },
+  "payloadSchema": {
+    "properties": {
+      "id": {
+        "format": "uint32",
+        "maximum": 4294967295,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "type": "object"
+  }
+}

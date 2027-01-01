@@ -7,8 +7,13 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 
+#[cfg(feature = "mcp-events")]
+mod events;
 #[cfg(feature = "mcp")]
 mod tools;
+
+#[cfg(feature = "mcp-events")]
+pub use events::{EventList, event_types};
 
 #[cfg(feature = "mcp")]
 pub use tools::{parse_flag, table};

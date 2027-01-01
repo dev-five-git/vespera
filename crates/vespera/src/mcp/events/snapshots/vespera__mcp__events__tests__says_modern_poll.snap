@@ -1,0 +1,13 @@
+---
+source: crates/vespera/src/mcp/events/tests.rs
+expression: "format!(\"{status}\\n{answer:#}\")"
+---
+404 Not Found
+{
+  "error": {
+    "code": -32601,
+    "message": "Method not found: events/poll"
+  },
+  "id": 1,
+  "jsonrpc": "2.0"
+}

@@ -7810,6 +7810,26 @@
           "internal_score"
         ]
       },
+      "UserCreated": {
+        "type": "object",
+        "description": "Somebody created a user. `get_user` has the rest.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "userId": {
+            "type": "integer",
+            "format": "uint32",
+            "description": "What `get_user` takes.",
+            "minimum": 0,
+            "maximum": 4294967295
+          }
+        },
+        "required": [
+          "userId",
+          "name"
+        ]
+      },
       "UserDTO": {
         "type": "object",
         "description": "Full user model with all fields",
@@ -7827,6 +7847,21 @@
         "required": [
           "id",
           "name"
+        ]
+      },
+      "UserFilter": {
+        "type": "object",
+        "properties": {
+          "nameStartsWith": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the users whose name begins with this."
+          }
+        },
+        "required": [
+          "nameStartsWith"
         ]
       },
       "UserInMemoCard": {

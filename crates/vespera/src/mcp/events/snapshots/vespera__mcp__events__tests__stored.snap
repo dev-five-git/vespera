@@ -1,0 +1,13 @@
+---
+source: crates/vespera/src/mcp/events/tests.rs
+expression: "serde_json::to_string_pretty(&subscription).unwrap()"
+---
+{
+  "id": "sub_1",
+  "principal": "kim",
+  "event": "task.assigned",
+  "arguments": {},
+  "url": "https://hooks.example.com/1",
+  "expires_at": "2027-01-02T00:00:00Z",
+  "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+}

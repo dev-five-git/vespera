@@ -1,0 +1,100 @@
+---
+source: crates/vespera/tests/mcp_events.rs
+expression: "format!(\"{:#}\", list[\"result\"])"
+---
+{
+  "events": [
+    {
+      "delivery": [
+        "webhook"
+      ],
+      "description": "Somebody moved a task of yours.\n\nAsk `get_task` for the rest.",
+      "inputSchema": {
+        "$defs": {
+          "State": {
+            "enum": [
+              "in_progress",
+              "done"
+            ],
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "newState": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/State"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only the tasks that are now in this state."
+          }
+        },
+        "type": "object"
+      },
+      "name": "task.moved",
+      "payloadSchema": {
+        "$defs": {
+          "State": {
+            "enum": [
+              "in_progress",
+              "done"
+            ],
+            "type": "string"
+          }
+        },
+        "description": "Somebody moved a task of yours.\n\nAsk `get_task` for the rest.",
+        "properties": {
+          "dueOn": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "description": "Such as `LAN-1`.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/State"
+          }
+        },
+        "required": [
+          "key",
+          "state",
+          "dueOn"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "delivery": [
+        "webhook"
+      ],
+      "description": "cleared",
+      "inputSchema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "name": "cleared",
+      "payloadSchema": {
+        "properties": {
+          "count": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "count"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

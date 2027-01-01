@@ -6,6 +6,7 @@ pub mod api;
 pub mod codecs;
 pub mod docs;
 pub mod mcp;
+pub mod mcp_events;
 pub mod multipart;
 pub mod path_module;
 pub mod phantom_schema;

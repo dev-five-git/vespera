@@ -1,0 +1,23 @@
+---
+source: crates/vespera/src/mcp/events/tests.rs
+expression: "format!(\"{status}\\n{answer:#}\")"
+---
+200 OK
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "capabilities": {
+      "events": {},
+      "extensions": {
+        "io.modelcontextprotocol/events": {}
+      },
+      "tools": {}
+    },
+    "protocolVersion": "2025-11-25",
+    "serverInfo": {
+      "name": "Shop",
+      "version": "2.1.0"
+    }
+  }
+}

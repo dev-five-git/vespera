@@ -11,6 +11,8 @@
 
 mod call;
 mod client;
+#[cfg(feature = "mcp-events")]
+pub mod events;
 mod protocol;
 mod tools;
 
@@ -86,14 +88,17 @@ pub const TOOLS_PATH: &str = "/__vespera/mcp";
 ///
 /// If the path does not begin with `/`, has a parameter, or is a `POST` route already.
 pub fn mcp(app: Router, config: impl Into<McpConfig>) -> Router {
-    let McpConfig { path, origins } = config.into();
+    let config = config.into();
+    let path = config.path;
     assert!(
         !path.contains(['{', '}']),
         "the path of an MCP endpoint has no parameters: `{path}`"
     );
     let endpoint = Endpoint {
         app: app.clone(),
-        origins: origins.into(),
+        origins: config.origins.into(),
+        #[cfg(feature = "mcp-events")]
+        events: config.events,
     };
     app.route(&path, post(move |request| endpoint.clone().serve(request)))
 }
@@ -104,6 +109,8 @@ pub fn mcp(app: Router, config: impl Into<McpConfig>) -> Router {
 pub struct McpConfig {
     path: String,
     origins: Vec<String>,
+    #[cfg(feature = "mcp-events")]
+    events: Option<events::Events>,
 }
 
 impl McpConfig {
@@ -113,7 +120,19 @@ impl McpConfig {
         Self {
             path: path.into(),
             origins: Vec::new(),
+            #[cfg(feature = "mcp-events")]
+            events: None,
         }
+    }
+
+    /// Lets clients subscribe to `events` at the endpoint, see
+    /// [`mcp_events`](mod@crate::mcp_events).
+    #[cfg(feature = "mcp-events")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "mcp-events")))]
+    #[must_use]
+    pub fn events(mut self, events: events::Events) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// Lets the web pages of `origin` (`https://app.example.com`) use the endpoint.
@@ -166,6 +185,8 @@ where
 struct Endpoint {
     app: Router,
     origins: Arc<[String]>,
+    #[cfg(feature = "mcp-events")]
+    events: Option<events::Events>,
 }
 
 impl Endpoint {
@@ -180,6 +201,13 @@ impl Endpoint {
             return Ok(StatusCode::ACCEPTED.into_response());
         };
         let era = message.era(&headers)?;
+        #[cfg(feature = "mcp-events")]
+        if let Some(events) = &self.events
+            && message.method.starts_with("events/")
+        {
+            let answer = self.answer_events(events, message, era, &headers, &tools, &client);
+            return answer.await;
+        }
         self.answer(message, era, &tools, &client).await
     }
 
@@ -235,7 +263,12 @@ impl Endpoint {
             ttl_ms: 300_000,
             cache_scope: "private",
         });
-        let capabilities = json!({ "tools": {} });
+        #[allow(unused_mut)] // without the events
+        let mut capabilities = json!({ "tools": {} });
+        #[cfg(feature = "mcp-events")]
+        if self.events.is_some() {
+            events::announce(&mut capabilities);
+        }
         let instructions = tools.instructions.as_deref();
         Ok(match (message.method.as_str(), era) {
             ("tools/call", _) => return self.call(message, era, tools, client).await,

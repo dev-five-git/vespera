@@ -9,6 +9,7 @@
 
 mod cron;
 pub mod legacy_paths;
+mod mcp_events;
 mod models;
 mod routes;
 #[cfg(test)]
@@ -27,13 +28,15 @@ use std::sync::{
 use sea_orm::{Database, DatabaseConnection};
 use serde::{Deserialize, Serialize};
 use third::ThirdApp;
-use vespera::{Schema, axum, vespera};
+use vespera::{McpConfig, Schema, axum, mcp_events::Events, vespera};
 
 pub struct AppState {
     pub config: String,
     pub db: Arc<DatabaseConnection>,
     /// Validation context borrowed by `ValidatedWith<TagPolicy, _>` routes.
     pub tag_policy: TagPolicy,
+    /// What tells the clients of the MCP server (`mcp_events.rs`).
+    pub events: Events,
 }
 
 /// Runtime validation policy for `routes/validated.rs` — the context of the
@@ -57,6 +60,7 @@ fn app_state(db: DatabaseConnection) -> Arc<AppState> {
         tag_policy: TagPolicy {
             required_prefix: "app-".to_string(),
         },
+        events: mcp_events::events(),
     })
 }
 
@@ -81,9 +85,12 @@ pub struct TestStruct {
 
 /// Create the application router for testing
 ///
-/// The routes flagged `mcp` are the tools of an MCP server at `/mcp` as well.
+/// The routes flagged `mcp` are the tools of an MCP server at `/mcp` as well, and its
+/// clients can subscribe to the events of `mcp_events.rs`.
 pub async fn create_app() -> axum::Router {
     let db = Database::connect("sqlite::memory:").await.unwrap();
+    let state = app_state(db);
+    let events = state.events.clone();
     let app = vespera!(
         openapi = "openapi.json",
         docs_url = "/docs",
@@ -130,8 +137,10 @@ pub async fn create_app() -> axum::Router {
         ],
         merge = [ThirdApp]
     )
-    .with_state(app_state(db));
-    vespera::mcp(app, "/mcp")
+    .with_state(state)
+    // Before the layers, if there were any: they have to sign a subscriber in as well.
+    .merge(vespera::mcp_events::subscriber(mcp_events::subscriber));
+    vespera::mcp(app, McpConfig::new("/mcp").events(events))
 }
 
 /// Create the application router with a layer for testing VesperaRouter::layer

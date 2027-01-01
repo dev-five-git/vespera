@@ -82,6 +82,7 @@
 //! | `cron` | no | `#[vespera::cron("...")]` jobs (evaluated in UTC) and the `cron` scheduler module (croner 5 adds no proc-macro dependencies) |
 //! | `cron-tz` | no | `#[vespera::cron("...", tz = "Asia/Seoul")]` — IANA time zones for cron jobs (implies `cron`, adds chrono-tz) |
 //! | `mcp` | no | `mcp()`: the routes flagged `#[vespera::route(.., mcp)]` are the tools of an MCP server, for AI clients |
+//! | `mcp-events` | no | `mcp_events`: the clients of the MCP server are told when something happens, by signed webhooks (implies `mcp`, adds rustls and hyper's client) |
 //! | `ws` | no | WebSockets: axum's `WebSocketUpgrade` extractor (`axum::extract::ws`) |
 //! | `inprocess` | no | `inprocess` — drive a `Router` in-process without a TCP socket |
 //! | `jni` | no | `jni`, `jni_app!` / `jni_apps!` — embed the app in a Java/Spring host |
@@ -374,7 +375,7 @@ pub mod __validation;
 /// over a message.
 #[cfg(all(
     not(feature = "tracing"),
-    any(feature = "cron", feature = "validation")
+    any(feature = "cron", feature = "mcp-events", feature = "validation")
 ))]
 fn warn(message: &str) {
     use std::io::Write as _;
@@ -402,9 +403,15 @@ pub use vespera_inprocess as inprocess;
 
 #[cfg(feature = "mcp")]
 mod mcp;
+#[cfg(feature = "mcp-events")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mcp-events")))]
+pub use mcp::events as mcp_events;
 #[cfg(feature = "mcp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mcp")))]
 pub use mcp::{McpConfig, mcp};
+#[cfg(feature = "mcp-events")]
+#[cfg_attr(docsrs, doc(cfg(feature = "mcp-events")))]
+pub use vespera_macro::mcp_events;
 
 /// One-liner `Router::serve(addr)` extension — see [`serve::Serve`].
 pub mod serve;
