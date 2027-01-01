@@ -969,6 +969,14 @@ fn a_subscription_is_stored_as_json() {
     assert!(again.previous.is_some());
 }
 
+/// It was both before it had events, and an app may count on that.
+#[test]
+fn a_config_may_still_cross_a_caught_panic() {
+    fn may<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    may::<McpConfig>();
+    may::<Events>();
+}
+
 #[test]
 #[should_panic(expected = "two MCP events are named `anything`")]
 fn two_events_have_two_names() {
