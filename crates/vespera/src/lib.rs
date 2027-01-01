@@ -374,7 +374,7 @@ pub mod __validation;
 /// over a message.
 #[cfg(all(
     not(feature = "tracing"),
-    any(feature = "cron", feature = "validation")
+    any(feature = "cron", feature = "mcp-events", feature = "validation")
 ))]
 fn warn(message: &str) {
     use std::io::Write as _;

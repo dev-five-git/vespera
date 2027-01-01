@@ -41,6 +41,8 @@ cron-tz = ["cron", "vespera_core/cron-tz"]
 # adds. Enabled transitively by `vespera`'s `mcp` feature, which has that
 # function; without it, `mcp` is a compile error that names the feature.
 mcp = []
+# `vespera::mcp_events![..]`, enabled transitively by `vespera`'s `mcp-events`.
+mcp-events = ["mcp"]
 
 [dependencies]
 quote = "1.0.47"

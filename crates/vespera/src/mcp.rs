@@ -11,6 +11,8 @@
 
 mod call;
 mod client;
+#[cfg(feature = "mcp-events")]
+pub mod events;
 mod protocol;
 mod tools;
 

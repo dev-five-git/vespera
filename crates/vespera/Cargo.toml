@@ -69,6 +69,20 @@ cron-tz = ["cron", "vespera_core/cron-tz", "vespera_macro/cron-tz"]
 # MCP (Model Context Protocol) endpoint as well. base64 encodes the images and audio
 # a tool returns. Without the feature the `mcp` flag is a compile error that names it.
 mcp = ["dep:base64", "vespera_macro/mcp"]
+# `vespera::mcp_events`: the events of an MCP server, sent as signed webhooks. The only
+# feature that makes requests of its own, so the only one with an HTTP client (hyper, which
+# axum is built on, over rustls) and cryptography (aws-lc-rs, which rustls uses anyway).
+mcp-events = [
+    "mcp",
+    "dep:aws-lc-rs",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:rustls-native-certs",
+    "dep:tokio-rustls",
+    "tokio/sync",
+    "tokio/time",
+    "vespera_macro/mcp-events",
+]
 inprocess = ["dep:vespera_inprocess", "vespera_inprocess/connect-info"]
 jni = ["inprocess", "dep:vespera_jni", "vespera_inprocess/runtime"]
 # Stable C ABI for non-JVM hosts (C/C++, Go, Python ctypes, .NET, Node):
@@ -128,8 +142,18 @@ tempfile = { version = "3", optional = true }
 # `http_body::Frame`, to name the frame type in the multipart extractor's body
 # adapter (`multipart/eof_guard.rs`). Already compiled for axum: no new crate.
 http-body = { version = "1", optional = true }
+# `mcp-events`: HMAC, SHA-256 and random bytes, from the crate that is the cryptography of
+# rustls below (its ring provider is deprecated).
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"], optional = true }
+# `mcp-events`: one HTTP/1.1 connection per webhook, to an address that was checked
+# (`mcp/events/post.rs`). A client library would look names up by itself, pool
+# connections, follow redirects and read proxies from the environment.
+hyper = { version = "1.13", default-features = false, features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1.23", default-features = false, features = ["tokio"], optional = true }
+rustls-native-certs = { version = "0.8.5", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
 tower-layer = "0.3.3"
 tower-service = "0.3.3"
 # Used by the `Serve` extension trait to bind a TcpListener and drive
@@ -176,7 +200,9 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 # `Validated<T>` extractor and the macro-emitted `garde::Validate`
 # impls.  Not pulled into the production build.
 serde = { version = "1.0.230", features = ["derive"] }
-tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.55", features = ["io-util", "rt-multi-thread", "macros", "test-util", "time"] }
+# The certificates of the receivers the webhooks of `mcp-events` are tested with.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 # Integration tests compare a `uuid::Uuid` field with an aliased `u::Uuid` (schema_crate_alias)
 # and read one as the key of a map (schema_map_keys).
 uuid = { version = "1.30.1", features = ["serde"] }
