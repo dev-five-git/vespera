@@ -231,6 +231,12 @@ pub struct Events {
     waits: [Duration; 4],
 }
 
+// What is shared is behind locks that are taken again after a panic, so a caught one leaves
+// nothing half done. Said here because `dyn AnyStore` cannot say it, and `McpConfig` was both
+// before it had events.
+impl std::panic::UnwindSafe for Events {}
+impl std::panic::RefUnwindSafe for Events {}
+
 impl fmt::Debug for Events {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Events");
