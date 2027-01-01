@@ -87,7 +87,8 @@ jobs:
       - name: Front tests
         # Root bunfig.toml preloads @devup-ui/bun-plugin + bun-test-env-dom
         # (see AGENTS.md "Front tests need the bun preloads"). Also runs
-        # e2e/devup-api: openapi.json → @devup-api typed client → tsc.
+        # e2e/devup-api: openapi.json → @devup-api typed client → tsc, and
+        # e2e/mcp-events: the running example → MCP SDK and standardwebhooks.
         run: bun test
 
   # The libFuzzer targets under fuzz/ are their own cargo workspace, so no
@@ -226,6 +227,11 @@ jobs:
         run: |
           cargo test -p vespera --no-default-features --features mcp --lib mcp
           cargo test -p vespera --no-default-features --features mcp --test trybuild_diagnostics
+      # What it sends over real sockets, and no HTTP client without the feature.
+      - name: vespera mcp-events alone, and what it must not bring without the feature
+        run: |
+          cargo test -p vespera --no-default-features --features mcp-events --lib --test mcp_events
+          if cargo tree -p vespera --features mcp -e normal --prefix none | grep -E '^(rustls|aws-lc|tokio-rustls|hyper-rustls)'; then exit 1; fi
       # tarpaulin skips benches and bench.yml only runs vespera_inprocess's
       # `dispatch`: criterion's test mode runs each vespera bench once, so
       # their byte-identity guards against the shipped 422 / multipart

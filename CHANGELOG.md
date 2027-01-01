@@ -11,6 +11,14 @@ marked *Additive* need none); see the
 [migration guide](https://vespera.devfive.kr/documentation/migration) for
 details.
 
+## Unreleased
+
+### MCP events (`vespera`, `vespera_macro`)
+
+- Additive. With the new `mcp-events` feature an MCP server tells its clients when
+  something happens, by signed webhooks (README, *MCP Server*, *Events*). Without
+  the feature no dependency is added; with it an HTTP client over rustls is.
+
 ## 0.11.1
 
 ### WebSockets (`vespera`, `vespera_macro`)

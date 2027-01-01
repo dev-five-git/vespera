@@ -272,6 +272,37 @@ let app = vespera::mcp(app, "/mcp");               // LAST: after with_state and
 - `vespera::McpConfig::new("/mcp").allow_origin("https://app.example.com")` lets a
   web page use the server; without it a request with an `Origin` header is refused.
 
+### Events (feature `mcp-events`)
+
+Tells subscribed AI clients by signed webhook when something happens:
+
+```rust
+/// A task was assigned to you.                     // the description a client reads
+#[derive(Serialize, Schema)]
+pub struct TaskAssigned { key: String, project_id: Uuid }
+
+impl Event for TaskAssigned {
+    const NAME: &'static str = "task.assigned";
+    type Arguments = TaskFilter;                    // `Deserialize + Schema` struct, or `()`
+    fn matches(&self, filter: &TaskFilter) -> bool { /* ... */ }
+}
+
+let events = Events::new(vespera::mcp_events![TaskAssigned(TaskFilter)], store);
+let app = vespera!().merge(mcp_events::subscriber(who)).layer(auth).with_state(state);
+let app = vespera::mcp(app, McpConfig::new("/mcp").events(events));
+```
+
+- `who` is a handler returning `Principal` (or a `Result` with one), behind the layers.
+- `events.emit([user_id], Occurrence { id, at, event })` **after the commit**, and only to
+  users who may know of it. `id` is stable: the same for the same occurrence.
+- `store` implements `Store` (`put`, `remove`, `of`) over the database; `MemoryStore` is for
+  tests. The JSON of a `Subscription` holds a signing secret: encrypt it.
+- Waiting retries are in memory and lost at a restart: clients must still reconcile.
+- `events.revoke(principal)` when a user loses access; `allow_loopback()` exists in debug
+  builds only (tests).
+- The modules of the event types have to be declared above the one that calls
+  `mcp_events!`.
+
 ---
 
 ## WebSockets (`WebSocketUpgrade`)

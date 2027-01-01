@@ -1,10 +1,24 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use vespera::{
     Schema,
-    axum::{Json, extract::Path},
+    axum::{
+        Json,
+        extract::{Path, State},
+    },
+    chrono::Utc,
+    mcp_events::Occurrence,
     schema_type,
+};
+
+use crate::{
+    AppState,
+    mcp_events::{DEMO_USER, UserCreated},
 };
 
 /// Full user model with all fields
@@ -100,9 +114,23 @@ pub async fn get_user(Path(id): Path<u32>) -> Json<User> {
 /// Create a new user
 /// Request body uses CreateUserRequest (generated from User with only name, email)
 #[vespera::route(post)]
-pub async fn create_user(Json(user): Json<CreateUserRequest>) -> Json<UserPublicResponse> {
+pub async fn create_user(
+    State(state): State<Arc<AppState>>,
+    Json(user): Json<CreateUserRequest>,
+) -> Json<UserPublicResponse> {
     // Input: CreateUserRequest (auto-generated, picks name + email)
     // Output: UserPublicResponse (auto-generated, omits internal_score)
+    // Tells the clients of the MCP server. With a database this stands after the
+    // commit, and the id is the one of the row that records the change.
+    let created = Occurrence {
+        id: Uuid::new_v4().to_string(),
+        at: Utc::now(),
+        event: UserCreated {
+            user_id: 100,
+            name: user.name.clone(),
+        },
+    };
+    state.events.emit([DEMO_USER], created);
     Json(UserPublicResponse {
         id: 100,
         name: user.name,

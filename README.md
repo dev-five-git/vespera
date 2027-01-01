@@ -1483,9 +1483,90 @@ A rule on **paths in front of the app** (nginx, Spring Security) sees only
 `POST /mcp`: a rule for `/admin/**` there does not cover a tool of `/admin/users`.
 Check such rights in the app, or do not flag the route.
 
+### Events
+
+AI clients can also be **told** when something happens in the app, instead of asking
+again and again (the MCP [events](https://modelcontextprotocol.io) extension, SEP-3415).
+Turn on the feature `mcp-events`, and say what can happen: an event is a type, whose
+doc comment and fields are what a client sees of it.
+
+```toml
+vespera = { version = "0.11", features = ["mcp", "mcp-events"] }
+```
+
+```rust
+/// A task was assigned to you.
+#[derive(Serialize, Schema)]
+pub struct TaskAssigned { key: String, project_id: Uuid }
+
+#[derive(Deserialize, Schema)]
+pub struct TaskFilter {
+    /// Only the tasks of this project.
+    project_id: Option<Uuid>,
+}
+
+impl Event for TaskAssigned {
+    const NAME: &'static str = "task.assigned";
+    type Arguments = TaskFilter; // what a subscription can be narrowed with, or `()`
+    fn matches(&self, filter: &TaskFilter) -> bool {
+        filter.project_id.is_none_or(|id| id == self.project_id)
+    }
+}
+
+/// Who subscribes. It runs behind the layers of the app, which sign the client in.
+async fn who(Extension(user): Extension<User>) -> Principal {
+    Principal::new(user.id)
+}
+
+let events = Events::new(vespera::mcp_events![TaskAssigned(TaskFilter)], store);
+let app = vespera!(docs_url = "/docs")
+    .merge(mcp_events::subscriber(who)) // before the layers
+    .layer(auth)
+    .with_state(AppState { events: events.clone(), .. });
+let app = vespera::mcp(app, McpConfig::new("/mcp").events(events));
+```
+
+Then tell the users an event concerns, **after the commit** of what made it happen:
+
+```rust
+state.events.emit([assignee.id], Occurrence { id: change.id.to_string(), at: change.at, event });
+```
+
+A client subscribes with the URL it wants to be called at, and gets signed webhooks
+([Standard Webhooks](https://www.standardwebhooks.com)). vespera does the rest:
+
+- **The URL** has to be `https` and public. It is checked again at every connection, which
+  goes to the address that was checked; redirects and proxies are not followed. Before the
+  first webhook the receiver has to repeat a random text, so nobody can send them to
+  somebody else.
+- **A subscription ends** after an hour unless the client renews it (24 hours at most).
+  With `events.revoke(principal)` you end those of a user that lost its access.
+- **A webhook that fails** is tried five times within 15 minutes.
+
+Where the subscriptions are kept is yours: implement `Store` (three methods) over your
+database, one row for each. Its JSON holds the signing secret, so encrypt it.
+`MemoryStore` is for tests and small apps.
+
+> **What may be lost.** The webhooks that wait for another attempt are in memory: they are
+> gone when the server restarts, and nothing can be asked for again. A client that must
+> not miss anything still has to compare with a tool call now and then.
+
+A few things to know:
+
+- `emit` tells whomever you name, so name only those who may know of it now.
+- In a layer that lets only listed paths through, add `GET /__vespera/mcp/subscriber`.
+- With `merge = [...]`, merge the subscriber after `with_state`.
+- The types of the events are in the `components` of the OpenAPI document too, like every
+  type with `#[derive(Schema)]`.
+- A container needs the certificate authorities (`apk add ca-certificates`).
+- `events.allow_loopback()` lets a test receive webhooks on `127.0.0.1`. A release build
+  does not have the method.
+- Only webhooks (`events/list`, `events/subscribe`, `events/unsubscribe`): no polling and no
+  streams.
+
 ### Limits
 
-- Only tools: no resources, prompts or sessions, and answers are plain JSON, not
+- Tools and events: no resources, prompts or sessions, and answers are plain JSON, not
   an event stream. The protocol revisions are `2026-07-28`, `2025-11-25`,
   `2025-06-18` and `2025-03-26`.
 - A route with a multipart or binary request body, or with a `text/event-stream`

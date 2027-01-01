@@ -45,6 +45,7 @@ A wire-format, limit or dispatch-mode change touches Rust and Java: read the
 | Modify schema_type! macro | `crates/vespera_macro/src/schema_macro/` | Type derivation & SeaORM support |
 | Add core types | `crates/vespera_core/src/` | OpenAPI spec types |
 | MCP server (`#[route(.., mcp)]`) | `crates/vespera_macro/src/mcp/`, `crates/vespera/src/mcp/` | Tools from the OpenAPI document at compile time; endpoint and calls at runtime |
+| MCP events (`mcp_events!`) | `crates/vespera_macro/src/mcp/events.rs`, `crates/vespera/src/mcp/events/` | Schemas at compile time; subscriptions and signed webhooks at runtime |
 | Test new features | `examples/axum-example/` | Add route, run example |
 | In-process dispatch | `crates/vespera_inprocess/src/dispatch.rs` | RequestEnvelope → Router → ResponseEnvelope; wire + direct-write entry points |
 | Wire header parse/serialize | `crates/vespera_inprocess/src/wire/` | Hand-rolled `header_read` (request parse) + `header_write` (response serialize); byte-identical to serde_json, whose twins are kept private (`*_serde`) for the criterion A/B |
@@ -78,7 +79,7 @@ pub fn create_app() -> axum::Router {
 vespera::jni_app!(create_app);
 ```
 
-Feature flags (table with what each adds: `crates/vespera/AGENTS.md`): `inprocess`, `jni`, `ffi`, `mimalloc` (default), `multipart` (default), `validation` (default), `cron`, `tracing`, `cron-tz`, `mcp`, `ws`, `matched-path`, `original-uri`.
+Feature flags (table with what each adds: `crates/vespera/AGENTS.md`): `inprocess`, `jni`, `ffi`, `mimalloc` (default), `multipart` (default), `validation` (default), `cron`, `tracing`, `cron-tz`, `mcp`, `mcp-events`, `ws`, `matched-path`, `original-uri`.
 
 ## REPOSITORY SHAPE
 
@@ -87,7 +88,7 @@ Vespera is a **hybrid monorepo** with two workspaces co-located at the repo root
 | Workspace | Manager | Members | Purpose |
 |---|---|---|---|
 | Cargo (`Cargo.toml`) | cargo | `crates/*`, `examples/*`, `benches/*` — `default-members` = `crates/*` + `examples/*` (the compile-time benches build only with `--workspace` / `-p`) | OpenAPI engine, proc-macros, JNI bridge |
-| Bun (`package.json`) | bun | `apps/*` (currently only `apps/landing`), `e2e/*` (currently only `e2e/devup-api`) | Marketing/docs site (Next.js); generated-client E2E checks |
+| Bun (`package.json`) | bun | `apps/*` (currently only `apps/landing`), `e2e/*` (`e2e/devup-api`, `e2e/mcp-events`) | Marketing/docs site (Next.js); E2E checks with the clients others wrote |
 
 `bun run ...` operates on the Node side; `cargo ...` on the Rust side. Many root
 scripts deliberately cross the boundary — e.g., `prelint` runs `cargo
@@ -150,6 +151,7 @@ scripts/bisect-dep.sh <crate> <good> <bad> <probe command...>
 | JNI end-to-end | `examples/rust-jni-demo` (Rust + Java + Gradle); WebFlux: `java/demo-reactive-app` (`ReactiveProxyE2ETest`, real cdylib, no servlet API) |
 | Front tests | `apps/landing/src/__tests__/` (`bun test` + `bun-test-env-dom`) |
 | OpenAPI → TS client E2E | `e2e/devup-api/` (`bun test`): `examples/axum-example/openapi.json` → `@devup-api/generator` (pinned) → `df/api.d.ts` (gitignored) → `tsc --noEmit` over `src/calls.ts` (positive calls + `@ts-expect-error` precision probes), plus `@devup-api/fetch` requests against a stubbed `fetch`. Known generator gaps are listed at the top of `src/calls.ts` |
+| MCP events → their receivers E2E | `e2e/mcp-events/` (`bun test`): builds and runs `examples/axum-example` with cargo, subscribes through the transport of `@modelcontextprotocol/client` (pinned to the version OpenClaw has) and verifies the webhooks with `standardwebhooks` |
 
 > **Front tests need the bun preloads** (`bunfig.toml`, mirrored at the repo root and in `apps/landing/`): see `apps/landing/AGENTS.md`.
 

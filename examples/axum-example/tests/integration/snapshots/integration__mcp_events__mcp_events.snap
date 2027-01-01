@@ -1,0 +1,48 @@
+---
+source: examples/axum-example/tests/integration/mcp_events.rs
+expression: "format!(\"{:#}\", list[\"result\"])"
+---
+{
+  "events": [
+    {
+      "delivery": [
+        "webhook"
+      ],
+      "description": "Somebody created a user. `get_user` has the rest.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "nameStartsWith": {
+            "description": "Only the users whose name begins with this.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "user.created",
+      "payloadSchema": {
+        "description": "Somebody created a user. `get_user` has the rest.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "userId": {
+            "description": "What `get_user` takes.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "userId",
+          "name"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}
