@@ -150,7 +150,7 @@ aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sy
 # connections, follow redirects and read proxies from the environment. No newer than axum
 # and reqwest ask for, so that an app which has them locked gets the feature without
 # updating them first.
-hyper = { version = "1.1", default-features = false, features = ["client", "http1"], optional = true }
+hyper = { version = "1.5", default-features = false, features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1.3", default-features = false, features = ["tokio"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
