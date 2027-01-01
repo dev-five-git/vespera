@@ -22,7 +22,7 @@ const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
 const INVALID_PARAMS: i32 = -32602;
-const INTERNAL_ERROR: i32 = -32603;
+pub const INTERNAL_ERROR: i32 = -32603;
 const HEADER_MISMATCH: i32 = -32020;
 const UNSUPPORTED_VERSION: i32 = -32022;
 
@@ -124,7 +124,12 @@ impl Message {
     }
 
     /// Proxies route by the headers, the endpoint by the body: they must agree.
-    fn check_header(&self, headers: &HeaderMap, name: &str, value: &str) -> Result<(), Refusal> {
+    pub fn check_header(
+        &self,
+        headers: &HeaderMap,
+        name: &str,
+        value: &str,
+    ) -> Result<(), Refusal> {
         let header = headers
             .get(name)
             .map(|header| header.to_str().unwrap_or_default());
@@ -161,6 +166,15 @@ impl Message {
     pub fn invalid_params(&self, reason: impl Into<Cow<'static, str>>) -> Refusal {
         let mut refusal = self.refused(INVALID_PARAMS, reason);
         refusal.status = StatusCode::OK;
+        refusal
+    }
+
+    /// The same, in the words of the events extension.
+    #[cfg(feature = "mcp-events")]
+    pub fn refuse(&self, code: i32, reason: &'static str, data: Option<Value>) -> Refusal {
+        let mut refusal = self.refused(code, reason);
+        refusal.status = StatusCode::OK;
+        refusal.data = data;
         refusal
     }
 

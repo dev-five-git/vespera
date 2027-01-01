@@ -1,0 +1,8 @@
+---
+source: crates/vespera/src/mcp/events/tests.rs
+expression: "format!(\"{:#}\", answer[\"error\"])"
+---
+{
+  "code": -32602,
+  "message": "`arguments`: there is no argument `projekt`"
+}

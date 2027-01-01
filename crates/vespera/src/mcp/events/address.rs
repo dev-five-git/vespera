@@ -9,6 +9,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use axum::http::{HeaderValue, Uri};
 use tokio_rustls::rustls::pki_types::ServerName;
 
+pub const NO_URL: &str = "`delivery.url` must be an absolute https URL";
+
 /// The longest URL a subscription may name.
 const LONGEST: usize = 4096;
 
@@ -42,7 +44,7 @@ impl Reach {
 /// A URL that was checked, taken apart for a request.
 #[derive(Clone, Debug)]
 pub struct Target {
-    /// The name or address, without the brackets of an IPv6 address.
+    /// The name in lower case, or the address (an IPv6 one without its brackets).
     pub host: String,
     pub port: u16,
     /// The name the certificate has to be for; `None` for a URL without TLS.
@@ -55,7 +57,6 @@ pub struct Target {
 impl Target {
     /// What is wrong with `url` otherwise.
     pub fn read(url: &str, reach: Reach) -> Result<Self, &'static str> {
-        const NO_URL: &str = "`delivery.url` must be an absolute https URL";
         if url.len() > LONGEST {
             return Err("`delivery.url` is longer than 4096 characters");
         }
@@ -78,7 +79,7 @@ impl Target {
         }
         let host = authority.host();
         let host = host.strip_prefix('[').unwrap_or(host);
-        let host = host.strip_suffix(']').unwrap_or(host).to_owned();
+        let host = host.strip_suffix(']').unwrap_or(host).to_ascii_lowercase();
         let name = ServerName::try_from(host.clone()).map_err(|_| NO_URL)?;
         let literal = host.parse().ok();
         let tls = match scheme {

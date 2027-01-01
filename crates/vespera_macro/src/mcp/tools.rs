@@ -259,21 +259,9 @@ impl<'a> Tool<'a> {
         let Arguments {
             properties,
             required,
-            mut wanted,
+            wanted,
         } = arguments;
-        let components = self.doc.components.as_ref();
-        let components = components.and_then(|components| components.schemas.as_ref());
-        let mut definitions = Map::new();
-        while let Some(name) = wanted.pop() {
-            if definitions.contains_key(&name) {
-                continue;
-            }
-            let component = components.and_then(|components| components.get(&name));
-            let component = component.and_then(|component| json::to_value(component));
-            let mut component = component.unwrap_or(Value::Bool(true));
-            own_definitions(&mut component, &mut wanted);
-            definitions.insert(name, component);
-        }
+        let definitions = definitions(self.doc, wanted);
         let mut schema = json!({ "type": "object", "additionalProperties": false });
         if !properties.is_empty() {
             schema["properties"] = Value::Object(properties);
@@ -317,9 +305,29 @@ impl<'a> Tool<'a> {
     }
 }
 
+/// The components `wanted` of `doc` and all they refer to, as the `$defs` of a schema.
+pub(super) fn definitions(doc: &OpenApi, mut wanted: Vec<String>) -> Map<String, Value> {
+    let mut definitions = Map::new();
+    while let Some(name) = wanted.pop() {
+        if definitions.contains_key(&name) {
+            continue;
+        }
+        let mut component = component(doc, &name).unwrap_or(Value::Bool(true));
+        own_definitions(&mut component, &mut wanted);
+        definitions.insert(name, component);
+    }
+    definitions
+}
+
+/// The component `name` of `doc`.
+pub(super) fn component(doc: &OpenApi, name: &str) -> Option<Value> {
+    let components = doc.components.as_ref()?.schemas.as_ref()?;
+    json::to_value(components.get(name)?)
+}
+
 /// Points the references of `schema` to components at the `$defs` of the tool, and
 /// adds the components to `wanted`.
-fn own_definitions(schema: &mut Value, wanted: &mut Vec<String>) {
+pub(super) fn own_definitions(schema: &mut Value, wanted: &mut Vec<String>) {
     walk_schemas(schema, false, &mut |object| {
         // Not a keyword of JSON Schema, and its `mapping` is references too.
         object.remove("discriminator");

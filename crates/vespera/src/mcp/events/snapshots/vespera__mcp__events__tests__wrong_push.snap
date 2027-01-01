@@ -1,0 +1,12 @@
+---
+source: crates/vespera/src/mcp/events/tests.rs
+expression: "format!(\"{:#}\", answer[\"error\"])"
+---
+{
+  "code": -32026,
+  "data": {
+    "feature": "deliveryMode",
+    "value": "push"
+  },
+  "message": "Unsupported"
+}

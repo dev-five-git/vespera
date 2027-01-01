@@ -1,0 +1,5 @@
+---
+source: crates/vespera_macro/src/mcp/events/tests.rs
+expression: expanded(events).unwrap_err().to_string()
+---
+an event has one type of arguments

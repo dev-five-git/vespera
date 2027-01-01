@@ -1,0 +1,53 @@
+---
+source: crates/vespera/src/mcp/events/tests.rs
+expression: "format!(\"{status}\\n{answer:#}\")"
+---
+200 OK
+{
+  "id": 1,
+  "jsonrpc": "2.0",
+  "result": {
+    "events": [
+      {
+        "delivery": [
+          "webhook"
+        ],
+        "description": "A task was assigned to you.",
+        "inputSchema": {
+          "additionalProperties": false,
+          "properties": {
+            "project": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "name": "task.assigned",
+        "payloadSchema": {
+          "required": [
+            "key",
+            "project"
+          ],
+          "type": "object"
+        }
+      },
+      {
+        "delivery": [
+          "webhook"
+        ],
+        "description": "anything",
+        "inputSchema": {
+          "additionalProperties": false,
+          "type": "object"
+        },
+        "name": "anything",
+        "payloadSchema": {
+          "type": "object"
+        }
+      }
+    ]
+  }
+}

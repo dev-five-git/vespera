@@ -35,6 +35,9 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
     "BSL-1.0",
+    # rustls-webpki, untrusted and aws-lc-rs, which `mcp-events` needs for `https`. As
+    # permissive as MIT, in fewer words.
+    "ISC",
     "MIT",
     "Unicode-3.0",
     "Unlicense",

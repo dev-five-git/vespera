@@ -1,0 +1,5 @@
+---
+source: crates/vespera_macro/src/mcp/events/tests.rs
+expression: expanded(events).unwrap_err().to_string()
+---
+mcp_events!: `u32` is no struct the document knows: it needs named fields and `#[derive(vespera::Schema)]`, and the `mod` it is in has to stand above the one that calls `mcp_events!`
